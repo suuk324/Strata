@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use base64::Engine as _;
@@ -54,33 +54,40 @@ impl SingleInstanceGuard {
     }
 }
 
-struct ThumbCache {
-    bytes: Vec<u8>,
-    captured_at: Instant,
-}
-
 struct UiShared {
     server: Arc<HostServer>,
     virtual_audio_sink: Option<String>,
-    thumb_cache: Mutex<Option<ThumbCache>>,
+    thumb_bytes: Mutex<Vec<u8>>,
+    snapshot_json: Mutex<Vec<u8>>,
 }
 
 impl UiShared {
     fn get_thumbnail_jpeg(&self) -> Vec<u8> {
-        let mut g = self.thumb_cache.lock().unwrap();
-        if let Some(ref c) = *g {
-            if c.captured_at.elapsed() < Duration::from_secs(4) && !c.bytes.is_empty() {
-                return c.bytes.clone();
-            }
+        self.thumb_bytes.lock().unwrap().clone()
+    }
+
+    fn get_snapshot_json(&self) -> Vec<u8> {
+        let cached = self.snapshot_json.lock().unwrap().clone();
+        if !cached.is_empty() {
+            return cached;
         }
+        let snap = build_snapshot(self);
+        let json = serde_json::to_vec(&snap).unwrap_or_else(|_| b"{}".to_vec());
+        *self.snapshot_json.lock().unwrap() = json.clone();
+        json
+    }
+
+    fn refresh_snapshot_now(&self) {
+        let snap = build_snapshot(self);
+        if let Ok(json) = serde_json::to_vec(&snap) {
+            *self.snapshot_json.lock().unwrap() = json;
+        }
+    }
+
+    fn refresh_thumbnail_now(&self) {
         if let Ok((jpeg, _, _)) = capture_desktop_thumbnail_jpeg(480, 270, 74) {
-            *g = Some(ThumbCache {
-                bytes: jpeg.clone(),
-                captured_at: Instant::now(),
-            });
-            return jpeg;
+            *self.thumb_bytes.lock().unwrap() = jpeg;
         }
-        g.as_ref().map(|c| c.bytes.clone()).unwrap_or_default()
     }
 }
 
@@ -180,6 +187,7 @@ fn handle_custom_protocol(
         wry::http::Response::builder()
             .status(status)
             .header("Content-Type", ctype)
+            .header("Access-Control-Allow-Origin", "*")
             .header("Cache-Control", "no-store")
             .body(Cow::Owned(bytes))
             .unwrap()
@@ -198,12 +206,13 @@ fn handle_custom_protocol(
             build_resp(200, "text/html; charset=utf-8", PILL_HTML.as_bytes().to_vec())
         }
         ("GET", "/api/status") => {
-            let snap = build_snapshot(shared);
-            let json = serde_json::to_vec(&snap).unwrap_or_else(|_| b"{}".to_vec());
+            let json = shared.get_snapshot_json();
             build_resp(200, "application/json; charset=utf-8", json)
         }
         ("POST", "/api/refresh-pin") => {
             let pin = server.store.refresh_pin();
+            let s_bg = shared.clone();
+            std::thread::spawn(move || s_bg.refresh_snapshot_now());
             let json = serde_json::json!({ "pin": pin }).to_string();
             build_resp(200, "application/json; charset=utf-8", json.into_bytes())
         }
@@ -212,6 +221,8 @@ fn handle_custom_protocol(
                 if let Some(pin) = v.get("pin").and_then(|x| x.as_str()) {
                     if pin.trim().len() >= 4 {
                         server.store.set_fixed_pin(pin);
+                        let s_bg = shared.clone();
+                        std::thread::spawn(move || s_bg.refresh_snapshot_now());
                         return build_resp(
                             200,
                             "application/json; charset=utf-8",
@@ -229,6 +240,8 @@ fn handle_custom_protocol(
         ("POST", "/api/settings") => {
             if let Ok(settings) = serde_json::from_str::<HostSettings>(&body_str) {
                 server.store.update_settings(settings);
+                let s_bg = shared.clone();
+                std::thread::spawn(move || s_bg.refresh_snapshot_now());
             }
             build_resp(
                 200,
@@ -240,6 +253,8 @@ fn handle_custom_protocol(
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body_str) {
                 if let Some(name) = v.get("host_name").and_then(|x| x.as_str()) {
                     server.store.set_host_name(name.to_string());
+                    let s_bg = shared.clone();
+                    std::thread::spawn(move || s_bg.refresh_snapshot_now());
                 }
             }
             build_resp(
@@ -252,6 +267,8 @@ fn handle_custom_protocol(
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body_str) {
                 if let Some(id) = v.get("client_id").and_then(|x| x.as_str()) {
                     server.store.revoke_device(id);
+                    let s_bg = shared.clone();
+                    std::thread::spawn(move || s_bg.refresh_snapshot_now());
                 }
             }
             build_resp(
@@ -262,6 +279,8 @@ fn handle_custom_protocol(
         }
         ("POST", "/api/disconnect") => {
             server.disconnect_active_client();
+            let s_bg = shared.clone();
+            std::thread::spawn(move || s_bg.refresh_snapshot_now());
             build_resp(
                 200,
                 "application/json; charset=utf-8",
@@ -308,8 +327,15 @@ fn handle_custom_protocol(
             build_resp(200, "application/json; charset=utf-8", body.into_bytes())
         }
         ("POST", "/api/firewall") => {
-            let msg = configure_windows_firewall(server);
-            let body = serde_json::json!({ "message": msg }).to_string();
+            let srv_fw = server.clone();
+            std::thread::spawn(move || {
+                let msg = configure_windows_firewall(&srv_fw);
+                info!("Firewall action completed: {msg}");
+            });
+            let body = serde_json::json!({
+                "message": "已弹出管理员权限窗口，确认后将自动放行 UDP 47990 端口！"
+            })
+            .to_string();
             build_resp(200, "application/json; charset=utf-8", body.into_bytes())
         }
         _ => build_resp(404, "text/plain", b"Not Found".to_vec()),
@@ -497,8 +523,31 @@ fn run_app(headless: bool) -> Result<()> {
     let shared = Arc::new(UiShared {
         server: server.clone(),
         virtual_audio_sink,
-        thumb_cache: Mutex::new(None),
+        thumb_bytes: Mutex::new(Vec::new()),
+        snapshot_json: Mutex::new(Vec::new()),
     });
+
+    // Dedicated background thread for snapshot & desktop thumbnail refresh.
+    // NEVER run DXGI/WGC/SetThreadDesktop on the GUI STA thread!
+    {
+        let shared_bg = shared.clone();
+        std::thread::Builder::new()
+            .name("lumadesk-ui-cache".into())
+            .spawn(move || {
+                shared_bg.refresh_snapshot_now();
+                shared_bg.refresh_thumbnail_now();
+                let mut tick: u64 = 0;
+                loop {
+                    std::thread::sleep(Duration::from_millis(1200));
+                    shared_bg.refresh_snapshot_now();
+                    tick = tick.wrapping_add(1);
+                    if tick % 4 == 0 {
+                        shared_bg.refresh_thumbnail_now();
+                    }
+                }
+            })
+            .ok();
+    }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -599,10 +648,16 @@ fn run_app(headless: bool) -> Result<()> {
         .with_title("LumaDesk 流光远程")
         .with_decorations(false)
         .with_window_icon(win_icon)
-        .with_inner_size(LogicalSize::new(1040.0, 680.0))
-        .with_min_inner_size(LogicalSize::new(900.0, 600.0))
+        .with_inner_size(LogicalSize::new(1080.0, 700.0))
+        .with_min_inner_size(LogicalSize::new(880.0, 580.0))
         .build(&event_loop)
         .context("创建主窗口失败")?;
+
+    info!(
+        "Main window created: scale_factor={:.2}, physical_inner={:?}",
+        main_window.scale_factor(),
+        main_window.inner_size()
+    );
 
     let mut main_web_ctx = WebContext::new(Some(webview_data_dir("main")));
     let proxy_ipc = proxy.clone();
@@ -611,7 +666,9 @@ fn run_app(headless: bool) -> Result<()> {
         .with_custom_protocol("lumadesk".into(), move |_id, req| {
             handle_custom_protocol(&shared_main, req)
         })
-        .with_url("http://lumadesk.localhost/")
+        .with_url("lumadesk://localhost/")
+        .with_clipboard(true)
+        .with_focused(true)
         .with_ipc_handler(move |req| {
             let _ = proxy_ipc.send_event(AppEvent::Ipc(req.body().to_string()));
         })
@@ -650,7 +707,7 @@ fn run_app(headless: bool) -> Result<()> {
             .with_custom_protocol("lumadesk".into(), move |_id, req| {
                 handle_custom_protocol(&shared_pill, req)
             })
-            .with_url("http://lumadesk.localhost/pill")
+            .with_url("lumadesk://localhost/pill")
             .with_transparent(true)
             .with_ipc_handler(move |req| {
                 let _ = proxy_pill_ipc.send_event(AppEvent::Ipc(req.body().to_string()));
@@ -725,6 +782,9 @@ fn run_app(headless: bool) -> Result<()> {
                         } else {
                             *control_flow = ControlFlow::Exit;
                         }
+                    }
+                    other if other.starts_with("js_err:") => {
+                        error!("UI JS error: {other}");
                     }
                     _ => {}
                 },

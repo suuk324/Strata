@@ -140,15 +140,15 @@
   /* Frameless Top Bar */
   .topbar {
     height: 54px; flex-shrink: 0;
-    display: flex; align-items: center; justify-content: space-between;
-    padding: 0 12px 0 24px;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 0 12px 0 22px;
     border-bottom: 1px solid var(--border);
     background: var(--surface);
   }
-  .topbar-left { display: flex; align-items: center; gap: 14px; }
-  .page-title { font-size: 15.5px; font-weight: 700; }
+  .topbar-left { display: flex; align-items: center; gap: 12px; min-width: 0; flex: 1; }
+  .page-title { font-size: 15.5px; font-weight: 700; white-space: nowrap; flex-shrink: 0; }
   .search-wrap {
-    position: relative; width: 220px;
+    position: relative; width: 190px; max-width: 220px; min-width: 110px; flex-shrink: 1;
   }
   .search-wrap svg {
     position: absolute; left: 10px; top: 50%; transform: translateY(-50%);
@@ -162,7 +162,7 @@
   }
   .search-input:focus { border-color: var(--brand); }
 
-  .topbar-right { display: flex; align-items: center; gap: 6px; }
+  .topbar-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
   .icon-btn {
     width: 32px; height: 32px; border-radius: 8px;
     border: 1px solid transparent; background: transparent;
@@ -431,7 +431,7 @@
 <div class="app">
   <!-- ===== Left Sidebar ===== -->
   <aside class="sidebar">
-    <div class="brand-drag" onmousedown="ipc('drag')">
+    <div class="brand-drag" onmousedown="if(event.button===0) hostIpc('drag')" ondblclick="hostIpc('maximize')">
       <div class="brand-mark">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
           <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
@@ -479,7 +479,7 @@
 
   <!-- ===== Right Main Area ===== -->
   <div class="main">
-    <header class="topbar" onmousedown="if(event.target.closest('button,input')===null) ipc('drag')">
+    <header class="topbar" onmousedown="if(event.button===0 && event.target.closest('button,input,select,a')===null) hostIpc('drag')" ondblclick="if(event.target.closest('button,input,select,a')===null) hostIpc('maximize')">
       <div class="topbar-left">
         <div class="page-title" id="topPageTitle">我的设备</div>
         <div class="search-wrap" id="searchBox">
@@ -500,13 +500,13 @@
           <svg id="themeIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
         </button>
         <div class="win-sep"></div>
-        <button class="win-btn" title="最小化" onclick="ipc('minimize')">
+        <button class="win-btn" title="最小化" onclick="hostIpc('minimize')">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="5" y1="12" x2="19" y2="12"/></svg>
         </button>
-        <button class="win-btn" title="最大化 / 还原" onclick="ipc('maximize')">
+        <button class="win-btn" title="最大化 / 还原" onclick="hostIpc('maximize')">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>
         </button>
-        <button class="win-btn close" title="最小化到托盘 / 关闭" onclick="ipc('close')">
+        <button class="win-btn close" title="最小化到托盘 / 关闭" onclick="hostIpc('close')">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="6" y1="6" x2="18" y2="18"/><line x1="6" y1="18" x2="18" y2="6"/></svg>
         </button>
       </div>
@@ -833,9 +833,20 @@ let hydrated = false;
 let pinMasked = false;
 let lastThumbTick = 0;
 
-function ipc(cmd) {
-  if (window.ipc && window.ipc.postMessage) window.ipc.postMessage(cmd);
+function hostIpc(cmd) {
+  if (window.ipc && window.ipc.postMessage) {
+    window.ipc.postMessage(cmd);
+  } else if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
+    window.chrome.webview.postMessage(cmd);
+  }
 }
+
+window.addEventListener('error', (ev) => {
+  hostIpc('js_err:' + (ev.message || 'unknown') + '@' + (ev.lineno || 0));
+});
+window.addEventListener('unhandledrejection', (ev) => {
+  hostIpc('js_err:promise:' + String(ev.reason));
+});
 
 function toast(msg) {
   const el = document.getElementById('toast');
@@ -1147,7 +1158,9 @@ async function refreshAll(forceThumb) {
       });
       hydrated = true;
     }
-  } catch (e) {}
+  } catch (e) {
+    hostIpc('js_err:refreshAll:' + String(e));
+  }
 }
 
 refreshAll(true);
