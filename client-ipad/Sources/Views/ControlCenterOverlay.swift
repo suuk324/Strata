@@ -23,7 +23,10 @@ enum ControlCenterCategory: String, CaseIterable, Identifiable {
     }
 }
 
-/// 1:1 UU Remote 4.0 Rebuilt First-Level Categorized Glassmorphism Control Center
+/// Adaptive Glassmorphism Control Center (Stage 2):
+/// - iPad & iPhone Landscape: Sleek 372pt left slide-over drawer leaving the desktop live & visible on the right.
+/// - iPhone Portrait: Ergonomic bottom sheet drawer with top scrollable category pills for effortless one-hand reach.
+/// - Strictly zero fake/unwired toggles (unimplemented HDR10 & 4:4:4 hidden until native nvEncodeAPI ships).
 struct ControlCenterOverlay: View {
     let host: SavedHost
     @ObservedObject var session: LumaStreamSession
@@ -55,120 +58,22 @@ struct ControlCenterOverlay: View {
     @State private var confirmPowerAction: String?
 
     var body: some View {
-        ZStack {
-            Color.black.opacity(0.45)
-                .ignoresSafeArea()
-                .onTapGesture {
-                    withAnimation(.spring(response: 0.25, dampingFraction: 0.88)) {
-                        isPresented = false
-                    }
-                }
+        GeometryReader { geo in
+            let isPortrait = geo.size.height > geo.size.width
 
-            VStack(spacing: 0) {
-                // Header
-                HStack {
-                    HStack(spacing: 8) {
-                        Circle()
-                            .fill(session.stats.rttMs < 25 ? LumaTheme.onlineGreen : LumaTheme.warnAmber)
-                            .frame(width: 8, height: 8)
-                        Text(host.name)
-                            .font(.system(size: 15, weight: .bold))
-                            .foregroundStyle(.white)
-                        Text("\(session.stats.resolutionText) · \(session.stats.codecText) · \(Int(session.stats.rttMs))ms")
-                            .font(.system(size: 11.5, design: .monospaced))
-                            .foregroundStyle(.white.opacity(0.68))
-                    }
-                    Spacer()
-                    Button {
-                        withAnimation { isPresented = false }
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.title3)
-                            .foregroundStyle(.white.opacity(0.65))
-                    }
-                }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 13)
-                .background(Color.white.opacity(0.05))
+            ZStack(alignment: isPortrait ? .bottom : .leading) {
+                Color.black.opacity(0.42)
+                    .ignoresSafeArea()
+                    .onTapGesture { closePanel() }
 
-                Divider().overlay(Color.white.opacity(0.1))
-
-                // Body: Left UU 4.0 Category Rail + Right Detail Pane
-                HStack(spacing: 0) {
-                    // Left Category Rail
-                    VStack(spacing: 4) {
-                        ForEach(ControlCenterCategory.allCases) { cat in
-                            Button {
-                                activeTab = cat
-                            } label: {
-                                HStack(spacing: 8) {
-                                    Image(systemName: cat.icon)
-                                        .font(.system(size: 13.5))
-                                        .frame(width: 18)
-                                    Text(cat.rawValue)
-                                        .font(.system(size: 13, weight: activeTab == cat ? .bold : .medium))
-                                    Spacer()
-                                }
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 9)
-                                .background(
-                                    activeTab == cat ? LumaTheme.brandBlue : Color.clear,
-                                    in: RoundedRectangle(cornerRadius: 10)
-                                )
-                                .foregroundStyle(activeTab == cat ? .white : .white.opacity(0.75))
-                            }
-                            .buttonStyle(.plain)
-                        }
-
-                        Spacer()
-
-                        Button {
-                            onDisconnect()
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "power")
-                                    .font(.system(size: 12.5, weight: .bold))
-                                Text("退出")
-                                    .font(.system(size: 13, weight: .bold))
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 9)
-                            .background(LumaTheme.dangerRed.opacity(0.85), in: RoundedRectangle(cornerRadius: 10))
-                            .foregroundStyle(.white)
-                        }
-                    }
-                    .padding(10)
-                    .frame(width: 118)
-                    .background(Color.black.opacity(0.24))
-
-                    Divider().overlay(Color.white.opacity(0.1))
-
-                    // Right Detail ScrollView
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 14) {
-                            switch activeTab {
-                            case .display: displayPane
-                            case .operation: operationPane
-                            case .keymap: keymapPane
-                            case .audio: audioPane
-                            case .security: securityPane
-                            case .tools: toolsPane
-                            case .more: morePane
-                            }
-                        }
-                        .padding(16)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if isPortrait {
+                    portraitBottomSheet(geo: geo)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                } else {
+                    landscapeSideDrawer(geo: geo)
+                        .transition(.move(edge: .leading).combined(with: .opacity))
                 }
             }
-            .frame(maxWidth: 540, maxHeight: 410)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .stroke(Color.white.opacity(0.14), lineWidth: 1)
-            )
-            .shadow(color: .black.opacity(0.45), radius: 28)
-            .padding(16)
         }
         .alert("确认执行远程电源操作？", isPresented: Binding(
             get: { confirmPowerAction != nil },
@@ -187,23 +92,235 @@ struct ControlCenterOverlay: View {
         }
     }
 
-    // MARK: - 1. 显示
+    private func closePanel() {
+        StrataHaptics.light()
+        withAnimation(.spring(response: 0.26, dampingFraction: 0.88)) {
+            isPresented = false
+        }
+    }
+
+    // MARK: - iPad & Landscape Left Slide-Over Drawer
+    private func landscapeSideDrawer(geo: GeometryProxy) -> some View {
+        let drawerWidth = min(388, max(332, geo.size.width * 0.42))
+        return VStack(spacing: 0) {
+            drawerHeader
+            Divider().overlay(Color.white.opacity(0.1))
+
+            HStack(spacing: 0) {
+                // Left Category Rail
+                VStack(spacing: 4) {
+                    ForEach(ControlCenterCategory.allCases) { cat in
+                        Button {
+                            StrataHaptics.selection()
+                            activeTab = cat
+                        } label: {
+                            HStack(spacing: 7) {
+                                Image(systemName: cat.icon)
+                                    .font(.system(size: 13))
+                                    .frame(width: 17)
+                                Text(cat.rawValue)
+                                    .font(.system(size: 12.5, weight: activeTab == cat ? .bold : .medium))
+                                Spacer()
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 9)
+                            .background(
+                                activeTab == cat ? LumaTheme.brandBlue : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            )
+                            .foregroundStyle(activeTab == cat ? .white : .white.opacity(0.75))
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Spacer()
+
+                    Button {
+                        StrataHaptics.medium()
+                        onDisconnect()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "power").font(.system(size: 12, weight: .bold))
+                            Text("断开").font(.system(size: 12.5, weight: .bold))
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(LumaTheme.dangerRed.opacity(0.86), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .foregroundStyle(.white)
+                    }
+                }
+                .padding(9)
+                .frame(width: 108)
+                .background(Color.black.opacity(0.22))
+
+                Divider().overlay(Color.white.opacity(0.1))
+
+                ScrollView {
+                    detailPaneContent
+                        .padding(15)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .frame(width: drawerWidth)
+        .frame(maxHeight: geo.size.height - 24)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .environment(\.colorScheme, .dark)
+        .overlay(
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .stroke(Color.white.opacity(0.14), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.45), radius: 24, x: 6, y: 0)
+        .padding(.leading, 12)
+        .padding(.vertical, 12)
+    }
+
+    // MARK: - iPhone Portrait Ergonomic Bottom Sheet
+    private func portraitBottomSheet(geo: GeometryProxy) -> some View {
+        VStack(spacing: 0) {
+            Capsule()
+                .fill(Color.white.opacity(0.32))
+                .frame(width: 40, height: 4.5)
+                .padding(.top, 9)
+                .padding(.bottom, 6)
+
+            drawerHeader
+
+            // Horizontal Scrollable Category Pills
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(ControlCenterCategory.allCases) { cat in
+                        Button {
+                            StrataHaptics.selection()
+                            activeTab = cat
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: cat.icon).font(.system(size: 12))
+                                Text(cat.rawValue).font(.system(size: 12.5, weight: .semibold))
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7.5)
+                            .background(
+                                activeTab == cat ? LumaTheme.brandBlue : Color.white.opacity(0.1),
+                                in: Capsule()
+                            )
+                            .foregroundStyle(.white)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+            }
+
+            Divider().overlay(Color.white.opacity(0.1))
+
+            ScrollView {
+                detailPaneContent
+                    .padding(16)
+            }
+            .frame(maxHeight: geo.size.height * 0.48)
+
+            // Bottom Quick Disconnect Bar
+            HStack(spacing: 10) {
+                Button {
+                    closePanel()
+                } label: {
+                    Text("收起")
+                        .font(.subheadline.bold())
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 11)
+                        .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .foregroundStyle(.white)
+                }
+                Button {
+                    StrataHaptics.medium()
+                    onDisconnect()
+                } label: {
+                    Label("断开远控", systemImage: "power")
+                        .font(.subheadline.bold())
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 11)
+                        .background(LumaTheme.dangerRed.opacity(0.88), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .foregroundStyle(.white)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .padding(.bottom, 18)
+        }
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .environment(\.colorScheme, .dark)
+        .overlay(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .stroke(Color.white.opacity(0.14), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.5), radius: 26, y: -6)
+        .padding(.horizontal, 8)
+        .padding(.bottom, 4)
+    }
+
+    private var drawerHeader: some View {
+        HStack {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(session.stats.rttMs < 25 ? LumaTheme.onlineGreen : LumaTheme.warnAmber)
+                    .frame(width: 8, height: 8)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(host.name)
+                        .font(.system(size: 14.5, weight: .bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Text("\(session.activeRouteLabel) · \(Int(session.stats.rttMs))ms · \(Int(session.stats.fps)) FPS")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.68))
+                }
+            }
+            Spacer()
+            Button { closePanel() } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.title3)
+                    .foregroundStyle(.white.opacity(0.62))
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 11)
+    }
+
+    @ViewBuilder
+    private var detailPaneContent: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            switch activeTab {
+            case .display: displayPane
+            case .operation: operationPane
+            case .keymap: keymapPane
+            case .audio: audioPane
+            case .security: securityPane
+            case .tools: toolsPane
+            case .more: morePane
+            }
+        }
+    }
+
+    // MARK: - 1. 显示 (Real working controls only!)
     private var displayPane: some View {
         VStack(alignment: .leading, spacing: 14) {
-            sectionLabel("画质档位（全免费原画）")
+            sectionLabel("画质档位")
             HStack(spacing: 6) {
                 ForEach(QualityPreset.allCases) { q in
                     let active = appState.preferences.qualityPreset == q
                     Button(q.rawValue) {
+                        StrataHaptics.selection()
                         appState.preferences.qualityPreset = q
                         selectedBitrateMbps = Double(q.defaultBitrateKbps) / 1000.0
                         session.updateQuality(bitrateKbps: q.defaultBitrateKbps)
                         appState.savePreferences()
+                        appState.updatePerHostPreference(hostId: host.id) { $0.bitrateMbps = selectedBitrateMbps }
                     }
                     .font(.system(size: 12, weight: .semibold))
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 7)
-                    .background(active ? LumaTheme.brandBlue : Color.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+                    .padding(.vertical, 7.5)
+                    .background(active ? LumaTheme.brandBlue : Color.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                     .foregroundStyle(.white)
                 }
             }
@@ -217,6 +334,7 @@ struct ControlCenterOverlay: View {
                 Slider(value: $selectedBitrateMbps, in: 3...100, step: 1) { editing in
                     if !editing {
                         session.updateQuality(bitrateKbps: UInt32(selectedBitrateMbps * 1000))
+                        appState.updatePerHostPreference(hostId: host.id) { $0.bitrateMbps = selectedBitrateMbps }
                     }
                 }
                 .tint(LumaTheme.brandBlue)
@@ -226,21 +344,41 @@ struct ControlCenterOverlay: View {
             HStack(spacing: 6) {
                 ForEach([UInt32(30), 60, 90, 120, 144], id: \.self) { fps in
                     Button("\(fps)") {
+                        StrataHaptics.selection()
                         selectedFps = fps
                         session.updateQuality(fps: fps)
+                        appState.updatePerHostPreference(hostId: host.id) { $0.fps = fps }
                     }
                     .font(.system(size: 12, weight: .semibold, design: .monospaced))
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 7)
-                    .background(selectedFps == fps ? LumaTheme.brandBlue : Color.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+                    .padding(.vertical, 7.5)
+                    .background(selectedFps == fps ? LumaTheme.brandBlue : Color.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                     .foregroundStyle(.white)
                 }
             }
 
-            sectionLabel("画面适配与多屏切换")
+            sectionLabel("画面节奏")
             HStack(spacing: 8) {
-                pillButton(title: "原比例适配", active: !fillScreen) { fillScreen = false }
-                pillButton(title: "铺满去黑边", active: fillScreen) { fillScreen = true }
+                ForEach(FramePacingMode.allCases) { mode in
+                    pillButton(title: mode.rawValue, active: appState.preferences.framePacingMode == mode) {
+                        StrataHaptics.selection()
+                        appState.preferences.framePacingMode = mode
+                        appState.savePreferences()
+                        onNotice("已切换为「\(mode.rawValue)」")
+                    }
+                }
+            }
+
+            sectionLabel("画面比例与多屏")
+            HStack(spacing: 8) {
+                pillButton(title: "原比例完整", active: !fillScreen) {
+                    fillScreen = false
+                    appState.updatePerHostPreference(hostId: host.id) { $0.fillScreen = false }
+                }
+                pillButton(title: "铺满去黑边", active: fillScreen) {
+                    fillScreen = true
+                    appState.updatePerHostPreference(hostId: host.id) { $0.fillScreen = true }
+                }
             }
 
             if session.displays.count > 1 {
@@ -253,14 +391,8 @@ struct ControlCenterOverlay: View {
                 }
             }
 
-            toggleRow("4:4:4 真彩模式", isOn: $appState.preferences.trueColor444)
-                .onChange(of: appState.preferences.trueColor444) { v in
-                    session.updateQuality(yuv444: v)
-                    appState.savePreferences()
-                }
-            toggleRow("10-bit HDR", isOn: $appState.preferences.hdrEnabled)
-                .onChange(of: appState.preferences.hdrEnabled) { v in
-                    session.updateQuality(hdr10: v)
+            toggleRow("原画全色域（BT.709）", isOn: $appState.preferences.fullRangeSdr)
+                .onChange(of: appState.preferences.fullRangeSdr) { _ in
                     appState.savePreferences()
                 }
         }
@@ -273,7 +405,9 @@ struct ControlCenterOverlay: View {
             HStack(spacing: 8) {
                 ForEach(TouchControlMode.allCases) { mode in
                     Button {
+                        StrataHaptics.selection()
                         controlMode = mode
+                        appState.updatePerHostPreference(hostId: host.id) { $0.controlModeRaw = mode.rawValue }
                     } label: {
                         VStack(spacing: 5) {
                             Image(systemName: mode.icon).font(.system(size: 15))
@@ -281,7 +415,7 @@ struct ControlCenterOverlay: View {
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
-                        .background(controlMode == mode ? LumaTheme.brandBlue : Color.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
+                        .background(controlMode == mode ? LumaTheme.brandBlue : Color.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         .foregroundStyle(.white)
                     }
                 }
@@ -294,23 +428,31 @@ struct ControlCenterOverlay: View {
                     Text(String(format: "%.2fx", appState.preferences.pointerSensitivity))
                         .font(.caption.monospacedDigit()).foregroundStyle(LumaTheme.brandCyan)
                 }
-                Slider(value: $appState.preferences.pointerSensitivity, in: 0.6...3.5, step: 0.05)
-                    .tint(LumaTheme.brandBlue)
+                Slider(value: $appState.preferences.pointerSensitivity, in: 0.6...3.5, step: 0.05) { editing in
+                    if !editing { appState.savePreferences() }
+                }
+                .tint(LumaTheme.brandBlue)
             }
 
-            toggleRow("仅观看模式（防误触锁定输入）", isOn: $viewOnly)
-            toggleRow("妙控键盘 fn → Esc 映射", isOn: $appState.preferences.fnMapsToEsc)
-            toggleRow("Command 映射为 Win 键", isOn: $appState.preferences.cmdMapsToWin)
+            toggleRow("仅观看模式（防误触）", isOn: $viewOnly)
+            toggleRow("双指自然滚动", isOn: $appState.preferences.naturalScrolling)
+                .onChange(of: appState.preferences.naturalScrolling) { _ in appState.savePreferences() }
+            toggleRow("FPS 陀螺仪瞄准", isOn: $appState.preferences.gyroAimEnabled)
+                .onChange(of: appState.preferences.gyroAimEnabled) { _ in appState.savePreferences() }
+            toggleRow("妙控键盘 fn → Esc", isOn: $appState.preferences.fnMapsToEsc)
+                .onChange(of: appState.preferences.fnMapsToEsc) { _ in appState.savePreferences() }
+            toggleRow("Command 映射为 Win", isOn: $appState.preferences.cmdMapsToWin)
+                .onChange(of: appState.preferences.cmdMapsToWin) { _ in appState.savePreferences() }
 
             Button {
                 showKeyboardBar = true
                 isPresented = false
             } label: {
-                Label("呼出 PC 虚拟键盘与组合键栏", systemImage: "keyboard")
+                Label("呼出 PC 虚拟键盘与组合键", systemImage: "keyboard")
                     .font(.subheadline.bold())
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 10)
-                    .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+                    .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .foregroundStyle(.white)
             }
         }
@@ -321,13 +463,15 @@ struct ControlCenterOverlay: View {
         VStack(alignment: .leading, spacing: 14) {
             toggleRow("启用屏幕虚拟按键映射", isOn: $showVirtualGamepad)
 
-            sectionLabel("当前键位方案")
+            sectionLabel("预设键位方案")
             VStack(spacing: 8) {
                 ForEach(profileStore.profiles.indices, id: \.self) { idx in
                     let p = profileStore.profiles[idx]
                     Button {
+                        StrataHaptics.selection()
                         profileStore.selectedIndex = idx
                         showVirtualGamepad = true
+                        appState.updatePerHostPreference(hostId: host.id) { $0.keymapProfileName = p.name }
                     } label: {
                         HStack {
                             Text(p.name).font(.subheadline.weight(.semibold))
@@ -338,7 +482,7 @@ struct ControlCenterOverlay: View {
                         }
                         .padding(.horizontal, 12)
                         .padding(.vertical, 10)
-                        .background(Color.white.opacity(profileStore.selectedIndex == idx ? 0.16 : 0.08), in: RoundedRectangle(cornerRadius: 10))
+                        .background(Color.white.opacity(profileStore.selectedIndex == idx ? 0.16 : 0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         .foregroundStyle(.white)
                     }
                 }
@@ -349,11 +493,11 @@ struct ControlCenterOverlay: View {
                 editVirtualGamepad = true
                 isPresented = false
             } label: {
-                Label("进入可视化键位编辑器", systemImage: "hand.draw.fill")
+                Label("编辑按键位置、大小与连发", systemImage: "hand.draw.fill")
                     .font(.subheadline.bold())
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 10)
-                    .background(LumaTheme.brandBlue, in: RoundedRectangle(cornerRadius: 10))
+                    .background(LumaTheme.brandBlue, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .foregroundStyle(.white)
             }
         }
@@ -366,20 +510,20 @@ struct ControlCenterOverlay: View {
                 .onChange(of: audioMutedLocal) { muted in
                     if muted { session.audioPlayer.stop() } else { session.audioPlayer.start() }
                 }
-            toggleRow("被控端电脑静音（不外放）", isOn: $hostMuteEnabled)
+            toggleRow("电脑端静音不外放", isOn: $hostMuteEnabled)
                 .onChange(of: hostMuteEnabled) { mute in
                     session.setHostMute(mute)
                 }
-            Text("声音模式：48kHz 立体声零延迟直传；开启“被控端静音”将自动通过系统 COM 路由至 Steam Streaming Speakers / VB-Cable，且 AirPods 始终保持 A2DP 高清音质。")
+            Text("默认采用 48kHz 低延迟 Opus 立体声传输，连接 AirPods 时自动保护立体声高清音质不降频。")
                 .font(.caption)
-                .foregroundStyle(.white.opacity(0.62))
+                .foregroundStyle(.white.opacity(0.65))
         }
     }
 
     // MARK: - 5. 安全
     private var securityPane: some View {
         VStack(alignment: .leading, spacing: 14) {
-            sectionLabel("被控端防窥模式（零黑屏风险）")
+            sectionLabel("电脑防窥保护（零黑屏风险）")
             HStack(spacing: 8) {
                 pillButton(title: "不启用", active: privacyMode == "off") {
                     privacyMode = "off"
@@ -401,11 +545,11 @@ struct ControlCenterOverlay: View {
                     session.lockRemotePC()
                     isPresented = false
                 } label: {
-                    Label("锁定电脑", systemImage: "lock.fill")
+                    Label("锁屏", systemImage: "lock.fill")
                         .font(.caption.bold())
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
-                        .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                        .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         .foregroundStyle(.white)
                 }
 
@@ -416,7 +560,7 @@ struct ControlCenterOverlay: View {
                         .font(.caption.bold())
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
-                        .background(LumaTheme.warnAmber.opacity(0.25), in: RoundedRectangle(cornerRadius: 10))
+                        .background(LumaTheme.warnAmber.opacity(0.25), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         .foregroundStyle(LumaTheme.warnAmber)
                 }
 
@@ -427,7 +571,7 @@ struct ControlCenterOverlay: View {
                         .font(.caption.bold())
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
-                        .background(LumaTheme.dangerRed.opacity(0.25), in: RoundedRectangle(cornerRadius: 10))
+                        .background(LumaTheme.dangerRed.opacity(0.25), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         .foregroundStyle(LumaTheme.dangerRed)
                 }
             }
@@ -437,20 +581,20 @@ struct ControlCenterOverlay: View {
     // MARK: - 6. 工具
     private var toolsPane: some View {
         VStack(alignment: .leading, spacing: 10) {
-            toolRow(icon: "doc.on.clipboard.fill", title: "发送本机剪贴板到电脑", desc: "一键同步文字内容") {
+            toolRow(icon: "doc.on.clipboard.fill", title: "同步本机剪贴板到电脑", desc: "立刻发送当前已复制文字") {
                 session.sendClipboardFromiPad()
                 isPresented = false
-                onNotice("已将剪贴板同步到电脑")
+                onNotice("已同步剪贴板到电脑")
             }
-            toolRow(icon: "folder.fill", title: "双向高速文件传输", desc: "单 UDP ARQ 断点续传 · SHA-256 校验") {
+            toolRow(icon: "folder.fill", title: "双向高速文件传输", desc: "浏览电脑磁盘、上传相册与断点续传") {
                 isPresented = false
                 onOpenFileTransfer()
             }
-            toolRow(icon: "terminal.fill", title: "远程终端（PowerShell）", desc: "弱网直连命令行 · Job Object 自动清理") {
+            toolRow(icon: "terminal.fill", title: "远程命令行终端", desc: "弱网也能流畅执行 PowerShell 命令") {
                 isPresented = false
                 onOpenTerminal()
             }
-            toolRow(icon: "pip.enter", title: "画中画小窗模式（PiP）", desc: "原生 iOS 悬浮小窗 · 挂机办公两不误") {
+            toolRow(icon: "pip.enter", title: "画中画悬浮小窗（PiP）", desc: "切微信回消息也能盯电脑画面") {
                 isPresented = false
                 onTogglePiP()
             }
@@ -460,18 +604,20 @@ struct ControlCenterOverlay: View {
     // MARK: - 7. 更多
     private var morePane: some View {
         VStack(alignment: .leading, spacing: 14) {
-            toggleRow("显示实时延迟 / 帧率 / 码率浮窗", isOn: $showStatsOverlay)
-            toggleRow("全屏时自动隐藏悬浮球", isOn: $hideBallInFullscreen)
+            toggleRow("显示顶部实时延迟胶囊", isOn: $showStatsOverlay)
+            toggleRow("悬浮球静置自动隐身", isOn: $appState.preferences.autoDimFloatingBall)
+                .onChange(of: appState.preferences.autoDimFloatingBall) { _ in appState.savePreferences() }
+            toggleRow("全屏时收起为细边缘条", isOn: $hideBallInFullscreen)
             Button {
                 session.requestKeyframe()
                 isPresented = false
-                onNotice("已向电脑端请求刷新高清关键帧")
+                onNotice("已请求电脑刷新高清画面")
             } label: {
-                Label("强制刷新画面（消除花屏）", systemImage: "sparkles")
+                Label("强制刷新画面（修复花屏）", systemImage: "sparkles")
                     .font(.subheadline.bold())
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 10)
-                    .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+                    .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .foregroundStyle(.white)
             }
         }
@@ -489,7 +635,7 @@ struct ControlCenterOverlay: View {
             .font(.system(size: 12, weight: .semibold))
             .frame(maxWidth: .infinity)
             .padding(.vertical, 8)
-            .background(active ? LumaTheme.brandBlue : Color.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 9))
+            .background(active ? LumaTheme.brandBlue : Color.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             .foregroundStyle(.white)
     }
 
@@ -507,7 +653,7 @@ struct ControlCenterOverlay: View {
                     .font(.system(size: 16))
                     .foregroundStyle(LumaTheme.brandCyan)
                     .frame(width: 34, height: 34)
-                    .background(Color.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 9))
+                    .background(Color.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title).font(.subheadline.bold()).foregroundStyle(.white)
                     Text(desc).font(.caption2).foregroundStyle(.white.opacity(0.65))
@@ -516,7 +662,7 @@ struct ControlCenterOverlay: View {
                 Image(systemName: "chevron.right").font(.caption).foregroundStyle(.white.opacity(0.45))
             }
             .padding(11)
-            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .buttonStyle(.plain)
     }

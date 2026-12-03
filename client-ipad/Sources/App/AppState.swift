@@ -1,6 +1,45 @@
 import SwiftUI
 import UIKit
 
+enum LaunchPanel: Equatable {
+    case desktop
+    case files
+    case terminal
+}
+
+enum FramePacingMode: String, Codable, CaseIterable, Identifiable {
+    case ultraLowLatency = "极速模式"
+    case smooth = "丝滑防抖"
+    var id: String { rawValue }
+}
+
+enum StrataHaptics {
+    static func light() {
+        let gen = UIImpactFeedbackGenerator(style: .light)
+        gen.impactOccurred()
+    }
+    static func medium() {
+        let gen = UIImpactFeedbackGenerator(style: .medium)
+        gen.impactOccurred()
+    }
+    static func selection() {
+        let gen = UISelectionFeedbackGenerator()
+        gen.selectionChanged()
+    }
+    static func success() {
+        let gen = UINotificationFeedbackGenerator()
+        gen.notificationOccurred(.success)
+    }
+}
+
+struct PerHostPreference: Codable, Equatable {
+    var controlModeRaw: String?
+    var keymapProfileName: String?
+    var bitrateMbps: Double?
+    var fps: UInt32?
+    var fillScreen: Bool?
+}
+
 struct SavedHost: Identifiable, Codable, Equatable {
     var id: String // host_id
     var deviceCode: String?
@@ -44,14 +83,55 @@ struct ClientPreferences: Codable {
     var fnMapsToEsc: Bool = true
     var cmdMapsToWin: Bool = true
     var hideBallInFullscreen: Bool = false
+    var autoDimFloatingBall: Bool = true
     var showStatsOverlay: Bool = true
     var pointerSensitivity: Double = 1.65
+    var naturalScrolling: Bool = true
+    var autoClipboardSync: Bool = true
+    var framePacingMode: FramePacingMode = .ultraLowLatency
+    var defaultControlModeRaw: String = "触控板"
+    var gyroAimEnabled: Bool = false
+    var gyroSensitivity: Double = 1.0
+    var hasCompletedOnboarding: Bool = false
+    var perHostPreferences: [String: PerHostPreference] = [:]
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        themeMode = (try? c.decode(LumaThemeMode.self, forKey: .themeMode)) ?? .system
+        qualityPreset = (try? c.decode(QualityPreset.self, forKey: .qualityPreset)) ?? .original
+        codec = (try? c.decode(String.self, forKey: .codec)) ?? "hevc"
+        fps = (try? c.decode(UInt32.self, forKey: .fps)) ?? 120
+        bitrateKbps = (try? c.decode(UInt32.self, forKey: .bitrateKbps)) ?? 30_000
+        fullRangeSdr = (try? c.decode(Bool.self, forKey: .fullRangeSdr)) ?? true
+        hardwareCursor = (try? c.decode(Bool.self, forKey: .hardwareCursor)) ?? true
+        trueColor444 = false // Disabled in v2.1 until native nvEncodeAPI ships in v2.2
+        hdrEnabled = false
+        audioCodec = (try? c.decode(String.self, forKey: .audioCodec)) ?? "opus"
+        fecEnabled = (try? c.decode(Bool.self, forKey: .fecEnabled)) ?? true
+        fnMapsToEsc = (try? c.decode(Bool.self, forKey: .fnMapsToEsc)) ?? true
+        cmdMapsToWin = (try? c.decode(Bool.self, forKey: .cmdMapsToWin)) ?? true
+        hideBallInFullscreen = (try? c.decode(Bool.self, forKey: .hideBallInFullscreen)) ?? false
+        autoDimFloatingBall = (try? c.decode(Bool.self, forKey: .autoDimFloatingBall)) ?? true
+        showStatsOverlay = (try? c.decode(Bool.self, forKey: .showStatsOverlay)) ?? true
+        pointerSensitivity = (try? c.decode(Double.self, forKey: .pointerSensitivity)) ?? 1.65
+        naturalScrolling = (try? c.decode(Bool.self, forKey: .naturalScrolling)) ?? true
+        autoClipboardSync = (try? c.decode(Bool.self, forKey: .autoClipboardSync)) ?? true
+        framePacingMode = (try? c.decode(FramePacingMode.self, forKey: .framePacingMode)) ?? .ultraLowLatency
+        defaultControlModeRaw = (try? c.decode(String.self, forKey: .defaultControlModeRaw)) ?? "触控板"
+        gyroAimEnabled = (try? c.decode(Bool.self, forKey: .gyroAimEnabled)) ?? false
+        gyroSensitivity = (try? c.decode(Double.self, forKey: .gyroSensitivity)) ?? 1.0
+        hasCompletedOnboarding = (try? c.decode(Bool.self, forKey: .hasCompletedOnboarding)) ?? false
+        perHostPreferences = (try? c.decode([String: PerHostPreference].self, forKey: .perHostPreferences)) ?? [:]
+    }
 }
 
 final class AppState: ObservableObject {
     @Published var savedHosts: [SavedHost] = []
     @Published var preferences = ClientPreferences()
     @Published var activeHost: SavedHost?
+    @Published var activeLaunchPanel: LaunchPanel = .desktop
 
     let clientId: String
     let clientName: String
@@ -82,6 +162,12 @@ final class AppState: ObservableObject {
         }
     }
 
+    func launchHost(_ host: SavedHost, panel: LaunchPanel = .desktop) {
+        StrataHaptics.light()
+        activeLaunchPanel = panel
+        activeHost = host
+    }
+
     func upsertHost(_ host: SavedHost) {
         if let idx = savedHosts.firstIndex(where: { $0.id == host.id }) {
             var merged = host
@@ -96,6 +182,20 @@ final class AppState: ObservableObject {
         } else {
             savedHosts.insert(host, at: 0)
         }
+        saveHosts()
+    }
+
+    func renameHost(id: String, newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let idx = savedHosts.firstIndex(where: { $0.id == id }) else { return }
+        savedHosts[idx].name = trimmed
+        saveHosts()
+    }
+
+    func updateHostMac(id: String, mac: String) {
+        let trimmed = mac.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard let idx = savedHosts.firstIndex(where: { $0.id == id }) else { return }
+        savedHosts[idx].macAddress = trimmed.isEmpty ? nil : trimmed
         saveHosts()
     }
 
@@ -121,9 +221,18 @@ final class AppState: ObservableObject {
         }
     }
 
+    func updatePerHostPreference(hostId: String, mutate: (inout PerHostPreference) -> Void) {
+        var pref = preferences.perHostPreferences[hostId] ?? PerHostPreference()
+        mutate(&pref)
+        preferences.perHostPreferences[hostId] = pref
+        savePreferences()
+    }
+
     func removeHost(id: String) {
         savedHosts.removeAll { $0.id == id }
+        preferences.perHostPreferences.removeValue(forKey: id)
         saveHosts()
+        savePreferences()
     }
 
     func saveHosts() {

@@ -1,26 +1,25 @@
 import SwiftUI
+import UIKit
 
+/// Clean 3-Tab Information Architecture (zero dead placeholder tabs!)
 enum MainTab: String, CaseIterable, Identifiable {
     case devices = "我的设备"
-    case assist = "远程协助"
-    case files = "文件"
-    case settings = "设置"
+    case connect = "连接电脑"
+    case settings = "我的"
 
     var id: String { rawValue }
     var shortTitle: String {
         switch self {
         case .devices: return "设备"
-        case .assist: return "协助"
-        case .files: return "文件"
+        case .connect: return "连接"
         case .settings: return "我的"
         }
     }
     var icon: String {
         switch self {
         case .devices: return "desktopcomputer"
-        case .assist: return "link.circle.fill"
-        case .files: return "folder.fill"
-        case .settings: return "gearshape.fill"
+        case .connect: return "qrcode.viewfinder"
+        case .settings: return "person.crop.circle"
         }
     }
 }
@@ -33,49 +32,101 @@ struct HomeView: View {
     @Environment(\.colorScheme) private var scheme
 
     @State private var selectedTab: MainTab = .devices
-    @State private var searchQuery = ""
+    @State private var searchText = ""
     @State private var showQRScanner = false
-    @State private var pendingDiscoveredHost: DiscoveredHost?
-    @State private var pinInput = ""
-    @State private var comingSoonAlert: String?
+    @State private var showOnboarding = false
 
-    // Manual / Remote Assist Connect inputs
-    @State private var manualName = "我的电脑"
+    // Pin prompt for newly discovered LAN host
+    @State private var pendingDiscoveredHost: DiscoveredHost?
+    @State private var pendingLaunchPanel: LaunchPanel = .desktop
+    @State private var pinInput = ""
+
+    // Rename & MAC editing sheets
+    @State private var renameTarget: SavedHost?
+    @State private var renameText = ""
+    @State private var macTarget: SavedHost?
+    @State private var macText = ""
+
+    // Connect page (9-digit device code + collapsible advanced IP)
+    @State private var assistCode = ""
+    @State private var assistPin = ""
+    @State private var showAdvancedDirect = false
+    @State private var manualName = ""
     @State private var manualIp = ""
     @State private var manualPort = "47990"
     @State private var manualPin = ""
 
+    // Settings collapsible advanced section
+    @State private var showAdvancedSettings = false
+    @State private var toastMessage: String?
+
+    private var isCompact: Bool { hSizeClass == .compact }
+
     var body: some View {
-        Group {
-            if hSizeClass == .regular {
-                // iPad Adaptive Left Sidebar Shell (UU Remote 4.0)
-                HStack(spacing: 0) {
-                    ipadSidebar
-                    Divider()
-                    tabContent
+        ZStack {
+            Group {
+                if !isCompact {
+                    HStack(spacing: 0) {
+                        ipadSidebar
+                        Divider()
+                        tabContent
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                } else {
+                    TabView(selection: $selectedTab) {
+                        devicesPage
+                            .tabItem { Label(MainTab.devices.shortTitle, systemImage: MainTab.devices.icon) }
+                            .tag(MainTab.devices)
+                        connectPage
+                            .tabItem { Label(MainTab.connect.shortTitle, systemImage: MainTab.connect.icon) }
+                            .tag(MainTab.connect)
+                        settingsPage
+                            .tabItem { Label(MainTab.settings.shortTitle, systemImage: MainTab.settings.icon) }
+                            .tag(MainTab.settings)
+                    }
+                    .tint(LumaTheme.brandBlue)
                 }
-            } else {
-                // iPhone Native 4-Tab Bottom Shell (UU Remote Mobile)
-                TabView(selection: $selectedTab) {
-                    devicesPage
-                        .tabItem { Label(MainTab.devices.shortTitle, systemImage: MainTab.devices.icon) }
-                        .tag(MainTab.devices)
-                    assistPage
-                        .tabItem { Label(MainTab.assist.shortTitle, systemImage: MainTab.assist.icon) }
-                        .tag(MainTab.assist)
-                    filesPage
-                        .tabItem { Label(MainTab.files.shortTitle, systemImage: MainTab.files.icon) }
-                        .tag(MainTab.files)
-                    settingsPage
-                        .tabItem { Label(MainTab.settings.shortTitle, systemImage: MainTab.settings.icon) }
-                        .tag(MainTab.settings)
+            }
+
+            if let toast = toastMessage {
+                VStack {
+                    Spacer()
+                    Text(toast)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 11)
+                        .background(Color.black.opacity(0.84), in: Capsule())
+                        .shadow(color: .black.opacity(0.25), radius: 12, y: 4)
+                        .padding(.bottom, 30)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
-                .tint(LumaTheme.brandBlue)
+                .allowsHitTesting(false)
             }
         }
         .background(LumaTheme.canvas(scheme).ignoresSafeArea())
-        .onAppear { discovery.start() }
+        .onAppear {
+            discovery.start()
+            if !appState.preferences.hasCompletedOnboarding {
+                showOnboarding = true
+            }
+        }
         .onDisappear { discovery.stop() }
+        .onChange(of: selectedTab) { _ in StrataHaptics.selection() }
+        .sheet(isPresented: $showOnboarding) {
+            OnboardingWelcomeSheet {
+                appState.preferences.hasCompletedOnboarding = true
+                appState.savePreferences()
+                showOnboarding = false
+            } onScanNow: {
+                appState.preferences.hasCompletedOnboarding = true
+                appState.savePreferences()
+                showOnboarding = false
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    showQRScanner = true
+                }
+            }
+        }
         .sheet(isPresented: $showQRScanner) {
             QRScannerSheet { payload in
                 let ip = payload.ips.first ?? "127.0.0.1"
@@ -95,10 +146,10 @@ struct HomeView: View {
                     thumbnailJpegB64: nil
                 )
                 appState.upsertHost(host)
-                appState.activeHost = host
+                appState.launchHost(host, panel: .desktop)
             }
         }
-        .alert("输入电脑端 6 位安全验证码", isPresented: Binding(
+        .alert("输入电脑端 6 位验证码", isPresented: Binding(
             get: { pendingDiscoveredHost != nil },
             set: { if !$0 { pendingDiscoveredHost = nil } }
         )) {
@@ -122,9 +173,9 @@ struct HomeView: View {
                         thumbnailJpegB64: nil
                     )
                     appState.upsertHost(host)
+                    appState.launchHost(host, panel: pendingLaunchPanel)
                     pinInput = ""
                     pendingDiscoveredHost = nil
-                    appState.activeHost = host
                 }
             }
             Button("取消", role: .cancel) {
@@ -132,15 +183,43 @@ struct HomeView: View {
                 pendingDiscoveredHost = nil
             }
         } message: {
-            Text("在电脑端「叠境 (Strata) → 远程协助」查看当前验证码，首次配对后下次一键直连。")
+            Text("在电脑端「叠境 (Strata) → 远程协助」查看验证码，首次配对后下次一键秒连。")
         }
-        .alert("功能提示", isPresented: Binding(
-            get: { comingSoonAlert != nil },
-            set: { if !$0 { comingSoonAlert = nil } }
+        .alert("修改电脑备注名称", isPresented: Binding(
+            get: { renameTarget != nil },
+            set: { if !$0 { renameTarget = nil } }
         )) {
-            Button("知道了", role: .cancel) { comingSoonAlert = nil }
+            TextField("输入新备注名称", text: $renameText)
+            Button("保存") {
+                if let t = renameTarget {
+                    appState.renameHost(id: t.id, newName: renameText)
+                    showToast("已更新设备备注")
+                }
+                renameTarget = nil
+            }
+            Button("取消", role: .cancel) { renameTarget = nil }
+        }
+        .alert("设置远程开机 MAC 地址", isPresented: Binding(
+            get: { macTarget != nil },
+            set: { if !$0 { macTarget = nil } }
+        )) {
+            TextField("AA:BB:CC:DD:EE:FF", text: $macText)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.characters)
+            Button("保存并开机") {
+                if let t = macTarget {
+                    appState.updateHostMac(id: t.id, mac: macText)
+                    if !macText.trimmingCharacters(in: .whitespaces).isEmpty {
+                        WolSender.sendMagicPacket(macString: macText, lastKnownIp: t.hostIp) { _, msg in
+                            showToast(msg)
+                        }
+                    }
+                }
+                macTarget = nil
+            }
+            Button("取消", role: .cancel) { macTarget = nil }
         } message: {
-            Text(comingSoonAlert ?? "")
+            Text("扫码绑定会自动同步电脑网卡 MAC；也可在此手动录入，支持局域网一键 WOL 远程开机。")
         }
     }
 
@@ -155,12 +234,12 @@ struct HomeView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                     .shadow(color: Color.black.opacity(0.18), radius: 6, y: 2)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("Strata").font(.system(size: 16, weight: .bold))
+                    Text("Strata").font(.system(size: 16.5, weight: .bold))
                     Text("叠境 · 2.1").font(.caption2).foregroundStyle(.secondary)
                 }
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 14)
+            .padding(.vertical, 16)
 
             ForEach(MainTab.allCases) { tab in
                 Button {
@@ -171,38 +250,37 @@ struct HomeView: View {
                             .font(.system(size: 16))
                             .frame(width: 22)
                         Text(tab.rawValue)
-                            .font(.system(size: 14, weight: selectedTab == tab ? .semibold : .regular))
+                            .font(.system(size: 14.5, weight: selectedTab == tab ? .semibold : .regular))
                         Spacer()
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
                     .background(
                         selectedTab == tab ? LumaTheme.brandBlue.opacity(0.12) : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 10)
+                        in: RoundedRectangle(cornerRadius: 11, style: .continuous)
                     )
-                    .foregroundStyle(selectedTab == tab ? LumaTheme.brandBlue : .primary)
+                    .foregroundStyle(selectedTab == tab ? LumaTheme.brandBlue : .secondary)
                 }
                 .buttonStyle(.plain)
             }
 
             Spacer()
 
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
-                    Circle().fill(LumaTheme.onlineGreen).frame(width: 8, height: 8)
-                    Text("Bonjour 局域网发现运行中")
-                        .font(.caption2.bold())
-                }
-                Text("已发现 \(discovery.discoveredHosts.count) 台电脑 · 已绑定 \(appState.savedHosts.count) 台")
-                    .font(.caption2)
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(discovery.localNetworkDeniedHint ? LumaTheme.warnAmber : LumaTheme.onlineGreen)
+                    .frame(width: 8, height: 8)
+                Text(discovery.localNetworkDeniedHint ? "本地网络未授权" : "局域网发现就绪")
+                    .font(.caption)
                     .foregroundStyle(.secondary)
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(LumaTheme.surfaceSecondary(scheme), in: RoundedRectangle(cornerRadius: 12))
+            .background(LumaTheme.surfaceSecondary(scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
-        .padding(12)
-        .frame(width: 224)
+        .padding(.horizontal, 12)
+        .padding(.bottom, 16)
+        .frame(width: 214)
         .background(LumaTheme.sidebar(scheme))
     }
 
@@ -210,199 +288,195 @@ struct HomeView: View {
     private var tabContent: some View {
         switch selectedTab {
         case .devices: devicesPage
-        case .assist: assistPage
-        case .files: filesPage
+        case .connect: connectPage
         case .settings: settingsPage
         }
     }
 
-    // MARK: - Page 1: 我的设备
+    // MARK: - Page 1: 设备 (Deduplicated Single-Card Grid + Nearby New Banner)
     private var devicesPage: some View {
-        let isCompact = hSizeClass == .compact
-        let columns = isCompact
-            ? [GridItem(.flexible())]
-            : [GridItem(.adaptive(minimum: 300, maximum: 420), spacing: 16)]
-
-        let filteredSaved = appState.savedHosts.filter {
-            searchQuery.isEmpty || $0.name.localizedCaseInsensitiveContains(searchQuery)
-        }
-
-        return NavigationStack {
+        NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     // Header Action Bar
                     HStack(spacing: 10) {
-                        if !isCompact {
-                            HStack(spacing: 8) {
-                                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                                TextField("搜索电脑名称...", text: $searchQuery)
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .frame(maxWidth: 260)
-                            .background(LumaTheme.card(scheme), in: RoundedRectangle(cornerRadius: 10))
-                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(LumaTheme.border(scheme)))
+                        HStack(spacing: 8) {
+                            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                            TextField("搜索我的电脑...", text: $searchText)
+                                .textFieldStyle(.plain)
                         }
-
-                        Spacer()
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(LumaTheme.card(scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(LumaTheme.border(scheme)))
 
                         Button {
-                            discovery.probeNow()
-                        } label: {
-                            Label("刷新", systemImage: "arrow.clockwise")
-                                .font(.subheadline.weight(.medium))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .background(LumaTheme.card(scheme), in: RoundedRectangle(cornerRadius: 10))
-                                .overlay(RoundedRectangle(cornerRadius: 10).stroke(LumaTheme.border(scheme)))
-                        }
-                        .buttonStyle(.plain)
-
-                        Button {
+                            StrataHaptics.light()
                             showQRScanner = true
                         } label: {
-                            Label("扫码连接", systemImage: "qrcode.viewfinder")
-                                .font(.subheadline.bold())
+                            Label(isCompact ? "扫码" : "扫码绑定电脑", systemImage: "qrcode.viewfinder")
+                                .font(.system(size: 13.5, weight: .semibold))
                                 .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                                .background(LumaTheme.brandBlue, in: RoundedRectangle(cornerRadius: 10))
+                                .padding(.vertical, 9.5)
+                                .background(LumaTheme.brandBlue, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                                 .foregroundStyle(.white)
+                        }
+
+                        Button {
+                            StrataHaptics.light()
+                            discovery.probeNow()
+                            showToast("正在刷新附近设备...")
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 14, weight: .semibold))
+                                .frame(width: 38, height: 38)
+                                .background(LumaTheme.card(scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(LumaTheme.border(scheme)))
                         }
                     }
 
-                    // Saved / Paired PCs
-                    Text("我的电脑")
-                        .font(.headline)
-
-                    if filteredSaved.isEmpty {
-                        VStack(spacing: 10) {
-                            Image(systemName: "desktopcomputer")
-                                .font(.system(size: 32))
-                                .foregroundStyle(LumaTheme.brandBlue.opacity(0.6))
-                            Text("还没有绑定电脑")
-                                .font(.subheadline.bold())
-                            Text("点右上角「扫码连接」扫描电脑端二维码，或直接点击下方局域网发现的电脑。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .multilineTextAlignment(.center)
+                    // Local Network Permission Health Banner (only shown if denied!)
+                    if discovery.localNetworkDeniedHint {
+                        HStack(spacing: 12) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(LumaTheme.warnAmber)
+                                .font(.title3)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("未开启「本地网络」权限")
+                                    .font(.subheadline.bold())
+                                Text("无法自动发现同一 Wi-Fi 下的电脑，请前往系统设置开启。")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("去开启") {
+                                if let url = URL(string: UIApplication.openSettingsURLString) {
+                                    UIApplication.shared.open(url)
+                                }
+                            }
+                            .font(.caption.bold())
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(LumaTheme.brandBlue, in: Capsule())
+                            .foregroundStyle(.white)
                         }
-                        .frame(maxWidth: .infinity)
-                        .padding(28)
-                        .background(LumaTheme.card(scheme), in: RoundedRectangle(cornerRadius: 16))
-                        .overlay(RoundedRectangle(cornerRadius: 16).stroke(LumaTheme.border(scheme)))
-                    } else {
-                        LazyVGrid(columns: columns, spacing: 16) {
-                            ForEach(filteredSaved) { host in
-                                let liveLan = discovery.discoveredHosts.first(where: { $0.id == host.id })
-                                DeviceCardView(
-                                    title: host.name,
-                                    subtitle: "\(host.gpuName) · \(liveLan?.resolution ?? host.resolutionText ?? "高清原画")",
-                                    deviceCode: host.deviceCode,
-                                    ipLabel: liveLan?.ip ?? host.hostIp,
-                                    networkBadge: liveLan != nil ? "局域网直连" : (host.isIpv6 ? "IPv6 外网" : "已保存"),
-                                    isOnline: liveLan != nil,
-                                    thumbnailB64: host.thumbnailJpegB64,
-                                    onConnect: {
-                                        var target = host
-                                        if let lan = liveLan {
-                                            target.hostIp = lan.ip
-                                            target.mediaPort = lan.mediaPort
-                                            appState.upsertHost(target)
-                                        }
-                                        appState.activeHost = target
-                                    },
-                                    onFiles: {
-                                        var target = host
-                                        if let lan = liveLan {
-                                            target.hostIp = lan.ip
-                                            target.mediaPort = lan.mediaPort
-                                            appState.upsertHost(target)
-                                        }
-                                        appState.activeHost = target
-                                    },
-                                    onTerminal: {
-                                        var target = host
-                                        if let lan = liveLan {
-                                            target.hostIp = lan.ip
-                                            target.mediaPort = lan.mediaPort
-                                            appState.upsertHost(target)
-                                        }
-                                        appState.activeHost = target
-                                    },
-                                    onDelete: { appState.removeHost(id: host.id) }
-                                )
+                        .padding(14)
+                        .background(LumaTheme.warnAmber.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(LumaTheme.warnAmber.opacity(0.35)))
+                    }
+
+                    // Unbound Nearby Hosts Banner (only shows hosts NOT already in savedHosts -> zero duplicates!)
+                    let unboundNearby = discovery.discoveredHosts.filter { d in
+                        !appState.savedHosts.contains(where: { $0.id == d.id })
+                    }
+                    if !unboundNearby.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(unboundNearby) { d in
+                                HStack(spacing: 12) {
+                                    Image(systemName: "laptopcomputer.and.iphone")
+                                        .font(.title3)
+                                        .foregroundStyle(LumaTheme.brandBlue)
+                                        .frame(width: 36, height: 36)
+                                        .background(LumaTheme.brandBlue.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("发现附近电脑：\(d.name)")
+                                            .font(.subheadline.bold())
+                                        Text("\(d.gpuName) · 局域网直连")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                    Button("1 秒配对") {
+                                        StrataHaptics.light()
+                                        pendingLaunchPanel = .desktop
+                                        pendingDiscoveredHost = d
+                                    }
+                                    .font(.caption.bold())
+                                    .padding(.horizontal, 13)
+                                    .padding(.vertical, 7)
+                                    .background(LumaTheme.brandBlue, in: Capsule())
+                                    .foregroundStyle(.white)
+                                }
+                                .padding(13)
+                                .background(LumaTheme.card(scheme), in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).stroke(LumaTheme.brandBlue.opacity(0.28)))
                             }
                         }
                     }
 
-                    // Auto-discovered LAN PCs (Bonjour)
-                    HStack {
-                        Text("局域网发现的电脑")
-                            .font(.headline)
-                        Spacer()
-                        Text("Bonjour 自动发现")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                    // Deduplicated Saved Hosts Grid
+                    let columns = isCompact
+                        ? [GridItem(.flexible())]
+                        : [GridItem(.adaptive(minimum: 310), spacing: 18)]
+
+                    let filteredSaved = appState.savedHosts.filter {
+                        searchText.isEmpty || $0.name.localizedCaseInsensitiveContains(searchText)
                     }
 
-                    if discovery.discoveredHosts.isEmpty {
-                        HStack(spacing: 12) {
-                            ProgressView()
-                            Text("正在搜索同一 Wi-Fi 下运行的「叠境 (Strata)」Windows 电脑端...")
-                                .font(.subheadline)
+                    if filteredSaved.isEmpty && unboundNearby.isEmpty {
+                        emptyDeviceHero
+                    } else if !filteredSaved.isEmpty {
+                        HStack {
+                            Text("我的电脑")
+                                .font(.system(size: 16, weight: .bold))
+                            Spacer()
+                            Text("\(filteredSaved.count) 台设备")
+                                .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
-                        .padding(18)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(LumaTheme.card(scheme), in: RoundedRectangle(cornerRadius: 14))
-                        .overlay(RoundedRectangle(cornerRadius: 14).stroke(LumaTheme.border(scheme)))
-                    } else {
-                        LazyVGrid(columns: columns, spacing: 16) {
-                            ForEach(discovery.discoveredHosts) { host in
-                                let saved = appState.savedHosts.first(where: { $0.id == host.id })
+
+                        LazyVGrid(columns: columns, spacing: 18) {
+                            ForEach(filteredSaved) { host in
+                                let liveLan = discovery.discoveredHosts.first(where: { $0.id == host.id })
+                                let effectiveHost = mergeLiveHost(saved: host, live: liveLan)
+                                let isOnline = (liveLan != nil)
+                                let badge = isOnline
+                                    ? "局域网在线"
+                                    : (effectiveHost.isIpv6 ? "公网 IPv6" : "等待唤醒")
+
                                 DeviceCardView(
-                                    title: host.name,
-                                    subtitle: "\(host.gpuName) · \(host.resolution)",
-                                    deviceCode: host.deviceCode,
-                                    ipLabel: host.ip,
-                                    networkBadge: "局域网在线",
-                                    isOnline: true,
-                                    thumbnailB64: saved?.thumbnailJpegB64,
+                                    title: effectiveHost.name,
+                                    subtitle: "\(effectiveHost.gpuName) · \(effectiveHost.resolutionText ?? "高清桌面")",
+                                    deviceCode: effectiveHost.deviceCode,
+                                    routeBadge: badge,
+                                    isLanOnline: isOnline,
+                                    hasMac: effectiveHost.macAddress != nil,
+                                    thumbnailB64: effectiveHost.thumbnailJpegB64,
                                     onConnect: {
-                                        if let s = saved, s.authToken != nil {
-                                            var updated = s
-                                            updated.hostIp = host.ip
-                                            updated.mediaPort = host.mediaPort
-                                            updated.resolutionText = host.resolution
-                                            appState.upsertHost(updated)
-                                            appState.activeHost = updated
-                                        } else {
-                                            pendingDiscoveredHost = host
-                                        }
+                                        appState.upsertHost(effectiveHost)
+                                        appState.launchHost(effectiveHost, panel: .desktop)
                                     },
                                     onFiles: {
-                                        if let s = saved, s.authToken != nil {
-                                            var updated = s
-                                            updated.hostIp = host.ip
-                                            updated.mediaPort = host.mediaPort
-                                            appState.upsertHost(updated)
-                                            appState.activeHost = updated
-                                        } else {
-                                            pendingDiscoveredHost = host
-                                        }
+                                        appState.upsertHost(effectiveHost)
+                                        appState.launchHost(effectiveHost, panel: .files)
                                     },
                                     onTerminal: {
-                                        if let s = saved, s.authToken != nil {
-                                            var updated = s
-                                            updated.hostIp = host.ip
-                                            updated.mediaPort = host.mediaPort
-                                            appState.upsertHost(updated)
-                                            appState.activeHost = updated
+                                        appState.upsertHost(effectiveHost)
+                                        appState.launchHost(effectiveHost, panel: .terminal)
+                                    },
+                                    onWakeOnLan: {
+                                        if let mac = effectiveHost.macAddress, !mac.isEmpty {
+                                            WolSender.sendMagicPacket(macString: mac, lastKnownIp: effectiveHost.hostIp) { _, msg in
+                                                showToast(msg)
+                                            }
                                         } else {
-                                            pendingDiscoveredHost = host
+                                            macText = ""
+                                            macTarget = effectiveHost
                                         }
                                     },
-                                    onDelete: nil
+                                    onRename: {
+                                        renameText = effectiveHost.name
+                                        renameTarget = effectiveHost
+                                    },
+                                    onEditMac: {
+                                        macText = effectiveHost.macAddress ?? ""
+                                        macTarget = effectiveHost
+                                    },
+                                    onDelete: {
+                                        appState.removeHost(id: host.id)
+                                        showToast("已移除「\(host.name)」")
+                                    }
                                 )
                             }
                         }
@@ -416,137 +490,238 @@ struct HomeView: View {
         }
     }
 
-    // MARK: - Page 2: 远程协助 / 手动连接（支持 IPv4 & IPv6）
-    private var assistPage: some View {
+    private var emptyDeviceHero: some View {
+        VStack(spacing: 16) {
+            Image("LaunchIcon")
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .frame(width: 68, height: 68)
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .shadow(color: .black.opacity(0.18), radius: 12, y: 4)
+            Text("还没有绑定的电脑")
+                .font(.title3.bold())
+            Text("在 Windows 电脑上双击打开「Strata 叠境」，用下方扫码即可 1 秒安全绑定，在家出门全自动高速直连。")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 20)
+            Button {
+                StrataHaptics.light()
+                showQRScanner = true
+            } label: {
+                Label("扫一扫电脑二维码", systemImage: "qrcode.viewfinder")
+                    .font(.headline)
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 12)
+                    .background(LumaTheme.brandBlue, in: Capsule())
+                    .foregroundStyle(.white)
+            }
+            .padding(.top, 4)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 52)
+        .padding(.horizontal, 20)
+        .background(LumaTheme.card(scheme), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(LumaTheme.border(scheme)))
+    }
+
+    private func mergeLiveHost(saved: SavedHost, live: DiscoveredHost?) -> SavedHost {
+        guard let live = live else { return saved }
+        var m = saved
+        m.hostIp = live.ip
+        var mergedIps = live.candidateIps
+        for old in saved.candidateIps ?? [] where !mergedIps.contains(old) {
+            mergedIps.append(old)
+        }
+        m.candidateIps = mergedIps
+        if let mac = live.macAddress { m.macAddress = mac }
+        m.mediaPort = live.mediaPort
+        m.gpuName = live.gpuName
+        m.resolutionText = live.resolution
+        return m
+    }
+
+    // MARK: - Page 2: 连接电脑 (QR Hero + 9-Digit Device Code + Collapsible Advanced Direct)
+    private var connectPage: some View {
         NavigationStack {
             ScrollView {
-                VStack(spacing: 16) {
-                    // Quick QR Scan Hero
+                VStack(spacing: 18) {
+                    // Primary Hero: Scan QR Code
                     Button {
+                        StrataHaptics.light()
                         showQRScanner = true
                     } label: {
                         HStack(spacing: 14) {
                             ZStack {
-                                RoundedRectangle(cornerRadius: 12)
-                                    .fill(LumaTheme.brandBlue.opacity(0.14))
-                                    .frame(width: 48, height: 48)
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .fill(LumaTheme.brandBlue)
+                                    .frame(width: 52, height: 52)
                                 Image(systemName: "qrcode.viewfinder")
-                                    .font(.title2)
-                                    .foregroundStyle(LumaTheme.brandBlue)
+                                    .font(.title2.weight(.semibold))
+                                    .foregroundStyle(.white)
                             }
                             VStack(alignment: .leading, spacing: 3) {
-                                Text("扫一扫电脑端二维码").font(.headline).foregroundStyle(.primary)
-                                Text("自动识别局域网 IP / 公网 IPv6 与验证码，1 秒绑定直连")
-                                    .font(.caption).foregroundStyle(.secondary)
+                                Text("扫一扫电脑端二维码（推荐）")
+                                    .font(.headline)
+                                    .foregroundStyle(.primary)
+                                Text("自动同步局域网、公网 IPv6、安全指纹与远程开机 MAC，1 秒绑定")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                             }
                             Spacer()
                             Image(systemName: "chevron.right").foregroundStyle(.secondary)
                         }
                         .padding(16)
-                        .background(LumaTheme.card(scheme), in: RoundedRectangle(cornerRadius: 16))
-                        .overlay(RoundedRectangle(cornerRadius: 16).stroke(LumaTheme.border(scheme)))
+                        .background(LumaTheme.card(scheme), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(LumaTheme.border(scheme)))
                     }
                     .buttonStyle(.plain)
 
-                    // Direct IP / IPv6 Connect Card
+                    // UU-Style 9-Digit Device Code + 6-Digit PIN Card
                     VStack(alignment: .leading, spacing: 14) {
-                        Text("通过地址与验证码直连（支持局域网与外网 IPv6）")
+                        Text("通过 9 位设备码快速连接")
                             .font(.headline)
+                        Text("输入电脑端「远程协助」显示的 9 位设备码与 6 位安全验证码")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
 
                         VStack(spacing: 10) {
-                            TextField("设备备注名称（如：家里台式机）", text: $manualName)
+                            TextField("输入 9 位设备码（如 937 676 976）", text: $assistCode)
+                                .font(.system(size: 18, weight: .semibold, design: .monospaced))
+                                .keyboardType(.numberPad)
+                                .padding(12)
+                                .background(LumaTheme.surfaceSecondary(scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                            TextField("输入 6 位安全验证码 / 固定密码", text: $assistPin)
+                                .font(.system(size: 16, design: .monospaced))
+                                .padding(12)
+                                .background(LumaTheme.surfaceSecondary(scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+
+                        Button {
+                            connectByDeviceCode()
+                        } label: {
+                            Text("立即连接")
+                                .font(.headline)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(
+                                    cleanDigits(assistCode).count < 9 ? Color.gray.opacity(0.35) : LumaTheme.brandBlue,
+                                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                )
+                                .foregroundStyle(.white)
+                        }
+                        .disabled(cleanDigits(assistCode).count < 9)
+                    }
+                    .padding(18)
+                    .background(LumaTheme.card(scheme), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(LumaTheme.border(scheme)))
+
+                    // Collapsible Advanced Direct IP / IPv6 / Domain
+                    DisclosureGroup("高级直连（手动输入 IP / IPv6 / 域名）", isExpanded: $showAdvancedDirect) {
+                        VStack(spacing: 10) {
+                            TextField("设备名称（可选，如：书房台式机）", text: $manualName)
                                 .textFieldStyle(.roundedBorder)
-                            TextField("IP 地址（如 192.168.1.10 或 240e:... 公网 IPv6）", text: $manualIp)
+                            TextField("IP / 公网 IPv6 / 域名", text: $manualIp)
                                 .textFieldStyle(.roundedBorder)
                                 .autocorrectionDisabled()
                                 .textInputAutocapitalization(.never)
                             HStack(spacing: 10) {
-                                TextField("UDP 端口（默认 47990）", text: $manualPort)
+                                TextField("端口（默认 47990）", text: $manualPort)
                                     .textFieldStyle(.roundedBorder)
                                     .keyboardType(.numberPad)
                                 TextField("6 位验证码 / 固定密码", text: $manualPin)
                                     .textFieldStyle(.roundedBorder)
                             }
+                            Button {
+                                let cleanIp = manualIp.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    .replacingOccurrences(of: "[", with: "")
+                                    .replacingOccurrences(of: "]", with: "")
+                                let port = UInt16(manualPort) ?? LumaConstants.defaultMediaPort
+                                let host = SavedHost(
+                                    id: "manual-\(cleanIp)-\(port)",
+                                    deviceCode: nil,
+                                    name: manualName.isEmpty ? cleanIp : manualName,
+                                    hostIp: cleanIp,
+                                    candidateIps: [cleanIp],
+                                    macAddress: nil,
+                                    mediaPort: port,
+                                    authToken: nil,
+                                    lastPin: manualPin,
+                                    pinnedIdentityPubB64: nil,
+                                    gpuName: "Windows PC",
+                                    resolutionText: nil,
+                                    thumbnailJpegB64: nil
+                                )
+                                appState.upsertHost(host)
+                                appState.launchHost(host, panel: .desktop)
+                            } label: {
+                                Text("通过指定地址直连")
+                                    .font(.subheadline.bold())
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 10)
+                                    .background(manualIp.trimmingCharacters(in: .whitespaces).isEmpty ? Color.gray.opacity(0.35) : LumaTheme.brandBlue, in: RoundedRectangle(cornerRadius: 10))
+                                    .foregroundStyle(.white)
+                            }
+                            .disabled(manualIp.trimmingCharacters(in: .whitespaces).isEmpty)
                         }
-
-                        Button {
-                            let cleanIp = manualIp.trimmingCharacters(in: .whitespacesAndNewlines)
-                                .replacingOccurrences(of: "[", with: "")
-                                .replacingOccurrences(of: "]", with: "")
-                            let port = UInt16(manualPort) ?? LumaConstants.defaultMediaPort
-                            let host = SavedHost(
-                                id: "manual-\(cleanIp)-\(port)",
-                                deviceCode: nil,
-                                name: manualName.isEmpty ? cleanIp : manualName,
-                                hostIp: cleanIp,
-                                mediaPort: port,
-                                authToken: nil,
-                                lastPin: manualPin,
-                                pinnedIdentityPubB64: nil,
-                                gpuName: "Windows PC",
-                                resolutionText: nil,
-                                thumbnailJpegB64: nil
-                            )
-                            appState.upsertHost(host)
-                            appState.activeHost = host
-                        } label: {
-                            Text("立即发起远程连接")
-                                .font(.headline)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 12)
-                                .background(manualIp.trimmingCharacters(in: .whitespaces).isEmpty ? Color.gray.opacity(0.4) : LumaTheme.brandBlue, in: RoundedRectangle(cornerRadius: 12))
-                                .foregroundStyle(.white)
-                        }
-                        .disabled(manualIp.trimmingCharacters(in: .whitespaces).isEmpty)
+                        .padding(.top, 10)
                     }
-                    .padding(18)
-                    .background(LumaTheme.card(scheme), in: RoundedRectangle(cornerRadius: 16))
-                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(LumaTheme.border(scheme)))
+                    .padding(16)
+                    .background(LumaTheme.card(scheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(LumaTheme.border(scheme)))
                 }
-                .padding(20)
+                .padding(isCompact ? 16 : 24)
             }
             .background(LumaTheme.canvas(scheme))
-            .navigationTitle("远程协助")
+            .navigationTitle("连接电脑")
             .navigationBarTitleDisplayMode(.inline)
         }
     }
 
-    // MARK: - Page 3: 文件中心
-    private var filesPage: some View {
-        NavigationStack {
-            VStack(spacing: 14) {
-                Image(systemName: "folder.badge.gearshape")
-                    .font(.system(size: 46))
-                    .foregroundStyle(LumaTheme.brandBlue.opacity(0.65))
-                Text("跨端文件传输中心")
-                    .font(.headline)
-                Text("连接电脑后可在悬浮球「工具 → 文件传输」中双向高速收发电脑文件、iPad/iPhone 相册照片与文档，不限速不限大小。")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 36)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(LumaTheme.canvas(scheme))
-            .navigationTitle("文件传输")
-            .navigationBarTitleDisplayMode(.inline)
-        }
+    private func cleanDigits(_ s: String) -> String {
+        s.filter { $0.isNumber }
     }
 
-    // MARK: - Page 4: 设置
+    private func connectByDeviceCode() {
+        let code = cleanDigits(assistCode)
+        if let lanMatch = discovery.discoveredHosts.first(where: { $0.deviceCode == code }) {
+            let host = SavedHost(
+                id: lanMatch.id,
+                deviceCode: lanMatch.deviceCode,
+                name: lanMatch.name,
+                hostIp: lanMatch.ip,
+                candidateIps: lanMatch.candidateIps,
+                macAddress: lanMatch.macAddress,
+                mediaPort: lanMatch.mediaPort,
+                authToken: nil,
+                lastPin: assistPin,
+                pinnedIdentityPubB64: nil,
+                gpuName: lanMatch.gpuName,
+                resolutionText: lanMatch.resolution,
+                thumbnailJpegB64: nil
+            )
+            appState.upsertHost(host)
+            appState.launchHost(host, panel: .desktop)
+            return
+        }
+        if var savedMatch = appState.savedHosts.first(where: { $0.deviceCode == code }) {
+            if !assistPin.trimmingCharacters(in: .whitespaces).isEmpty {
+                savedMatch.lastPin = assistPin
+            }
+            appState.upsertHost(savedMatch)
+            appState.launchHost(savedMatch, panel: .desktop)
+            return
+        }
+        showToast("首次连接异地新电脑请先扫一次二维码以安全交换身份密钥")
+    }
+
+    // MARK: - Page 3: 我的 / 设置 (Consumer Copy + Collapsed Advanced + Zero Fake Switches)
     private var settingsPage: some View {
         NavigationStack {
             Form {
-                Section("外观主题") {
-                    Picker("界面主题", selection: $appState.preferences.themeMode) {
-                        ForEach(LumaThemeMode.allCases) { m in
-                            Text(m.rawValue).tag(m)
-                        }
-                    }
-                }
-
-                Section("画质与帧率（全免费解锁）") {
-                    Picker("画质档位", selection: $appState.preferences.qualityPreset) {
+                Section("画质与流畅度") {
+                    Picker("默认画质", selection: $appState.preferences.qualityPreset) {
                         ForEach(QualityPreset.allCases) { q in
                             Text(q.rawValue).tag(q)
                         }
@@ -556,22 +731,23 @@ struct HomeView: View {
                         appState.savePreferences()
                     }
 
-                    Picker("视频编码", selection: $appState.preferences.codec) {
-                        Text("HEVC / H.265（推荐）").tag("hevc")
-                        Text("H.264（极速兼容）").tag("h264")
-                    }
-
-                    Picker("目标帧率", selection: $appState.preferences.fps) {
+                    Picker("帧率上限", selection: $appState.preferences.fps) {
                         Text("144 FPS").tag(UInt32(144))
-                        Text("120 FPS（ProMotion）").tag(UInt32(120))
+                        Text("120 FPS（推荐）").tag(UInt32(120))
                         Text("90 FPS").tag(UInt32(90))
                         Text("60 FPS").tag(UInt32(60))
                         Text("30 FPS（省流）").tag(UInt32(30))
                     }
 
+                    Picker("画面节奏", selection: $appState.preferences.framePacingMode) {
+                        ForEach(FramePacingMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+
                     VStack(alignment: .leading) {
                         HStack {
-                            Text("自定义码率上限")
+                            Text("画质码率上限")
                             Spacer()
                             Text("\(appState.preferences.bitrateKbps / 1000) Mbps")
                                 .foregroundStyle(LumaTheme.brandBlue)
@@ -586,36 +762,155 @@ struct HomeView: View {
                             step: 2
                         )
                     }
-
-                    Toggle("4:4:4 真彩模式（文字锐利）", isOn: $appState.preferences.trueColor444)
-                    Toggle("10-bit HDR 高动态范围", isOn: $appState.preferences.hdrEnabled)
                 }
 
-                Section("外设与妙控键盘") {
+                Section("操控与外设") {
+                    Toggle("切回 App 自动同步剪贴板", isOn: $appState.preferences.autoClipboardSync)
+                    Toggle("双指自然滚动方向", isOn: $appState.preferences.naturalScrolling)
                     Toggle("妙控键盘 fn / 地球仪映射为 Esc", isOn: $appState.preferences.fnMapsToEsc)
                     Toggle("Command 键映射为 Windows 键", isOn: $appState.preferences.cmdMapsToWin)
-                    Toggle("全屏远控时自动隐藏悬浮球", isOn: $appState.preferences.hideBallInFullscreen)
-                    Toggle("默认显示实时延迟/帧率浮窗", isOn: $appState.preferences.showStatsOverlay)
+                    Toggle("FPS 陀螺仪微调瞄准", isOn: $appState.preferences.gyroAimEnabled)
                 }
 
-                Section("声音与抗丢包") {
-                    Picker("音频传输", selection: $appState.preferences.audioCodec) {
-                        Text("局域网无损 0延迟 PCM").tag("pcm")
-                        Text("外网省流压缩 ADPCM").tag("adpcm")
-                        Text("关闭声音").tag("none")
+                Section("外观与体验") {
+                    Picker("界面主题", selection: $appState.preferences.themeMode) {
+                        ForEach(LumaThemeMode.allCases) { m in
+                            Text(m.rawValue).tag(m)
+                        }
                     }
-                    Toggle("Reed-Solomon 前向纠错抗丢包", isOn: $appState.preferences.fecEnabled)
+                    Toggle("悬浮球静置 3 秒自动隐身", isOn: $appState.preferences.autoDimFloatingBall)
+                    Toggle("远控顶部显示延迟胶囊", isOn: $appState.preferences.showStatsOverlay)
+                }
+
+                Section {
+                    DisclosureGroup("高级设置与网络诊断", isExpanded: $showAdvancedSettings) {
+                        Picker("视频编码", selection: $appState.preferences.codec) {
+                            Text("HEVC / H.265（高清省流）").tag("hevc")
+                            Text("H.264（极速兼容）").tag("h264")
+                        }
+                        Picker("声音模式", selection: $appState.preferences.audioCodec) {
+                            Text("高清低延迟（Opus · 推荐）").tag("opus")
+                            Text("局域网无损（PCM）").tag("pcm")
+                            Text("极速省流（ADPCM）").tag("adpcm")
+                            Text("关闭声音").tag("none")
+                        }
+                        Toggle("弱网抗丢包优化", isOn: $appState.preferences.fecEnabled)
+                        Toggle("全色域原画色彩（BT.709）", isOn: $appState.preferences.fullRangeSdr)
+
+                        Button("检查系统本地网络与相机权限") {
+                            if let url = URL(string: UIApplication.openSettingsURLString) {
+                                UIApplication.shared.open(url)
+                            }
+                        }
+
+                        Button("重新查看新手引导") {
+                            showOnboarding = true
+                        }
+                    }
+                } footer: {
+                    Text("Strata 叠境 v2.1.0 · 端到端加密零月费远程桌面")
                 }
             }
-            .navigationTitle("设置")
+            .navigationTitle("我的")
             .navigationBarTitleDisplayMode(.inline)
             .onChange(of: appState.preferences.themeMode) { _ in appState.savePreferences() }
             .onChange(of: appState.preferences.codec) { _ in appState.savePreferences() }
             .onChange(of: appState.preferences.fps) { _ in appState.savePreferences() }
+            .onChange(of: appState.preferences.framePacingMode) { _ in appState.savePreferences() }
             .onChange(of: appState.preferences.audioCodec) { _ in appState.savePreferences() }
             .onChange(of: appState.preferences.fecEnabled) { _ in appState.savePreferences() }
+            .onChange(of: appState.preferences.fullRangeSdr) { _ in appState.savePreferences() }
             .onChange(of: appState.preferences.fnMapsToEsc) { _ in appState.savePreferences() }
             .onChange(of: appState.preferences.cmdMapsToWin) { _ in appState.savePreferences() }
+            .onChange(of: appState.preferences.autoDimFloatingBall) { _ in appState.savePreferences() }
+            .onChange(of: appState.preferences.showStatsOverlay) { _ in appState.savePreferences() }
+            .onChange(of: appState.preferences.autoClipboardSync) { _ in appState.savePreferences() }
+            .onChange(of: appState.preferences.naturalScrolling) { _ in appState.savePreferences() }
+            .onChange(of: appState.preferences.gyroAimEnabled) { _ in appState.savePreferences() }
+        }
+    }
+
+    private func showToast(_ text: String) {
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+            toastMessage = text
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) {
+            withAnimation {
+                if toastMessage == text { toastMessage = nil }
+            }
+        }
+    }
+}
+
+/// First-Launch 2-Step Minimal Onboarding Sheet
+private struct OnboardingWelcomeSheet: View {
+    let onSkip: () -> Void
+    let onScanNow: () -> Void
+
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        VStack(spacing: 24) {
+            Spacer()
+            Image("LaunchIcon")
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .frame(width: 88, height: 88)
+                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .shadow(color: Color.black.opacity(0.24), radius: 18, y: 8)
+
+            VStack(spacing: 6) {
+                Text("欢迎使用 Strata 叠境")
+                    .font(.title2.bold())
+                Text("把你的 Windows 电脑装进平板与手机，120Hz 超清低延迟直连")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+            }
+
+            VStack(alignment: .leading, spacing: 14) {
+                stepRow(num: "1", title: "电脑双击打开「Strata.exe」", desc: "自动就绪局域网与外网加密直连，零黑屏风险")
+                stepRow(num: "2", title: "扫码 1 秒安全绑定", desc: "首次扫码自动记住身份指纹与多线路，下次一键秒连")
+            }
+            .padding(18)
+            .background(LumaTheme.card(scheme), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(LumaTheme.border(scheme)))
+            .padding(.horizontal, 24)
+
+            Spacer()
+
+            VStack(spacing: 10) {
+                Button(action: onScanNow) {
+                    Label("立即扫码连接电脑", systemImage: "qrcode.viewfinder")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 14)
+                        .background(LumaTheme.brandBlue, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .foregroundStyle(.white)
+                }
+                Button("先进入首页看看", action: onSkip)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 6)
+            }
+            .padding(.horizontal, 24)
+            .padding(.bottom, 26)
+        }
+        .background(LumaTheme.canvas(scheme).ignoresSafeArea())
+    }
+
+    private func stepRow(num: String, title: String, desc: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Text(num)
+                .font(.caption.bold())
+                .foregroundStyle(.white)
+                .frame(width: 24, height: 24)
+                .background(LumaTheme.brandBlue, in: Circle())
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.subheadline.bold())
+                Text(desc).font(.caption).foregroundStyle(.secondary)
+            }
         }
     }
 }

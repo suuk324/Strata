@@ -1,19 +1,25 @@
 import SwiftUI
 import UIKit
 
-/// UU Remote 4.0 signature Device Card with 16:9 Live Desktop Thumbnail preview,
-/// status badges, GPU/resolution subtitle, and quick action strip.
+/// Strata (叠境) Flagship Device Card:
+/// - 16:9 Live Desktop Thumbnail preview with refined graphite-blue fallback
+/// - Single clean online/route badge + zero duplicate clutter
+/// - Online: Primary「立即远控」+ true direct「文件」+「···」menu (终端 / 备注 / MAC / 移除)
+/// - Offline: Primary「远程开机 (WOL)」+「尝试连网」(for WAN-reachable hosts)
 struct DeviceCardView: View {
     let title: String
     let subtitle: String
     let deviceCode: String?
-    let ipLabel: String
-    let networkBadge: String
-    let isOnline: Bool
+    let routeBadge: String
+    let isLanOnline: Bool
+    let hasMac: Bool
     let thumbnailB64: String?
     let onConnect: () -> Void
     let onFiles: () -> Void
     let onTerminal: () -> Void
+    let onWakeOnLan: (() -> Void)?
+    let onRename: (() -> Void)?
+    let onEditMac: (() -> Void)?
     let onDelete: (() -> Void)?
 
     @Environment(\.colorScheme) private var scheme
@@ -24,62 +30,66 @@ struct DeviceCardView: View {
             ZStack {
                 thumbnailLayer
                 LinearGradient(
-                    colors: [Color.black.opacity(0.32), .clear, Color.black.opacity(0.55)],
+                    colors: [Color.black.opacity(0.28), .clear, Color.black.opacity(0.56)],
                     startPoint: .top,
                     endPoint: .bottom
                 )
 
                 VStack {
                     HStack {
-                        HStack(spacing: 5) {
+                        HStack(spacing: 6) {
                             Circle()
-                                .fill(isOnline ? LumaTheme.onlineGreen : Color.gray)
+                                .fill(isLanOnline ? LumaTheme.onlineGreen : Color.white.opacity(0.5))
                                 .frame(width: 7, height: 7)
-                            Text(isOnline ? "Windows · 在线" : "已绑定电脑")
+                                .shadow(color: isLanOnline ? LumaTheme.onlineGreen.opacity(0.8) : .clear, radius: 4)
+                            Text(isLanOnline ? "在线" : "已绑定")
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(.white)
                         }
                         .padding(.horizontal, 9)
                         .padding(.vertical, 4)
-                        .background(Color.black.opacity(0.55), in: Capsule())
+                        .background(.ultraThinMaterial.opacity(0.9), in: Capsule())
+                        .environment(\.colorScheme, .dark)
 
                         Spacer()
 
-                        Text(networkBadge)
+                        Text(routeBadge)
                             .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 8)
+                            .padding(.horizontal, 9)
                             .padding(.vertical, 4)
-                            .background(LumaTheme.brandBlue.opacity(0.85), in: Capsule())
+                            .background(
+                                (isLanOnline ? LumaTheme.brandBlue : Color.black.opacity(0.55)).opacity(0.88),
+                                in: Capsule()
+                            )
                     }
 
                     Spacer()
 
-                    HStack {
+                    HStack(alignment: .bottom) {
                         Text(subtitle)
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.9))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.92))
                             .lineLimit(1)
                         Spacer()
-                        Text(ipLabel)
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(.white.opacity(0.8))
-                            .lineLimit(1)
                     }
                 }
-                .padding(11)
+                .padding(12)
             }
             .aspectRatio(16.0 / 9.0, contentMode: .fit)
             .clipped()
             .contentShape(Rectangle())
-            .onTapGesture(perform: onConnect)
+            .onTapGesture {
+                StrataHaptics.light()
+                onConnect()
+            }
 
             // Card Body & Action Strip
-            VStack(alignment: .leading, spacing: 11) {
+            VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .center) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(title)
-                            .font(.system(size: 15.5, weight: .bold))
+                            .font(.system(size: 16, weight: .bold))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
                         if let code = deviceCode, !code.isEmpty {
@@ -89,59 +99,98 @@ struct DeviceCardView: View {
                         }
                     }
                     Spacer()
-                    if let onDelete = onDelete {
-                        Menu {
-                            Button("进入桌面", systemImage: "desktopcomputer", action: onConnect)
-                            Button("文件传输", systemImage: "folder", action: onFiles)
-                            Button("远程终端", systemImage: "terminal", action: onTerminal)
+                    Menu {
+                        Button("进入桌面", systemImage: "desktopcomputer", action: onConnect)
+                        Button("文件传输", systemImage: "folder", action: onFiles)
+                        Button("远程终端", systemImage: "terminal", action: onTerminal)
+                        if let onWake = onWakeOnLan {
+                            Button("远程开机 (WOL)", systemImage: "power.circle", action: onWake)
+                        }
+                        Divider()
+                        if let onRename = onRename {
+                            Button("修改备注名称", systemImage: "pencil", action: onRename)
+                        }
+                        if let onEditMac = onEditMac {
+                            Button(hasMac ? "修改网卡 MAC 地址" : "设置远程开机 MAC", systemImage: "network", action: onEditMac)
+                        }
+                        if let onDelete = onDelete {
                             Divider()
                             Button("移除设备", systemImage: "trash", role: .destructive, action: onDelete)
-                        } label: {
-                            Image(systemName: "ellipsis")
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 30, height: 30)
-                                .background(LumaTheme.surfaceSecondary(scheme), in: Circle())
                         }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 32, height: 32)
+                            .background(LumaTheme.surfaceSecondary(scheme), in: Circle())
                     }
                 }
 
-                HStack(spacing: 8) {
-                    Button(action: onConnect) {
-                        Label("进入桌面", systemImage: "play.fill")
-                            .font(.system(size: 13, weight: .semibold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 8)
-                            .background(LumaTheme.brandBlue, in: RoundedRectangle(cornerRadius: 10))
-                            .foregroundStyle(.white)
-                    }
+                if isLanOnline || onWakeOnLan == nil {
+                    HStack(spacing: 8) {
+                        Button {
+                            StrataHaptics.light()
+                            onConnect()
+                        } label: {
+                            Label("立即远控", systemImage: "play.fill")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 9.5)
+                                .background(LumaTheme.brandBlue, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                .foregroundStyle(.white)
+                        }
 
-                    Button(action: onFiles) {
-                        Image(systemName: "folder.fill")
-                            .font(.system(size: 13.5))
-                            .frame(width: 38, height: 34)
-                            .background(LumaTheme.surfaceSecondary(scheme), in: RoundedRectangle(cornerRadius: 10))
-                            .foregroundStyle(.primary)
+                        Button {
+                            StrataHaptics.light()
+                            onFiles()
+                        } label: {
+                            Image(systemName: "folder.fill")
+                                .font(.system(size: 14))
+                                .frame(width: 42, height: 37)
+                                .background(LumaTheme.surfaceSecondary(scheme), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                .foregroundStyle(.primary)
+                        }
+                        .accessibilityLabel("文件传输")
                     }
+                } else {
+                    HStack(spacing: 8) {
+                        Button {
+                            StrataHaptics.light()
+                            onConnect()
+                        } label: {
+                            Label("尝试远控", systemImage: "bolt.horizontal.fill")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 9.5)
+                                .background(LumaTheme.brandBlue, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                .foregroundStyle(.white)
+                        }
 
-                    Button(action: onTerminal) {
-                        Image(systemName: "terminal.fill")
-                            .font(.system(size: 13.5))
-                            .frame(width: 38, height: 34)
-                            .background(LumaTheme.surfaceSecondary(scheme), in: RoundedRectangle(cornerRadius: 10))
-                            .foregroundStyle(.primary)
+                        if let onWake = onWakeOnLan {
+                            Button {
+                                StrataHaptics.medium()
+                                onWake()
+                            } label: {
+                                Label("开机", systemImage: "power")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .padding(.horizontal, 13)
+                                    .padding(.vertical, 9.5)
+                                    .background(LumaTheme.surfaceSecondary(scheme), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                    .foregroundStyle(.primary)
+                            }
+                        }
                     }
                 }
             }
             .padding(14)
             .background(LumaTheme.card(scheme))
         }
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .stroke(LumaTheme.border(scheme), lineWidth: 1)
         )
-        .shadow(color: Color.black.opacity(scheme == .dark ? 0.25 : 0.06), radius: 12, x: 0, y: 4)
+        .shadow(color: Color.black.opacity(scheme == .dark ? 0.28 : 0.06), radius: 14, x: 0, y: 5)
     }
 
     @ViewBuilder
@@ -153,25 +202,25 @@ struct DeviceCardView: View {
                 .resizable()
                 .scaledToFill()
         } else {
-            // Crisp abstract Windows 11 Bloom-inspired fallback wallpaper preview
+            // Refined obsidian-slate optical glass fallback backdrop
             ZStack {
                 LinearGradient(
                     colors: [
-                        Color(red: 0.09, green: 0.21, blue: 0.48),
-                        Color(red: 0.14, green: 0.44, blue: 0.85),
-                        Color(red: 0.06, green: 0.12, blue: 0.28)
+                        Color(red: 0.08, green: 0.10, blue: 0.16),
+                        Color(red: 0.11, green: 0.15, blue: 0.24),
+                        Color(red: 0.06, green: 0.08, blue: 0.13)
                     ],
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
                 )
                 Circle()
-                    .fill(LumaTheme.brandCyan.opacity(0.35))
-                    .frame(width: 140, height: 140)
-                    .blur(radius: 26)
-                    .offset(x: 40, y: -10)
+                    .fill(LumaTheme.brandBlue.opacity(0.24))
+                    .frame(width: 150, height: 150)
+                    .blur(radius: 34)
+                    .offset(x: 45, y: -12)
                 Image(systemName: "desktopcomputer")
-                    .font(.system(size: 36, weight: .light))
-                    .foregroundStyle(.white.opacity(0.35))
+                    .font(.system(size: 34, weight: .ultraLight))
+                    .foregroundStyle(.white.opacity(0.32))
             }
         }
     }

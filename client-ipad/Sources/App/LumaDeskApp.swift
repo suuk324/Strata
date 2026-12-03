@@ -8,8 +8,13 @@ struct LumaDeskApp: App {
         WindowGroup {
             Group {
                 if let host = appState.activeHost {
-                    StreamView(host: host, appState: appState) {
+                    StreamView(
+                        host: host,
+                        initialPanel: appState.activeLaunchPanel,
+                        appState: appState
+                    ) {
                         appState.activeHost = nil
+                        appState.activeLaunchPanel = .desktop
                     }
                 } else {
                     HomeView(appState: appState)
