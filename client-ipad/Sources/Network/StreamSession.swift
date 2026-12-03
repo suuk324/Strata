@@ -1,5 +1,6 @@
 import Combine
 import Compression
+import CryptoKit
 import Foundation
 import Network
 import UIKit
@@ -113,13 +114,19 @@ final class LumaStreamSession: ObservableObject {
     @Published var verifiedIdentityPubB64: String?
     @Published var latestThumbnailB64: String?
     @Published var latestHostNotice: String?
+    @Published var remoteFileEntries: [FileEntryInfo] = []
+    @Published var fileTransferStatus: String?
+    @Published var terminalOutput: String = ""
 
     let videoDecoder = HardwareVideoDecoder()
     let audioPlayer = LowLatencyAudioPlayer()
 
-    /// Callbacks wired by `StreamSurfaceView` for independent 120Hz hardware cursor rendering
+    /// Callbacks wired by `StreamSurfaceView` & `HardwareInputManager`
     var onCursorShape: ((UInt32, Int, Int, Int, Int, Data) -> Void)?
     var onCursorPos: ((UInt32, UInt16, UInt16) -> Void)?
+    var onGamepadHaptics: ((UInt8, UInt8) -> Void)?
+
+    private var activeDownloadBuffers: [String: (name: String, data: Data)] = [:]
 
     private var udpConn: NWConnection?
     private var cipher: SessionCipher?
@@ -434,6 +441,13 @@ final class LumaStreamSession: ObservableObject {
                 onCursorPos?(cp.shapeId, cp.xNorm, cp.yNorm)
             }
 
+        case .gamepadHaptics:
+            if let h = GamepadHapticsPacket.decode(pt) {
+                DispatchQueue.main.async { [weak self] in
+                    self?.onGamepadHaptics?(h.leftMotor, h.rightMotor)
+                }
+            }
+
         case .udpPong:
             if pt.count >= 8 {
                 let sentTs = pt.readUInt64LE(at: 0)
@@ -586,6 +600,70 @@ final class LumaStreamSession: ObservableObject {
                let compressed = Data(base64Encoded: cs.rgbaDeflateB64),
                let rgba = Self.inflateRawDeflate(compressed, expectedSize: Int(cs.width) * Int(cs.height) * 4) {
                 onCursorShape?(cs.shapeId, Int(cs.width), Int(cs.height), Int(cs.hotspotX), Int(cs.hotspotY), rgba)
+            }
+
+        case .fileListResp:
+            if let resp = try? JSONDecoder().decode(FileListRespMsg.self, from: body) {
+                DispatchQueue.main.async {
+                    self.remoteFileEntries = resp.entries
+                    if let err = resp.error { self.fileTransferStatus = err }
+                }
+            }
+
+        case .fileChunk:
+            if let ch = try? JSONDecoder().decode(FileChunkMsg.self, from: body),
+               let bytes = Data(base64Encoded: ch.dataB64),
+               var entry = activeDownloadBuffers[ch.transferId] {
+                entry.data.append(bytes)
+                activeDownloadBuffers[ch.transferId] = entry
+                let gotStr = ByteCountFormatter.string(fromByteCount: Int64(entry.data.count), countStyle: .file)
+                DispatchQueue.main.async {
+                    self.fileTransferStatus = "正在接收「\(entry.name)」已下载 \(gotStr)..."
+                }
+            }
+
+        case .fileComplete:
+            if let done = try? JSONDecoder().decode(FileCompleteMsg.self, from: body) {
+                if let entry = activeDownloadBuffers.removeValue(forKey: done.transferId) {
+                    if done.ok {
+                        let actualSha = Data(SHA256.hash(data: entry.data)).hexString
+                        if done.sha256Hex.isEmpty || actualSha.caseInsensitiveCompare(done.sha256Hex) == .orderedSame {
+                            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+                            if let dst = docs?.appendingPathComponent(entry.name) {
+                                try? entry.data.write(to: dst, options: .atomic)
+                                DispatchQueue.main.async {
+                                    self.fileTransferStatus = "已保存「\(entry.name)」到“文件” App（SHA-256 校验通过）"
+                                }
+                            }
+                        } else {
+                            DispatchQueue.main.async {
+                                self.fileTransferStatus = "「\(entry.name)」SHA-256 校验不一致，请重试"
+                            }
+                        }
+                    } else {
+                        DispatchQueue.main.async {
+                            self.fileTransferStatus = done.error ?? "文件下载失败"
+                        }
+                    }
+                } else {
+                    DispatchQueue.main.async {
+                        self.fileTransferStatus = done.ok
+                            ? "文件上传成功（SHA-256 校验通过）"
+                            : (done.error ?? "文件上传失败")
+                    }
+                }
+            }
+
+        case .terminalData:
+            if let td = try? JSONDecoder().decode(TerminalDataMsg.self, from: body),
+               let raw = Data(base64Encoded: td.dataB64),
+               let str = String(data: raw, encoding: .utf8) ?? String(data: raw, encoding: .ascii) {
+                DispatchQueue.main.async {
+                    if self.terminalOutput.count > 48_000 {
+                        self.terminalOutput = String(self.terminalOutput.suffix(32_000))
+                    }
+                    self.terminalOutput.append(str)
+                }
             }
 
         case .hostNotice:
@@ -828,6 +906,112 @@ final class LumaStreamSession: ObservableObject {
             guard let self = self, self.authenticated else { return }
             self.sendControlMessage(.audioControlUpdate, body: AudioControlMsg(streamAudio: nil, muteHost: mute))
             self.flushArqOnNetQueue()
+        }
+    }
+
+    func sendCtrlAltDel() {
+        netQueue.async { [weak self] in
+            guard let self = self, self.authenticated else { return }
+            self.sendControlMessage(.sendCtrlAltDel, body: [String: String]())
+            self.flushArqOnNetQueue()
+        }
+    }
+
+    func notifyGameModeImeEnglish() {
+        netQueue.async { [weak self] in
+            guard let self = self, self.authenticated else { return }
+            self.sendControlMessage(.gameModeImeSwitch, body: [String: String]())
+            self.flushArqOnNetQueue()
+        }
+    }
+
+    // MARK: - V1.1 Single-UDP ARQ File Transfer & ConPTY Terminal APIs
+
+    func requestFileList(path: String) {
+        netQueue.async { [weak self] in
+            guard let self = self, self.authenticated,
+                  let payload = try? encodeControlPayload(.fileListReq, body: FileListReqMsg(path: path)) else { return }
+            self.arqFile.queueMessage(payload)
+            self.flushArqOnNetQueue()
+        }
+    }
+
+    func downloadRemoteFile(entry: FileEntryInfo) {
+        let tid = UUID().uuidString
+        netQueue.async { [weak self] in
+            guard let self = self, self.authenticated else { return }
+            self.activeDownloadBuffers[tid] = (name: entry.name, data: Data())
+            let req = FileDownloadReqMsg(transferId: tid, remotePath: entry.path, offset: 0)
+            if let payload = try? encodeControlPayload(.fileDownloadReq, body: req) {
+                self.arqFile.queueMessage(payload)
+                self.flushArqOnNetQueue()
+            }
+        }
+    }
+
+    func uploadLocalFile(fileName: String, data: Data, targetDir: String?) {
+        let tid = UUID().uuidString
+        let sha = Data(SHA256.hash(data: data)).hexString
+        netQueue.async { [weak self] in
+            guard let self = self, self.authenticated else { return }
+            let initMsg = FileUploadInitMsg(
+                transferId: tid,
+                fileName: fileName,
+                targetDir: targetDir,
+                totalSize: UInt64(data.count),
+                offset: 0
+            )
+            if let p = try? encodeControlPayload(.fileUploadInit, body: initMsg) {
+                self.arqFile.queueMessage(p)
+            }
+            let chunkSize = 48 * 1024
+            var offset = 0
+            while offset < data.count {
+                let end = min(offset + chunkSize, data.count)
+                let slice = data.subdata(in: offset..<end)
+                let ch = FileChunkMsg(transferId: tid, offset: UInt64(offset), dataB64: slice.base64EncodedString())
+                if let p = try? encodeControlPayload(.fileChunk, body: ch) {
+                    self.arqFile.queueMessage(p)
+                }
+                offset = end
+            }
+            let done = FileCompleteMsg(transferId: tid, totalSize: UInt64(data.count), sha256Hex: sha, ok: true, error: nil)
+            if let p = try? encodeControlPayload(.fileComplete, body: done) {
+                self.arqFile.queueMessage(p)
+            }
+            self.flushArqOnNetQueue()
+        }
+    }
+
+    func openRemoteTerminal(termId: UInt32 = 1) {
+        netQueue.async { [weak self] in
+            guard let self = self, self.authenticated else { return }
+            let req = TerminalOpenMsg(termId: termId, cols: 100, rows: 32, shell: "powershell")
+            if let p = try? encodeControlPayload(.terminalOpen, body: req) {
+                self.arqTerminal.queueMessage(p)
+                self.flushArqOnNetQueue()
+            }
+        }
+    }
+
+    func sendTerminalInput(termId: UInt32 = 1, text: String) {
+        netQueue.async { [weak self] in
+            guard let self = self, self.authenticated else { return }
+            let msg = TerminalDataMsg(termId: termId, dataB64: Data(text.utf8).base64EncodedString())
+            if let p = try? encodeControlPayload(.terminalData, body: msg) {
+                self.arqTerminal.queueMessage(p)
+                self.flushArqOnNetQueue()
+            }
+        }
+    }
+
+    func closeRemoteTerminal(termId: UInt32 = 1) {
+        netQueue.async { [weak self] in
+            guard let self = self, self.authenticated else { return }
+            if let p = try? encodeControlPayload(.terminalClose, body: ["term_id": termId]) {
+                self.arqTerminal.queueMessage(p)
+                self.flushArqOnNetQueue()
+            }
         }
     }
 

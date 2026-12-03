@@ -1,11 +1,18 @@
 import SwiftUI
+import UIKit
 
+/// Hosts the 10-finger UIKit `MultiTouchGameOverlayRepresentable` plus the UU-style
+/// Visual Keymap Editor bar (add any of the 7 widget types, opacity slider, JSON import/export).
 struct VirtualGamepadOverlayView: View {
     @ObservedObject var store: VirtualProfileStore
     @Binding var editMode: Bool
+    var sensitivity: Double = 1.65
     let sendInput: ([InputEvent]) -> Void
 
     @State private var showAddKeySheet = false
+    @State private var showJsonSheet = false
+    @State private var jsonDraft = ""
+    @State private var jsonStatus: String?
 
     private let quickKeyLibrary: [(String, UInt16, Bool)] = [
         ("W", 0x11, false), ("A", 0x1E, false), ("S", 0x1F, false), ("D", 0x20, false),
@@ -17,257 +24,161 @@ struct VirtualGamepadOverlayView: View {
     ]
 
     var body: some View {
-        GeometryReader { geo in
-            ZStack {
-                ForEach($store.profiles[min(store.selectedIndex, store.profiles.count - 1)].items) { $item in
-                    Group {
-                        if item.kind == .wasdJoystick {
-                            VirtualWasdStick(
-                                size: item.size,
-                                opacity: store.currentProfile.opacity,
-                                editMode: editMode,
-                                sendInput: sendInput
-                            )
-                        } else {
-                            VirtualActionButton(
-                                item: item,
-                                opacity: store.currentProfile.opacity,
-                                editMode: editMode,
-                                sendInput: sendInput
-                            )
-                        }
-                    }
-                    .overlay(alignment: .topTrailing) {
-                        if editMode {
-                            Button {
-                                removeItem(id: item.id)
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .foregroundStyle(.red, .white)
-                                    .font(.system(size: 18))
-                            }
-                            .offset(x: 6, y: -6)
-                        }
-                    }
-                    .position(
-                        x: item.x * geo.size.width,
-                        y: item.y * geo.size.height
-                    )
-                    .gesture(
-                        editMode ? DragGesture()
-                            .onChanged { val in
-                                item.x = max(0.03, min(0.97, val.location.x / max(geo.size.width, 1)))
-                                item.y = max(0.05, min(0.95, val.location.y / max(geo.size.height, 1)))
-                            }
-                            .onEnded { _ in store.save() }
-                        : nil
-                    )
-                }
+        ZStack {
+            MultiTouchGameOverlayRepresentable(
+                store: store,
+                editMode: $editMode,
+                sensitivity: sensitivity,
+                sendInput: sendInput
+            )
+            .ignoresSafeArea()
 
-                if editMode {
-                    VStack {
-                        HStack(spacing: 12) {
-                            Text("键位编辑模式 · 拖动调整位置")
-                                .font(.subheadline.bold())
-                                .foregroundStyle(.white)
-                            Button("添加按键") { showAddKeySheet = true }
-                                .buttonStyle(.borderedProminent)
-                                .tint(.cyan)
-                            Button("完成保存") {
-                                store.save()
-                                editMode = false
-                            }
+            if editMode {
+                VStack {
+                    HStack(spacing: 10) {
+                        Text("10指键位编辑 · 拖动调整")
+                            .font(.caption.bold())
+                            .foregroundStyle(.white)
+
+                        Slider(
+                            value: Binding(
+                                get: { store.currentProfile.opacity },
+                                set: {
+                                    var p = store.currentProfile
+                                    p.opacity = $0
+                                    store.currentProfile = p
+                                }
+                            ),
+                            in: 0.2...1.0
+                        )
+                        .frame(width: 80)
+                        .tint(LumaTheme.brandCyan)
+
+                        Button("添加控件") { showAddKeySheet = true }
                             .buttonStyle(.borderedProminent)
-                            .tint(.green)
+                            .tint(LumaTheme.brandBlue)
+                            .font(.caption.bold())
+
+                        Button("导入/导出") {
+                            jsonDraft = store.exportCurrentProfileJSON()
+                            jsonStatus = nil
+                            showJsonSheet = true
                         }
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 10)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .padding(.top, 16)
-                        Spacer()
+                        .buttonStyle(.bordered)
+                        .tint(.white)
+                        .font(.caption.bold())
+
+                        Button("完成") {
+                            store.save()
+                            editMode = false
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(LumaTheme.onlineGreen)
+                        .font(.caption.bold())
                     }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .padding(.top, 14)
+                    Spacer()
                 }
             }
         }
         .sheet(isPresented: $showAddKeySheet) {
             NavigationStack {
                 ScrollView {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 74))], spacing: 12) {
-                        Button("WASD 摇杆") {
-                            var p = store.currentProfile
-                            p.items.append(.joystick(x: 0.2, y: 0.65))
-                            store.currentProfile = p
-                            showAddKeySheet = false
-                        }
-                        .buttonStyle(.borderedProminent)
-
-                        Button("鼠标左键") {
-                            var p = store.currentProfile
-                            p.items.append(.mouse("左键", button: 1, x: 0.5, y: 0.5))
-                            store.currentProfile = p
-                            showAddKeySheet = false
-                        }
-                        .buttonStyle(.bordered)
-
-                        Button("鼠标右键") {
-                            var p = store.currentProfile
-                            p.items.append(.mouse("右键", button: 2, x: 0.55, y: 0.5))
-                            store.currentProfile = p
-                            showAddKeySheet = false
-                        }
-                        .buttonStyle(.bordered)
-
-                        ForEach(quickKeyLibrary, id: \.0) { entry in
-                            Button(entry.0) {
-                                var p = store.currentProfile
-                                p.items.append(.key(entry.0, scancode: entry.1, extended: entry.2, x: 0.5, y: 0.5))
-                                store.currentProfile = p
-                                showAddKeySheet = false
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text("高级游戏控件（V5 七大组件）").font(.headline)
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 118))], spacing: 10) {
+                            addWidgetButton("WASD 摇杆(外圈冲刺)") { .joystick(x: 0.2, y: 0.65, outerSprint: true) }
+                            addWidgetButton("透明 3D 视角区") { .lookPad(x: 0.66, y: 0.45) }
+                            addWidgetButton("MOBA 轮盘技能 Q") { .skillWheel("Q", scancode: 0x10, x: 0.72, y: 0.72) }
+                            addWidgetButton("屏幕中心准星") { .crosshair() }
+                            addWidgetButton("组合键 Alt+Tab") { .combo("切窗", scancodes: [0x38, 0x0F], x: 0.5, y: 0.5) }
+                            addWidgetButton("一键宏 轻重连招") {
+                                .macro("连招宏", steps: [
+                                    MacroStep(label: "左键", scancode: 0, extended: false, mouseButton: 1, holdMs: 40, delayAfterMs: 120),
+                                    MacroStep(label: "右键", scancode: 0, extended: false, mouseButton: 2, holdMs: 50, delayAfterMs: 60)
+                                ], x: 0.55, y: 0.55)
                             }
-                            .buttonStyle(.bordered)
+                            addWidgetButton("鼠标左键(按住)") { .mouse("左键", button: 1, x: 0.5, y: 0.5) }
+                            addWidgetButton("鼠标右键(切换开镜)") { .mouse("开镜", button: 2, x: 0.55, y: 0.5, mode: .toggle) }
+                            addWidgetButton("滚轮向上") { .wheel("滚轮↑", delta: 120, x: 0.5, y: 0.4) }
+                            addWidgetButton("滚轮向下") { .wheel("滚轮↓", delta: -120, x: 0.5, y: 0.6) }
+                        }
+
+                        Text("常用 PC 单键（点击添加）").font(.headline)
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 68))], spacing: 10) {
+                            ForEach(quickKeyLibrary, id: \.0) { entry in
+                                Button(entry.0) {
+                                    var p = store.currentProfile
+                                    p.items.append(.key(entry.0, scancode: entry.1, extended: entry.2, x: 0.5, y: 0.5))
+                                    store.currentProfile = p
+                                    showAddKeySheet = false
+                                }
+                                .buttonStyle(.bordered)
+                            }
                         }
                     }
                     .padding()
                 }
-                .navigationTitle("添加虚拟按键")
+                .navigationTitle("添加虚拟游戏按键")
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
                         Button("关闭") { showAddKeySheet = false }
                     }
                 }
             }
-            .presentationDetents([.medium])
+            .presentationDetents([.medium, .large])
         }
-    }
-
-    private func removeItem(id: UUID) {
-        var p = store.currentProfile
-        p.items.removeAll { $0.id == id }
-        store.currentProfile = p
-    }
-}
-
-private struct VirtualActionButton: View {
-    let item: VirtualControlItem
-    let opacity: Double
-    let editMode: Bool
-    let sendInput: ([InputEvent]) -> Void
-
-    @State private var isPressed = false
-
-    var body: some View {
-        ZStack {
-            Circle()
-                .fill(isPressed ? Color.cyan.opacity(0.65) : Color.black.opacity(0.45))
-                .overlay(
-                    Circle().stroke(isPressed ? Color.cyan : Color.white.opacity(0.55), lineWidth: 1.8)
-                )
-            Text(item.label)
-                .font(.system(size: max(11, item.size * 0.25), weight: .bold))
-                .foregroundStyle(.white)
-                .lineLimit(1)
-                .minimumScaleFactor(0.6)
-                .padding(4)
-        }
-        .frame(width: item.size, height: item.size)
-        .opacity(editMode ? 0.92 : opacity)
-        .simultaneousGesture(
-            editMode ? nil : DragGesture(minimumDistance: 0)
-                .onChanged { _ in
-                    if !isPressed {
-                        isPressed = true
-                        trigger(down: true)
+        .sheet(isPresented: $showJsonSheet) {
+            NavigationStack {
+                VStack(spacing: 12) {
+                    Text("复制下方 JSON 分享给好友，或粘贴他人分享的键位配置一键导入。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextEditor(text: $jsonDraft)
+                        .font(.system(size: 11, design: .monospaced))
+                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.gray.opacity(0.3)))
+                    if let st = jsonStatus {
+                        Text(st).font(.caption.bold()).foregroundStyle(LumaTheme.brandBlue)
+                    }
+                    HStack(spacing: 12) {
+                        Button("复制 JSON") {
+                            UIPasteboard.general.string = jsonDraft
+                            jsonStatus = "已复制到剪贴板"
+                        }
+                        .buttonStyle(.bordered)
+                        Button("从内容导入新方案") {
+                            if store.importProfileJSON(jsonDraft) {
+                                jsonStatus = "导入成功，已切换到新方案！"
+                            } else {
+                                jsonStatus = "JSON 格式无效，请检查内容"
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
                     }
                 }
-                .onEnded { _ in
-                    if isPressed {
-                        isPressed = false
-                        trigger(down: false)
+                .padding()
+                .navigationTitle("键位配置导入 / 导出")
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("完成") { showJsonSheet = false }
                     }
                 }
-        )
-    }
-
-    private func trigger(down: Bool) {
-        switch item.kind {
-        case .keyButton:
-            sendInput([.keyEvent(vk: 0, scancode: item.scancode, down: down, extended: item.extended)])
-        case .mouseButton:
-            sendInput([.mouseButton(button: item.mouseButton, down: down)])
-        case .wasdJoystick:
-            break
+            }
         }
     }
-}
 
-private struct VirtualWasdStick: View {
-    let size: Double
-    let opacity: Double
-    let editMode: Bool
-    let sendInput: ([InputEvent]) -> Void
-
-    @State private var knobOffset: CGSize = .zero
-    @State private var activeW = false
-    @State private var activeA = false
-    @State private var activeS = false
-    @State private var activeD = false
-
-    var body: some View {
-        let radius = size * 0.5
-        ZStack {
-            Circle()
-                .fill(Color.black.opacity(0.32))
-                .overlay(Circle().stroke(Color.white.opacity(0.42), lineWidth: 2))
-            VStack {
-                Text("W").font(.caption2.bold()).foregroundStyle(.white.opacity(0.6))
-                Spacer()
-                Text("S").font(.caption2.bold()).foregroundStyle(.white.opacity(0.6))
-            }.padding(8)
-            HStack {
-                Text("A").font(.caption2.bold()).foregroundStyle(.white.opacity(0.6))
-                Spacer()
-                Text("D").font(.caption2.bold()).foregroundStyle(.white.opacity(0.6))
-            }.padding(8)
-
-            Circle()
-                .fill(Color.cyan.opacity(0.65))
-                .frame(width: size * 0.36, height: size * 0.36)
-                .offset(knobOffset)
+    private func addWidgetButton(_ title: String, builder: @escaping () -> VirtualControlItem) -> some View {
+        Button(title) {
+            var p = store.currentProfile
+            p.items.append(builder())
+            store.currentProfile = p
+            showAddKeySheet = false
         }
-        .frame(width: size, height: size)
-        .opacity(editMode ? 0.9 : opacity)
-        .simultaneousGesture(
-            editMode ? nil : DragGesture(minimumDistance: 0)
-                .onChanged { val in
-                    let dx = val.location.x - radius
-                    let dy = val.location.y - radius
-                    let maxR = radius * 0.65
-                    let dist = hypot(dx, dy)
-                    let clampedScale = dist > maxR ? maxR / max(dist, 0.001) : 1.0
-                    knobOffset = CGSize(width: dx * clampedScale, height: dy * clampedScale)
-                    updateWasd(dx: dx / maxR, dy: dy / maxR)
-                }
-                .onEnded { _ in
-                    knobOffset = .zero
-                    updateWasd(dx: 0, dy: 0)
-                }
-        )
-    }
-
-    private func updateWasd(dx: Double, dy: Double) {
-        let dead = 0.25
-        let w = dy < -dead
-        let s = dy > dead
-        let a = dx < -dead
-        let d = dx > dead
-
-        var events: [InputEvent] = []
-        if w != activeW { activeW = w; events.append(.keyEvent(vk: 0, scancode: 0x11, down: w, extended: false)) }
-        if a != activeA { activeA = a; events.append(.keyEvent(vk: 0, scancode: 0x1E, down: a, extended: false)) }
-        if s != activeS { activeS = s; events.append(.keyEvent(vk: 0, scancode: 0x1F, down: s, extended: false)) }
-        if d != activeD { activeD = d; events.append(.keyEvent(vk: 0, scancode: 0x20, down: d, extended: false)) }
-        if !events.isEmpty {
-            sendInput(events)
-        }
+        .font(.caption.bold())
+        .buttonStyle(.borderedProminent)
+        .tint(LumaTheme.brandBlue)
     }
 }

@@ -1,5 +1,7 @@
-//! Zero-driver Windows WASAPI system audio loopback capture.
+//! Zero-driver Windows WASAPI system audio loopback capture + user-mode IPolicyConfig host mute.
 //! Outputs clean 48kHz stereo S16LE PCM chunks (10ms = 480 frames per chunk).
+
+pub mod mute;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;

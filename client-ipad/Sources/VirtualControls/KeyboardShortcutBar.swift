@@ -1,158 +1,211 @@
 import SwiftUI
-import UIKit
 
-/// UU-style floating PC shortcut key bar + iPad soft keyboard text bridge.
+/// Full PC Virtual Keyboard & Shortcut Deck (V5 M3):
+/// - Direct Chinese / Emoji / English text bar injecting via Windows `KEYEVENTF_UNICODE`
+///   (zero clipboard pollution!).
+/// - Sticky modifiers (`Ctrl`, `Alt`, `Shift`, `Win`) + full F1–F12 / Arrows / Esc / Tab / Del / CAD.
+/// - Toggleable compact PC QWERTY layout for one-hand / iPad touch typing without iOS keyboard pop-up.
 struct KeyboardShortcutBarView: View {
     let sendInput: ([InputEvent]) -> Void
     let onSendClipboard: () -> Void
+    var onSendCtrlAltDel: (() -> Void)? = nil
     @Binding var isVisible: Bool
 
     @State private var stickyCtrl = false
     @State private var stickyAlt = false
     @State private var stickyShift = false
     @State private var stickyWin = false
-    @State private var textBuffer = ""
-    @FocusState private var textFocused: Bool
+    @State private var directText = ""
+    @State private var showFullQwerty = false
+
+    private let row1: [(String, UInt16)] = [
+        ("1", 0x02), ("2", 0x03), ("3", 0x04), ("4", 0x05), ("5", 0x06),
+        ("6", 0x07), ("7", 0x08), ("8", 0x09), ("9", 0x0A), ("0", 0x0B), ("⌫", 0x0E)
+    ]
+    private let row2: [(String, UInt16)] = [
+        ("Q", 0x10), ("W", 0x11), ("E", 0x12), ("R", 0x13), ("T", 0x14),
+        ("Y", 0x15), ("U", 0x16), ("I", 0x17), ("O", 0x18), ("P", 0x19)
+    ]
+    private let row3: [(String, UInt16)] = [
+        ("A", 0x1E), ("S", 0x1F), ("D", 0x20), ("F", 0x21), ("G", 0x22),
+        ("H", 0x23), ("J", 0x24), ("K", 0x25), ("L", 0x26), ("↵", 0x1C)
+    ]
+    private let row4: [(String, UInt16)] = [
+        ("Z", 0x2C), ("X", 0x2D), ("C", 0x2E), ("V", 0x2F), ("B", 0x30),
+        ("N", 0x31), ("M", 0x32), (",", 0x33), (".", 0x34), ("/", 0x35)
+    ]
 
     var body: some View {
-        VStack(spacing: 8) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 7) {
-                    keyChip("Esc", sc: 0x01)
-                    keyChip("Tab", sc: 0x0F)
-                    toggleMod("Ctrl", active: $stickyCtrl, sc: 0x1D, ext: false)
-                    toggleMod("Alt", active: $stickyAlt, sc: 0x38, ext: false)
-                    toggleMod("Shift", active: $stickyShift, sc: 0x2A, ext: false)
-                    toggleMod("Win", active: $stickyWin, sc: 0x5B, ext: true)
-
-                    Divider().frame(height: 22).background(.white.opacity(0.2))
-
-                    comboChip("复制", modSc: 0x1D, keySc: 0x2E)
-                    comboChip("粘贴", modSc: 0x1D, keySc: 0x2F)
-                    comboChip("切窗", modSc: 0x38, keySc: 0x0F)
-                    comboChip("桌面", modSc: 0x5B, modExt: true, keySc: 0x20)
-                    keyChip("Del", sc: 0x53, ext: true)
-                    keyChip("Enter", sc: 0x1C)
-                    keyChip("←", sc: 0x4B, ext: true)
-                    keyChip("↑", sc: 0x48, ext: true)
-                    keyChip("↓", sc: 0x50, ext: true)
-                    keyChip("→", sc: 0x4D, ext: true)
-                    keyChip("F5", sc: 0x3F)
-                    keyChip("F11", sc: 0x57)
-
-                    Button {
-                        onSendClipboard()
-                    } label: {
-                        Label("发剪贴板", systemImage: "doc.on.clipboard")
-                            .font(.caption.bold())
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(Color.blue.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
-                            .foregroundStyle(.white)
-                    }
-
-                    Button {
-                        releaseAllSticky()
-                        textFocused = false
-                        isVisible = false
-                    } label: {
-                        Image(systemName: "keyboard.chevron.compact.down")
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(Color.white.opacity(0.15), in: RoundedRectangle(cornerRadius: 8))
-                            .foregroundStyle(.white)
-                    }
-                }
-                .padding(.horizontal, 12)
-            }
-
+        VStack(spacing: 7) {
+            // Direct Unicode Input Strip (uses KEYEVENTF_UNICODE -> never touches PC clipboard!)
             HStack(spacing: 8) {
-                TextField("在此打字（回车发送到电脑，支持中文粘贴）", text: $textBuffer)
+                TextField("直接输入中/英文发送到电脑（不覆盖剪贴板）...", text: $directText)
                     .textFieldStyle(.roundedBorder)
-                    .focused($textFocused)
-                    .onSubmit {
-                        sendTypedText(textBuffer)
-                        textBuffer = ""
-                    }
-                Button("发送文字") {
-                    sendTypedText(textBuffer)
-                    textBuffer = ""
+                    .font(.caption)
+                    .submitLabel(.send)
+                    .onSubmit { flushDirectText() }
+
+                Button("发送") { flushDirectText() }
+                    .font(.caption.bold())
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(LumaTheme.brandBlue, in: RoundedRectangle(cornerRadius: 8))
+                    .foregroundStyle(.white)
+
+                Button {
+                    showFullQwerty.toggle()
+                } label: {
+                    Image(systemName: showFullQwerty ? "keyboard.chevron.compact.down" : "keyboard")
+                        .font(.system(size: 13, weight: .semibold))
+                        .padding(7)
+                        .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+                        .foregroundStyle(.white)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.cyan)
+
+                Button {
+                    isVisible = false
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .bold))
+                        .padding(7)
+                        .background(Color.white.opacity(0.14), in: Circle())
+                        .foregroundStyle(.white)
+                }
             }
-            .padding(.horizontal, 12)
+
+            // Function / Modifier Bar
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    keyTapBtn("Esc", scancode: 0x01)
+                    keyTapBtn("Tab", scancode: 0x0F)
+                    stickyModBtn("Ctrl", scancode: 0x1D, extended: false, active: $stickyCtrl)
+                    stickyModBtn("Alt", scancode: 0x38, extended: false, active: $stickyAlt)
+                    stickyModBtn("Shift", scancode: 0x2A, extended: false, active: $stickyShift)
+                    stickyModBtn("Win", scancode: 0x5B, extended: true, active: $stickyWin)
+
+                    Divider().frame(height: 18).overlay(Color.white.opacity(0.2))
+
+                    comboBtn("Alt+Tab", keys: [(0x38, false), (0x0F, false)])
+                    comboBtn("Win+D", keys: [(0x5B, true), (0x20, false)])
+                    comboBtn("Ctrl+C", keys: [(0x1D, false), (0x2E, false)])
+                    comboBtn("Ctrl+V", keys: [(0x1D, false), (0x2F, false)])
+                    comboBtn("Ctrl+Z", keys: [(0x1D, false), (0x2C, false)])
+                    comboBtn("任务管理器", keys: [(0x1D, false), (0x2A, false), (0x01, false)])
+
+                    if let cad = onSendCtrlAltDel {
+                        Button("Ctrl+Alt+Del") { cad() }
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                            .background(LumaTheme.dangerRed.opacity(0.35), in: RoundedRectangle(cornerRadius: 7))
+                            .foregroundStyle(.white)
+                    }
+
+                    Button("同步剪贴板") { onSendClipboard() }
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .background(LumaTheme.brandBlue.opacity(0.35), in: RoundedRectangle(cornerRadius: 7))
+                        .foregroundStyle(.white)
+
+                    Divider().frame(height: 18).overlay(Color.white.opacity(0.2))
+
+                    keyTapBtn("←", scancode: 0x4B, extended: true)
+                    keyTapBtn("↑", scancode: 0x48, extended: true)
+                    keyTapBtn("↓", scancode: 0x50, extended: true)
+                    keyTapBtn("→", scancode: 0x4D, extended: true)
+                    keyTapBtn("Del", scancode: 0x53, extended: true)
+                    ForEach(1...12, id: \.self) { fn in
+                        let sc: UInt16 = fn <= 10 ? UInt16(0x3A + fn) : (fn == 11 ? 0x57 : 0x58)
+                        keyTapBtn("F\(fn)", scancode: sc)
+                    }
+                }
+            }
+
+            if showFullQwerty {
+                VStack(spacing: 5) {
+                    qwertyRow(row1)
+                    qwertyRow(row2)
+                    qwertyRow(row3)
+                    qwertyRow(row4)
+                    HStack(spacing: 6) {
+                        keyTapBtn("Space", scancode: 0x39)
+                            .frame(maxWidth: .infinity)
+                    }
+                }
+                .padding(.top, 2)
+            }
         }
-        .padding(.vertical, 10)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
         .padding(.horizontal, 12)
-        .onAppear { textFocused = true }
-        .onDisappear { releaseAllSticky() }
-    }
-
-    private func keyChip(_ title: String, sc: UInt16, ext: Bool = false) -> some View {
-        Button(title) {
-            sendInput([
-                .keyEvent(vk: 0, scancode: sc, down: true, extended: ext),
-                .keyEvent(vk: 0, scancode: sc, down: false, extended: ext)
-            ])
-        }
-        .font(.caption.bold())
+        .padding(.vertical, 9)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(Color.white.opacity(0.14), lineWidth: 1)
+        )
         .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
-        .foregroundStyle(.white)
     }
 
-    private func toggleMod(_ title: String, active: Binding<Bool>, sc: UInt16, ext: Bool) -> some View {
+    private func qwertyRow(_ keys: [(String, UInt16)]) -> some View {
+        HStack(spacing: 4) {
+            ForEach(keys, id: \.0) { item in
+                Button(item.0) {
+                    tapScancode(item.1, extended: false)
+                }
+                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 7)
+                .background(Color.white.opacity(0.13), in: RoundedRectangle(cornerRadius: 6))
+                .foregroundStyle(.white)
+            }
+        }
+    }
+
+    private func flushDirectText() {
+        guard !directText.isEmpty else { return }
+        sendInput([.unicodeText(text: directText)])
+        directText = ""
+    }
+
+    private func tapScancode(_ sc: UInt16, extended: Bool) {
+        sendInput([
+            .keyEvent(vk: 0, scancode: sc, down: true, extended: extended),
+            .keyEvent(vk: 0, scancode: sc, down: false, extended: extended)
+        ])
+    }
+
+    private func keyTapBtn(_ title: String, scancode: UInt16, extended: Bool = false) -> some View {
+        Button(title) { tapScancode(scancode, extended: extended) }
+            .font(.caption2.bold())
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
+            .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 7))
+            .foregroundStyle(.white)
+    }
+
+    private func stickyModBtn(_ title: String, scancode: UInt16, extended: Bool, active: Binding<Bool>) -> some View {
         Button(title) {
             active.wrappedValue.toggle()
-            sendInput([.keyEvent(vk: 0, scancode: sc, down: active.wrappedValue, extended: ext)])
+            sendInput([.keyEvent(vk: 0, scancode: scancode, down: active.wrappedValue, extended: extended)])
         }
-        .font(.caption.bold())
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(active.wrappedValue ? Color.cyan : Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
-        .foregroundStyle(active.wrappedValue ? .black : .white)
-    }
-
-    private func comboChip(_ title: String, modSc: UInt16, modExt: Bool = false, keySc: UInt16) -> some View {
-        Button(title) {
-            sendInput([
-                .keyEvent(vk: 0, scancode: modSc, down: true, extended: modExt),
-                .keyEvent(vk: 0, scancode: keySc, down: true, extended: false),
-                .keyEvent(vk: 0, scancode: keySc, down: false, extended: false),
-                .keyEvent(vk: 0, scancode: modSc, down: false, extended: modExt)
-            ])
-        }
-        .font(.caption.bold())
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(Color.indigo.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
+        .font(.caption2.bold())
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .background(active.wrappedValue ? LumaTheme.brandBlue : Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 7))
         .foregroundStyle(.white)
     }
 
-    private func sendTypedText(_ text: String) {
-        guard !text.isEmpty else { return }
-        // Reliable cross-language (including Chinese!) input via clipboard sync + Ctrl+V
-        UIPasteboard.general.string = text
-        onSendClipboard()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-            sendInput([
-                .keyEvent(vk: 0, scancode: 0x1D, down: true, extended: false),
-                .keyEvent(vk: 0, scancode: 0x2F, down: true, extended: false),
-                .keyEvent(vk: 0, scancode: 0x2F, down: false, extended: false),
-                .keyEvent(vk: 0, scancode: 0x1D, down: false, extended: false)
-            ])
+    private func comboBtn(_ title: String, keys: [(UInt16, Bool)]) -> some View {
+        Button(title) {
+            var evs: [InputEvent] = []
+            for k in keys { evs.append(.keyEvent(vk: 0, scancode: k.0, down: true, extended: k.1)) }
+            for k in keys.reversed() { evs.append(.keyEvent(vk: 0, scancode: k.0, down: false, extended: k.1)) }
+            sendInput(evs)
         }
-    }
-
-    private func releaseAllSticky() {
-        var evs: [InputEvent] = []
-        if stickyCtrl { stickyCtrl = false; evs.append(.keyEvent(vk: 0, scancode: 0x1D, down: false, extended: false)) }
-        if stickyAlt { stickyAlt = false; evs.append(.keyEvent(vk: 0, scancode: 0x38, down: false, extended: false)) }
-        if stickyShift { stickyShift = false; evs.append(.keyEvent(vk: 0, scancode: 0x2A, down: false, extended: false)) }
-        if stickyWin { stickyWin = false; evs.append(.keyEvent(vk: 0, scancode: 0x5B, down: false, extended: true)) }
-        if !evs.isEmpty { sendInput(evs) }
+        .font(.caption2.bold())
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 7))
+        .foregroundStyle(.white)
     }
 }

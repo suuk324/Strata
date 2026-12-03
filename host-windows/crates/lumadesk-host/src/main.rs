@@ -426,8 +426,12 @@ fn init_logging_and_panic_hook() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         error!("PANIC HOOK triggered (emergency safe cleanup): {info}");
+        lumadesk_net::privacy::disable_privacy_curtain();
+        lumadesk_audio::mute::restore_original_audio_endpoint();
         prev(info);
     }));
+    // On startup, recover original physical audio device if previous run lost power mid-session
+    lumadesk_audio::mute::restore_original_audio_endpoint();
 }
 
 fn main() -> Result<()> {

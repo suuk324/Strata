@@ -3,6 +3,8 @@
 //! Game Mode auto-EN IME switch, clipboard, and lock screen).
 //! Tracks held keys & buttons so disconnecting never leaves a key stuck down.
 
+pub mod gamepad;
+
 use std::collections::HashSet;
 
 use anyhow::{anyhow, Result};

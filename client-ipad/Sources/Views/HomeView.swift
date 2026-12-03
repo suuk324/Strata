@@ -309,8 +309,24 @@ struct HomeView: View {
                                         }
                                         appState.activeHost = target
                                     },
-                                    onFiles: { comingSoonAlert = "双向高速文件传输将在阶段 4 与电脑端文件服务联调上线，当前已就绪入口。" },
-                                    onTerminal: { comingSoonAlert = "远程终端（PowerShell）将在阶段 4 上线。" },
+                                    onFiles: {
+                                        var target = host
+                                        if let lan = liveLan {
+                                            target.hostIp = lan.ip
+                                            target.mediaPort = lan.mediaPort
+                                            appState.upsertHost(target)
+                                        }
+                                        appState.activeHost = target
+                                    },
+                                    onTerminal: {
+                                        var target = host
+                                        if let lan = liveLan {
+                                            target.hostIp = lan.ip
+                                            target.mediaPort = lan.mediaPort
+                                            appState.upsertHost(target)
+                                        }
+                                        appState.activeHost = target
+                                    },
                                     onDelete: { appState.removeHost(id: host.id) }
                                 )
                             }
@@ -362,8 +378,28 @@ struct HomeView: View {
                                             pendingDiscoveredHost = host
                                         }
                                     },
-                                    onFiles: { comingSoonAlert = "双向高速文件传输将在阶段 4 上线。" },
-                                    onTerminal: { comingSoonAlert = "远程终端将在阶段 4 上线。" },
+                                    onFiles: {
+                                        if let s = saved, s.authToken != nil {
+                                            var updated = s
+                                            updated.hostIp = host.ip
+                                            updated.mediaPort = host.mediaPort
+                                            appState.upsertHost(updated)
+                                            appState.activeHost = updated
+                                        } else {
+                                            pendingDiscoveredHost = host
+                                        }
+                                    },
+                                    onTerminal: {
+                                        if let s = saved, s.authToken != nil {
+                                            var updated = s
+                                            updated.hostIp = host.ip
+                                            updated.mediaPort = host.mediaPort
+                                            appState.upsertHost(updated)
+                                            appState.activeHost = updated
+                                        } else {
+                                            pendingDiscoveredHost = host
+                                        }
+                                    },
                                     onDelete: nil
                                 )
                             }

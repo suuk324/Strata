@@ -8,8 +8,11 @@ struct StreamView: View {
     @Environment(\.horizontalSizeClass) private var hSizeClass
     @StateObject private var session = LumaStreamSession()
     @StateObject private var profileStore = VirtualProfileStore()
+    @State private var pipManager = LumaPictureInPictureManager()
 
     @State private var hardwareInput: HardwareInputManager?
+    @State private var showFileTransfer = false
+    @State private var showRemoteTerminal = false
     @State private var controlMode: TouchControlMode = .trackpad
     @State private var viewOnly = false
     @State private var fillScreen = false
@@ -47,6 +50,16 @@ struct StreamView: View {
                     immersiveFullscreenLayout(geo: geo)
                 }
 
+                // Native iPadOS/iOS Edge Gesture Deferral + FPS Pointer Lock bridge
+                SystemGestureAndPointerLockBridge(
+                    pointerLocked: controlMode == .gameMouse && !showControlCenter,
+                    onStageManagerWarning: {
+                        showToast("请将 App 全屏展开以启用 FPS 鼠标锁定（台前调度窗口受系统限制）")
+                    }
+                )
+                .frame(width: 0, height: 0)
+                .allowsHitTesting(false)
+
                 // UU Remote 4.0 Rebuilt First-Level Categorized Control Center
                 if showControlCenter {
                     ControlCenterOverlay(
@@ -71,6 +84,21 @@ struct StreamView: View {
                         onDisconnect: {
                             session.disconnect()
                             onExit()
+                        },
+                        onOpenFileTransfer: {
+                            showFileTransfer = true
+                        },
+                        onOpenTerminal: {
+                            showRemoteTerminal = true
+                        },
+                        onTogglePiP: {
+                            if pipManager.isActive {
+                                pipManager.stopPiP()
+                            } else if pipManager.isSupported {
+                                pipManager.startPiP()
+                            } else {
+                                showToast("当前设备不支持画中画小窗模式")
+                            }
                         },
                         onNotice: { showToast($0) }
                     )
@@ -127,6 +155,15 @@ struct StreamView: View {
             hw.cmdMapsToWin = appState.preferences.cmdMapsToWin
             hw.start()
             hardwareInput = hw
+            session.onGamepadHaptics = { [weak hw] l, r in
+                hw?.playRumble(leftMotor: l, rightMotor: r)
+            }
+        }
+        .sheet(isPresented: $showFileTransfer) {
+            FileTransferSheet(session: session)
+        }
+        .sheet(isPresented: $showRemoteTerminal) {
+            RemoteTerminalSheet(session: session)
         }
         .onDisappear {
             hardwareInput?.stop()
@@ -147,6 +184,12 @@ struct StreamView: View {
                 showToast(msg)
             }
         }
+        .onChange(of: showVirtualGamepad) { enabled in
+            if enabled { session.notifyGameModeImeEnglish() }
+        }
+        .onChange(of: controlMode) { mode in
+            if mode == .gameMouse { session.notifyGameModeImeEnglish() }
+        }
         .onChange(of: session.latestThumbnailB64) { b64 in
             if let b64 = b64 {
                 appState.updateThumbnail(hostId: host.id, jpegB64: b64)
@@ -159,6 +202,7 @@ struct StreamView: View {
         ZStack {
             StreamSurfaceView(
                 session: session,
+                pipManager: pipManager,
                 controlMode: $controlMode,
                 fillScreen: $fillScreen,
                 zoomScale: $zoomScale,
@@ -171,6 +215,7 @@ struct StreamView: View {
                 VirtualGamepadOverlayView(
                     store: profileStore,
                     editMode: $editVirtualGamepad,
+                    sensitivity: appState.preferences.pointerSensitivity,
                     sendInput: { if !viewOnly { session.sendInput($0) } }
                 )
                 .ignoresSafeArea()
@@ -195,6 +240,7 @@ struct StreamView: View {
                     KeyboardShortcutBarView(
                         sendInput: { if !viewOnly { session.sendInput($0) } },
                         onSendClipboard: { session.sendClipboardFromiPad() },
+                        onSendCtrlAltDel: { session.sendCtrlAltDel() },
                         isVisible: $showKeyboardBar
                     )
                     .padding(.bottom, 10)
@@ -292,6 +338,7 @@ struct StreamView: View {
             // Top Half: Live Desktop Viewport
             StreamSurfaceView(
                 session: session,
+                pipManager: pipManager,
                 controlMode: $controlMode,
                 fillScreen: $fillScreen,
                 zoomScale: $zoomScale,

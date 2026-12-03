@@ -1,0 +1,242 @@
+//! User-mode Windows Core Audio `IPolicyConfig` Host Mute Manager (V5 M4).
+//! - Automatically discovers `Steam Streaming Speakers` / `VB-Audio Virtual Cable` / `CABLE Input`.
+//! - Switches Windows default audio output to the virtual sink during remote sessions so the
+//!   local PC speakers stay silent while WASAPI loopback still captures crisp 48kHz stereo for iPad!
+//! - Saves original default physical speaker ID to `%APPDATA%\LumaDesk\saved_audio_device.txt`
+//!   so disconnect, Panic Hook, or sudden power loss ALWAYS restores physical audio on next boot.
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use anyhow::{anyhow, Context, Result};
+use tracing::{info, warn};
+use windows::core::{GUID, HRESULT, PCWSTR, PWSTR};
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Media::Audio::{
+    eConsole, eMultimedia, eRender, ERole, IMMDeviceEnumerator, MMDeviceEnumerator,
+    DEVICE_STATE_ACTIVE,
+};
+use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
+};
+
+// Undocumented-but-stable Windows 10/11 IPolicyConfig COM CLSID & IID
+const CLSID_POLICY_CONFIG_CLIENT: GUID =
+    GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+const IID_IPOLICY_CONFIG: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
+
+/// Minimal COM vtable layout for `IPolicyConfig` up to `SetDefaultEndpoint` (slot 13).
+#[repr(C)]
+struct IPolicyConfigVtbl {
+    query_interface: usize,
+    add_ref: usize,
+    release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
+    get_mix_format: usize,
+    get_device_format: usize,
+    reset_device_format: usize,
+    set_device_format: usize,
+    get_processing_period: usize,
+    set_processing_period: usize,
+    get_share_mode: usize,
+    set_share_mode: usize,
+    get_property_value: usize,
+    set_property_value: usize,
+    set_default_endpoint:
+        unsafe extern "system" fn(*mut std::ffi::c_void, PCWSTR, ERole) -> HRESULT,
+}
+
+#[repr(C)]
+struct IPolicyConfigRaw {
+    vtbl: *const IPolicyConfigVtbl,
+}
+
+fn saved_audio_backup_path() -> PathBuf {
+    let base = std::env::var("APPDATA")
+        .map(|a| PathBuf::from(a).join("LumaDesk"))
+        .unwrap_or_else(|_| PathBuf::from("LumaDeskData"));
+    let _ = std::fs::create_dir_all(&base);
+    base.join("saved_audio_device.txt")
+}
+
+fn wide_null_to_string(pw: PWSTR) -> String {
+    if pw.0.is_null() {
+        return String::new();
+    }
+    unsafe {
+        let mut len = 0usize;
+        while *pw.0.add(len) != 0 && len < 1024 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(pw.0, len))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AudioEndpointInfo {
+    pub id: String,
+    pub friendly_name: String,
+    pub is_virtual_sink: bool,
+}
+
+pub fn enumerate_active_render_endpoints() -> Result<Vec<AudioEndpointInfo>> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                .context("CoCreateInstance(MMDeviceEnumerator) failed")?;
+        let collection = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+        let count = collection.GetCount()?;
+        let mut out = Vec::new();
+        for i in 0..count {
+            let Ok(dev) = collection.Item(i) else { continue };
+            let Ok(id_pw) = dev.GetId() else { continue };
+            let id = wide_null_to_string(id_pw);
+            CoTaskMemFree(Some(id_pw.0 as *const _));
+
+            let friendly_name = dev
+                .OpenPropertyStore(STGM_READ)
+                .ok()
+                .and_then(|store| store.GetValue(&PKEY_Device_FriendlyName).ok())
+                .and_then(|pv| {
+                    let s = PropVariantToStringAlloc(&pv).ok()?;
+                    let name = wide_null_to_string(s);
+                    CoTaskMemFree(Some(s.0 as *const _));
+                    Some(name)
+                })
+                .unwrap_or_else(|| "Audio Output".to_string());
+
+            let lower = friendly_name.to_lowercase();
+            let is_virtual_sink = lower.contains("steam streaming speakers")
+                || lower.contains("vb-audio virtual cable")
+                || lower.contains("cable input");
+
+            out.push(AudioEndpointInfo {
+                id,
+                friendly_name,
+                is_virtual_sink,
+            });
+        }
+        Ok(out)
+    }
+}
+
+pub fn get_default_render_endpoint_id() -> Result<String> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let dev = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
+        let id_pw = dev.GetId()?;
+        let id = wide_null_to_string(id_pw);
+        CoTaskMemFree(Some(id_pw.0 as *const _));
+        Ok(id)
+    }
+}
+
+pub fn set_default_render_endpoint(device_id: &str) -> Result<()> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let mut raw_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        #[link(name = "ole32")]
+        extern "system" {
+            fn CoCreateInstance(
+                rclsid: *const GUID,
+                punk_outer: *mut std::ffi::c_void,
+                dw_cls_context: u32,
+                riid: *const GUID,
+                ppv: *mut *mut std::ffi::c_void,
+            ) -> HRESULT;
+        }
+        let rc = CoCreateInstance(
+            &CLSID_POLICY_CONFIG_CLIENT,
+            std::ptr::null_mut(),
+            CLSCTX_ALL.0,
+            &IID_IPOLICY_CONFIG,
+            &mut raw_ptr,
+        );
+        if rc.is_err() || raw_ptr.is_null() {
+            return Err(anyhow!("CoCreateInstance(IPolicyConfig) failed: {rc:?}"));
+        }
+
+        let wide: Vec<u16> = device_id.encode_utf16().chain(std::iter::once(0)).collect();
+        let obj = raw_ptr as *mut IPolicyConfigRaw;
+        let vtbl = (*obj).vtbl;
+        let hr1 = ((*vtbl).set_default_endpoint)(raw_ptr, PCWSTR(wide.as_ptr()), eConsole);
+        let hr2 = ((*vtbl).set_default_endpoint)(raw_ptr, PCWSTR(wide.as_ptr()), eMultimedia);
+        ((*vtbl).release)(raw_ptr);
+
+        if hr1.is_err() && hr2.is_err() {
+            return Err(anyhow!("IPolicyConfig::SetDefaultEndpoint failed: {hr1:?}"));
+        }
+        Ok(())
+    }
+}
+
+static SAVED_ORIGINAL_ID: Mutex<Option<String>> = Mutex::new(None);
+
+/// Enables Host Mute by routing Windows audio to the discovered virtual sink
+/// (e.g. `Steam Streaming Speakers`) while preserving the original physical speaker ID.
+pub fn enable_host_mute() -> Result<String> {
+    let endpoints = enumerate_active_render_endpoints()?;
+    let virtual_ep = endpoints
+        .iter()
+        .find(|e| e.is_virtual_sink)
+        .ok_or_else(|| {
+            anyhow!("未检测到虚拟声卡（Steam Streaming Speakers / VB-Cable），无法静音本机外放")
+        })?;
+
+    let current_id = get_default_render_endpoint_id()?;
+    if current_id != virtual_ep.id {
+        let mut g = SAVED_ORIGINAL_ID.lock().unwrap();
+        if g.is_none() {
+            *g = Some(current_id.clone());
+            let _ = std::fs::write(saved_audio_backup_path(), &current_id);
+        }
+        set_default_render_endpoint(&virtual_ep.id)?;
+        info!(
+            "Host Mute active: routed default audio to '{}'",
+            virtual_ep.friendly_name
+        );
+    }
+    Ok(virtual_ep.friendly_name.clone())
+}
+
+/// Restores the user's original physical speakers (safe to call on disconnect, Panic Hook, or startup).
+pub fn restore_original_audio_endpoint() {
+    let saved = {
+        let mut g = SAVED_ORIGINAL_ID.lock().unwrap();
+        g.take().or_else(|| {
+            let p = saved_audio_backup_path();
+            let content = std::fs::read_to_string(&p).ok()?;
+            let trimmed = content.trim().to_string();
+            if trimmed.is_empty() { None } else { Some(trimmed) }
+        })
+    };
+
+    if let Some(orig_id) = saved {
+        match set_default_render_endpoint(&orig_id) {
+            Ok(()) => {
+                info!("Restored original physical Windows audio output endpoint");
+                let _ = std::fs::remove_file(saved_audio_backup_path());
+            }
+            Err(e) => warn!("Failed to restore audio endpoint: {e}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enumerates_audio_endpoints_and_detects_virtual_sink() {
+        let eps = enumerate_active_render_endpoints().unwrap();
+        let def = get_default_render_endpoint_id().unwrap();
+        println!("Default render endpoint ID: {def}");
+        for ep in &eps {
+            println!("  - {} (virtual={})", ep.friendly_name, ep.is_virtual_sink);
+        }
+        assert!(!eps.is_empty(), "expected at least one active audio output");
+    }
+}

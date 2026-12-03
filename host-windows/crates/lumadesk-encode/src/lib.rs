@@ -1013,6 +1013,26 @@ impl Drop for VideoEncoder {
     }
 }
 
+/// Narkowicz ACES Filmic SDR Tone Mapping (`scRGB linear -> sRGB 0..1`) so Windows HDR desktops
+/// stream with crisp highlights and accurate colors even to SDR iPad/iPhone displays (V5 M7).
+#[inline]
+pub fn aces_tonemap_channel(x: f32) -> f32 {
+    let v = x.max(0.0);
+    let a = 2.51f32;
+    let b = 0.03f32;
+    let c = 2.43f32;
+    let d = 0.59f32;
+    let e = 0.14f32;
+    let mapped = (v * (a * v + b)) / (v * (c * v + d) + e);
+    let clamped = mapped.clamp(0.0, 1.0);
+    // Linear -> sRGB gamma transfer
+    if clamped <= 0.0031308 {
+        clamped * 12.92
+    } else {
+        1.055 * clamped.powf(1.0 / 2.4) - 0.055
+    }
+}
+
 /// CPU BGRA -> NV12 converter (BT.709 Full-Range 0..255) fallback if GPU VideoProcessor is unavailable.
 pub fn bgra_to_nv12_cpu(bgra: &[u8], width: usize, height: usize, out_nv12: &mut Vec<u8>) {
     let y_size = width * height;

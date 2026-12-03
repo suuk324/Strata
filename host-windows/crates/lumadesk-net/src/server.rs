@@ -23,9 +23,10 @@ use lumadesk_proto::arq::{
 use lumadesk_proto::audio_codec::encode_stereo_packet;
 use lumadesk_proto::control::{
     decode_control_payload, encode_control_payload, AudioControlMsg, AuthRequest, AuthResponse,
-    ClientHello, ClipboardSync, ControlMsgType, CursorShapeMsg, HostCapabilities, PingPong,
-    PowerActionMsg, PrivacyModeMsg, ServerHello, StartStreamRequest, StatsReport,
-    StreamStartedResponse, ThumbnailResponse, UpdateStreamConfig,
+    ClientHello, ClipboardSync, ControlMsgType, CursorShapeMsg, FileChunkMsg, FileCompleteMsg,
+    FileDownloadReq, FileListReq, FileUploadInit, HostCapabilities, PingPong, PowerActionMsg,
+    PrivacyModeMsg, ServerHello, StartStreamRequest, StatsReport, StreamStartedResponse,
+    TerminalDataMsg, TerminalOpenMsg, ThumbnailResponse, UpdateStreamConfig,
 };
 use lumadesk_proto::crypto::{
     random_bytes, EphemeralKeyPair, ReplayWindow, SessionCipher, DIRECTION_C2S, DIRECTION_S2C,
@@ -43,10 +44,16 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 use windows::Win32::Networking::WinSock::{WSAIoctl, SIO_UDP_CONNRESET, SOCKET};
+use windows::Win32::System::Power::{
+    SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+};
 
 use crate::discovery::{spawn_lan_discovery, start_bonjour_advertiser};
+use crate::file_transfer::{list_directory, FileTransferManager};
 use crate::pacer::{compress_raw_deflate, GccRateController, HighResFrameTimer};
+use crate::privacy::{apply_privacy_mode, disable_privacy_curtain};
 use crate::state::HostStateStore;
+use crate::terminal::RemoteTerminalSession;
 
 /// Disables Windows `WSAECONNRESET (10054)` on a shared UDP socket so an ICMP Port Unreachable
 /// from one peer never crashes `recv_from` for active peers or STUN probes.
@@ -183,6 +190,8 @@ struct ActiveSession {
     recent_shards: Mutex<RecentShardsCache>,
     active_display_rect: Arc<Mutex<lumadesk_capture::RECT>>,
     stream_worker: Mutex<Option<StreamPipelineHandle>>,
+    file_manager: Mutex<FileTransferManager>,
+    terminals: Mutex<HashMap<u32, RemoteTerminalSession>>,
     clip_stop: Arc<AtomicBool>,
     last_remote_clip: Arc<Mutex<String>>,
 }
@@ -775,6 +784,8 @@ impl HostServer {
             recent_shards: Mutex::new(RecentShardsCache::new()),
             active_display_rect,
             stream_worker: Mutex::new(None),
+            file_manager: Mutex::new(FileTransferManager::new()),
+            terminals: Mutex::new(HashMap::new()),
             clip_stop,
             last_remote_clip,
         }))
@@ -1022,8 +1033,9 @@ impl HostServer {
             ControlMsgType::PrivacyModeUpdate => {
                 if let Ok(pm) = serde_json::from_slice::<PrivacyModeMsg>(mbody) {
                     let mut st = self.store.state().settings;
-                    st.privacy_mode = pm.mode;
+                    st.privacy_mode = pm.mode.clone();
                     self.store.update_settings(st);
+                    apply_privacy_mode(&pm.mode);
                 }
             }
             ControlMsgType::AudioControlUpdate => {
@@ -1034,8 +1046,136 @@ impl HostServer {
                     }
                     if let Some(mute_host) = ac.mute_host {
                         st.host_mute_enabled = mute_host;
+                        if mute_host {
+                            if let Err(e) = lumadesk_audio::mute::enable_host_mute() {
+                                warn!("Host mute enable failed: {e}");
+                            }
+                        } else {
+                            lumadesk_audio::mute::restore_original_audio_endpoint();
+                        }
                     }
                     self.store.update_settings(st);
+                }
+            }
+            ControlMsgType::SendCtrlAltDel => {
+                if !send_sas_via_service_pipe() {
+                    let notice = lumadesk_proto::control::HostNoticeMsg {
+                        code: "ERR_NO_SVC".to_string(),
+                        message: "发送 Ctrl+Alt+Del 需要安装 LumaDesk 系统服务（lumadesk-svc --install）".to_string(),
+                    };
+                    if let Ok(p) = encode_control_payload(ControlMsgType::HostNotice, &notice) {
+                        sess.arq_control.lock().unwrap().queue_message(&p);
+                    }
+                }
+            }
+            ControlMsgType::FileListReq => {
+                if self.store.state().settings.allow_file_transfer {
+                    if let Ok(req) = serde_json::from_slice::<FileListReq>(mbody) {
+                        let resp = list_directory(&req.path);
+                        if let Ok(p) = encode_control_payload(ControlMsgType::FileListResp, &resp) {
+                            sess.arq_file.lock().unwrap().queue_message(&p);
+                        }
+                    }
+                }
+            }
+            ControlMsgType::FileDownloadReq => {
+                if self.store.state().settings.allow_file_transfer {
+                    if let Ok(req) = serde_json::from_slice::<FileDownloadReq>(mbody) {
+                        match FileTransferManager::prepare_download(&req) {
+                            Ok((chunks, done)) => {
+                                let mut arq = sess.arq_file.lock().unwrap();
+                                for ch in chunks {
+                                    if let Ok(p) = encode_control_payload(ControlMsgType::FileChunk, &ch) {
+                                        arq.queue_message(&p);
+                                    }
+                                }
+                                if let Ok(p) = encode_control_payload(ControlMsgType::FileComplete, &done) {
+                                    arq.queue_message(&p);
+                                }
+                            }
+                            Err(e) => {
+                                let fail = FileCompleteMsg {
+                                    transfer_id: req.transfer_id,
+                                    total_size: 0,
+                                    sha256_hex: String::new(),
+                                    ok: false,
+                                    error: Some(format!("下载失败: {e}")),
+                                };
+                                if let Ok(p) = encode_control_payload(ControlMsgType::FileComplete, &fail) {
+                                    sess.arq_file.lock().unwrap().queue_message(&p);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ControlMsgType::FileUploadInit => {
+                if self.store.state().settings.allow_file_transfer {
+                    if let Ok(init) = serde_json::from_slice::<FileUploadInit>(mbody) {
+                        let def_dir = self.store.state().settings.file_save_dir;
+                        let _ = sess.file_manager.lock().unwrap().init_upload(&init, &def_dir);
+                    }
+                }
+            }
+            ControlMsgType::FileChunk => {
+                if self.store.state().settings.allow_file_transfer {
+                    if let Ok(chunk) = serde_json::from_slice::<FileChunkMsg>(mbody) {
+                        let _ = sess.file_manager.lock().unwrap().write_upload_chunk(&chunk);
+                    }
+                }
+            }
+            ControlMsgType::FileComplete => {
+                if self.store.state().settings.allow_file_transfer {
+                    if let Ok(done) = serde_json::from_slice::<FileCompleteMsg>(mbody) {
+                        let res = sess.file_manager.lock().unwrap().finalize_upload(&done);
+                        if let Ok(p) = encode_control_payload(ControlMsgType::FileComplete, &res) {
+                            sess.arq_file.lock().unwrap().queue_message(&p);
+                        }
+                    }
+                }
+            }
+            ControlMsgType::TerminalOpen => {
+                if self.store.state().settings.allow_terminal {
+                    if let Ok(req) = serde_json::from_slice::<TerminalOpenMsg>(mbody) {
+                        let sess_weak = Arc::downgrade(sess);
+                        if let Ok(term) = RemoteTerminalSession::spawn(
+                            req.term_id,
+                            req.shell.as_deref(),
+                            move |tid, bytes| {
+                                if let Some(s) = sess_weak.upgrade() {
+                                    let msg = TerminalDataMsg {
+                                        term_id: tid,
+                                        data_b64: base64::engine::general_purpose::STANDARD.encode(bytes),
+                                    };
+                                    if let Ok(p) = encode_control_payload(ControlMsgType::TerminalData, &msg) {
+                                        s.arq_terminal.lock().unwrap().queue_message(&p);
+                                    }
+                                }
+                            },
+                        ) {
+                            sess.terminals.lock().unwrap().insert(req.term_id, term);
+                        }
+                    }
+                }
+            }
+            ControlMsgType::TerminalData => {
+                if self.store.state().settings.allow_terminal {
+                    if let Ok(td) = serde_json::from_slice::<TerminalDataMsg>(mbody) {
+                        if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&td.data_b64) {
+                            if let Some(term) = sess.terminals.lock().unwrap().get(&td.term_id) {
+                                let _ = term.write_input(&raw);
+                            }
+                        }
+                    }
+                }
+            }
+            ControlMsgType::TerminalClose => {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(mbody) {
+                    if let Some(tid) = v.get("term_id").and_then(|x| x.as_u64()) {
+                        if let Some(mut term) = sess.terminals.lock().unwrap().remove(&(tid as u32)) {
+                            term.close();
+                        }
+                    }
                 }
             }
             ControlMsgType::Disconnect => {
@@ -1063,8 +1203,17 @@ impl HostServer {
         }
         sess.clip_stop.store(true, Ordering::Relaxed);
         let _ = sess.input_tx.try_send(InputTaskCmd::ReleaseAll);
+        for (_, mut term) in sess.terminals.lock().unwrap().drain() {
+            term.close();
+        }
         if let Some(mut worker) = sess.stream_worker.lock().unwrap().take() {
             worker.stop();
+        }
+        // Always clear privacy curtain & restore physical audio + allow display sleep on disconnect
+        disable_privacy_curtain();
+        lumadesk_audio::mute::restore_original_audio_endpoint();
+        unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS);
         }
         self.store.update_telemetry(|t| *t = Default::default());
         self.store.record_audit(
@@ -1165,6 +1314,17 @@ fn start_stream_pipeline(
     sess: Arc<ActiveSession>,
     udp_socket: Arc<UdpSocket>,
 ) -> Result<(StreamStartedResponse, StreamPipelineHandle, lumadesk_capture::RECT)> {
+    // Keep display awake while remote streaming is active (prevents idle black screen)
+    unsafe {
+        SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+    }
+    let st_settings = store.state().settings;
+    if st_settings.privacy_mode != "off" {
+        apply_privacy_mode(&st_settings.privacy_mode);
+    }
+    if st_settings.host_mute_enabled {
+        let _ = lumadesk_audio::mute::enable_host_mute();
+    }
     let displays = enumerate_displays()?;
     let target = displays
         .iter()
@@ -1636,6 +1796,18 @@ fn bind_dual_stack_udp(port: u16) -> Result<UdpSocket> {
     disable_udp_connreset(&std_udp);
     std_udp.set_nonblocking(true)?;
     Ok(UdpSocket::from_std(std_udp)?)
+}
+
+fn send_sas_via_service_pipe() -> bool {
+    use std::io::Write;
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(r"\\.\pipe\lumadesk-ipc-v1")
+    {
+        Ok(mut pipe) => pipe.write_all(b"{\"cmd\":\"send_sas\"}\n").is_ok(),
+        Err(_) => false,
+    }
 }
 
 fn now_us() -> u64 {

@@ -1591,6 +1591,7 @@ version = "1.0.0"
 dependencies = [
  "anyhow",
  "base64",
+ "lumadesk-audio",
  "lumadesk-capture",
  "lumadesk-input",
  "lumadesk-net",

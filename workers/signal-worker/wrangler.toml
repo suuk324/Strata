@@ -1,0 +1,12 @@
+name = "lumadesk-signal-worker"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+
+[durable_objects]
+bindings = [
+  { name = "SIGNAL_ROOM", class_name = "SignalRoom" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SignalRoom"]

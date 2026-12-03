@@ -19,6 +19,7 @@ enum TouchControlMode: String, CaseIterable, Identifiable {
 
 struct StreamSurfaceView: UIViewRepresentable {
     @ObservedObject var session: LumaStreamSession
+    let pipManager: LumaPictureInPictureManager
     @Binding var controlMode: TouchControlMode
     @Binding var fillScreen: Bool
     @Binding var zoomScale: CGFloat
@@ -26,11 +27,12 @@ struct StreamSurfaceView: UIViewRepresentable {
     var pointerSensitivity: Double = 1.65
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(session: session)
+        Coordinator(session: session, pipManager: pipManager)
     }
 
     func makeUIView(context: Context) -> StreamMTKContainerView {
         let container = StreamMTKContainerView(session: session)
+        pipManager.attach(to: container)
         context.coordinator.attach(container: container)
         return container
     }
@@ -45,13 +47,18 @@ struct StreamSurfaceView: UIViewRepresentable {
 
     final class Coordinator {
         let session: LumaStreamSession
-        init(session: LumaStreamSession) {
+        let pipManager: LumaPictureInPictureManager
+        init(session: LumaStreamSession, pipManager: LumaPictureInPictureManager) {
             self.session = session
+            self.pipManager = pipManager
         }
         func attach(container: StreamMTKContainerView) {
             session.videoDecoder.onDecodedFrame = { [weak container, weak session] pb, ms, fullRange, hdr10 in
                 container?.renderer?.enqueue(pb, isFullRange: fullRange, isHdr10: hdr10)
                 session?.recordDecodeLatency(ms)
+            }
+            session.videoDecoder.onSampleBuffer = { [weak pipManager] sb in
+                pipManager?.enqueueSampleBuffer(sb)
             }
             session.onCursorShape = { [weak container] shapeId, w, h, hx, hy, rgba in
                 container?.renderer?.updateCursorShape(

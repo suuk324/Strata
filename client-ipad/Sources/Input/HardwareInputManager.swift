@@ -1,12 +1,21 @@
+import CoreHaptics
 import Foundation
 import GameController
 
 /// Captures physical Magic Keyboard / Bluetooth Keyboard, Bluetooth Mouse (FPS relative delta!),
-/// and Xbox/PlayStation/MFi Gamepads natively via Apple's GameController framework.
+/// and Xbox/PlayStation/MFi Gamepads natively via Apple's GameController + CoreHaptics frameworks.
+/// V5 M3 upgrades:
+/// - `Cmd + .` or `Ctrl + [` universal `Esc` shortcut fallback for Magic Keyboard users
+/// - `fn` / Globe key mapping + `Cmd <-> Win` option
+/// - Dual-motor gamepad haptic rumble receiver (`playRumble(left:right:)`) ready for M7 ViGEmBus
 final class HardwareInputManager {
     private let sendInput: ([InputEvent]) -> Void
     private var observers: [NSObjectProtocol] = []
     private var gamepadTimer: Timer?
+    private var hapticEngine: CHHapticEngine?
+    private var heldCmd = false
+    private var heldCtrl = false
+
     var cmdMapsToWin: Bool = true
     var fnMapsToEsc: Bool = true
 
@@ -38,6 +47,8 @@ final class HardwareInputManager {
         observers.removeAll()
         gamepadTimer?.invalidate()
         gamepadTimer = nil
+        hapticEngine?.stop()
+        hapticEngine = nil
         GCKeyboard.coalesced?.keyboardInput?.keyChangedHandler = nil
         for m in GCMouse.mice() {
             m.mouseInput?.mouseMovedHandler = nil
@@ -48,21 +59,60 @@ final class HardwareInputManager {
         }
     }
 
+    /// Plays dual-motor Xbox/PS controller rumble on connected iOS/iPadOS controller (or device Taptic fallback).
+    func playRumble(leftMotor: UInt8, rightMotor: UInt8) {
+        let intensity = max(Float(leftMotor), Float(rightMotor)) / 255.0
+        guard intensity > 0.02 else { return }
+        guard let controller = GCController.controllers().first,
+              let haptics = controller.haptics else { return }
+        if hapticEngine == nil {
+            hapticEngine = haptics.createEngine(withLocality: .default)
+            try? hapticEngine?.start()
+        }
+        guard let engine = hapticEngine else { return }
+        let sharpness = Float(rightMotor) / 255.0
+        let event = CHHapticEvent(
+            eventType: .hapticContinuous,
+            parameters: [
+                CHHapticEventParameter(parameterID: .hapticIntensity, value: intensity),
+                CHHapticEventParameter(parameterID: .hapticSharpness, value: max(0.1, sharpness))
+            ],
+            relativeTime: 0,
+            duration: 0.12
+        )
+        if let pattern = try? CHHapticPattern(events: [event], parameters: []),
+           let player = try? engine.makePlayer(with: pattern) {
+            try? player.start(atTime: CHHapticTimeImmediate)
+        }
+    }
+
     private func attachKeyboard() {
         guard let kb = GCKeyboard.coalesced?.keyboardInput else { return }
         kb.keyChangedHandler = { [weak self] _, _, keyCode, pressed in
             guard let self = self else { return }
+
+            if keyCode == .leftGUI || keyCode == .rightGUI { self.heldCmd = pressed }
+            if keyCode == .leftControl || keyCode == .rightControl { self.heldCtrl = pressed }
+
+            // Universal Magic Keyboard Esc fallback: Cmd+. or Ctrl+[ -> Esc (works without iPadOS Modifier Keys!)
+            if self.fnMapsToEsc && ((self.heldCmd && keyCode == .period) || (self.heldCtrl && keyCode == .openBracket)) {
+                self.sendInput([.keyEvent(vk: 0, scancode: 0x01, down: pressed, extended: false)])
+                return
+            }
+
             if !self.cmdMapsToWin && (keyCode == .leftGUI || keyCode == .rightGUI) {
                 self.sendInput([
                     .keyEvent(vk: 0, scancode: 0x1D, down: pressed, extended: keyCode == .rightGUI)
                 ])
                 return
             }
-            // Magic Keyboard Globe/Fn key (HID usage 0x0000029D / rawValue check fallback)
+
+            // Magic Keyboard Globe/Fn key (HID usage 0x29D)
             if self.fnMapsToEsc && keyCode.rawValue == 0x29D {
                 self.sendInput([.keyEvent(vk: 0, scancode: 0x01, down: pressed, extended: false)])
                 return
             }
+
             guard let mapped = Self.hidToWindowsScancode(keyCode) else { return }
             self.sendInput([
                 .keyEvent(vk: 0, scancode: mapped.scancode, down: pressed, extended: mapped.extended)
@@ -211,7 +261,7 @@ final class HardwareInputManager {
         case .leftControl: return (0x1D, false)
         case .leftShift: return (0x2A, false)
         case .leftAlt: return (0x38, false)
-        case .leftGUI: return (0x5B, true) // Cmd -> Left Win
+        case .leftGUI: return (0x5B, true)
         case .rightControl: return (0x1D, true)
         case .rightShift: return (0x36, false)
         case .rightAlt: return (0x38, true)

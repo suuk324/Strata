@@ -46,6 +46,9 @@ struct ControlCenterOverlay: View {
     @Binding var hostMuteEnabled: Bool
 
     let onDisconnect: () -> Void
+    let onOpenFileTransfer: () -> Void
+    let onOpenTerminal: () -> Void
+    let onTogglePiP: () -> Void
     let onNotice: (String) -> Void
 
     @State private var activeTab: ControlCenterCategory = .display
@@ -251,7 +254,15 @@ struct ControlCenterOverlay: View {
             }
 
             toggleRow("4:4:4 真彩模式", isOn: $appState.preferences.trueColor444)
+                .onChange(of: appState.preferences.trueColor444) { v in
+                    session.updateQuality(yuv444: v)
+                    appState.savePreferences()
+                }
             toggleRow("10-bit HDR", isOn: $appState.preferences.hdrEnabled)
+                .onChange(of: appState.preferences.hdrEnabled) { v in
+                    session.updateQuality(hdr10: v)
+                    appState.savePreferences()
+                }
         }
     }
 
@@ -359,7 +370,7 @@ struct ControlCenterOverlay: View {
                 .onChange(of: hostMuteEnabled) { mute in
                     session.setHostMute(mute)
                 }
-            Text("声音模式：48kHz 立体声零延迟直传；阶段 3 将联动电脑端 Steam 虚拟声卡实现自动静音与麦克风语音回传。")
+            Text("声音模式：48kHz 立体声零延迟直传；开启“被控端静音”将自动通过系统 COM 路由至 Steam Streaming Speakers / VB-Cable，且 AirPods 始终保持 A2DP 高清音质。")
                 .font(.caption)
                 .foregroundStyle(.white.opacity(0.62))
         }
@@ -431,14 +442,17 @@ struct ControlCenterOverlay: View {
                 isPresented = false
                 onNotice("已将剪贴板同步到电脑")
             }
-            toolRow(icon: "folder.fill", title: "双向高速文件传输", desc: "阶段 4 上线完整磁盘浏览与断点续传") {
-                onNotice("双向高速文件传输将在阶段 4 完整联调上线")
+            toolRow(icon: "folder.fill", title: "双向高速文件传输", desc: "单 UDP ARQ 断点续传 · SHA-256 校验") {
+                isPresented = false
+                onOpenFileTransfer()
             }
-            toolRow(icon: "terminal.fill", title: "远程终端（PowerShell）", desc: "阶段 4 上线轻量级弱网命令行") {
-                onNotice("远程终端将在阶段 4 完整联调上线")
+            toolRow(icon: "terminal.fill", title: "远程终端（PowerShell）", desc: "弱网直连命令行 · Job Object 自动清理") {
+                isPresented = false
+                onOpenTerminal()
             }
-            toolRow(icon: "pip.enter", title: "画中画小窗模式（PiP）", desc: "阶段 4 上线悬浮监控小窗") {
-                onNotice("原生画中画小窗模式将在阶段 4 上线")
+            toolRow(icon: "pip.enter", title: "画中画小窗模式（PiP）", desc: "原生 iOS 悬浮小窗 · 挂机办公两不误") {
+                isPresented = false
+                onTogglePiP()
             }
         }
     }
