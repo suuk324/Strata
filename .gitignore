@@ -1,0 +1,22 @@
+# Rust build artifacts
+host-windows/target/
+**/*.rs.bk
+*.pdb
+
+# Local runtime state / diagnostics (never commit secrets or PINs!)
+**/lumadesk_host_state.json
+**/host_config.json
+**/lumadesk_diagnostics_*.json
+*.log
+
+# Apple / Xcode / SwiftPM artifacts
+client-ipad/.build/
+client-ipad/build/
+client-ipad/LumaDesk.xcodeproj/
+client-ipad/Info.plist
+.DS_Store
+xcuserdata/
+
+# Node / Cloudflare Worker artifacts
+workers/**/node_modules/
+workers/**/.wrangler/

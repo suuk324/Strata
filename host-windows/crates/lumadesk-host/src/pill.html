@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<style>
+  * { box-sizing: border-box; user-select: none; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: transparent;
+    font-family: "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+  }
+  .pill {
+    width: 100%; height: 100%;
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 12px 0 14px;
+    background: rgba(20, 23, 29, 0.90);
+    border: 1px solid rgba(255,255,255,0.14);
+    border-radius: 20px;
+    color: #f1f5f9;
+    font-size: 12px;
+    backdrop-filter: blur(16px);
+  }
+  .left {
+    display: flex; align-items: center; gap: 8px;
+    overflow: hidden; white-space: nowrap;
+  }
+  .dot {
+    width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0;
+    background: #10b981; box-shadow: 0 0 8px #10b981;
+  }
+  .meta { color: #94a3b8; font-family: Consolas, monospace; font-size: 11px; }
+  .actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  button {
+    border: none; border-radius: 12px; padding: 4px 10px;
+    font-size: 11.5px; font-weight: 600; cursor: pointer;
+    transition: filter 0.15s;
+  }
+  .btn-disc { background: rgba(239,68,68,0.22); color: #fca5a5; }
+  .btn-disc:hover { background: #ef4444; color: #fff; }
+  .btn-open { background: rgba(255,255,255,0.12); color: #e2e8f0; }
+  .btn-open:hover { background: rgba(255,255,255,0.22); }
+</style>
+</head>
+<body>
+<div class="pill" onmousedown="if(event.target.tagName!=='BUTTON') window.ipc.postMessage('pill_drag')">
+  <div class="left">
+    <div class="dot"></div>
+    <span id="txt">正在远程控制中</span>
+    <span class="meta" id="meta"></span>
+  </div>
+  <div class="actions">
+    <button class="btn-open" onclick="window.ipc.postMessage('show_main')">主界面</button>
+    <button class="btn-disc" onclick="fetch('/api/disconnect',{method:'POST'})">断开</button>
+  </div>
+</div>
+<script>
+async function poll() {
+  try {
+    const r = await fetch('/api/status');
+    const d = await r.json();
+    if (d.telemetry && d.telemetry.connected) {
+      document.getElementById('txt').textContent = `正在被「${d.telemetry.client_name || '移动设备'}」远程控制`;
+      document.getElementById('meta').textContent = `${d.telemetry.fps.toFixed(0)} FPS · ${d.telemetry.rtt_ms.toFixed(0)}ms`;
+    }
+  } catch (e) {}
+}
+poll();
+setInterval(poll, 1000);
+</script>
+</body>
+</html>

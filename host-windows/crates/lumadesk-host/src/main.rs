@@ -1,0 +1,689 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::borrow::Cow;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use base64::Engine as _;
+use lumadesk_capture::{capture_desktop_thumbnail_jpeg, enumerate_displays};
+use lumadesk_net::discovery::{
+    collect_host_ip_inventory, detect_virtual_audio_sink, evaluate_network_health,
+};
+use lumadesk_net::logging::{default_appdata_dir, default_logs_dir, RollingLogWriter};
+use lumadesk_net::{HostRuntimeSnapshot, HostServer, HostSettings, HostStateStore};
+use lumadesk_proto::control::PairingQrPayload;
+use lumadesk_proto::PROTOCOL_VERSION;
+use qrcode::render::svg;
+use qrcode::QrCode;
+use tracing::{error, info, warn};
+use windows::core::w;
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND};
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, SetForegroundWindow, SetWindowDisplayAffinity, ShowWindow, SW_RESTORE,
+    WDA_EXCLUDEFROMCAPTURE,
+};
+
+const UI_HTML: &str = include_str!("ui.html");
+const PILL_HTML: &str = include_str!("pill.html");
+
+struct SingleInstanceGuard {
+    _handle: HANDLE,
+}
+
+impl SingleInstanceGuard {
+    /// Ensures only one LumaDesk Host GUI process runs per user session.
+    /// If already running, brings the existing window to the foreground and returns `None`.
+    fn acquire() -> Option<Self> {
+        unsafe {
+            let handle = CreateMutexW(None, false, w!("Global\\LumaDesk_SingleInstance_V2")).ok()?;
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                if let Ok(hwnd) = FindWindowW(None, w!("LumaDesk 流光远程")) {
+                    if !hwnd.0.is_null() {
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                        let _ = SetForegroundWindow(hwnd);
+                    }
+                }
+                return None;
+            }
+            Some(Self { _handle: handle })
+        }
+    }
+}
+
+struct ThumbCache {
+    bytes: Vec<u8>,
+    captured_at: Instant,
+}
+
+struct UiShared {
+    server: Arc<HostServer>,
+    virtual_audio_sink: Option<String>,
+    thumb_cache: Mutex<Option<ThumbCache>>,
+}
+
+impl UiShared {
+    fn get_thumbnail_jpeg(&self) -> Vec<u8> {
+        let mut g = self.thumb_cache.lock().unwrap();
+        if let Some(ref c) = *g {
+            if c.captured_at.elapsed() < Duration::from_secs(4) && !c.bytes.is_empty() {
+                return c.bytes.clone();
+            }
+        }
+        if let Ok((jpeg, _, _)) = capture_desktop_thumbnail_jpeg(480, 270, 74) {
+            *g = Some(ThumbCache {
+                bytes: jpeg.clone(),
+                captured_at: Instant::now(),
+            });
+            return jpeg;
+        }
+        g.as_ref().map(|c| c.bytes.clone()).unwrap_or_default()
+    }
+}
+
+fn config_file_path() -> PathBuf {
+    let target = default_appdata_dir().join("host_config.json");
+    // Transparent migration from early portable exe-dir config if present
+    if !target.exists() {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(legacy) = exe.parent().map(|d| d.join("lumadesk_host_state.json")) {
+                if legacy.exists() {
+                    let _ = std::fs::copy(&legacy, &target);
+                }
+            }
+        }
+    }
+    target
+}
+
+fn build_snapshot(shared: &UiShared) -> HostRuntimeSnapshot {
+    let server = &shared.server;
+    let st = server.store.state();
+    let inv = collect_host_ip_inventory();
+    let displays = enumerate_displays()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|d| d.info)
+        .collect();
+
+    let mut all_ips = inv.lan_ipv4s.clone();
+    all_ips.extend(inv.stable_ipv6s.clone());
+
+    let identity_pub_b64 =
+        base64::engine::general_purpose::STANDARD.encode(server.store.identity().public_bytes());
+
+    let qr_payload = PairingQrPayload {
+        v: PROTOCOL_VERSION,
+        host_id: st.host_id.clone(),
+        device_code: st.device_code.clone(),
+        name: st.host_name.clone(),
+        ips: all_ips,
+        port: st.settings.media_port,
+        pin: st.pin.clone(),
+        identity_pub_b64,
+    };
+    let qr_payload_json = serde_json::to_string(&qr_payload).unwrap_or_default();
+    let qr_svg = QrCode::new(qr_payload_json.as_bytes())
+        .map(|code| {
+            code.render::<svg::Color>()
+                .quiet_zone(false)
+                .min_dimensions(180, 180)
+                .dark_color(svg::Color("#151922"))
+                .light_color(svg::Color("#ffffff"))
+                .build()
+        })
+        .unwrap_or_default();
+
+    let network_health = evaluate_network_health(
+        &inv,
+        server.bonjour_active.load(Ordering::Relaxed),
+        shared.virtual_audio_sink.clone(),
+        None,
+        "检测中".to_string(),
+    );
+
+    let has_fixed_pin = st.settings.fixed_pin_hash.is_some();
+
+    HostRuntimeSnapshot {
+        host_id: st.host_id,
+        device_code: st.device_code,
+        host_name: st.host_name,
+        identity_fingerprint: server.store.identity().fingerprint(),
+        pin: st.pin,
+        has_fixed_pin,
+        lan_ips: inv.lan_ipv4s,
+        ipv6_addrs: inv.stable_ipv6s,
+        gpu_name: server.gpu_name.clone(),
+        displays,
+        settings: st.settings,
+        paired_devices: st.paired_devices,
+        telemetry: server.store.telemetry(),
+        network_health,
+        audit_recent: server.store.recent_audit(20),
+        qr_payload_json,
+        qr_svg,
+    }
+}
+
+fn handle_custom_protocol(
+    shared: &Arc<UiShared>,
+    request: wry::http::Request<Vec<u8>>,
+) -> wry::http::Response<Cow<'static, [u8]>> {
+    let method = request.method().as_str();
+    let path = request.uri().path();
+    let body_str = String::from_utf8_lossy(request.body());
+
+    let build_resp = |status: u16, ctype: &str, bytes: Vec<u8>| {
+        wry::http::Response::builder()
+            .status(status)
+            .header("Content-Type", ctype)
+            .header("Cache-Control", "no-store")
+            .body(Cow::Owned(bytes))
+            .unwrap()
+    };
+
+    if method == "GET" && path == "/api/thumbnail.jpg" {
+        return build_resp(200, "image/jpeg", shared.get_thumbnail_jpeg());
+    }
+
+    let server = &shared.server;
+    match (method, path) {
+        ("GET", "/") | ("GET", "") => {
+            build_resp(200, "text/html; charset=utf-8", UI_HTML.as_bytes().to_vec())
+        }
+        ("GET", "/pill") => {
+            build_resp(200, "text/html; charset=utf-8", PILL_HTML.as_bytes().to_vec())
+        }
+        ("GET", "/api/status") => {
+            let snap = build_snapshot(shared);
+            let json = serde_json::to_vec(&snap).unwrap_or_else(|_| b"{}".to_vec());
+            build_resp(200, "application/json; charset=utf-8", json)
+        }
+        ("POST", "/api/refresh-pin") => {
+            let pin = server.store.refresh_pin();
+            let json = serde_json::json!({ "pin": pin }).to_string();
+            build_resp(200, "application/json; charset=utf-8", json.into_bytes())
+        }
+        ("POST", "/api/fixed-pin") => {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body_str) {
+                if let Some(pin) = v.get("pin").and_then(|x| x.as_str()) {
+                    if pin.trim().len() >= 4 {
+                        server.store.set_fixed_pin(pin);
+                        return build_resp(
+                            200,
+                            "application/json; charset=utf-8",
+                            b"{\"ok\":true}".to_vec(),
+                        );
+                    }
+                }
+            }
+            build_resp(
+                400,
+                "application/json; charset=utf-8",
+                b"{\"ok\":false,\"error\":\"pin too short\"}".to_vec(),
+            )
+        }
+        ("POST", "/api/settings") => {
+            if let Ok(settings) = serde_json::from_str::<HostSettings>(&body_str) {
+                server.store.update_settings(settings);
+            }
+            build_resp(
+                200,
+                "application/json; charset=utf-8",
+                b"{\"ok\":true}".to_vec(),
+            )
+        }
+        ("POST", "/api/hostname") => {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body_str) {
+                if let Some(name) = v.get("host_name").and_then(|x| x.as_str()) {
+                    server.store.set_host_name(name.to_string());
+                }
+            }
+            build_resp(
+                200,
+                "application/json; charset=utf-8",
+                b"{\"ok\":true}".to_vec(),
+            )
+        }
+        ("POST", "/api/revoke") => {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body_str) {
+                if let Some(id) = v.get("client_id").and_then(|x| x.as_str()) {
+                    server.store.revoke_device(id);
+                }
+            }
+            build_resp(
+                200,
+                "application/json; charset=utf-8",
+                b"{\"ok\":true}".to_vec(),
+            )
+        }
+        ("POST", "/api/disconnect") => {
+            server.disconnect_active_client();
+            build_resp(
+                200,
+                "application/json; charset=utf-8",
+                b"{\"ok\":true}".to_vec(),
+            )
+        }
+        ("POST", "/api/open-save-dir") => {
+            let dir = server.store.state().settings.file_save_dir;
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+            build_resp(
+                200,
+                "application/json; charset=utf-8",
+                b"{\"ok\":true}".to_vec(),
+            )
+        }
+        ("POST", "/api/export-diagnostics") => {
+            let inv = collect_host_ip_inventory();
+            let health = evaluate_network_health(
+                &inv,
+                server.bonjour_active.load(Ordering::Relaxed),
+                shared.virtual_audio_sink.clone(),
+                None,
+                "Local".to_string(),
+            );
+            let json = server.store.export_sanitized_diagnostics(&health);
+            let dir = PathBuf::from(&server.store.state().settings.file_save_dir);
+            let _ = std::fs::create_dir_all(&dir);
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let file = dir.join(format!("lumadesk_diagnostics_{ts}.json"));
+            let msg = match std::fs::write(&file, json) {
+                Ok(_) => {
+                    let _ = std::process::Command::new("explorer")
+                        .args(["/select,", &file.to_string_lossy()])
+                        .spawn();
+                    format!("已导出脱敏诊断包至 {}", file.display())
+                }
+                Err(e) => format!("导出诊断包失败: {e}"),
+            };
+            let body = serde_json::json!({ "ok": true, "message": msg }).to_string();
+            build_resp(200, "application/json; charset=utf-8", body.into_bytes())
+        }
+        ("POST", "/api/firewall") => {
+            let msg = configure_windows_firewall(server);
+            let body = serde_json::json!({ "message": msg }).to_string();
+            build_resp(200, "application/json; charset=utf-8", body.into_bytes())
+        }
+        _ => build_resp(404, "text/plain", b"Not Found".to_vec()),
+    }
+}
+
+fn configure_windows_firewall(server: &HostServer) -> String {
+    let st = server.store.state().settings;
+    let script = format!(
+        "netsh advfirewall firewall delete rule name=\"LumaDesk TCP\" >$null 2>&1; \
+         netsh advfirewall firewall delete rule name=\"LumaDesk UDP\" >$null 2>&1; \
+         netsh advfirewall firewall add rule name=\"LumaDesk UDP\" dir=in action=allow protocol=UDP localport=5353,47988,{}",
+        st.media_port
+    );
+    let status = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            &format!(
+                "Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile -Command \"{}\"' -Wait",
+                script.replace('"', "\\\"")
+            ),
+        ])
+        .status();
+
+    match status {
+        Ok(s) if s.success() => format!(
+            "已放行单 UDP 核心端口 5353,47988,{} 防火墙规则（无需开放任何 TCP 端口）！",
+            st.media_port
+        ),
+        _ => "防火墙授权取消或失败，请以管理员身份手动放行 UDP 47990。".to_string(),
+    }
+}
+
+/// Generates a crisp 32x32 RGBA UU-blue brand icon for the Windows system tray & taskbar.
+fn build_brand_rgba_icon() -> (Vec<u8>, u32, u32) {
+    let size = 32u32;
+    let mut rgba = vec![0u8; (size * size * 4) as usize];
+    for y in 0..size {
+        for x in 0..size {
+            let idx = ((y * size + x) * 4) as usize;
+            let dx = if x < 8 {
+                8 - x
+            } else if x >= size - 8 {
+                x - (size - 9)
+            } else {
+                0
+            };
+            let dy = if y < 8 {
+                8 - y
+            } else if y >= size - 8 {
+                y - (size - 9)
+            } else {
+                0
+            };
+            if dx * dx + dy * dy > 64 {
+                continue;
+            }
+            let t = (x + y) as f32 / (2.0 * size as f32);
+            let r = (22.0 * (1.0 - t)) as u8;
+            let g = (119.0 + (194.0 - 119.0) * t) as u8;
+            let b = 255u8;
+
+            let xf = x as f32;
+            let yf = y as f32;
+            let in_bolt = (yf >= 6.0
+                && yf <= 17.0
+                && xf >= (18.0 - (yf - 6.0) * 0.72)
+                && xf <= (22.0 - (yf - 6.0) * 0.55))
+                || (yf >= 14.0 && yf <= 18.0 && xf >= 10.0 && xf <= 22.0)
+                || (yf >= 16.0
+                    && yf <= 26.0
+                    && xf >= (15.5 - (yf - 16.0) * 0.52)
+                    && xf <= (21.5 - (yf - 16.0) * 0.72));
+
+            if in_bolt {
+                rgba[idx] = 255;
+                rgba[idx + 1] = 255;
+                rgba[idx + 2] = 255;
+                rgba[idx + 3] = 255;
+            } else {
+                rgba[idx] = r;
+                rgba[idx + 1] = g;
+                rgba[idx + 2] = b;
+                rgba[idx + 3] = 255;
+            }
+        }
+    }
+    (rgba, size, size)
+}
+
+#[derive(Debug, Clone)]
+enum AppEvent {
+    Ipc(String),
+    TrayShow,
+    TrayRefreshPin,
+    TrayDisconnect,
+    TrayQuit,
+    SyncPillVisibility(bool),
+}
+
+fn init_logging_and_panic_hook() {
+    let rolling = RollingLogWriter::new(default_logs_dir(), "lumadesk.log");
+    let writer_clone = rolling.clone();
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info".into()),
+        )
+        .with_ansi(false)
+        .with_writer(move || writer_clone.clone())
+        .try_init();
+
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        error!("PANIC HOOK triggered (emergency safe cleanup): {info}");
+        prev(info);
+    }));
+}
+
+fn main() -> Result<()> {
+    lumadesk_capture::ensure_dpi_aware();
+    init_logging_and_panic_hook();
+
+    let headless = std::env::args().any(|a| a == "--headless");
+    let _instance_guard = if !headless {
+        match SingleInstanceGuard::acquire() {
+            Some(g) => Some(g),
+            None => {
+                info!("Another LumaDesk Host instance is already running; brought to foreground.");
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
+
+    let store = HostStateStore::load_or_create(config_file_path());
+    let server = Arc::new(HostServer::new(store));
+    let virtual_audio_sink = detect_virtual_audio_sink();
+
+    let shared = Arc::new(UiShared {
+        server: server.clone(),
+        virtual_audio_sink,
+        thumb_cache: Mutex::new(None),
+    });
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+
+    let srv_bg = server.clone();
+    rt.spawn(async move {
+        if let Err(e) = srv_bg.run().await {
+            error!("HostServer terminated: {e:#}");
+        }
+    });
+
+    if headless {
+        let snap = build_snapshot(&shared);
+        info!(
+            "Running in --headless mode. Code={} | UDP :{} | LAN={:?} | ID={}",
+            snap.device_code,
+            snap.settings.media_port,
+            snap.lan_ips,
+            snap.identity_fingerprint
+        );
+        rt.block_on(tokio::signal::ctrl_c())?;
+        return Ok(());
+    }
+
+    use tao::dpi::{LogicalPosition, LogicalSize};
+    use tao::event::{Event, WindowEvent};
+    use tao::event_loop::{ControlFlow, EventLoopBuilder};
+    use tao::platform::windows::WindowExtWindows;
+    use tao::window::{Icon as WinIcon, WindowBuilder};
+    use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+    use tray_icon::{Icon as TrayIconImg, MouseButton, TrayIconBuilder, TrayIconEvent};
+    use wry::WebViewBuilder;
+
+    let event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+
+    let (rgba, iw, ih) = build_brand_rgba_icon();
+    let win_icon = WinIcon::from_rgba(rgba.clone(), iw, ih).ok();
+    let tray_img = TrayIconImg::from_rgba(rgba, iw, ih)?;
+
+    let tray_menu = Menu::new();
+    let item_show = MenuItem::new("打开 LumaDesk 流光远程", true, None);
+    let item_pin = MenuItem::new("刷新安全验证码", true, None);
+    let item_disc = MenuItem::new("断开当前远程连接", true, None);
+    let item_quit = MenuItem::new("退出流光远程", true, None);
+    let id_show = item_show.id().clone();
+    let id_pin = item_pin.id().clone();
+    let id_disc = item_disc.id().clone();
+    let id_quit = item_quit.id().clone();
+    let _ = tray_menu.append(&item_show);
+    let _ = tray_menu.append(&item_pin);
+    let _ = tray_menu.append(&item_disc);
+    let _ = tray_menu.append(&PredefinedMenuItem::separator());
+    let _ = tray_menu.append(&item_quit);
+
+    let _tray_icon = TrayIconBuilder::new()
+        .with_menu(Box::new(tray_menu))
+        .with_tooltip("LumaDesk 流光远程 — 等待连接")
+        .with_icon(tray_img)
+        .build()?;
+
+    let proxy_menu = proxy.clone();
+    MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
+        if ev.id == id_show {
+            let _ = proxy_menu.send_event(AppEvent::TrayShow);
+        } else if ev.id == id_pin {
+            let _ = proxy_menu.send_event(AppEvent::TrayRefreshPin);
+        } else if ev.id == id_disc {
+            let _ = proxy_menu.send_event(AppEvent::TrayDisconnect);
+        } else if ev.id == id_quit {
+            let _ = proxy_menu.send_event(AppEvent::TrayQuit);
+        }
+    }));
+
+    let proxy_tray = proxy.clone();
+    TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| {
+        if let TrayIconEvent::DoubleClick {
+            button: MouseButton::Left,
+            ..
+        } = ev
+        {
+            let _ = proxy_tray.send_event(AppEvent::TrayShow);
+        }
+    }));
+
+    // Main frameless UU-4.0 style desktop window served via zero-port `lumadesk` custom protocol
+    let main_window = WindowBuilder::new()
+        .with_title("LumaDesk 流光远程")
+        .with_decorations(false)
+        .with_window_icon(win_icon)
+        .with_inner_size(LogicalSize::new(1040.0, 680.0))
+        .with_min_inner_size(LogicalSize::new(900.0, 600.0))
+        .build(&event_loop)?;
+
+    let proxy_ipc = proxy.clone();
+    let shared_main = shared.clone();
+    let _main_webview = WebViewBuilder::new()
+        .with_custom_protocol("lumadesk".into(), move |_id, req| {
+            handle_custom_protocol(&shared_main, req)
+        })
+        .with_url("http://lumadesk.localhost/")
+        .with_ipc_handler(move |req| {
+            let _ = proxy_ipc.send_event(AppEvent::Ipc(req.body().to_string()));
+        })
+        .build(&main_window)?;
+
+    // Bottom floating status pill window — protected by WDA_EXCLUDEFROMCAPTURE so remote viewers never see it!
+    let pill_w = 360.0f64;
+    let pill_h = 40.0f64;
+    let pill_pos = main_window
+        .current_monitor()
+        .map(|m| {
+            let sf = m.scale_factor();
+            let sz = m.size().to_logical::<f64>(sf);
+            LogicalPosition::new((sz.width - pill_w) * 0.5, sz.height - 96.0)
+        })
+        .unwrap_or_else(|| LogicalPosition::new(400.0, 640.0));
+
+    let pill_window = WindowBuilder::new()
+        .with_title("LumaDesk Status")
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_always_on_top(true)
+        .with_resizable(false)
+        .with_visible(false)
+        .with_inner_size(LogicalSize::new(pill_w, pill_h))
+        .with_position(pill_pos)
+        .build(&event_loop)?;
+
+    unsafe {
+        let hwnd = HWND(pill_window.hwnd() as *mut core::ffi::c_void);
+        if let Err(e) = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) {
+            warn!("SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) on status pill failed: {e}");
+        }
+    }
+
+    let proxy_pill_ipc = proxy.clone();
+    let shared_pill = shared.clone();
+    let _pill_webview = WebViewBuilder::new()
+        .with_custom_protocol("lumadesk".into(), move |_id, req| {
+            handle_custom_protocol(&shared_pill, req)
+        })
+        .with_url("http://lumadesk.localhost/pill")
+        .with_transparent(true)
+        .with_ipc_handler(move |req| {
+            let _ = proxy_pill_ipc.send_event(AppEvent::Ipc(req.body().to_string()));
+        })
+        .build(&pill_window)?;
+
+    // Background watcher syncing the bottom floating status pill with live connection state
+    {
+        let srv_watch = server.clone();
+        let proxy_watch = proxy.clone();
+        rt.spawn(async move {
+            let mut last_vis = false;
+            loop {
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                let st = srv_watch.store.state().settings;
+                let cur = srv_watch.store.telemetry().connected && st.show_bottom_bar;
+                if cur != last_vis {
+                    last_vis = cur;
+                    let _ = proxy_watch.send_event(AppEvent::SyncPillVisibility(cur));
+                }
+            }
+        });
+    }
+
+    let main_id = main_window.id();
+    let srv_ev = server.clone();
+
+    event_loop.run(move |event, _, control_flow| {
+        *control_flow = ControlFlow::Wait;
+        match event {
+            Event::UserEvent(ev) => match ev {
+                AppEvent::Ipc(cmd) => match cmd.as_str() {
+                    "drag" => {
+                        let _ = main_window.drag_window();
+                    }
+                    "pill_drag" => {
+                        let _ = pill_window.drag_window();
+                    }
+                    "minimize" => main_window.set_minimized(true),
+                    "maximize" => main_window.set_maximized(!main_window.is_maximized()),
+                    "show_main" => {
+                        main_window.set_visible(true);
+                        main_window.set_minimized(false);
+                        main_window.set_focus();
+                    }
+                    "close" => {
+                        if srv_ev.store.state().settings.minimize_to_tray {
+                            main_window.set_visible(false);
+                        } else {
+                            *control_flow = ControlFlow::Exit;
+                        }
+                    }
+                    _ => {}
+                },
+                AppEvent::TrayShow => {
+                    main_window.set_visible(true);
+                    main_window.set_minimized(false);
+                    main_window.set_focus();
+                }
+                AppEvent::TrayRefreshPin => {
+                    srv_ev.store.refresh_pin();
+                }
+                AppEvent::TrayDisconnect => {
+                    srv_ev.disconnect_active_client();
+                }
+                AppEvent::TrayQuit => {
+                    *control_flow = ControlFlow::Exit;
+                }
+                AppEvent::SyncPillVisibility(visible) => {
+                    pill_window.set_visible(visible);
+                }
+            },
+            Event::WindowEvent {
+                window_id,
+                event: WindowEvent::CloseRequested,
+                ..
+            } if window_id == main_id => {
+                if srv_ev.store.state().settings.minimize_to_tray {
+                    main_window.set_visible(false);
+                } else {
+                    *control_flow = ControlFlow::Exit;
+                }
+            }
+            _ => {}
+        }
+    });
+}

@@ -1,0 +1,98 @@
+name: Build & Verify LumaDesk iOS/iPadOS IPA
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  verify-and-build-ipa:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Cross-Platform Protocol Golden Vector Tests (Swift <-> Rust)
+        working-directory: client-ipad
+        run: swift test --verbose
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode Project
+        working-directory: client-ipad
+        run: xcodegen generate
+
+      - name: Build Unsigned Release iOS/iPadOS App
+        working-directory: client-ipad
+        run: |
+          xcodebuild \
+            -project LumaDesk.xcodeproj \
+            -scheme LumaDesk \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Package Unsigned IPA & Generate SideStore source.json
+        working-directory: client-ipad
+        run: |
+          mkdir -p build/ipa/Payload
+          cp -r build/DerivedData/Build/Products/Release-iphoneos/LumaDesk.app build/ipa/Payload/
+          cd build/ipa
+          zip -r -y ../LumaDesk.ipa Payload
+          cd ..
+          IPA_SIZE=$(stat -f%z LumaDesk.ipa)
+          BUILD_DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          SHORT_SHA="${GITHUB_SHA::7}"
+          cat > source.json <<EOF
+          {
+            "name": "LumaDesk 流光远程",
+            "identifier": "com.lumadesk.source",
+            "subtitle": "零月费自建超低延迟远程桌面与游戏串流 (iPad + iPhone)",
+            "description": "开源自建个人远程工具 LumaDesk（流光远程）官方 SideStore / AltStore 订阅源。",
+            "apps": [
+              {
+                "name": "流光远程",
+                "bundleIdentifier": "com.lumadesk.ipad",
+                "developerName": "LumaDesk",
+                "subtitle": "4K 120Hz 原画低延迟远程桌面与游戏串流",
+                "localizedDescription": "单 UDP 端口复用、Ed25519 防中间人认证、10指自由按键映射、硬件指针分离与抗弱网 FEC/NACK。",
+                "versions": [
+                  {
+                    "version": "2.0.0",
+                    "buildVersion": "${GITHUB_RUN_NUMBER}",
+                    "date": "${BUILD_DATE}",
+                    "localizedDescription": "LumaDesk 2.0 (${SHORT_SHA}) — V5 Single-UDP 核心协议、Ed25519 TOFU 防护、iPad+iPhone 适配。",
+                    "downloadURL": "https://github.com/suuk324/LumaDesk-Releases/releases/latest/download/LumaDesk.ipa",
+                    "size": ${IPA_SIZE},
+                    "minOSVersion": "16.0"
+                  }
+                ],
+                "appPermissions": {
+                  "entitlements": [],
+                  "privacy": {
+                    "NSLocalNetworkUsageDescription": "流光远程需要访问本地网络以发现并高速直连你的 Windows 电脑。",
+                    "NSCameraUsageDescription": "流光远程需要使用相机扫描电脑端二维码以一键安全配对。"
+                  }
+                }
+              }
+            ],
+            "news": []
+          }
+          EOF
+          ls -lh LumaDesk.ipa source.json
+          cat source.json
+
+      - name: Upload LumaDesk IPA & SideStore source.json
+        uses: actions/upload-artifact@v4
+        with:
+          name: LumaDesk-iOS-Release
+          path: |
+            client-ipad/build/LumaDesk.ipa
+            client-ipad/build/source.json
+          retention-days: 30

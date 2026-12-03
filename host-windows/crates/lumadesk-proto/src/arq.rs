@@ -1,0 +1,280 @@
+//! Lightweight ordered reliable ARQ framing running inside UDP channel `0x01` (ReliableControl).
+//! Multiplexes 3 logical streams over the single UDP 4-tuple:
+//! - stream_id 0: Control (auth, config, cursor shapes, clipboard, stats, power)
+//! - stream_id 1: File Transfer (yields bandwidth to video pacing)
+//! - stream_id 2: Remote Terminal (ConPTY interactive shell)
+
+use std::collections::{BTreeMap, VecDeque};
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, Result};
+
+use crate::MAX_ARQ_CHUNK_PAYLOAD;
+
+pub const ARQ_HEADER_LEN: usize = 12;
+
+pub const STREAM_CONTROL: u8 = 0;
+pub const STREAM_FILE: u8 = 1;
+pub const STREAM_TERMINAL: u8 = 2;
+
+pub const ARQ_FLAG_ACK: u8 = 0x01;
+pub const ARQ_FLAG_FIN: u8 = 0x02;
+pub const ARQ_FLAG_MSG_START: u8 = 0x04;
+pub const ARQ_FLAG_MSG_END: u8 = 0x08;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArqPacket {
+    pub stream_id: u8,
+    pub arq_flags: u8,
+    pub msg_seq: u32,
+    pub ack_seq: u32,
+    pub ack_sack_mask: u16,
+    pub payload: Vec<u8>,
+}
+
+impl ArqPacket {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(ARQ_HEADER_LEN + self.payload.len());
+        out.push(self.stream_id);
+        out.push(self.arq_flags);
+        out.extend_from_slice(&self.msg_seq.to_le_bytes());
+        out.extend_from_slice(&self.ack_seq.to_le_bytes());
+        out.extend_from_slice(&self.ack_sack_mask.to_le_bytes());
+        out.extend_from_slice(&self.payload);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < ARQ_HEADER_LEN {
+            return Err(anyhow!("ARQ packet shorter than 12-byte header"));
+        }
+        Ok(Self {
+            stream_id: bytes[0],
+            arq_flags: bytes[1],
+            msg_seq: u32::from_le_bytes(bytes[2..6].try_into().unwrap()),
+            ack_seq: u32::from_le_bytes(bytes[6..10].try_into().unwrap()),
+            ack_sack_mask: u16::from_le_bytes(bytes[10..12].try_into().unwrap()),
+            payload: bytes[12..].to_vec(),
+        })
+    }
+}
+
+struct InFlightChunk {
+    pkt: ArqPacket,
+    last_sent: Instant,
+    retries: u32,
+}
+
+/// Per-logical-stream ARQ sender/receiver engine (reusable across Control, File, Terminal).
+pub struct ArqStreamEngine {
+    pub stream_id: u8,
+    next_tx_seq: u32,
+    in_flight: BTreeMap<u32, InFlightChunk>,
+    pending_tx: VecDeque<ArqPacket>,
+
+    next_rx_seq: u32,
+    rx_ooo: BTreeMap<u32, ArqPacket>,
+    assembling_msg: Vec<u8>,
+    ready_messages: VecDeque<Vec<u8>>,
+    ack_dirty: bool,
+    pub max_window: usize,
+    pub rto: Duration,
+}
+
+impl ArqStreamEngine {
+    pub fn new(stream_id: u8) -> Self {
+        Self {
+            stream_id,
+            next_tx_seq: 1,
+            in_flight: BTreeMap::new(),
+            pending_tx: VecDeque::new(),
+            next_rx_seq: 1,
+            rx_ooo: BTreeMap::new(),
+            assembling_msg: Vec::new(),
+            ready_messages: VecDeque::new(),
+            ack_dirty: false,
+            max_window: if stream_id == STREAM_FILE { 32 } else { 64 },
+            rto: Duration::from_millis(80),
+        }
+    }
+
+    /// Splits a logical message into <=1120B ARQ chunks and queues them for reliable delivery.
+    pub fn queue_message(&mut self, message: &[u8]) {
+        if message.is_empty() {
+            return;
+        }
+        let chunks: Vec<&[u8]> = message.chunks(MAX_ARQ_CHUNK_PAYLOAD).collect();
+        let total = chunks.len();
+        for (idx, chunk) in chunks.into_iter().enumerate() {
+            let mut flags = 0u8;
+            if idx == 0 {
+                flags |= ARQ_FLAG_MSG_START;
+            }
+            if idx + 1 == total {
+                flags |= ARQ_FLAG_MSG_END;
+            }
+            let seq = self.next_tx_seq;
+            self.next_tx_seq = self.next_tx_seq.wrapping_add(1).max(1);
+            self.pending_tx.push_back(ArqPacket {
+                stream_id: self.stream_id,
+                arq_flags: flags,
+                msg_seq: seq,
+                ack_seq: self.cumulative_ack(),
+                ack_sack_mask: self.sack_mask(),
+                payload: chunk.to_vec(),
+            });
+        }
+    }
+
+    pub fn in_flight_count(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.pending_tx.len()
+    }
+
+    fn cumulative_ack(&self) -> u32 {
+        self.next_rx_seq.saturating_sub(1)
+    }
+
+    fn sack_mask(&self) -> u16 {
+        let mut mask = 0u16;
+        for bit in 0..16u32 {
+            let seq = self.next_rx_seq + 1 + bit;
+            if self.rx_ooo.contains_key(&seq) {
+                mask |= 1u16 << bit;
+            }
+        }
+        mask
+    }
+
+    /// Processes an incoming ARQ packet and returns any newly completed whole messages.
+    pub fn on_receive(&mut self, pkt: ArqPacket) -> Vec<Vec<u8>> {
+        // 1. Process cumulative ACK + 16-bit SACK
+        if pkt.ack_seq > 0 {
+            let ack = pkt.ack_seq;
+            self.in_flight.retain(|&seq, _| seq > ack);
+            for bit in 0..16u32 {
+                if (pkt.ack_sack_mask & (1u16 << bit)) != 0 {
+                    let sacked = ack + 2 + bit;
+                    self.in_flight.remove(&sacked);
+                }
+            }
+        }
+
+        // 2. Process data payload if not pure ACK
+        if pkt.msg_seq > 0 && !pkt.payload.is_empty() {
+            self.ack_dirty = true;
+            if pkt.msg_seq >= self.next_rx_seq {
+                self.rx_ooo.entry(pkt.msg_seq).or_insert(pkt);
+                while let Some(next_pkt) = self.rx_ooo.remove(&self.next_rx_seq) {
+                    self.next_rx_seq += 1;
+                    if (next_pkt.arq_flags & ARQ_FLAG_MSG_START) != 0 {
+                        self.assembling_msg.clear();
+                    }
+                    self.assembling_msg.extend_from_slice(&next_pkt.payload);
+                    if (next_pkt.arq_flags & ARQ_FLAG_MSG_END) != 0 {
+                        let done = std::mem::take(&mut self.assembling_msg);
+                        self.ready_messages.push_back(done);
+                    }
+                }
+            }
+        }
+
+        self.ready_messages.drain(..).collect()
+    }
+
+    /// Collects packets ready to transmit right now (new window slots + timed-out retransmissions + pure ACK).
+    pub fn poll_transmit(&mut self, now: Instant) -> Vec<ArqPacket> {
+        let mut out = Vec::new();
+        let ack = self.cumulative_ack();
+        let sack = self.sack_mask();
+
+        // 1. Retransmit expired in-flight packets
+        for chunk in self.in_flight.values_mut() {
+            if now.duration_since(chunk.last_sent) >= self.rto {
+                chunk.pkt.ack_seq = ack;
+                chunk.pkt.ack_sack_mask = sack;
+                chunk.last_sent = now;
+                chunk.retries += 1;
+                out.push(chunk.pkt.clone());
+                self.ack_dirty = false;
+            }
+        }
+
+        // 2. Send new queued chunks up to window limit
+        while self.in_flight.len() < self.max_window {
+            let Some(mut pkt) = self.pending_tx.pop_front() else {
+                break;
+            };
+            pkt.ack_seq = ack;
+            pkt.ack_sack_mask = sack;
+            let seq = pkt.msg_seq;
+            out.push(pkt.clone());
+            self.in_flight.insert(
+                seq,
+                InFlightChunk {
+                    pkt,
+                    last_sent: now,
+                    retries: 0,
+                },
+            );
+            self.ack_dirty = false;
+        }
+
+        // 3. Send standalone ACK if needed
+        if self.ack_dirty {
+            self.ack_dirty = false;
+            out.push(ArqPacket {
+                stream_id: self.stream_id,
+                arq_flags: ARQ_FLAG_ACK,
+                msg_seq: 0,
+                ack_seq: ack,
+                ack_sack_mask: sack,
+                payload: Vec::new(),
+            });
+        }
+
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arq_delivers_large_message_under_loss_and_reordering() {
+        let mut tx = ArqStreamEngine::new(STREAM_CONTROL);
+        let mut rx = ArqStreamEngine::new(STREAM_CONTROL);
+        let payload: Vec<u8> = (0..5000).map(|i| ((i * 19 + 3) & 0xFF) as u8).collect();
+
+        tx.queue_message(&payload);
+        let t0 = Instant::now();
+        let pkts = tx.poll_transmit(t0);
+        assert_eq!(pkts.len(), 5);
+
+        // Drop packet index 1 and reorder packets 2, 3, 4 before delivering
+        let mut delivered = Vec::new();
+        for &idx in &[0usize, 3, 2, 4] {
+            let wire = pkts[idx].encode();
+            let dec = ArqPacket::decode(&wire).unwrap();
+            delivered.extend(rx.on_receive(dec));
+        }
+        assert!(delivered.is_empty());
+
+        // Receiver emits SACK ack -> Sender learns packets 0,2,3,4 arrived; only packet 1 retransmits after RTO
+        let acks = rx.poll_transmit(t0);
+        for a in acks {
+            tx.on_receive(a);
+        }
+        let retx = tx.poll_transmit(t0 + Duration::from_millis(100));
+        assert_eq!(retx.len(), 1);
+        assert_eq!(retx[0].msg_seq, 2);
+
+        delivered.extend(rx.on_receive(retx[0].clone()));
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0], payload);
+    }
+}
