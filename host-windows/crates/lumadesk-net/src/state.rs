@@ -102,6 +102,19 @@ pub struct HostSettings {
     pub custom_signaling_url: String,
     #[serde(default = "default_stun_servers")]
     pub stun_servers: Vec<String>,
+    // Stage 4 (Route 3A · BYOR): Optional user-owned TURN relay (zero author cost, DPAPI-encrypted)
+    #[serde(default = "default_turn_mode")]
+    pub turn_mode: String, // "off" | "cloudflare" | "custom"
+    #[serde(default)]
+    pub cf_turn_key_id: String,
+    #[serde(default)]
+    pub cf_turn_api_token_dpapi_b64: String,
+    #[serde(default)]
+    pub turn_server_url: String,
+    #[serde(default)]
+    pub turn_username: String,
+    #[serde(default)]
+    pub turn_credential_dpapi_b64: String,
 }
 
 fn default_media_port() -> u16 { DEFAULT_MEDIA_PORT }
@@ -113,6 +126,7 @@ fn default_max_fps() -> u32 { 120 }
 fn default_bitrate() -> u32 { 24_000 }
 fn default_privacy_mode() -> String { "off".to_string() }
 fn default_signaling_mode() -> String { "emqx_cn_e2ee".to_string() }
+fn default_turn_mode() -> String { "off".to_string() }
 fn default_stun_servers() -> Vec<String> {
     vec![
         "stun.chat.bilibili.com:3478".into(),
@@ -165,6 +179,12 @@ impl Default for HostSettings {
             signaling_mode: default_signaling_mode(),
             custom_signaling_url: String::new(),
             stun_servers: default_stun_servers(),
+            turn_mode: default_turn_mode(),
+            cf_turn_key_id: String::new(),
+            cf_turn_api_token_dpapi_b64: String::new(),
+            turn_server_url: String::new(),
+            turn_username: String::new(),
+            turn_credential_dpapi_b64: String::new(),
         }
     }
 }
@@ -220,6 +240,14 @@ pub struct NetworkHealth {
     pub mesh_ips: Vec<String>,
     #[serde(default)]
     pub primary_mac: Option<String>,
+    #[serde(default)]
+    pub turn_relay_active: bool,
+    #[serde(default)]
+    pub turn_relay_addr: Option<String>,
+    #[serde(default)]
+    pub supports_hdr10: bool,
+    #[serde(default)]
+    pub supports_yuv444: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -396,13 +424,80 @@ impl HostStateStore {
     pub fn update_settings(&self, mut settings: HostSettings) {
         {
             let mut g = self.inner.write().unwrap();
-            // Preserve stored fixed_pin_hash unless explicitly changed
+            // Preserve stored fixed_pin_hash & DPAPI TURN secrets unless explicitly replaced
             if settings.fixed_pin_hash.is_none() {
                 settings.fixed_pin_hash = g.settings.fixed_pin_hash.clone();
+            }
+            if settings.cf_turn_api_token_dpapi_b64.is_empty() {
+                settings.cf_turn_api_token_dpapi_b64 = g.settings.cf_turn_api_token_dpapi_b64.clone();
+            }
+            if settings.turn_credential_dpapi_b64.is_empty() {
+                settings.turn_credential_dpapi_b64 = g.settings.turn_credential_dpapi_b64.clone();
             }
             g.settings = settings;
         }
         let _ = self.save();
+    }
+
+    /// Encrypts and persists BYOR TURN secrets using Windows DPAPI (never stored in plaintext).
+    pub fn set_turn_secrets(&self, cf_api_token: Option<&str>, custom_credential: Option<&str>) {
+        {
+            let mut g = self.inner.write().unwrap();
+            if let Some(tok) = cf_api_token {
+                let t = tok.trim();
+                if t.is_empty() {
+                    g.settings.cf_turn_api_token_dpapi_b64.clear();
+                } else if let Ok(sealed) = protect_bytes_b64(t.as_bytes()) {
+                    g.settings.cf_turn_api_token_dpapi_b64 = sealed;
+                }
+            }
+            if let Some(cred) = custom_credential {
+                let c = cred.trim();
+                if c.is_empty() {
+                    g.settings.turn_credential_dpapi_b64.clear();
+                } else if let Ok(sealed) = protect_bytes_b64(c.as_bytes()) {
+                    g.settings.turn_credential_dpapi_b64 = sealed;
+                }
+            }
+        }
+        let _ = self.save();
+    }
+
+    /// Decrypts the active BYOR TURN provider specification via Windows DPAPI.
+    pub fn resolved_turn_spec(&self) -> crate::turn::TurnProviderSpec {
+        let st = self.state().settings;
+        match st.turn_mode.as_str() {
+            "cloudflare" => {
+                let token = unprotect_bytes_b64(&st.cf_turn_api_token_dpapi_b64)
+                    .ok()
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .unwrap_or_default();
+                if st.cf_turn_key_id.trim().is_empty() || token.trim().is_empty() {
+                    crate::turn::TurnProviderSpec::Off
+                } else {
+                    crate::turn::TurnProviderSpec::Cloudflare {
+                        key_id: st.cf_turn_key_id.trim().to_string(),
+                        api_token: token.trim().to_string(),
+                    }
+                }
+            }
+            "custom" => {
+                let cred = unprotect_bytes_b64(&st.turn_credential_dpapi_b64)
+                    .ok()
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .unwrap_or_default();
+                if st.turn_server_url.trim().is_empty() {
+                    crate::turn::TurnProviderSpec::Off
+                } else {
+                    crate::turn::TurnProviderSpec::Custom {
+                        turn_url: st.turn_server_url.trim().to_string(),
+                        username: st.turn_username.trim().to_string(),
+                        credential: cred.trim().to_string(),
+                    }
+                }
+            }
+            _ => crate::turn::TurnProviderSpec::Off,
+        }
     }
 
     pub fn set_host_name(&self, name: String) {

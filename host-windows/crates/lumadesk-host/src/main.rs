@@ -130,6 +130,7 @@ fn build_snapshot(shared: &UiShared) -> HostRuntimeSnapshot {
     let identity_pub_b64 =
         base64::engine::general_purpose::STANDARD.encode(server.store.identity().public_bytes());
 
+    let turn_relay_addr = server.live_turn_relay_addr();
     let qr_payload = PairingQrPayload {
         v: PROTOCOL_VERSION,
         host_id: st.host_id.clone(),
@@ -140,6 +141,7 @@ fn build_snapshot(shared: &UiShared) -> HostRuntimeSnapshot {
         pin: st.pin.clone(),
         identity_pub_b64,
         mac_addr: inv.primary_mac.clone(),
+        turn_relay: turn_relay_addr.clone(),
     };
     let qr_payload_json = serde_json::to_string(&qr_payload).unwrap_or_default();
     let qr_svg = QrCode::new(qr_payload_json.as_bytes())
@@ -153,7 +155,8 @@ fn build_snapshot(shared: &UiShared) -> HostRuntimeSnapshot {
         })
         .unwrap_or_default();
 
-    let network_health = evaluate_network_health(
+    let nv_caps = lumadesk_encode::nvenc_native::probe_native_nvenc_capabilities();
+    let mut network_health = evaluate_network_health(
         &inv,
         server.bonjour_active.load(Ordering::Relaxed),
         shared.virtual_audio_sink.clone(),
@@ -161,6 +164,17 @@ fn build_snapshot(shared: &UiShared) -> HostRuntimeSnapshot {
         server.live_nat_type(),
         server.signaling_online.load(Ordering::Relaxed),
     );
+    network_health.turn_relay_active = server.is_turn_relay_active();
+    network_health.turn_relay_addr = turn_relay_addr;
+    network_health.supports_hdr10 = nv_caps.supports_hdr10();
+    network_health.supports_yuv444 = nv_caps.supports_yuv444();
+    if network_health.turn_relay_active {
+        if let Some(ref addr) = network_health.turn_relay_addr {
+            network_health.ipv6_diagnostic = format!(
+                "自定义 BYOR 中继已就绪（{addr}），即使双对称 NAT 也可 100% 端到端加密穿透！"
+            );
+        }
+    }
 
     let has_fixed_pin = st.settings.fixed_pin_hash.is_some();
 
@@ -402,6 +416,159 @@ fn handle_custom_protocol(
             let msg = trigger_system_service_action(&action);
             let body = serde_json::json!({ "ok": true, "message": msg }).to_string();
             build_resp(200, "application/json; charset=utf-8", body.into_bytes())
+        }
+        ("POST", "/api/turn-config") => {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body_str) {
+                let mut st = server.store.state().settings;
+                if let Some(m) = v.get("turn_mode").and_then(|x| x.as_str()) {
+                    st.turn_mode = m.to_string();
+                }
+                if let Some(k) = v.get("cf_turn_key_id").and_then(|x| x.as_str()) {
+                    st.cf_turn_key_id = k.trim().to_string();
+                }
+                if let Some(u) = v.get("turn_server_url").and_then(|x| x.as_str()) {
+                    st.turn_server_url = u.trim().to_string();
+                }
+                if let Some(un) = v.get("turn_username").and_then(|x| x.as_str()) {
+                    st.turn_username = un.trim().to_string();
+                }
+                server.store.update_settings(st);
+
+                // Only overwrite DPAPI secrets if user typed a new non-empty value (or explicit clear)
+                let cf_tok = v
+                    .get("cf_api_token")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.trim().is_empty());
+                let custom_cred = v
+                    .get("turn_credential")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.trim().is_empty());
+                if cf_tok.is_some() || custom_cred.is_some() {
+                    server.store.set_turn_secrets(cf_tok, custom_cred);
+                }
+
+                let s_bg = shared.clone();
+                std::thread::spawn(move || s_bg.refresh_snapshot_now());
+                let body = serde_json::json!({
+                    "ok": true,
+                    "message": "外网中继配置已 DPAPI 加密保存，后台正在自动建立中继通道！"
+                })
+                .to_string();
+                build_resp(200, "application/json; charset=utf-8", body.into_bytes())
+            } else {
+                build_resp(
+                    400,
+                    "application/json; charset=utf-8",
+                    "{\"ok\":false,\"message\":\"配置格式无效\"}".as_bytes().to_vec(),
+                )
+            }
+        }
+        ("POST", "/api/turn-test") => {
+            // Allow testing unsaved form inputs directly OR saved DPAPI credentials
+            let saved_spec = server.store.resolved_turn_spec();
+            let test_spec = if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body_str) {
+                let mode = v.get("turn_mode").and_then(|x| x.as_str()).unwrap_or("");
+                match mode {
+                    "cloudflare" => {
+                        let key_id = v
+                            .get("cf_turn_key_id")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        let input_tok = v
+                            .get("cf_api_token")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        let tok = if !input_tok.is_empty() {
+                            input_tok
+                        } else if let lumadesk_net::turn::TurnProviderSpec::Cloudflare {
+                            api_token,
+                            ..
+                        } = saved_spec
+                        {
+                            api_token
+                        } else {
+                            String::new()
+                        };
+                        lumadesk_net::turn::TurnProviderSpec::Cloudflare {
+                            key_id,
+                            api_token: tok,
+                        }
+                    }
+                    "custom" => {
+                        let turn_url = v
+                            .get("turn_server_url")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        let username = v
+                            .get("turn_username")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        let input_cred = v
+                            .get("turn_credential")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        let cred = if !input_cred.is_empty() {
+                            input_cred
+                        } else if let lumadesk_net::turn::TurnProviderSpec::Custom {
+                            credential,
+                            ..
+                        } = saved_spec
+                        {
+                            credential
+                        } else {
+                            String::new()
+                        };
+                        lumadesk_net::turn::TurnProviderSpec::Custom {
+                            turn_url,
+                            username,
+                            credential: cred,
+                        }
+                    }
+                    "off" => lumadesk_net::turn::TurnProviderSpec::Off,
+                    _ => saved_spec,
+                }
+            } else {
+                saved_spec
+            };
+
+            let res = std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build();
+                match rt {
+                    Ok(r) => r.block_on(lumadesk_net::turn::test_turn_connectivity(test_spec)),
+                    Err(e) => lumadesk_net::turn::TurnTestResult {
+                        ok: false,
+                        mode: "error".to_string(),
+                        server_addr: None,
+                        relayed_addr: None,
+                        rtt_ms: None,
+                        message: format!("创建异步运行时失败: {e}"),
+                    },
+                }
+            })
+            .join()
+            .unwrap_or_else(|_| lumadesk_net::turn::TurnTestResult {
+                ok: false,
+                mode: "error".to_string(),
+                server_addr: None,
+                relayed_addr: None,
+                rtt_ms: None,
+                message: "中继测试线程异常退出".to_string(),
+            });
+
+            let body = serde_json::to_vec(&res).unwrap_or_else(|_| b"{\"ok\":false}".to_vec());
+            build_resp(200, "application/json; charset=utf-8", body)
         }
         _ => build_resp(404, "text/plain", b"Not Found".to_vec()),
     }

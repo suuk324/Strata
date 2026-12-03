@@ -77,10 +77,10 @@ jobs:
                 "tintColor": "#007AFF",
                 "versions": [
                   {
-                    "version": "2.1.0",
+                    "version": "2.2.0",
                     "buildVersion": "${GITHUB_RUN_NUMBER}",
                     "date": "${BUILD_DATE}",
-                    "localizedDescription": "Strata 叠境 v2.1.0 (${SHORT_SHA}) — 全新品牌视觉与空间双层光学玻璃图标、全新 Bundle ID (com.strata.app)。",
+                    "localizedDescription": "Strata 叠境 v2.2.0 (${SHORT_SHA}) — 路线 3A (BYOR 免费 1TB/月 Cloudflare TURN / 自建 coturn 端到端加密中继)、原生 NVENC 真 10-bit P010 HDR10 + Metal EDR、真 YUV 4:4:4 文本锐利模式与 RFI 抗丢包。",
                     "downloadURL": "https://github.com/suuk324/LumaDesk-Releases/releases/latest/download/Strata.ipa",
                     "size": ${IPA_SIZE},
                     "minOSVersion": "16.0"

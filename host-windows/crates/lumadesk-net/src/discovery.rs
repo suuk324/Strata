@@ -222,6 +222,10 @@ pub fn evaluate_network_health(
         signaling_online,
         mesh_ips: inv.mesh_ipv4s.clone(),
         primary_mac: inv.primary_mac.clone(),
+        turn_relay_active: false,
+        turn_relay_addr: None,
+        supports_hdr10: false,
+        supports_yuv444: false,
     }
 }
 

@@ -129,13 +129,17 @@ struct HomeView: View {
         }
         .sheet(isPresented: $showQRScanner) {
             QRScannerSheet { payload in
-                let ip = payload.ips.first ?? "127.0.0.1"
+                var candidates = payload.ips
+                if let relay = payload.turnRelay, !relay.isEmpty, !candidates.contains(relay) {
+                    candidates.append(relay)
+                }
+                let ip = candidates.first ?? "127.0.0.1"
                 let host = SavedHost(
                     id: payload.hostId,
                     deviceCode: payload.deviceCode,
                     name: payload.name,
                     hostIp: ip,
-                    candidateIps: payload.ips,
+                    candidateIps: candidates,
                     macAddress: payload.macAddr,
                     mediaPort: payload.port,
                     authToken: nil,

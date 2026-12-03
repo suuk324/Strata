@@ -395,6 +395,27 @@ struct ControlCenterOverlay: View {
                 .onChange(of: appState.preferences.fullRangeSdr) { _ in
                     appState.savePreferences()
                 }
+
+            // Stage 4: Honest hardware-gated 10-bit HDR10 (Metal EDR) & True 4:4:4 switches
+            if session.hostCapabilities?.supportsHdr10 == true {
+                toggleRow("10-bit HDR10 广色域（Metal EDR）", isOn: $appState.preferences.hdrEnabled)
+                    .onChange(of: appState.preferences.hdrEnabled) { enabled in
+                        if enabled { appState.preferences.trueColor444 = false }
+                        appState.savePreferences()
+                        session.updateColorMode(hdr10: enabled, yuv444: appState.preferences.trueColor444)
+                        onNotice(enabled ? "已切换为真 10-bit HDR10 广色域" : "已切回 BT.709 原画色彩")
+                    }
+            }
+
+            if session.hostCapabilities?.supportsYuv444 == true {
+                toggleRow("4:4:4 文本锐利模式（无色度抽样）", isOn: $appState.preferences.trueColor444)
+                    .onChange(of: appState.preferences.trueColor444) { enabled in
+                        if enabled { appState.preferences.hdrEnabled = false }
+                        appState.savePreferences()
+                        session.updateColorMode(hdr10: appState.preferences.hdrEnabled, yuv444: enabled)
+                        onNotice(enabled ? "已开启真 4:4:4 文本锐利模式" : "已切回标准 4:2:0 编码")
+                    }
+            }
         }
     }
 

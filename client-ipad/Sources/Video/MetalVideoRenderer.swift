@@ -3,6 +3,7 @@ import Foundation
 import Metal
 import MetalKit
 import QuartzCore
+import UIKit
 
 struct MetalViewTransform {
     var scale: SIMD2<Float>
@@ -12,6 +13,8 @@ struct MetalViewTransform {
 struct MetalColorParams {
     var fullRange: UInt32
     var isHdr10: UInt32
+    var edrHeadroom: Float
+    var reserved: UInt32 = 0
 }
 
 struct MetalCursorUniform {
@@ -76,6 +79,15 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         self.device = dev
         self.commandQueue = queue
         self.mtkView = mtkView
+
+        // Stage 4: Enable 16-bit Extended Dynamic Range (EDR) on HDR/XDR OLED displays
+        // Uses `extendedSRGB` so SDR [0..1] renders identically while HDR10 >1.0 pops into true EDR highlights!
+        if UIScreen.main.potentialEDRHeadroom > 1.08,
+           let metalLayer = mtkView.layer as? CAMetalLayer {
+            mtkView.colorPixelFormat = .rgba16Float
+            metalLayer.wantsExtendedDynamicRangeContent = true
+            metalLayer.colorspace = CGColorSpace(name: CGColorSpace.extendedSRGB)
+        }
 
         let desc = MTLRenderPipelineDescriptor()
         desc.vertexFunction = vFunc
@@ -260,9 +272,16 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         let height = CVPixelBufferGetHeight(pb)
         let pixFmt = CVPixelBufferGetPixelFormatType(pb)
         let is10Bit = (pixFmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
-            || pixFmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
+            || pixFmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            || pixFmt == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange
+            || pixFmt == kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange)
         let yFormat: MTLPixelFormat = is10Bit ? .r16Unorm : .r8Unorm
         let uvFormat: MTLPixelFormat = is10Bit ? .rg16Unorm : .rg8Unorm
+
+        // Dynamic plane dimensions automatically support BOTH 4:2:0 (w/2 x h/2) AND true 4:4:4 (w x h)!
+        let planeCount = CVPixelBufferGetPlaneCount(pb)
+        let uvW = planeCount >= 2 ? max(CVPixelBufferGetWidthOfPlane(pb, 1), 1) : max(width / 2, 1)
+        let uvH = planeCount >= 2 ? max(CVPixelBufferGetHeightOfPlane(pb, 1), 1) : max(height / 2, 1)
 
         var yCvTex: CVMetalTexture?
         var uvCvTex: CVMetalTexture?
@@ -270,7 +289,7 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
             kCFAllocatorDefault, cache, pb, nil, yFormat, width, height, 0, &yCvTex
         )
         let stUV = CVMetalTextureCacheCreateTextureFromImage(
-            kCFAllocatorDefault, cache, pb, nil, uvFormat, width / 2, height / 2, 1, &uvCvTex
+            kCFAllocatorDefault, cache, pb, nil, uvFormat, uvW, uvH, 1, &uvCvTex
         )
         guard stY == kCVReturnSuccess, stUV == kCVReturnSuccess,
               let yTex = yCvTex.flatMap({ CVMetalTextureGetTexture($0) }),
@@ -309,9 +328,18 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         renderedRectNormalized = CGRect(x: rectX, y: rectY, width: rectW, height: rectH)
 
         var xf = MetalViewTransform(scale: SIMD2<Float>(sx, sy), offset: panOffset)
+        var edrHeadroom: Float = 1.0
+        if (hdr10 || is10Bit), let metalLayer = view.layer as? CAMetalLayer {
+            let potential = Float(view.window?.screen.potentialEDRHeadroom ?? UIScreen.main.potentialEDRHeadroom)
+            if potential > 1.08 && view.colorPixelFormat == .rgba16Float {
+                metalLayer.wantsExtendedDynamicRangeContent = true
+                edrHeadroom = Float(view.window?.screen.currentEDRHeadroom ?? UIScreen.main.currentEDRHeadroom)
+            }
+        }
         var colorParams = MetalColorParams(
             fullRange: fullRange ? 1 : 0,
-            isHdr10: (hdr10 || is10Bit) ? 1 : 0
+            isHdr10: (hdr10 || is10Bit) ? 1 : 0,
+            edrHeadroom: edrHeadroom
         )
 
         guard let cmdBuf = commandQueue.makeCommandBuffer(),

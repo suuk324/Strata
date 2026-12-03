@@ -5,6 +5,8 @@
 //! - Explicitly programs BT.709 Full-Range (0–255) color space on BOTH D3D11 VideoProcessor
 //!   and H.264/HEVC SPS VUI metadata so text & dark shadows match local Windows 1:1.
 
+pub mod nvenc_native;
+
 use std::collections::VecDeque;
 use std::sync::Once;
 
@@ -31,7 +33,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Media::MediaFoundation::{
     ICodecAPI, IMFActivate, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEventGenerator,
-    IMFMediaType, IMFSample, IMFTransform, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
+    IMFMediaType, IMFSample, IMFShutdown, IMFTransform, MFCreateDXGIDeviceManager,
+    MFCreateDXGISurfaceBuffer,
     MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFNominalRange_0_255,
     MFNominalRange_16_235, MFStartup, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC,
     MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
@@ -115,6 +118,8 @@ pub struct EncoderConfig {
     pub fps: u32,
     pub bitrate_kbps: u32,
     pub full_range: bool,
+    pub hdr10: bool,
+    pub yuv444: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -417,7 +422,11 @@ pub struct VideoEncoder {
     pub encoder_name: String,
     pub is_hardware: bool,
     pub is_zero_copy_d3d11: bool,
-    mft: IMFTransform,
+    pub is_hdr10: bool,
+    pub is_yuv444: bool,
+    pub rfi_enabled: bool,
+    native_nvenc: Option<nvenc_native::NativeNvencEncoder>,
+    mft: Option<IMFTransform>,
     _dxgi_manager: Option<IMFDXGIDeviceManager>,
     event_gen: Option<IMFMediaEventGenerator>,
     codec_api: Option<ICodecAPI>,
@@ -437,18 +446,100 @@ impl VideoEncoder {
         d3d_device: Option<&ID3D11Device>,
         d3d_context: Option<&ID3D11DeviceContext>,
     ) -> Result<Self> {
-        init_media_foundation();
         let mut cfg = config;
         cfg.out_width = (cfg.out_width.max(320)) & !1;
         cfg.out_height = (cfg.out_height.max(240)) & !1;
+
+        // Stage 4: Prefer native `nvEncodeAPI64.dll` zero-copy backend on NVIDIA GPUs
+        // (unlocks true 10-bit P010 HDR10, true YUV 4:4:4, and RFI reference frame invalidation!)
+        if let (Some(dev), Some(ctx)) = (d3d_device, d3d_context) {
+            match nvenc_native::NativeNvencEncoder::try_new(&cfg, dev, ctx) {
+                Ok(nv) => {
+                    let encoder_name = nv.encoder_name.clone();
+                    let is_hdr10 = nv.is_hdr10;
+                    let is_yuv444 = nv.is_yuv444;
+                    let rfi_enabled = nv.rfi_enabled;
+                    return Ok(Self {
+                        config: cfg,
+                        encoder_name,
+                        is_hardware: true,
+                        is_zero_copy_d3d11: true,
+                        is_hdr10,
+                        is_yuv444,
+                        rfi_enabled,
+                        native_nvenc: Some(nv),
+                        mft: None,
+                        _dxgi_manager: None,
+                        event_gen: None,
+                        codec_api: None,
+                        is_async: false,
+                        mft_provides_samples: false,
+                        output_buf_size: 0,
+                        gpu_converter: None,
+                        nv12_buf: Vec::new(),
+                        frame_index: 0,
+                        pending_outputs: VecDeque::new(),
+                        cached_param_sets: Vec::new(),
+                    });
+                }
+                Err(e) => {
+                    if cfg.hdr10 || cfg.yuv444 {
+                        warn!("Native NVENC unavailable for HDR10/4:4:4 ({e}); falling back to 8-bit SDR MFT");
+                    } else {
+                        debug!("Native NVENC skipped ({e}); using Hardware MFT");
+                    }
+                }
+            }
+        }
+
+        init_media_foundation();
 
         let subtype = match cfg.codec {
             VideoCodecId::H264 => MFVideoFormat_H264,
             VideoCodecId::Hevc => MFVideoFormat_HEVC,
         };
 
-        let (mft, encoder_name, is_hardware) = Self::create_best_mft(subtype)?;
+        let preferred_vendor = d3d_device.and_then(nvenc_native::d3d11_device_vendor_id);
+        let candidates = Self::enumerate_candidate_mfts(subtype, preferred_vendor);
+        let mut last_err: Option<anyhow::Error> = None;
 
+        for (mft, encoder_name, is_hardware) in candidates {
+            let mft_cleanup = mft.clone();
+            match Self::try_init_mft(
+                mft,
+                encoder_name.clone(),
+                is_hardware,
+                cfg.clone(),
+                subtype,
+                d3d_device,
+                d3d_context,
+            ) {
+                Ok(enc) => return Ok(enc),
+                Err(e) => {
+                    // Explicitly shut down failed async Hardware MFT so it never leaks an NVENC/QSV session!
+                    unsafe {
+                        if let Ok(sh) = mft_cleanup.cast::<IMFShutdown>() {
+                            let _ = sh.Shutdown();
+                        }
+                    }
+                    warn!("Encoder MFT '{}' init failed ({e:#}), trying next candidate...", encoder_name);
+                    last_err = Some(e);
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| anyhow!("No suitable Media Foundation encoder found")))
+    }
+
+    fn try_init_mft(
+        mft: IMFTransform,
+        encoder_name: String,
+        is_hardware: bool,
+        cfg: EncoderConfig,
+        subtype: GUID,
+        d3d_device: Option<&ID3D11Device>,
+        d3d_context: Option<&ID3D11DeviceContext>,
+    ) -> Result<Self> {
         unsafe {
             // Unlock async MFT before touching D3D manager or media types
             let mut is_async = false;
@@ -592,7 +683,11 @@ impl VideoEncoder {
                 encoder_name,
                 is_hardware,
                 is_zero_copy_d3d11,
-                mft,
+                is_hdr10: false,
+                is_yuv444: false,
+                rfi_enabled: false,
+                native_nvenc: None,
+                mft: Some(mft),
                 _dxgi_manager: dxgi_manager,
                 event_gen,
                 codec_api,
@@ -608,11 +703,15 @@ impl VideoEncoder {
         }
     }
 
-    fn create_best_mft(subtype: GUID) -> Result<(IMFTransform, String, bool)> {
+    fn enumerate_candidate_mfts(
+        subtype: GUID,
+        preferred_vendor: Option<u32>,
+    ) -> Vec<(IMFTransform, String, bool)> {
         let out_info = MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Video,
             guidSubtype: subtype,
         };
+        let mut result = Vec::new();
 
         unsafe {
             let mut activates: *mut Option<IMFActivate> = std::ptr::null_mut();
@@ -635,24 +734,23 @@ impl VideoEncoder {
                     .enumerate()
                     .filter_map(|(i, a)| a.as_ref().map(|act| (i, get_friendly_name(act))))
                     .collect();
+                // Match capture D3D11 adapter vendor first (prevents Optimus Intel/NVIDIA mismatch 0xC00D6D76!)
                 candidates.sort_by_key(|(_, name)| {
                     let u = name.to_uppercase();
-                    if u.contains("NVIDIA") || u.contains("NVENC") {
-                        0
-                    } else if u.contains("INTEL") || u.contains("QSV") {
-                        1
-                    } else if u.contains("AMD") {
-                        2
-                    } else {
-                        3
+                    let is_nv = u.contains("NVIDIA") || u.contains("NVENC");
+                    let is_intel = u.contains("INTEL") || u.contains("QSV");
+                    let is_amd = u.contains("AMD");
+                    match preferred_vendor {
+                        Some(0x8086) => if is_intel { 0 } else if is_nv { 1 } else if is_amd { 2 } else { 3 },
+                        Some(0x1002) => if is_amd { 0 } else if is_nv { 1 } else if is_intel { 2 } else { 3 },
+                        _ => if is_nv { 0 } else if is_intel { 1 } else if is_amd { 2 } else { 3 },
                     }
                 });
 
                 for (idx, name) in candidates {
                     if let Some(act) = &slice[idx] {
                         if let Ok(mft) = act.ActivateObject::<IMFTransform>() {
-                            CoTaskMemFree(Some(activates as *const _));
-                            return Ok((mft, name, true));
+                            result.push((mft, name, true));
                         }
                     }
                 }
@@ -677,15 +775,14 @@ impl VideoEncoder {
                 for act in slice.iter().flatten() {
                     let name = get_friendly_name(act);
                     if let Ok(mft) = act.ActivateObject::<IMFTransform>() {
-                        CoTaskMemFree(Some(sw_activates as *const _));
-                        return Ok((mft, name, false));
+                        result.push((mft, name, false));
                     }
                 }
                 CoTaskMemFree(Some(sw_activates as *const _));
             }
         }
 
-        Err(anyhow!("No suitable Media Foundation encoder found for codec"))
+        result
     }
 
     fn configure_codec_api(api: Option<&ICodecAPI>, bitrate_kbps: u32, fps: u32) {
@@ -713,6 +810,10 @@ impl VideoEncoder {
 
     pub fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) {
         self.config.bitrate_kbps = bitrate_kbps.clamp(1000, 150_000);
+        if let Some(ref mut nv) = self.native_nvenc {
+            nv.set_bitrate_kbps(self.config.bitrate_kbps, self.config.fps);
+            return;
+        }
         if let Some(ref api) = self.codec_api {
             unsafe {
                 let v = VARIANT::from(self.config.bitrate_kbps.saturating_mul(1000));
@@ -722,6 +823,10 @@ impl VideoEncoder {
     }
 
     pub fn force_keyframe(&self) {
+        if let Some(ref nv) = self.native_nvenc {
+            nv.request_keyframe();
+            return;
+        }
         if let Some(ref api) = self.codec_api {
             unsafe {
                 let v = VARIANT::from(1u32);
@@ -730,8 +835,18 @@ impl VideoEncoder {
         }
     }
 
+    /// Reference Frame Invalidation (RFI) for artifact-free packet-loss recovery on NVIDIA NVENC.
+    /// Returns `true` if RFI was issued; returns `false` if unavailable (caller should fall back to IDR).
+    pub fn invalidate_ref_frame(&mut self, lost_timestamp_us: u64) -> bool {
+        if let Some(ref mut nv) = self.native_nvenc {
+            return nv.invalidate_ref_frame(lost_timestamp_us);
+        }
+        false
+    }
+
     /// Encodes a GPU BGRA D3D11 texture:
-    /// - Fast path: Pure zero-copy VRAM BGRA -> NV12 VideoProcessor -> DXGI Surface IMFSample -> NVENC/QSV!
+    /// - Ultra-fast path (NVIDIA): Native `nvEncodeAPI64.dll` zero-copy D3D11 (8-bit NV12 / 10-bit P010 HDR10 / 4:4:4 ARGB)
+    /// - Fast path (Intel/AMD): Zero-copy VRAM BGRA -> NV12 VideoProcessor -> DXGI Surface IMFSample -> QSV/AMF!
     /// - Fallback: Staging NV12 copy if D3D manager isn't supported on the encoder MFT.
     pub fn encode_d3d11_texture(
         &mut self,
@@ -739,6 +854,19 @@ impl VideoEncoder {
         bgra_tex: &ID3D11Texture2D,
         timestamp_us: u64,
     ) -> Result<Vec<EncodedFrame>> {
+        if let Some(ref mut nv) = self.native_nvenc {
+            let frames = nv.encode_d3d11_texture(bgra_tex, timestamp_us)?;
+            let mut normalized = Vec::with_capacity(frames.len());
+            for f in frames {
+                let (data, is_kf) = self.normalize_annex_b(f.data);
+                normalized.push(EncodedFrame {
+                    data,
+                    is_keyframe: f.is_keyframe || is_kf,
+                    timestamp_us: f.timestamp_us,
+                });
+            }
+            return Ok(normalized);
+        }
         let nv12_tex = {
             let conv = self
                 .gpu_converter
@@ -855,8 +983,9 @@ impl VideoEncoder {
 
             if ev_type == METransformNeedInput.0 as u32 {
                 if !fed_input {
+                    let mft = self.mft.as_ref().ok_or_else(|| anyhow!("MFT missing"))?;
                     unsafe {
-                        self.mft.ProcessInput(0, &sample, 0)?;
+                        mft.ProcessInput(0, &sample, 0)?;
                     }
                     fed_input = true;
                     if self.frame_index <= 2 {
@@ -880,8 +1009,9 @@ impl VideoEncoder {
     }
 
     fn encode_sync(&mut self, sample: IMFSample, timestamp_us: u64) -> Result<Vec<EncodedFrame>> {
+        let mft = self.mft.as_ref().ok_or_else(|| anyhow!("MFT missing"))?;
         unsafe {
-            self.mft.ProcessInput(0, &sample, 0)?;
+            mft.ProcessInput(0, &sample, 0)?;
         }
         let mut results = Vec::new();
         loop {
@@ -895,6 +1025,7 @@ impl VideoEncoder {
     }
 
     fn pull_output(&mut self, fallback_ts_us: u64) -> Result<Option<EncodedFrame>> {
+        let mft = self.mft.as_ref().ok_or_else(|| anyhow!("MFT missing"))?.clone();
         unsafe {
             let allocated_sample = if self.mft_provides_samples {
                 None
@@ -912,9 +1043,7 @@ impl VideoEncoder {
                 pEvents: std::mem::ManuallyDrop::new(None),
             };
             let mut status = 0u32;
-            let res = self
-                .mft
-                .ProcessOutput(0, std::slice::from_mut(&mut out_buf), &mut status);
+            let res = mft.ProcessOutput(0, std::slice::from_mut(&mut out_buf), &mut status);
 
             let sample_opt = std::mem::ManuallyDrop::into_inner(out_buf.pSample);
             let _events_opt = std::mem::ManuallyDrop::into_inner(out_buf.pEvents);
@@ -945,8 +1074,8 @@ impl VideoEncoder {
                 }
                 Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(None),
                 Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                    if let Ok(new_type) = self.mft.GetOutputAvailableType(0, 0) {
-                        let _ = self.mft.SetOutputType(0, &new_type, 0);
+                    if let Ok(new_type) = mft.GetOutputAvailableType(0, 0) {
+                        let _ = mft.SetOutputType(0, &new_type, 0);
                     }
                     Ok(None)
                 }
@@ -1006,9 +1135,15 @@ impl VideoEncoder {
 
 impl Drop for VideoEncoder {
     fn drop(&mut self) {
-        unsafe {
-            let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-            let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+        if let Some(ref mft) = self.mft {
+            unsafe {
+                let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+                let _ = mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+                // Critical on NVIDIA/Intel async Hardware MFTs: release GPU encode session immediately!
+                if let Ok(sh) = mft.cast::<IMFShutdown>() {
+                    let _ = sh.Shutdown();
+                }
+            }
         }
     }
 }
@@ -1139,6 +1274,8 @@ mod tests {
                 fps: 60,
                 bitrate_kbps: 8000,
                 full_range: true,
+                hdr10: false,
+                yuv444: false,
             };
             let mut enc = VideoEncoder::new(cfg, None, None).expect("encoder init");
             let mut nv12 = vec![128u8; 1280 * 720 * 3 / 2];
@@ -1221,6 +1358,8 @@ mod tests {
                 fps: 120,
                 bitrate_kbps: 24_000,
                 full_range: true,
+                hdr10: false,
+                yuv444: false,
             };
             let mut enc = VideoEncoder::new(cfg, Some(&device), Some(&context)).unwrap();
             let t0 = std::time::Instant::now();

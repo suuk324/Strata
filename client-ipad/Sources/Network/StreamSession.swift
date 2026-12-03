@@ -46,6 +46,7 @@ private final class FrameBucket {
     let isKeyframe: Bool
     let isFullRange: Bool
     let isHdr10: Bool
+    let isYuv444: Bool
     let k: Int
     let m: Int
     let byteLen: Int
@@ -61,6 +62,7 @@ private final class FrameBucket {
         self.isKeyframe = shard.isKeyframe
         self.isFullRange = shard.isFullRange
         self.isHdr10 = shard.isHdr10
+        self.isYuv444 = shard.isYuv444
         self.k = Int(shard.dataShards)
         self.m = Int(shard.parityShards)
         self.byteLen = Int(shard.frameByteLen)
@@ -128,6 +130,7 @@ final class LumaStreamSession: ObservableObject {
     @Published var connectedHostIp: String?
     @Published var stats = StreamStatsSnapshot()
     @Published var displays: [DisplayInfo] = []
+    @Published var hostCapabilities: HostCapabilities?
     @Published var activeDisplayIndex: UInt32 = 0
     @Published var issuedAuthToken: String?
     @Published var verifiedIdentityPubB64: String?
@@ -374,6 +377,10 @@ final class LumaStreamSession: ObservableObject {
                         if let stun = beacon.stunPublicAddr {
                             let p = Self.parseCandidate(stun, defaultPort: beacon.mediaPort)
                             discovered.append((p.host, p.port, "外网穿透", true))
+                        }
+                        if let relay = beacon.turnRelayAddr {
+                            let p = Self.parseCandidate(relay, defaultPort: beacon.mediaPort)
+                            discovered.append((p.host, p.port, "自定义中继", true))
                         }
                         for item in discovered {
                             self.launchRacerCandidate(
@@ -715,9 +722,11 @@ final class LumaStreamSession: ObservableObject {
             self.cachedHelloPacket = nil
 
             let verifiedPub = serverHello.identityPubkeyB64
+            let caps = serverHello.capabilities
             self.pinnedIdentityPubB64 = verifiedPub
             DispatchQueue.main.async {
                 self.verifiedIdentityPubB64 = verifiedPub
+                self.hostCapabilities = caps
             }
 
             // Send encrypted AuthRequest via Single-UDP ARQ ReliableControl
@@ -919,7 +928,8 @@ final class LumaStreamSession: ObservableObject {
                     frameData,
                     codec: shard.codec,
                     isFullRange: bucket.isFullRange,
-                    isHdr10: bucket.isHdr10
+                    isHdr10: bucket.isHdr10,
+                    isYuv444: bucket.isYuv444
                 )
             } else {
                 requestKeyframe()
@@ -1034,6 +1044,24 @@ final class LumaStreamSession: ObservableObject {
                 width: nil,
                 height: nil,
                 codec: nil,
+                hdr10: hdr10,
+                yuv444: yuv444
+            )
+            self.sendControlMessage(.updateStreamConfig, body: upd)
+            self.flushArqOnNetQueue()
+        }
+    }
+
+    func updateColorMode(hdr10: Bool, yuv444: Bool) {
+        netQueue.async { [weak self] in
+            guard let self = self, self.authenticated else { return }
+            let upd = UpdateStreamConfig(
+                displayIndex: nil,
+                bitrateKbps: nil,
+                fps: nil,
+                width: nil,
+                height: nil,
+                codec: hdr10 ? "hevc" : nil,
                 hdr10: hdr10,
                 yuv444: yuv444
             )

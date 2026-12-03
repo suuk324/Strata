@@ -28,6 +28,7 @@ use tracing::{debug, info, warn};
 use crate::discovery::collect_host_ip_inventory;
 use crate::state::HostStateStore;
 use crate::stun::send_udp_hole_punch_with_prediction;
+use crate::turn::{TurnIceCredentials, TurnRelayManager};
 
 pub const DEFAULT_EMQX_WSS_URL: &str = "wss://broker-cn.emqx.io:8084/mqtt";
 
@@ -43,6 +44,10 @@ pub struct SignalEndpointBeacon {
     pub mesh_ipv4s: Vec<String>,
     #[serde(default)]
     pub mac_addr: Option<String>,
+    #[serde(default)]
+    pub turn_relay_addr: Option<String>,
+    #[serde(default)]
+    pub turn_ice: Option<TurnIceCredentials>,
     pub timestamp_unix: u64,
 }
 
@@ -275,6 +280,7 @@ pub fn spawn_emqx_signaling_daemon(
     stun_public_addr: Arc<Mutex<Option<String>>>,
     nat_type: Arc<Mutex<String>>,
     signaling_online: Arc<AtomicBool>,
+    turn_mgr: TurnRelayManager,
 ) {
     tokio::spawn(async move {
         let mut backoff_secs = 3u64;
@@ -300,6 +306,7 @@ pub fn spawn_emqx_signaling_daemon(
                 &stun_public_addr,
                 &nat_type,
                 &signaling_online,
+                &turn_mgr,
             )
             .await
             {
@@ -324,6 +331,7 @@ async fn run_emqx_session(
     stun_public_addr: &Arc<Mutex<Option<String>>>,
     nat_type: &Arc<Mutex<String>>,
     signaling_online: &Arc<AtomicBool>,
+    turn_mgr: &TurnRelayManager,
 ) -> Result<()> {
     let mut req = url.into_client_request()?;
     req.headers_mut().insert(
@@ -377,6 +385,8 @@ async fn run_emqx_session(
             lan_ipv4s: inv.lan_ipv4s,
             mesh_ipv4s: inv.mesh_ipv4s,
             mac_addr: inv.primary_mac,
+            turn_relay_addr: turn_mgr.active_relayed_addr(),
+            turn_ice: turn_mgr.active_ice_credentials(),
             timestamp_unix: now_unix(),
         };
         let env = seal_signal_envelope(&identity, &cur_st.device_code, &beacon)?;
@@ -420,6 +430,13 @@ async fn run_emqx_session(
                                         if !candidates.is_empty() {
                                             let is_sym = nat_type.lock().unwrap().contains("Symmetric");
                                             info!("Received E2EE punch offer from client {} ({} candidates, sym={})", offer.client_id, candidates.len(), is_sym);
+                                            // Stage 4 (Route 3A): Also authorize client public IPs on our active BYOR TURN relay!
+                                            for cand in &candidates {
+                                                if let Some((turn_srv, perm_pkt)) = turn_mgr.build_permission_packet(cand.ip()) {
+                                                    let _ = udp_socket.send_to(&perm_pkt, turn_srv).await;
+                                                    info!("Issued TURN CreatePermission for client IP {}", cand.ip());
+                                                }
+                                            }
                                             let sock = udp_socket.clone();
                                             tokio::spawn(async move {
                                                 send_udp_hole_punch_with_prediction(&sock, &candidates, is_sym).await;
@@ -481,6 +498,8 @@ mod tests {
             lan_ipv4s: vec!["10.100.221.43".to_string()],
             mesh_ipv4s: vec!["100.64.0.9".to_string()],
             mac_addr: Some("AA:BB:CC:DD:EE:FF".to_string()),
+            turn_relay_addr: Some("162.159.192.1:54321".to_string()),
+            turn_ice: None,
             timestamp_unix: now_unix(),
         };
 
@@ -549,6 +568,8 @@ mod tests {
             lan_ipv4s: vec!["192.168.1.10".to_string()],
             mesh_ipv4s: vec![],
             mac_addr: None,
+            turn_relay_addr: None,
+            turn_ice: None,
             timestamp_unix: now_unix(),
         };
         let env = seal_signal_envelope(&id, code, &beacon).unwrap();

@@ -2,6 +2,18 @@ import CryptoKit
 import Foundation
 import Network
 
+struct TurnIceCredentials: Codable {
+    let turnUrl: String
+    let username: String
+    let credential: String
+
+    enum CodingKeys: String, CodingKey {
+        case turnUrl = "turn_url"
+        case username
+        case credential
+    }
+}
+
 struct SignalEndpointBeacon: Codable {
     let deviceCode: String
     let hostName: String
@@ -11,6 +23,8 @@ struct SignalEndpointBeacon: Codable {
     let lanIpv4s: [String]
     let meshIpv4s: [String]?
     let macAddr: String?
+    let turnRelayAddr: String?
+    let turnIce: TurnIceCredentials?
     let timestampUnix: UInt64
 
     enum CodingKeys: String, CodingKey {
@@ -22,6 +36,8 @@ struct SignalEndpointBeacon: Codable {
         case lanIpv4s = "lan_ipv4s"
         case meshIpv4s = "mesh_ipv4s"
         case macAddr = "mac_addr"
+        case turnRelayAddr = "turn_relay_addr"
+        case turnIce = "turn_ice"
         case timestampUnix = "timestamp_unix"
     }
 }

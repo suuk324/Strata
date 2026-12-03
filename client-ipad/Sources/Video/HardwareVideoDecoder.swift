@@ -16,6 +16,7 @@ final class HardwareVideoDecoder {
     private var activeCodec: VideoCodecId?
     private var activeFullRange: Bool = true
     private var activeHdr10: Bool = false
+    private var activeYuv444: Bool = false
 
     private var cachedVps: Data?
     private var cachedSps: Data?
@@ -72,15 +73,15 @@ final class HardwareVideoDecoder {
         }
     }
 
-    func decodeAnnexB(_ data: Data, codec: VideoCodecId, isFullRange: Bool = true, isHdr10: Bool = false) {
+    func decodeAnnexB(_ data: Data, codec: VideoCodecId, isFullRange: Bool = true, isHdr10: Bool = false, isYuv444: Bool = false) {
         decodeQueue.async { [weak self] in
-            self?.decodeSync(data, codec: codec, isFullRange: isFullRange, isHdr10: isHdr10)
+            self?.decodeSync(data, codec: codec, isFullRange: isFullRange, isHdr10: isHdr10, isYuv444: isYuv444)
         }
     }
 
-    private func decodeSync(_ data: Data, codec: VideoCodecId, isFullRange: Bool, isHdr10: Bool) {
+    private func decodeSync(_ data: Data, codec: VideoCodecId, isFullRange: Bool, isHdr10: Bool, isYuv444: Bool) {
         let t0 = CACurrentMediaTime()
-        if activeCodec != codec || activeFullRange != isFullRange || activeHdr10 != isHdr10 {
+        if activeCodec != codec || activeFullRange != isFullRange || activeHdr10 != isHdr10 || activeYuv444 != isYuv444 {
             if let s = session { VTDecompressionSessionInvalidate(s) }
             session = nil
             formatDesc = nil
@@ -92,6 +93,7 @@ final class HardwareVideoDecoder {
             activeCodec = codec
             activeFullRange = isFullRange
             activeHdr10 = isHdr10
+            activeYuv444 = isYuv444
         }
 
         let nalus = splitAnnexB(data)
@@ -290,7 +292,11 @@ final class HardwareVideoDecoder {
         formatDesc = desc
 
         let pixFmt: OSType
-        if activeHdr10 {
+        if activeYuv444 {
+            pixFmt = activeFullRange
+                ? kCVPixelFormatType_444YpCbCr8BiPlanarFullRange
+                : kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange
+        } else if activeHdr10 {
             pixFmt = activeFullRange
                 ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
                 : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
@@ -305,7 +311,7 @@ final class HardwareVideoDecoder {
             kCVPixelBufferMetalCompatibilityKey as String: true
         ]
         var newSession: VTDecompressionSession?
-        let createStatus = VTDecompressionSessionCreate(
+        var createStatus = VTDecompressionSessionCreate(
             allocator: kCFAllocatorDefault,
             formatDescription: desc,
             decoderSpecification: nil,
@@ -313,6 +319,20 @@ final class HardwareVideoDecoder {
             outputCallback: nil,
             decompressionSessionOut: &newSession
         )
+        // Graceful fallback if an older Apple chip prefers native system-selected pixel format for 4:4:4
+        if createStatus != noErr && activeYuv444 {
+            let fallbackAttrs: [String: Any] = [
+                kCVPixelBufferMetalCompatibilityKey as String: true
+            ]
+            createStatus = VTDecompressionSessionCreate(
+                allocator: kCFAllocatorDefault,
+                formatDescription: desc,
+                decoderSpecification: nil,
+                imageBufferAttributes: fallbackAttrs as CFDictionary,
+                outputCallback: nil,
+                decompressionSessionOut: &newSession
+            )
+        }
         if createStatus == noErr, let created = newSession {
             VTSessionSetProperty(created, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
             session = created

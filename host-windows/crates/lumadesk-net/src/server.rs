@@ -59,6 +59,10 @@ use crate::stun::{
     classify_nat, is_stun_packet, parse_stun_binding_response, send_stun_probes_on_socket,
 };
 use crate::terminal::RemoteTerminalSession;
+use crate::turn::{
+    is_turn_control_or_indication, parse_channel_data, parse_turn_message, spawn_turn_relay_daemon,
+    TurnMessage, TurnRelayManager,
+};
 
 /// Disables Windows `WSAECONNRESET (10054)` on a shared UDP socket so an ICMP Port Unreachable
 /// from one peer never crashes `recv_from` for active peers or STUN probes.
@@ -186,6 +190,8 @@ struct ActiveSession {
     arq_file: Mutex<ArqStreamEngine>,
     arq_terminal: Mutex<ArqStreamEngine>,
     keyframe_requested: AtomicBool,
+    rfi_invalidate_ts: AtomicU64,
+    last_stream_req: Mutex<Option<StartStreamRequest>>,
     loss_pct_x100: AtomicU32,
     delay_grad_x100: AtomicU32,
     cursor_seq: AtomicU32,
@@ -213,6 +219,7 @@ pub struct HostServer {
     pub signaling_online: Arc<AtomicBool>,
     pub stun_public_addr: Arc<Mutex<Option<String>>>,
     pub nat_type: Arc<Mutex<String>>,
+    pub turn_mgr: TurnRelayManager,
     force_disconnect_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
     udp_socket_ref: Arc<Mutex<Option<Arc<UdpSocket>>>>,
 }
@@ -227,9 +234,18 @@ impl HostServer {
             signaling_online: Arc::new(AtomicBool::new(false)),
             stun_public_addr: Arc::new(Mutex::new(None)),
             nat_type: Arc::new(Mutex::new("检测中".to_string())),
+            turn_mgr: TurnRelayManager::new(),
             force_disconnect_tx: Arc::new(Mutex::new(None)),
             udp_socket_ref: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn live_turn_relay_addr(&self) -> Option<String> {
+        self.turn_mgr.active_relayed_addr()
+    }
+
+    pub fn is_turn_relay_active(&self) -> bool {
+        self.turn_mgr.is_active()
     }
 
     pub fn live_stun_public_addr(&self) -> Option<String> {
@@ -311,12 +327,22 @@ impl HostServer {
             });
         }
 
+        // Stage 4 (Route 3A · BYOR): Shared-socket TURN relay lifecycle daemon
+        let (turn_ctrl_tx, turn_ctrl_rx) = mpsc::channel::<(SocketAddr, TurnMessage)>(32);
+        spawn_turn_relay_daemon(
+            self.store.clone(),
+            udp_socket.clone(),
+            self.turn_mgr.clone(),
+            turn_ctrl_rx,
+        );
+
         spawn_emqx_signaling_daemon(
             self.store.clone(),
             udp_socket.clone(),
             self.stun_public_addr.clone(),
             self.nat_type.clone(),
             self.signaling_online.clone(),
+            self.turn_mgr.clone(),
         );
 
         info!(
@@ -353,7 +379,7 @@ impl HostServer {
                             let msg = ClipboardSync { text: clip_text };
                             if let Ok(payload) = encode_control_payload(ControlMsgType::ClipboardSync, &msg) {
                                 sess.arq_control.lock().unwrap().queue_message(&payload);
-                                flush_active_arq(sess, &udp_socket).await;
+                                flush_active_arq(sess, &udp_socket, &self.turn_mgr).await;
                             }
                         }
                     }
@@ -364,12 +390,12 @@ impl HostServer {
                     pending_sessions.retain(|_, p| now.duration_since(p.created_at) < Duration::from_secs(15));
                     // Retransmit / flush pending ARQ responses (e.g. AuthResponse)
                     for pend in pending_sessions.values_mut() {
-                        flush_pending_arq(pend, &udp_socket).await;
+                        flush_pending_arq(pend, &udp_socket, &self.turn_mgr).await;
                     }
                     // Flush active session ARQ streams + check watchdogs
                     let mut should_drop = false;
                     if let Some(ref sess) = active_session {
-                        flush_active_arq(sess, &udp_socket).await;
+                        flush_active_arq(sess, &udp_socket, &self.turn_mgr).await;
                         let idle_ms = now_ms().saturating_sub(sess.last_rx_unix_ms.load(Ordering::Relaxed));
                         if idle_ms > 3_000 && !sess.input_idle_released.swap(true, Ordering::Relaxed) {
                             warn!("Session {} idle >3s, releasing held input keys safely", sess.session_id);
@@ -387,32 +413,78 @@ impl HostServer {
                     }
                 }
                 recv_res = udp_socket.recv_from(&mut buf) => {
-                    let Ok((len, peer)) = recv_res else {
+                    let Ok((raw_len, raw_peer)) = recv_res else {
                         continue;
                     };
-                    // Intercept RFC 5389 STUN Binding Responses sharing UDP 47990
-                    if is_stun_packet(&buf[..len]) {
-                        if let Ok(mapped) = parse_stun_binding_response(&buf[..len], None) {
+                    // Stage 4 (Route 3A): Demux RFC 5766 TURN ChannelData / Control / DataIndication ONLY
+                    // when the datagram originates from our configured TURN server (note: V5 UDP_MAGIC "LD"
+                    // is 0x4C44 which overlaps 0x4000..=0x7FFF ChannelData, so source-addr check is mandatory!).
+                    let mut unwrapped_owned: Option<Vec<u8>> = None;
+                    let mut peer = raw_peer;
+                    let from_turn_server = self.turn_mgr.server_addr() == Some(raw_peer);
+                    if from_turn_server {
+                        if let Some((ch, inner)) = parse_channel_data(&buf[..raw_len]) {
+                            if let Some(relayed_peer) = self.turn_mgr.lookup_channel_peer(ch) {
+                                peer = relayed_peer;
+                                unwrapped_owned = Some(inner.to_vec());
+                            } else {
+                                continue;
+                            }
+                        } else if is_turn_control_or_indication(&buf[..raw_len]) {
+                            if let Some(msg) = parse_turn_message(&buf[..raw_len]) {
+                                match msg {
+                                    TurnMessage::DataIndication { peer_addr, data } => {
+                                        // Auto-upgrade this relayed peer to 4-byte ChannelData framing
+                                        if let Some((turn_srv, bind_pkt)) = self.turn_mgr.register_relayed_peer(peer_addr) {
+                                            let _ = udp_socket.send_to(&bind_pkt, turn_srv).await;
+                                        }
+                                        peer = peer_addr;
+                                        unwrapped_owned = Some(data);
+                                    }
+                                    other => {
+                                        let _ = turn_ctrl_tx.try_send((raw_peer, other));
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                continue;
+                            }
+                        }
+                    } else if is_turn_control_or_indication(&buf[..raw_len]) {
+                        // Also allow initial Allocate responses before turn_mgr installs its active server_addr
+                        if let Some(msg) = parse_turn_message(&buf[..raw_len]) {
+                            let _ = turn_ctrl_tx.try_send((raw_peer, msg));
+                        }
+                        continue;
+                    } else if is_stun_packet(&buf[..raw_len]) {
+                        // Intercept RFC 5389 STUN Binding Responses sharing UDP 47990
+                        if let Ok(mapped) = parse_stun_binding_response(&buf[..raw_len], None) {
                             let _ = stun_resp_tx.try_send(mapped);
                         }
                         continue;
                     }
+
+                    let pkt_slice: &[u8] = match unwrapped_owned {
+                        Some(ref v) => v.as_slice(),
+                        None => &buf[..raw_len],
+                    };
+                    let len = pkt_slice.len();
                     if len < UDP_HEADER_LEN {
                         continue;
                     }
-                    let Ok(hdr) = UdpEnvelopeHeader::from_bytes(&buf[..len]) else {
+                    let Ok(hdr) = UdpEnvelopeHeader::from_bytes(pkt_slice) else {
                         continue;
                     };
 
                     match hdr.channel {
                         UdpChannel::PunchProbe => {
                             // Single-UDP hole punching echo: immediately bounce back to peer
-                            let echo = build_plain_udp_packet(hdr.session_id, UdpChannel::PunchProbe, hdr.seq, &buf[UDP_HEADER_LEN..len]);
-                            let _ = udp_socket.send_to(&echo, peer).await;
+                            let echo = build_plain_udp_packet(hdr.session_id, UdpChannel::PunchProbe, hdr.seq, &pkt_slice[UDP_HEADER_LEN..len]);
+                            send_udp_or_turn(&udp_socket, &self.turn_mgr, peer, &echo).await;
                         }
                         UdpChannel::HandshakePlain => {
                             self.handle_handshake_plain(
-                                &buf[UDP_HEADER_LEN..len],
+                                &pkt_slice[UDP_HEADER_LEN..len],
                                 peer,
                                 &udp_socket,
                                 &mut pending_sessions,
@@ -424,7 +496,7 @@ impl HostServer {
                             if let Some(ref sess) = active_session {
                                 if sess.session_id == hdr.session_id {
                                     let disconnect_requested = self
-                                        .handle_active_udp_packet(sess, &buf[..len], peer, &udp_socket)
+                                        .handle_active_udp_packet(sess, pkt_slice, peer, &udp_socket)
                                         .await;
                                     if disconnect_requested {
                                         if let Some(s) = active_session.take() {
@@ -440,7 +512,7 @@ impl HostServer {
                                 if let Some(promoted) = self
                                     .handle_pending_auth_packet(
                                         hdr.session_id,
-                                        &buf[..len],
+                                        pkt_slice,
                                         peer,
                                         &udp_socket,
                                         &mut pending_sessions,
@@ -484,8 +556,7 @@ impl HostServer {
             .values_mut()
             .find(|p| p.peer == peer && p.client_eph_b64 == client_hello.ephemeral_pubkey_b64)
         {
-            let _ = udp_socket
-                .send_to(&existing.cached_server_hello_pkt, peer)
+            send_udp_or_turn(udp_socket, &self.turn_mgr, peer, &existing.cached_server_hello_pkt)
                 .await;
             return;
         }
@@ -521,7 +592,7 @@ impl HostServer {
                 encode_control_payload(ControlMsgType::ServerHello, &incompatible_hello)
             {
                 let pkt = build_plain_udp_packet(0, UdpChannel::HandshakePlain, 1, &sh_payload);
-                let _ = udp_socket.send_to(&pkt, peer).await;
+                send_udp_or_turn(udp_socket, &self.turn_mgr, peer, &pkt).await;
             }
             return;
         }
@@ -582,7 +653,7 @@ impl HostServer {
             client_hello.nonce_id as u64,
             &sh_payload,
         );
-        let _ = udp_socket.send_to(&pkt, peer).await;
+        send_udp_or_turn(udp_socket, &self.turn_mgr, peer, &pkt).await;
 
         // Bound pending table size to defend against handshake flooding
         if pending_sessions.len() >= 16 {
@@ -648,7 +719,7 @@ impl HostServer {
         }
         let msgs = pend.arq_control.on_receive(arq);
         if msgs.is_empty() {
-            flush_pending_arq(pend, udp_socket).await;
+            flush_pending_arq(pend, udp_socket, &self.turn_mgr).await;
             return None;
         }
 
@@ -778,7 +849,7 @@ impl HostServer {
             break;
         }
 
-        flush_pending_arq(pend, udp_socket).await;
+        flush_pending_arq(pend, udp_socket, &self.turn_mgr).await;
 
         let (_, displays) = promoted_info?;
         let pend = pending_sessions.remove(&session_id)?;
@@ -856,6 +927,8 @@ impl HostServer {
             arq_file: Mutex::new(ArqStreamEngine::new(STREAM_FILE)),
             arq_terminal: Mutex::new(ArqStreamEngine::new(STREAM_TERMINAL)),
             keyframe_requested: AtomicBool::new(false),
+            rfi_invalidate_ts: AtomicU64::new(0),
+            last_stream_req: Mutex::new(None),
             loss_pct_x100: AtomicU32::new(0),
             delay_grad_x100: AtomicU32::new(0),
             cursor_seq: AtomicU32::new(1),
@@ -927,7 +1000,7 @@ impl HostServer {
                         break;
                     }
                 }
-                flush_active_arq(sess, udp_socket).await;
+                flush_active_arq(sess, udp_socket, &self.turn_mgr).await;
                 return disconnect;
             }
             UdpChannel::Input => {
@@ -940,17 +1013,23 @@ impl HostServer {
             UdpChannel::NackBitmap => {
                 if let Ok(nack) = NackBitmapPacket::decode(&pt) {
                     let missing = sess.recent_shards.lock().unwrap().find_missing(&nack);
-                    for shard in missing {
-                        let seq = sess.tx_seq.next(UdpChannel::Video);
-                        if let Ok(sealed) = seal_udp_packet(
-                            &sess.cipher,
-                            DIRECTION_S2C,
-                            sess.session_id,
-                            UdpChannel::Video,
-                            seq,
-                            &shard.encode(),
-                        ) {
-                            let _ = udp_socket.send_to(&sealed, peer).await;
+                    if missing.is_empty() {
+                        // Frame already evicted from 12-frame cache -> trigger NVENC RFI if supported
+                        let fallback_ts = now_us().saturating_sub(35_000);
+                        sess.rfi_invalidate_ts.store(fallback_ts, Ordering::Relaxed);
+                    } else {
+                        for shard in missing {
+                            let seq = sess.tx_seq.next(UdpChannel::Video);
+                            if let Ok(sealed) = seal_udp_packet(
+                                &sess.cipher,
+                                DIRECTION_S2C,
+                                sess.session_id,
+                                UdpChannel::Video,
+                                seq,
+                                &shard.encode(),
+                            ) {
+                                send_udp_or_turn(udp_socket, &self.turn_mgr, peer, &sealed).await;
+                            }
                         }
                     }
                 }
@@ -968,7 +1047,7 @@ impl HostServer {
                     seq,
                     &pt,
                 ) {
-                    let _ = udp_socket.send_to(&pong, peer).await;
+                    send_udp_or_turn(udp_socket, &self.turn_mgr, peer, &pong).await;
                 }
             }
             _ => {}
@@ -989,6 +1068,7 @@ impl HostServer {
         match mtype {
             ControlMsgType::StartStream => {
                 if let Ok(req) = serde_json::from_slice::<StartStreamRequest>(mbody) {
+                    *sess.last_stream_req.lock().unwrap() = Some(req.clone());
                     if let Some(mut prev) = sess.stream_worker.lock().unwrap().take() {
                         prev.stop();
                     }
@@ -997,6 +1077,7 @@ impl HostServer {
                         self.store.clone(),
                         sess.clone(),
                         udp_socket.clone(),
+                        self.turn_mgr.clone(),
                     ) {
                         Ok((started, worker, rect)) => {
                             *sess.active_display_rect.lock().unwrap() = rect;
@@ -1015,7 +1096,49 @@ impl HostServer {
             }
             ControlMsgType::UpdateStreamConfig => {
                 if let Ok(upd) = serde_json::from_slice::<UpdateStreamConfig>(mbody) {
-                    if let Some(ref worker) = *sess.stream_worker.lock().unwrap() {
+                    let needs_restart = upd.display_index.is_some()
+                        || upd.width.is_some()
+                        || upd.height.is_some()
+                        || upd.codec.is_some()
+                        || upd.hdr10.is_some()
+                        || upd.yuv444.is_some();
+
+                    if needs_restart {
+                        let base_req = sess.last_stream_req.lock().unwrap().clone();
+                        if let Some(mut new_req) = base_req {
+                            if let Some(d) = upd.display_index { new_req.display_index = d; }
+                            if let Some(br) = upd.bitrate_kbps { new_req.bitrate_kbps = br; }
+                            if let Some(f) = upd.fps { new_req.fps = f; }
+                            if let Some(w) = upd.width { new_req.width = w; }
+                            if let Some(h) = upd.height { new_req.height = h; }
+                            if let Some(c) = upd.codec { new_req.codec = c; }
+                            if let Some(hdr) = upd.hdr10 { new_req.hdr10 = hdr; }
+                            if let Some(y444) = upd.yuv444 { new_req.yuv444 = y444; }
+                            *sess.last_stream_req.lock().unwrap() = Some(new_req.clone());
+                            if let Some(mut prev) = sess.stream_worker.lock().unwrap().take() {
+                                prev.stop();
+                            }
+                            match start_stream_pipeline(
+                                new_req,
+                                self.store.clone(),
+                                sess.clone(),
+                                udp_socket.clone(),
+                                self.turn_mgr.clone(),
+                            ) {
+                                Ok((started, worker, rect)) => {
+                                    *sess.active_display_rect.lock().unwrap() = rect;
+                                    *sess.stream_worker.lock().unwrap() = Some(worker);
+                                    if let Ok(p) = encode_control_payload(
+                                        ControlMsgType::StreamStarted,
+                                        &started,
+                                    ) {
+                                        sess.arq_control.lock().unwrap().queue_message(&p);
+                                    }
+                                }
+                                Err(e) => error!("stream reconfigure restart failed: {e:#}"),
+                            }
+                        }
+                    } else if let Some(ref worker) = *sess.stream_worker.lock().unwrap() {
                         if let Some(br) = upd.bitrate_kbps {
                             worker.target_bitrate_kbps.store(br, Ordering::Relaxed);
                         }
@@ -1279,7 +1402,7 @@ impl HostServer {
                 encode_control_payload(ControlMsgType::Disconnect, &serde_json::json!({}))
             {
                 sess.arq_control.lock().unwrap().queue_message(&p);
-                flush_active_arq(&sess, udp_socket).await;
+                flush_active_arq(&sess, udp_socket, &self.turn_mgr).await;
             }
         }
         sess.clip_stop.store(true, Ordering::Relaxed);
@@ -1309,21 +1432,38 @@ impl HostServer {
     }
 
     fn host_capabilities(&self, settings: &crate::state::HostSettings) -> HostCapabilities {
+        let nv_caps = lumadesk_encode::nvenc_native::probe_native_nvenc_capabilities();
         HostCapabilities {
             codecs: vec!["hevc".to_string(), "h264".to_string()],
-            audio_codecs: vec!["pcm".to_string(), "adpcm".to_string()],
+            audio_codecs: vec!["opus".to_string(), "pcm".to_string(), "adpcm".to_string()],
             max_fps: settings.max_fps,
             gpu_name: self.gpu_name.clone(),
-            supports_nvenc_zero_copy: std::path::Path::new(r"C:\Windows\System32\nvEncodeAPI64.dll")
-                .exists(),
-            supports_hdr10: false,
-            supports_yuv444: false,
+            supports_nvenc_zero_copy: nv_caps.is_available(),
+            supports_hdr10: nv_caps.supports_hdr10(),
+            supports_yuv444: nv_caps.supports_yuv444(),
             supports_hardware_cursor: true,
         }
     }
 }
 
-async fn flush_pending_arq(pend: &mut PendingSession, udp_socket: &UdpSocket) {
+async fn send_udp_or_turn(
+    udp_socket: &UdpSocket,
+    turn_mgr: &TurnRelayManager,
+    peer: SocketAddr,
+    payload: &[u8],
+) {
+    if let Some((turn_srv, wrapped)) = turn_mgr.wrap_outbound_if_relayed(peer, payload) {
+        let _ = udp_socket.send_to(&wrapped, turn_srv).await;
+    } else {
+        let _ = udp_socket.send_to(payload, peer).await;
+    }
+}
+
+async fn flush_pending_arq(
+    pend: &mut PendingSession,
+    udp_socket: &UdpSocket,
+    turn_mgr: &TurnRelayManager,
+) {
     let pkts = pend.arq_control.poll_transmit(Instant::now());
     for pkt in pkts {
         let seq = pend.tx_seq.next(UdpChannel::ReliableControl);
@@ -1335,12 +1475,16 @@ async fn flush_pending_arq(pend: &mut PendingSession, udp_socket: &UdpSocket) {
             seq,
             &pkt.encode(),
         ) {
-            let _ = udp_socket.send_to(&sealed, pend.peer).await;
+            send_udp_or_turn(udp_socket, turn_mgr, pend.peer, &sealed).await;
         }
     }
 }
 
-async fn flush_active_arq(sess: &ActiveSession, udp_socket: &UdpSocket) {
+async fn flush_active_arq(
+    sess: &ActiveSession,
+    udp_socket: &UdpSocket,
+    turn_mgr: &TurnRelayManager,
+) {
     let now = Instant::now();
     let peer = *sess.client_addr.lock().unwrap();
     let mut to_send = Vec::new();
@@ -1358,7 +1502,7 @@ async fn flush_active_arq(sess: &ActiveSession, udp_socket: &UdpSocket) {
             seq,
             &pkt.encode(),
         ) {
-            let _ = udp_socket.send_to(&sealed, peer).await;
+            send_udp_or_turn(udp_socket, turn_mgr, peer, &sealed).await;
         }
     }
 }
@@ -1394,6 +1538,7 @@ fn start_stream_pipeline(
     store: HostStateStore,
     sess: Arc<ActiveSession>,
     udp_socket: Arc<UdpSocket>,
+    turn_mgr: TurnRelayManager,
 ) -> Result<(StreamStartedResponse, StreamPipelineHandle, lumadesk_capture::RECT)> {
     // Keep display awake while remote streaming is active (prevents idle black screen)
     unsafe {
@@ -1458,11 +1603,19 @@ fn start_stream_pipeline(
         let sock = udp_socket.clone();
         let s_ref = sess.clone();
         let pacer_stop = stop_flag.clone();
+        let pacer_turn = turn_mgr.clone();
         std::thread::Builder::new()
             .name("strata-udp-pacer".to_string())
             .spawn(move || {
                 let send_now = |pkt: &[u8], peer: SocketAddr| {
-                    if let Err(e) = sock.try_send_to(pkt, peer) {
+                    if let Some((turn_srv, wrapped)) = pacer_turn.wrap_outbound_if_relayed(peer, pkt) {
+                        if let Err(e) = sock.try_send_to(&wrapped, turn_srv) {
+                            if e.kind() == std::io::ErrorKind::WouldBlock {
+                                std::thread::yield_now();
+                                let _ = sock.try_send_to(&wrapped, turn_srv);
+                            }
+                        }
+                    } else if let Err(e) = sock.try_send_to(pkt, peer) {
                         if e.kind() == std::io::ErrorKind::WouldBlock {
                             std::thread::yield_now();
                             let _ = sock.try_send_to(pkt, peer);
@@ -1609,6 +1762,12 @@ fn start_stream_pipeline(
     let v_tx = pkt_tx;
     let disp_idx = target.info.index;
     let full_range = req.full_range_sdr;
+    let nv_caps = lumadesk_encode::nvenc_native::probe_native_nvenc_capabilities();
+    let req_yuv444 = (req.yuv444 || st_settings.true_color_444) && nv_caps.supports_yuv444();
+    let req_hdr10 = (req.hdr10 || st_settings.hdr_enabled)
+        && !req_yuv444
+        && codec_id == VideoCodecId::Hevc
+        && nv_caps.supports_hdr10();
     let hw_cursor = req.hardware_cursor && store.state().settings.hardware_cursor;
 
     let video_thread = std::thread::Builder::new()
@@ -1627,6 +1786,8 @@ fn start_stream_pipeline(
                 out_h,
                 fec_enabled,
                 full_range,
+                req_hdr10,
+                req_yuv444,
                 hw_cursor,
                 extra_flags,
                 v_stop,
@@ -1654,9 +1815,9 @@ fn start_stream_pipeline(
         sample_rate: TARGET_SAMPLE_RATE,
         channels: TARGET_CHANNELS,
         encoder_name: store.telemetry().encoder_name,
-        full_range: req.full_range_sdr,
-        hdr10: req.hdr10,
-        yuv444: req.yuv444,
+        full_range: req.full_range_sdr && !req_hdr10,
+        hdr10: req_hdr10,
+        yuv444: req_yuv444,
     };
 
     let handle = StreamPipelineHandle {
@@ -1678,8 +1839,10 @@ fn run_video_pipeline<F1, F2>(
     out_h: u32,
     fec_enabled: bool,
     full_range: bool,
+    hdr10: bool,
+    yuv444: bool,
     hw_cursor: bool,
-    extra_flags: u8,
+    _extra_flags: u8,
     stop_flag: Arc<AtomicBool>,
     target_bitrate: Arc<AtomicU32>,
     target_fps: Arc<AtomicU32>,
@@ -1706,6 +1869,8 @@ where
             fps,
             bitrate_kbps: br,
             full_range,
+            hdr10,
+            yuv444,
         };
         match VideoEncoder::new(make_cfg(*cid), Some(&cap.device), Some(&cap.context)) {
             Ok(enc) => Ok(enc),
@@ -1719,6 +1884,12 @@ where
     };
 
     let mut encoder = build_encoder(&capturer, &mut codec_id, init_br, init_fps)?;
+    let extra_flags = (if full_range && !encoder.is_hdr10 {
+        VIDEO_FLAG_FULL_RANGE
+    } else {
+        0
+    }) | (if encoder.is_hdr10 { VIDEO_FLAG_HDR10 } else { 0 })
+        | (if encoder.is_yuv444 { VIDEO_FLAG_YUV444 } else { 0 });
 
     store.update_telemetry(|t| {
         t.codec = if codec_id == VideoCodecId::Hevc {
@@ -1762,6 +1933,11 @@ where
         let need_keyframe = sess.keyframe_requested.swap(false, Ordering::Relaxed);
         if need_keyframe {
             encoder.force_keyframe();
+        } else {
+            let rfi_ts = sess.rfi_invalidate_ts.swap(0, Ordering::Relaxed);
+            if rfi_ts != 0 && !encoder.invalidate_ref_frame(rfi_ts) {
+                encoder.force_keyframe();
+            }
         }
 
         let timeout_ms = (frame_interval.as_millis() as u32).clamp(3, 16);

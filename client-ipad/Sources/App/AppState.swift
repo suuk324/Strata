@@ -106,8 +106,8 @@ struct ClientPreferences: Codable {
         bitrateKbps = (try? c.decode(UInt32.self, forKey: .bitrateKbps)) ?? 30_000
         fullRangeSdr = (try? c.decode(Bool.self, forKey: .fullRangeSdr)) ?? true
         hardwareCursor = (try? c.decode(Bool.self, forKey: .hardwareCursor)) ?? true
-        trueColor444 = false // Disabled in v2.1 until native nvEncodeAPI ships in v2.2
-        hdrEnabled = false
+        trueColor444 = (try? c.decode(Bool.self, forKey: .trueColor444)) ?? false
+        hdrEnabled = (try? c.decode(Bool.self, forKey: .hdrEnabled)) ?? false
         audioCodec = (try? c.decode(String.self, forKey: .audioCodec)) ?? "opus"
         fecEnabled = (try? c.decode(Bool.self, forKey: .fecEnabled)) ?? true
         fnMapsToEsc = (try? c.decode(Bool.self, forKey: .fnMapsToEsc)) ?? true

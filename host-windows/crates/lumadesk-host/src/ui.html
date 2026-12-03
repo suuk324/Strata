@@ -730,6 +730,20 @@
                 <div><div class="row-title">全色域原画色彩（BT.709 Full-Range）</div><div class="row-desc">暗部通透、文字锐利无发灰，全系显卡真零拷贝支持</div></div>
                 <label class="sw"><input type="checkbox" id="sFullRange" onchange="saveSettingPatch({full_range_sdr: this.checked})"><span class="sw-track"></span></label>
               </div>
+              <div class="row" id="rowHdr10">
+                <div>
+                  <div class="row-title">10-bit HDR10 广色域串流 <span class="tag tag-green" id="tagHdrCap">检测显卡中</span></div>
+                  <div class="row-desc">原生 NVENC P010 10-bit 硬件零拷贝 + BT.2020 PQ，配合 iPad Pro / iPhone OLED 屏幕呈现高动态光影</div>
+                </div>
+                <label class="sw"><input type="checkbox" id="sHdr10" onchange="toggleHdr10(this.checked)"><span class="sw-track"></span></label>
+              </div>
+              <div class="row" id="rowYuv444">
+                <div>
+                  <div class="row-title">4:4:4 文本锐利模式（无色度抽样） <span class="tag tag-blue" id="tag444Cap">检测显卡中</span></div>
+                  <div class="row-desc">原生 NVENC 4:4:4 零拷贝编码，代码、表格与小红字边缘像素级锐利（与 HDR10 互斥）</div>
+                </div>
+                <label class="sw"><input type="checkbox" id="sYuv444" onchange="toggleYuv444(this.checked)"><span class="sw-track"></span></label>
+              </div>
               <div class="health-box" style="border-color: rgba(16,185,129,0.3); background: var(--green-soft); color: var(--text);">
                 <b>显示安全红线已启用：</b>采用三层无侵入硬件采屏（DXGI → WGC → GDI），绝不修改物理显示器拓扑，开机绝不黑屏。
               </div>
@@ -816,6 +830,72 @@
               <div class="row">
                 <div><div class="row-title">网卡 MAC 地址（局域网 WOL 远程开机）</div><div class="row-desc" id="macAddrDesc" style="font-family:Consolas,monospace">检测中...</div></div>
                 <span class="tag tag-blue">自动同步给 iPad</span>
+              </div>
+
+              <!-- Stage 4 Route 3A (BYOR): User-owned free 1TB/mo Cloudflare TURN or self-hosted coturn -->
+              <div style="margin-top:16px; padding-top:14px; border-top:1px solid var(--border);">
+                <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:8px;">
+                  <div>
+                    <div class="row-title">外网中继（BYOR 可选 · 兜底极端双对称 NAT）</div>
+                    <div class="row-desc">默认优先局域网 / IPv6 / STUN 直连；仅在双对称 NAT 阻断直连时自动走你自己的中继（全程 AES-256-GCM 端到端加密，扫码自动同步至平板/手机）</div>
+                  </div>
+                  <span class="tag tag-amber" id="turnStatusTag">未启用</span>
+                </div>
+
+                <div class="row" style="padding:10px 0;">
+                  <div class="row-title" style="font-size:13px;">中继模式</div>
+                  <select id="sTurnMode" onchange="onTurnModeChange(this.value)">
+                    <option value="off">关闭（仅直连，默认）</option>
+                    <option value="cloudflare">Cloudflare Realtime TURN（免费 1TB/月，推荐）</option>
+                    <option value="custom">自建 TURN / coturn 服务器</option>
+                  </select>
+                </div>
+
+                <div id="turnCfFields" style="display:none; padding:10px 12px; border-radius:10px; background:var(--surface-2); border:1px solid var(--border); margin-bottom:10px;">
+                  <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
+                    <div>
+                      <div class="code-label">Cloudflare TURN Key ID</div>
+                      <input class="text-input" id="sCfKeyId" style="width:100%" placeholder="粘贴 32 位 Key ID" />
+                    </div>
+                    <div>
+                      <div class="code-label">Cloudflare API Token（DPAPI 加密保存）</div>
+                      <input class="text-input" id="sCfApiToken" type="password" style="width:100%" placeholder="粘贴 API Token" />
+                    </div>
+                  </div>
+                </div>
+
+                <div id="turnCustomFields" style="display:none; padding:10px 12px; border-radius:10px; background:var(--surface-2); border:1px solid var(--border); margin-bottom:10px;">
+                  <div style="display:grid; grid-template-columns:1.4fr 1fr 1fr; gap:8px;">
+                    <div>
+                      <div class="code-label">TURN 地址（UDP）</div>
+                      <input class="text-input" id="sTurnUrl" style="width:100%" placeholder="turn:your-server:3478" />
+                    </div>
+                    <div>
+                      <div class="code-label">用户名</div>
+                      <input class="text-input" id="sTurnUser" style="width:100%" placeholder="username" />
+                    </div>
+                    <div>
+                      <div class="code-label">密码（DPAPI 加密）</div>
+                      <input class="text-input" id="sTurnPass" type="password" style="width:100%" placeholder="credential" />
+                    </div>
+                  </div>
+                </div>
+
+                <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:6px;">
+                  <button class="btn btn-primary" onclick="saveTurnConfig()">保存中继配置</button>
+                  <button class="btn" id="btnTurnTest" onclick="testTurnConnectivity()">一键测试连通性</button>
+                </div>
+                <div class="health-box" id="turnTestResultBox" style="display:none; margin-top:10px;"></div>
+
+                <details style="margin-top:10px; font-size:12px; color:var(--text-2); background:var(--surface-2); border:1px solid var(--border); border-radius:10px; padding:9px 12px;">
+                  <summary style="cursor:pointer; font-weight:600; color:var(--brand);">1 分钟免费领取 1TB/月 Cloudflare TURN 图文向导（0 元/月，永久防盗刷）</summary>
+                  <ol style="margin:8px 0 2px 18px; line-height:1.7;">
+                    <li>免费登录 <b>dash.cloudflare.com</b>，左侧进入 <b>Realtime → TURN Keys</b>；</li>
+                    <li>点击 <b>Create TURN Key</b>，输入名称（如 <code>Strata</code>）后确认创建；</li>
+                    <li>复制页面显示的 <b>TURN Token ID (Key ID)</b> 与 <b>API Token</b>，粘贴到上方输入框并点击「保存中继配置」；</li>
+                    <li>点击「一键测试连通性」看到绿色延迟提示后即就绪！之后电脑会自动通过端到端加密信令将中继同步给你的 iPad / iPhone，每月独享 1,000 GB 免费高速流量。</li>
+                  </ol>
+                </details>
               </div>
             </div>
           </div>
@@ -1060,6 +1140,88 @@ async function openSaveDir() {
   await fetch('/api/open-save-dir', { method: 'POST' });
 }
 
+function toggleHdr10(checked) {
+  const patch = { hdr_enabled: checked };
+  if (checked) {
+    patch.true_color_444 = false;
+    const el444 = document.getElementById('sYuv444');
+    if (el444) el444.checked = false;
+  }
+  saveSettingPatch(patch);
+}
+
+function toggleYuv444(checked) {
+  const patch = { true_color_444: checked };
+  if (checked) {
+    patch.hdr_enabled = false;
+    const elHdr = document.getElementById('sHdr10');
+    if (elHdr) elHdr.checked = false;
+  }
+  saveSettingPatch(patch);
+}
+
+function onTurnModeChange(mode) {
+  document.getElementById('turnCfFields').style.display = mode === 'cloudflare' ? 'block' : 'none';
+  document.getElementById('turnCustomFields').style.display = mode === 'custom' ? 'block' : 'none';
+}
+
+async function saveTurnConfig() {
+  const mode = document.getElementById('sTurnMode').value;
+  const payload = {
+    turn_mode: mode,
+    cf_turn_key_id: (document.getElementById('sCfKeyId').value || '').trim(),
+    cf_api_token: (document.getElementById('sCfApiToken').value || '').trim(),
+    turn_server_url: (document.getElementById('sTurnUrl').value || '').trim(),
+    turn_username: (document.getElementById('sTurnUser').value || '').trim(),
+    turn_credential: (document.getElementById('sTurnPass').value || '').trim(),
+  };
+  const res = await fetch('/api/turn-config', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  const j = await res.json();
+  if (j.ok) {
+    document.getElementById('sCfApiToken').value = '';
+    document.getElementById('sTurnPass').value = '';
+  }
+  toast(j.message || '中继配置已保存');
+  refreshAll(false);
+}
+
+async function testTurnConnectivity() {
+  const btn = document.getElementById('btnTurnTest');
+  const box = document.getElementById('turnTestResultBox');
+  btn.disabled = true;
+  btn.textContent = '正在测速...';
+  box.style.display = 'block';
+  box.textContent = '正在向 TURN 服务器发起 RFC 5766 Allocate 连通性测试...';
+  try {
+    const payload = {
+      turn_mode: document.getElementById('sTurnMode').value,
+      cf_turn_key_id: (document.getElementById('sCfKeyId').value || '').trim(),
+      cf_api_token: (document.getElementById('sCfApiToken').value || '').trim(),
+      turn_server_url: (document.getElementById('sTurnUrl').value || '').trim(),
+      turn_username: (document.getElementById('sTurnUser').value || '').trim(),
+      turn_credential: (document.getElementById('sTurnPass').value || '').trim(),
+    };
+    const res = await fetch('/api/turn-test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const j = await res.json();
+    box.style.borderColor = j.ok ? 'rgba(16,185,129,0.4)' : 'rgba(239,68,68,0.4)';
+    box.style.background = j.ok ? 'var(--green-soft)' : 'rgba(239,68,68,0.08)';
+    box.textContent = j.message || (j.ok ? '连通成功' : '测试失败');
+  } catch (e) {
+    box.textContent = '测试请求异常: ' + String(e);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '一键测试连通性';
+  }
+}
+
 function renderPairedDevices() {
   if (!snapshot) return;
   const q = (document.getElementById('deviceSearch').value || '').trim().toLowerCase();
@@ -1158,6 +1320,9 @@ async function refreshAll(forceThumb) {
     if (nh.has_global_ipv6) {
       pV6.textContent = '公网 IPv6 直连';
       pV6.className = 'mini-pill ok';
+    } else if (nh.turn_relay_active) {
+      pV6.textContent = '自定义中继就绪';
+      pV6.className = 'mini-pill ok';
     } else if (hasMesh) {
       pV6.textContent = '组网直连';
       pV6.className = 'mini-pill ok';
@@ -1184,6 +1349,9 @@ async function refreshAll(forceThumb) {
     (nh.mesh_ips || []).forEach(ip => {
       addrHtml += `<div class="addr-chip"><span>${ip}:${uport}</span><span class="tag tag-green">虚拟组网</span></div>`;
     });
+    if (nh.turn_relay_addr) {
+      addrHtml += `<div class="addr-chip"><span>${nh.turn_relay_addr}</span><span class="tag tag-green">自定义中继</span></div>`;
+    }
     if (nh.stun_public_addr) {
       const natTag = (nh.nat_type || '').includes('Symmetric') ? '对称 NAT' : 'STUN 打洞';
       addrHtml += `<div class="addr-chip"><span>${nh.stun_public_addr}</span><span class="tag tag-blue">${natTag}</span></div>`;
@@ -1191,6 +1359,35 @@ async function refreshAll(forceThumb) {
     document.getElementById('assistAddrList').innerHTML = addrHtml;
     document.getElementById('assistHealthBox').textContent = nh.ipv6_diagnostic || '';
     document.getElementById('netDiagDesc').textContent = nh.ipv6_diagnostic || '';
+
+    // Native NVENC hardware capability badges (honest hardware-gated toggles)
+    const hdrTag = document.getElementById('tagHdrCap');
+    const hdrInput = document.getElementById('sHdr10');
+    if (hdrTag && hdrInput) {
+      hdrTag.textContent = nh.supports_hdr10 ? '原生 NVENC 已就绪' : '需 NVIDIA 显卡';
+      hdrTag.className = nh.supports_hdr10 ? 'tag tag-green' : 'tag tag-amber';
+      hdrInput.disabled = !nh.supports_hdr10;
+    }
+    const c444Tag = document.getElementById('tag444Cap');
+    const c444Input = document.getElementById('sYuv444');
+    if (c444Tag && c444Input) {
+      c444Tag.textContent = nh.supports_yuv444 ? '原生 NVENC 已就绪' : '需 NVIDIA 显卡';
+      c444Tag.className = nh.supports_yuv444 ? 'tag tag-green' : 'tag tag-amber';
+      c444Input.disabled = !nh.supports_yuv444;
+    }
+    const turnTag = document.getElementById('turnStatusTag');
+    if (turnTag) {
+      if (nh.turn_relay_active && nh.turn_relay_addr) {
+        turnTag.textContent = '中继在线 · ' + nh.turn_relay_addr;
+        turnTag.className = 'tag tag-green';
+      } else if ((data.settings.turn_mode || 'off') !== 'off') {
+        turnTag.textContent = '正在建立中继...';
+        turnTag.className = 'tag tag-blue';
+      } else {
+        turnTag.textContent = '未启用（直连优先）';
+        turnTag.className = 'tag tag-amber';
+      }
+    }
     const idEl = document.getElementById('idFpDesc');
     if (idEl && data.identity_fingerprint) idEl.textContent = `SHA-256 指纹：${data.identity_fingerprint}`;
     const macEl = document.getElementById('macAddrDesc');
@@ -1213,6 +1410,20 @@ async function refreshAll(forceThumb) {
       document.getElementById('sCodec').value = s.default_codec;
       document.getElementById('sMaxFps').value = String(s.max_fps);
       document.getElementById('sFullRange').checked = s.full_range_sdr !== false;
+      document.getElementById('sHdr10').checked = !!s.hdr_enabled;
+      document.getElementById('sYuv444').checked = !!s.true_color_444;
+      const tMode = s.turn_mode || 'off';
+      document.getElementById('sTurnMode').value = tMode;
+      onTurnModeChange(tMode);
+      document.getElementById('sCfKeyId').value = s.cf_turn_key_id || '';
+      if (s.cf_turn_api_token_dpapi_b64) {
+        document.getElementById('sCfApiToken').placeholder = '已 DPAPI 加密保存（留空保持不变）';
+      }
+      document.getElementById('sTurnUrl').value = s.turn_server_url || '';
+      document.getElementById('sTurnUser').value = s.turn_username || '';
+      if (s.turn_credential_dpapi_b64) {
+        document.getElementById('sTurnPass').placeholder = '已 DPAPI 加密保存（留空保持不变）';
+      }
       document.getElementById('sAllowInput').checked = s.allow_input_control;
       document.getElementById('sAllowClip').checked = s.allow_clipboard;
       document.getElementById('sAllowFile').checked = s.allow_file_transfer;

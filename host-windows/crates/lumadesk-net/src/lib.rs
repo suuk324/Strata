@@ -9,6 +9,7 @@ pub mod signaling;
 pub mod state;
 pub mod stun;
 pub mod terminal;
+pub mod turn;
 pub mod wol;
 
 pub use server::{disable_udp_connreset, HostServer};
