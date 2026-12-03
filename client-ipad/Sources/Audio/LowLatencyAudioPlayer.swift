@@ -188,15 +188,15 @@ final class LowLatencyAudioPlayer {
             return nil
         }
         let frames = max(expectedFrames, 480)
-        guard let inBuf = AVAudioCompressedBuffer(
+        let inBuf = AVAudioCompressedBuffer(
             format: inFmt,
             packetCapacity: 1,
             maximumPacketSize: opusPayload.count
-        ),
-              let outBuf = AVAudioPCMBuffer(
-                  pcmFormat: pcmFormat,
-                  frameCapacity: AVAudioFrameCount(frames)
-              ) else {
+        )
+        guard let outBuf = AVAudioPCMBuffer(
+            pcmFormat: pcmFormat,
+            frameCapacity: AVAudioFrameCount(frames)
+        ) else {
             return nil
         }
 
