@@ -3,17 +3,20 @@ host-windows/target/
 *.rs.bk
 *.pdb
 流光远程.exe
+Strata.exe
 
 # Local runtime state / diagnostics (never commit secrets or PINs!)
 **/lumadesk_host_state.json
 **/host_config.json
 **/lumadesk_diagnostics_*.json
+**/strata_diagnostics_*.json
 *.log
 
 # Apple / Xcode / SwiftPM artifacts
 client-ipad/.build/
 client-ipad/build/
 client-ipad/LumaDesk.xcodeproj/
+client-ipad/Strata.xcodeproj/
 client-ipad/Info.plist
 .DS_Store
 xcuserdata/

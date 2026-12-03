@@ -1,6 +1,6 @@
-name: LumaDesk
+name: Strata
 options:
-  bundleIdPrefix: com.lumadesk
+  bundleIdPrefix: com.strata
   deploymentTarget:
     iOS: "16.0"
   xcodeVersion: "16.0"
@@ -8,23 +8,27 @@ settings:
   base:
     SWIFT_VERSION: "5.9"
     TARGETED_DEVICE_FAMILY: "1,2"
-    MARKETING_VERSION: "2.0.0"
-    CURRENT_PROJECT_VERSION: "2"
+    MARKETING_VERSION: "2.1.0"
+    CURRENT_PROJECT_VERSION: "3"
     ENABLE_BITCODE: NO
 targets:
-  LumaDesk:
+  Strata:
     type: application
     platform: iOS
     sources:
       - path: Sources
+      - path: Assets.xcassets
     info:
       path: Info.plist
       properties:
-        CFBundleDisplayName: 流光远程
-        CFBundleName: LumaDesk
-        CFBundleShortVersionString: "2.0.0"
-        CFBundleVersion: "2"
-        UILaunchScreen: {}
+        CFBundleDisplayName: 叠境
+        CFBundleName: Strata
+        CFBundleShortVersionString: "2.1.0"
+        CFBundleVersion: "3"
+        UILaunchScreen:
+          UIColorName: LaunchBg
+          UIImageName: LaunchIcon
+          UIImageRespectsSafeAreaInsets: true
         UIRequiresFullScreen: true
         UIStatusBarHidden: true
         UIViewControllerBasedStatusBarAppearance: true
@@ -40,18 +44,19 @@ targets:
           - UIInterfaceOrientationLandscapeRight
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationPortraitUpsideDown
-        NSLocalNetworkUsageDescription: "流光远程需要访问本地网络以发现并高速直连你的 Windows 电脑。"
+        NSLocalNetworkUsageDescription: "叠境 (Strata) 需要访问本地网络以发现并高速直连你的 Windows 电脑。"
         NSBonjourServices:
           - _lumadesk._udp
-        NSCameraUsageDescription: "流光远程需要使用相机扫描电脑端二维码以一键安全配对。"
+        NSCameraUsageDescription: "叠境 (Strata) 需要使用相机扫描电脑端二维码以一键安全配对。"
         UIBackgroundModes:
           - audio
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.lumadesk.ipad
+        PRODUCT_BUNDLE_IDENTIFIER: com.strata.app
         INFOPLIST_FILE: Info.plist
         GENERATE_INFOPLIST_FILE: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: ""
         SWIFT_EMIT_LOC_STRINGS: NO

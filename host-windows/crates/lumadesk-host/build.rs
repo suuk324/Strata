@@ -25,7 +25,7 @@ fn find_rc_exe() -> Option<PathBuf> {
 }
 
 fn main() {
-    println!("cargo:rerun-if-changed=assets/lumadesk.ico");
+    println!("cargo:rerun-if-changed=assets/strata.ico");
     println!("cargo:rerun-if-changed=assets/app.rc");
     println!("cargo:rerun-if-changed=assets/app.manifest");
 
@@ -41,7 +41,7 @@ fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let rc_path = manifest_dir.join("assets").join("app.rc");
-    let res_path = out_dir.join("lumadesk_app.res");
+    let res_path = out_dir.join("strata_app.res");
 
     let status = Command::new(&rc_exe)
         .current_dir(manifest_dir.join("assets"))

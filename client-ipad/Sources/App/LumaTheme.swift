@@ -35,34 +35,34 @@ enum QualityPreset: String, Codable, CaseIterable, Identifiable {
 }
 
 enum LumaTheme {
-    static let brandBlue = Color(red: 22.0 / 255.0, green: 119.0 / 255.0, blue: 255.0 / 255.0)
-    static let brandCyan = Color(red: 0.0 / 255.0, green: 194.0 / 255.0, blue: 255.0 / 255.0)
+    static let brandBlue = Color(red: 0.0 / 255.0, green: 122.0 / 255.0, blue: 255.0 / 255.0)
+    static let brandCyan = Color(red: 59.0 / 255.0, green: 130.0 / 255.0, blue: 246.0 / 255.0)
     static let onlineGreen = Color(red: 16.0 / 255.0, green: 185.0 / 255.0, blue: 129.0 / 255.0)
     static let warnAmber = Color(red: 245.0 / 255.0, green: 158.0 / 255.0, blue: 11.0 / 255.0)
     static let dangerRed = Color(red: 239.0 / 255.0, green: 68.0 / 255.0, blue: 68.0 / 255.0)
 
     static func canvas(_ scheme: ColorScheme) -> Color {
         scheme == .dark
-            ? Color(red: 18.0 / 255.0, green: 20.0 / 255.0, blue: 24.0 / 255.0)
-            : Color(red: 244.0 / 255.0, green: 246.0 / 255.0, blue: 250.0 / 255.0)
+            ? Color(red: 17.0 / 255.0, green: 21.0 / 255.0, blue: 32.0 / 255.0)
+            : Color(red: 245.0 / 255.0, green: 247.0 / 255.0, blue: 251.0 / 255.0)
     }
 
     static func sidebar(_ scheme: ColorScheme) -> Color {
         scheme == .dark
-            ? Color(red: 23.0 / 255.0, green: 26.0 / 255.0, blue: 32.0 / 255.0)
+            ? Color(red: 21.0 / 255.0, green: 25.0 / 255.0, blue: 38.0 / 255.0)
             : Color.white
     }
 
     static func card(_ scheme: ColorScheme) -> Color {
         scheme == .dark
-            ? Color(red: 29.0 / 255.0, green: 33.0 / 255.0, blue: 41.0 / 255.0)
+            ? Color(red: 26.0 / 255.0, green: 31.0 / 255.0, blue: 46.0 / 255.0)
             : Color.white
     }
 
     static func surfaceSecondary(_ scheme: ColorScheme) -> Color {
         scheme == .dark
-            ? Color(red: 36.0 / 255.0, green: 41.0 / 255.0, blue: 52.0 / 255.0)
-            : Color(red: 246.0 / 255.0, green: 248.0 / 255.0, blue: 252.0 / 255.0)
+            ? Color(red: 33.0 / 255.0, green: 39.0 / 255.0, blue: 56.0 / 255.0)
+            : Color(red: 247.0 / 255.0, green: 249.0 / 255.0, blue: 252.0 / 255.0)
     }
 
     static func border(_ scheme: ColorScheme) -> Color {

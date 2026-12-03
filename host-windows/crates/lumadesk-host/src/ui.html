@@ -3,22 +3,22 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>LumaDesk 流光远程</title>
+<title>Strata 叠境</title>
 <style>
   :root, [data-theme="light"] {
-    --bg: #F4F6FA;
+    --bg: #F5F7FB;
     --sidebar: #FFFFFF;
     --surface: #FFFFFF;
     --surface-2: #F7F9FC;
     --surface-hover: #EEF3FA;
-    --border: #E6EAF2;
+    --border: #E5E9F0;
     --border-strong: #D5DCE8;
-    --text: #151922;
+    --text: #141821;
     --text-2: #5A657A;
     --text-3: #8C97AC;
-    --brand: #1677FF;
-    --brand-hover: #0F62DB;
-    --brand-soft: rgba(22, 119, 255, 0.09);
+    --brand: #007AFF;
+    --brand-hover: #0066DB;
+    --brand-soft: rgba(0, 122, 255, 0.09);
     --green: #10B981;
     --green-soft: rgba(16, 185, 129, 0.11);
     --amber: #F59E0B;
@@ -28,32 +28,32 @@
     --shadow-sm: 0 2px 8px rgba(15, 23, 42, 0.04);
     --shadow-md: 0 10px 30px rgba(15, 23, 42, 0.08);
     --shadow-modal: 0 24px 64px rgba(15, 23, 42, 0.22);
-    --thumb-bg: linear-gradient(135deg, #dbeafe, #e0e7ff);
+    --thumb-bg: linear-gradient(135deg, #e2e8f0, #eef2f7);
   }
   [data-theme="dark"] {
-    --bg: #121418;
-    --sidebar: #171A20;
-    --surface: #1D2129;
-    --surface-2: #242934;
-    --surface-hover: #2A303D;
-    --border: rgba(255, 255, 255, 0.07);
-    --border-strong: rgba(255, 255, 255, 0.14);
-    --text: #EFF3FA;
+    --bg: #111520;
+    --sidebar: #151926;
+    --surface: #1A1F2E;
+    --surface-2: #212738;
+    --surface-hover: #283044;
+    --border: rgba(255, 255, 255, 0.08);
+    --border-strong: rgba(255, 255, 255, 0.15);
+    --text: #F1F5FA;
     --text-2: #9AA5B8;
     --text-3: #68748A;
-    --brand: #2580FF;
-    --brand-hover: #3B8DFF;
-    --brand-soft: rgba(37, 128, 255, 0.16);
+    --brand: #3B82F6;
+    --brand-hover: #60A5FA;
+    --brand-soft: rgba(59, 130, 246, 0.16);
     --green: #10B981;
     --green-soft: rgba(16, 185, 129, 0.16);
     --amber: #F59E0B;
     --amber-soft: rgba(245, 158, 11, 0.16);
     --red: #F87171;
     --red-soft: rgba(248, 113, 113, 0.16);
-    --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.22);
-    --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.35);
+    --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.24);
+    --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.38);
     --shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.65);
-    --thumb-bg: linear-gradient(135deg, #1e293b, #0f172a);
+    --thumb-bg: linear-gradient(135deg, #1b2234, #0f131d);
   }
 
   * { box-sizing: border-box; user-select: none; }
@@ -82,13 +82,14 @@
     padding: 0 8px; cursor: default;
   }
   .brand-mark {
-    width: 32px; height: 32px; border-radius: 9px;
-    background: linear-gradient(135deg, #1677FF, #00C2FF);
-    display: grid; place-items: center; flex-shrink: 0;
-    box-shadow: 0 4px 12px rgba(22, 119, 255, 0.30);
+    width: 34px; height: 34px; border-radius: 9px;
+    overflow: hidden; flex-shrink: 0;
+    display: grid; place-items: center;
+    box-shadow: 0 4px 12px rgba(15, 23, 42, 0.22);
   }
-  .brand-name { font-size: 15.5px; font-weight: 700; letter-spacing: 0.2px; }
-  .brand-sub { font-size: 10.5px; color: var(--text-3); margin-top: 1px; }
+  .brand-mark img { width: 100%; height: 100%; display: block; object-fit: cover; }
+  .brand-name { font-size: 15.5px; font-weight: 700; letter-spacing: -0.01em; }
+  .brand-sub { font-size: 11px; color: var(--text-3); margin-top: 1px; }
 
   .nav-group { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; }
   .nav-item {
@@ -433,13 +434,11 @@
   <aside class="sidebar">
     <div class="brand-drag" onmousedown="if(event.button===0) hostIpc('drag')" ondblclick="hostIpc('maximize')">
       <div class="brand-mark">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-          <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
-        </svg>
+        <img src="/api/brand-icon.png" alt="Strata" />
       </div>
       <div>
-        <div class="brand-name">流光远程</div>
-        <div class="brand-sub">LumaDesk 2.0</div>
+        <div class="brand-name">Strata</div>
+        <div class="brand-sub">叠境 · 2.1</div>
       </div>
     </div>
 
@@ -813,7 +812,7 @@
 <div class="modal-mask" id="qrModal" onclick="if(event.target===this) closeQrModal()">
   <div class="modal">
     <div style="font-size:16px; font-weight:700;">iPad / iPhone 扫码一键连接</div>
-    <div style="font-size:12.5px; color:var(--text-3); margin-top:4px;">打开「流光远程」App 点右上角扫码即可自动绑定与直连</div>
+    <div style="font-size:12.5px; color:var(--text-3); margin-top:4px;">打开「叠境 (Strata)」App 点右上角扫码即可自动绑定与直连</div>
     <div class="qr-frame" id="modalQrBox"></div>
     <div style="font-family:Consolas,monospace; font-size:13px; color:var(--text-2); margin-bottom:14px;">
       设备码 <b id="modalCode" style="color:var(--brand)">--- --- ---</b> · 验证码 <b id="modalPin">------</b>
@@ -873,7 +872,7 @@ function switchPage(pageId, btn) {
   document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
   document.getElementById('page-' + pageId).classList.add('active');
   const titles = { devices: '我的设备', assist: '远程协助', files: '文件传输', settings: '设置中心' };
-  document.getElementById('topPageTitle').textContent = titles[pageId] || '流光远程';
+  document.getElementById('topPageTitle').textContent = titles[pageId] || 'Strata 叠境';
   document.getElementById('searchBox').style.display = pageId === 'devices' ? 'block' : 'none';
 }
 

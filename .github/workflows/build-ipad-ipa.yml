@@ -1,4 +1,4 @@
-name: Build & Verify LumaDesk iOS/iPadOS IPA
+name: Build & Verify Strata iOS/iPadOS IPA
 
 on:
   push:
@@ -12,23 +12,23 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Run Cross-Platform Protocol Golden Vector Tests (Swift <-> Rust)
+      - name: Gate 1 — Run Cross-Platform Protocol Golden Vector Tests (Swift <-> Rust)
         working-directory: client-ipad
         run: swift test --verbose
 
       - name: Install XcodeGen
         run: brew install xcodegen
 
-      - name: Generate Xcode Project
+      - name: Generate Xcode Project (Strata)
         working-directory: client-ipad
         run: xcodegen generate
 
-      - name: Build Unsigned Release iOS/iPadOS App
+      - name: Build Unsigned Release iOS/iPadOS App (Strata)
         working-directory: client-ipad
         run: |
           xcodebuild \
-            -project LumaDesk.xcodeproj \
-            -scheme LumaDesk \
+            -project Strata.xcodeproj \
+            -scheme Strata \
             -configuration Release \
             -sdk iphoneos \
             -derivedDataPath build/DerivedData \
@@ -38,37 +38,50 @@ jobs:
             AD_HOC_CODE_SIGNING_ALLOWED=NO \
             build
 
-      - name: Package Unsigned IPA & Generate SideStore source.json
+      - name: Gate 6 — Package Unsigned IPA, Verify Assets & Generate SideStore source.json
         working-directory: client-ipad
         run: |
+          APP_DIR="build/DerivedData/Build/Products/Release-iphoneos/Strata.app"
+          test -f "$APP_DIR/Strata" || (echo "ERROR: Missing Strata binary"; exit 1)
+          test -f "$APP_DIR/default.metallib" || (echo "ERROR: Missing default.metallib"; exit 1)
+          test -f "$APP_DIR/Assets.car" || (echo "ERROR: Missing compiled Assets.car (AppIcon)"; exit 1)
+          ls -la "$APP_DIR"
+
           mkdir -p build/ipa/Payload
-          cp -r build/DerivedData/Build/Products/Release-iphoneos/LumaDesk.app build/ipa/Payload/
+          cp -r "$APP_DIR" build/ipa/Payload/
           cd build/ipa
-          zip -r -y ../LumaDesk.ipa Payload
+          zip -r -y ../Strata.ipa Payload
           cd ..
-          IPA_SIZE=$(stat -f%z LumaDesk.ipa)
+
+          # Gate 6 ZIP structure verification
+          unzip -l Strata.ipa | grep -E "Payload/Strata.app/(Strata|default.metallib|Assets.car)"
+
+          IPA_SIZE=$(stat -f%z Strata.ipa)
           BUILD_DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
           SHORT_SHA="${GITHUB_SHA::7}"
           cat > source.json <<EOF
           {
-            "name": "LumaDesk 流光远程",
-            "identifier": "com.lumadesk.source",
-            "subtitle": "零月费自建超低延迟远程桌面与游戏串流 (iPad + iPhone)",
-            "description": "开源自建个人远程工具 LumaDesk（流光远程）官方 SideStore / AltStore 订阅源。",
+            "name": "Strata 叠境",
+            "identifier": "com.strata.source",
+            "subtitle": "零月费超低延迟远程桌面与游戏串流 (iPad + iPhone)",
+            "description": "Strata（叠境）官方 SideStore / AltStore 订阅源 — 4K 120Hz 原画串流、单 UDP 加密协议与全场景游戏键位映射。",
+            "iconURL": "https://raw.githubusercontent.com/suuk324/LumaDesk-Releases/main/icon.png",
             "apps": [
               {
-                "name": "流光远程",
-                "bundleIdentifier": "com.lumadesk.ipad",
-                "developerName": "LumaDesk",
+                "name": "叠境",
+                "bundleIdentifier": "com.strata.app",
+                "developerName": "Strata",
                 "subtitle": "4K 120Hz 原画低延迟远程桌面与游戏串流",
-                "localizedDescription": "单 UDP 端口复用、Ed25519 防中间人认证、10指自由按键映射、硬件指针分离与抗弱网 FEC/NACK。",
+                "localizedDescription": "Strata（叠境）— 单 UDP 端口复用、Ed25519 防中间人认证、10指自由按键映射、硬件指针分离与抗弱网 FEC/NACK。",
+                "iconURL": "https://raw.githubusercontent.com/suuk324/LumaDesk-Releases/main/icon.png",
+                "tintColor": "#007AFF",
                 "versions": [
                   {
-                    "version": "2.0.0",
+                    "version": "2.1.0",
                     "buildVersion": "${GITHUB_RUN_NUMBER}",
                     "date": "${BUILD_DATE}",
-                    "localizedDescription": "LumaDesk 2.0 (${SHORT_SHA}) — V5 Single-UDP 核心协议、Ed25519 TOFU 防护、iPad+iPhone 适配。",
-                    "downloadURL": "https://github.com/suuk324/LumaDesk-Releases/releases/latest/download/LumaDesk.ipa",
+                    "localizedDescription": "Strata 叠境 v2.1.0 (${SHORT_SHA}) — 全新品牌视觉与空间双层光学玻璃图标、全新 Bundle ID (com.strata.app)。",
+                    "downloadURL": "https://github.com/suuk324/LumaDesk-Releases/releases/latest/download/Strata.ipa",
                     "size": ${IPA_SIZE},
                     "minOSVersion": "16.0"
                   }
@@ -76,8 +89,8 @@ jobs:
                 "appPermissions": {
                   "entitlements": [],
                   "privacy": {
-                    "NSLocalNetworkUsageDescription": "流光远程需要访问本地网络以发现并高速直连你的 Windows 电脑。",
-                    "NSCameraUsageDescription": "流光远程需要使用相机扫描电脑端二维码以一键安全配对。"
+                    "NSLocalNetworkUsageDescription": "叠境 (Strata) 需要访问本地网络以发现并高速直连你的 Windows 电脑。",
+                    "NSCameraUsageDescription": "叠境 (Strata) 需要使用相机扫描电脑端二维码以一键安全配对。"
                   }
                 }
               }
@@ -85,14 +98,14 @@ jobs:
             "news": []
           }
           EOF
-          ls -lh LumaDesk.ipa source.json
+          ls -lh Strata.ipa source.json
           cat source.json
 
-      - name: Upload LumaDesk IPA & SideStore source.json
+      - name: Upload Strata IPA & SideStore source.json
         uses: actions/upload-artifact@v4
         with:
-          name: LumaDesk-iOS-Release
+          name: Strata-iOS-Release
           path: |
-            client-ipad/build/LumaDesk.ipa
+            client-ipad/build/Strata.ipa
             client-ipad/build/source.json
           retention-days: 30

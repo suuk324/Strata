@@ -29,19 +29,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const UI_HTML: &str = include_str!("ui.html");
 const PILL_HTML: &str = include_str!("pill.html");
+const BRAND_ICON_64_PNG: &[u8] = include_bytes!("../assets/strata_64.png");
+const TRAY_ICON_32_RGBA: &[u8] = include_bytes!("../assets/tray_icon_32x32.rgba");
 
 struct SingleInstanceGuard {
     _handle: HANDLE,
 }
 
 impl SingleInstanceGuard {
-    /// Ensures only one LumaDesk Host GUI process runs per user session.
+    /// Ensures only one Strata Host GUI process runs per user session.
     /// If already running, brings the existing window to the foreground and returns `None`.
     fn acquire() -> Option<Self> {
         unsafe {
-            let handle = CreateMutexW(None, false, w!("Global\\LumaDesk_SingleInstance_V2")).ok()?;
+            let handle = CreateMutexW(None, false, w!("Global\\Strata_SingleInstance_V2")).ok()?;
             if GetLastError() == ERROR_ALREADY_EXISTS {
-                if let Ok(hwnd) = FindWindowW(None, w!("LumaDesk 流光远程")) {
+                if let Ok(hwnd) = FindWindowW(None, w!("Strata 叠境")) {
                     if !hwnd.0.is_null() {
                         let _ = ShowWindow(hwnd, SW_RESTORE);
                         let _ = SetForegroundWindow(hwnd);
@@ -196,6 +198,9 @@ fn handle_custom_protocol(
     if method == "GET" && path == "/api/thumbnail.jpg" {
         return build_resp(200, "image/jpeg", shared.get_thumbnail_jpeg());
     }
+    if method == "GET" && path == "/api/brand-icon.png" {
+        return build_resp(200, "image/png", BRAND_ICON_64_PNG.to_vec());
+    }
 
     let server = &shared.server;
     match (method, path) {
@@ -313,7 +318,7 @@ fn handle_custom_protocol(
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            let file = dir.join(format!("lumadesk_diagnostics_{ts}.json"));
+            let file = dir.join(format!("strata_diagnostics_{ts}.json"));
             let msg = match std::fs::write(&file, json) {
                 Ok(_) => {
                     let _ = std::process::Command::new("explorer")
@@ -347,7 +352,8 @@ fn configure_windows_firewall(server: &HostServer) -> String {
     let script = format!(
         "netsh advfirewall firewall delete rule name=\"LumaDesk TCP\" >$null 2>&1; \
          netsh advfirewall firewall delete rule name=\"LumaDesk UDP\" >$null 2>&1; \
-         netsh advfirewall firewall add rule name=\"LumaDesk UDP\" dir=in action=allow protocol=UDP localport=5353,47988,{}",
+         netsh advfirewall firewall delete rule name=\"Strata UDP\" >$null 2>&1; \
+         netsh advfirewall firewall add rule name=\"Strata UDP\" dir=in action=allow protocol=UDP localport=5353,47988,{}",
         st.media_port
     );
     let status = std::process::Command::new("powershell")
@@ -370,61 +376,9 @@ fn configure_windows_firewall(server: &HostServer) -> String {
     }
 }
 
-/// Generates a crisp 32x32 RGBA UU-blue brand icon for the Windows system tray & taskbar.
+/// Loads the supersampled 32x32 RGBA Strata optical-glass icon for the Windows system tray & taskbar.
 fn build_brand_rgba_icon() -> (Vec<u8>, u32, u32) {
-    let size = 32u32;
-    let mut rgba = vec![0u8; (size * size * 4) as usize];
-    for y in 0..size {
-        for x in 0..size {
-            let idx = ((y * size + x) * 4) as usize;
-            let dx = if x < 8 {
-                8 - x
-            } else if x >= size - 8 {
-                x - (size - 9)
-            } else {
-                0
-            };
-            let dy = if y < 8 {
-                8 - y
-            } else if y >= size - 8 {
-                y - (size - 9)
-            } else {
-                0
-            };
-            if dx * dx + dy * dy > 64 {
-                continue;
-            }
-            let t = (x + y) as f32 / (2.0 * size as f32);
-            let r = (22.0 * (1.0 - t)) as u8;
-            let g = (119.0 + (194.0 - 119.0) * t) as u8;
-            let b = 255u8;
-
-            let xf = x as f32;
-            let yf = y as f32;
-            let in_bolt = (yf >= 6.0
-                && yf <= 17.0
-                && xf >= (18.0 - (yf - 6.0) * 0.72)
-                && xf <= (22.0 - (yf - 6.0) * 0.55))
-                || (yf >= 14.0 && yf <= 18.0 && xf >= 10.0 && xf <= 22.0)
-                || (yf >= 16.0
-                    && yf <= 26.0
-                    && xf >= (15.5 - (yf - 16.0) * 0.52)
-                    && xf <= (21.5 - (yf - 16.0) * 0.72));
-
-            if in_bolt {
-                rgba[idx] = 255;
-                rgba[idx + 1] = 255;
-                rgba[idx + 2] = 255;
-                rgba[idx + 3] = 255;
-            } else {
-                rgba[idx] = r;
-                rgba[idx + 1] = g;
-                rgba[idx + 2] = b;
-                rgba[idx + 3] = 255;
-            }
-        }
-    }
-    (rgba, size, size)
+    (TRAY_ICON_32_RGBA.to_vec(), 32, 32)
 }
 
 #[derive(Debug, Clone)]
@@ -438,7 +392,7 @@ enum AppEvent {
 }
 
 fn init_logging_and_panic_hook() {
-    let rolling = RollingLogWriter::new(default_logs_dir(), "lumadesk.log");
+    let rolling = RollingLogWriter::new(default_logs_dir(), "strata.log");
     let writer_clone = rolling.clone();
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
@@ -464,7 +418,7 @@ fn init_logging_and_panic_hook() {
 }
 
 fn show_error_dialog(message: &str) {
-    let title: Vec<u16> = "LumaDesk 流光远程 — 启动失败\0".encode_utf16().collect();
+    let title: Vec<u16> = "Strata 叠境 — 启动失败\0".encode_utf16().collect();
     let body: Vec<u16> = format!("{message}\0").encode_utf16().collect();
     unsafe {
         MessageBoxW(
@@ -478,7 +432,7 @@ fn show_error_dialog(message: &str) {
 
 fn webview_data_dir(subdir: &str) -> PathBuf {
     let base = std::env::var("LOCALAPPDATA")
-        .map(|d| PathBuf::from(d).join("LumaDesk").join("WebView2"))
+        .map(|d| PathBuf::from(d).join("Strata").join("WebView2"))
         .unwrap_or_else(|_| default_appdata_dir().join("WebView2"));
     let dir = base.join(subdir);
     let _ = std::fs::create_dir_all(&dir);
@@ -488,12 +442,12 @@ fn webview_data_dir(subdir: &str) -> PathBuf {
 fn main() {
     let headless = std::env::args().any(|a| a == "--headless");
     if let Err(e) = run_app(headless) {
-        error!("LumaDesk Host fatal startup error: {e:#}");
+        error!("Strata Host fatal startup error: {e:#}");
         if headless {
             eprintln!("Error: {e:#}");
         } else {
             show_error_dialog(&format!(
-                "程序启动遇到问题：\n\n{e:#}\n\n请确认系统已安装 Microsoft Edge WebView2 Runtime。\n详细日志：%APPDATA%\\LumaDesk\\logs\\lumadesk.log"
+                "程序启动遇到问题：\n\n{e:#}\n\n请确认系统已安装 Microsoft Edge WebView2 Runtime。\n详细日志：%APPDATA%\\Strata\\logs\\strata.log"
             ));
         }
         std::process::exit(1);
@@ -591,10 +545,10 @@ fn run_app(headless: bool) -> Result<()> {
     let tray_img = TrayIconImg::from_rgba(rgba, iw, ih).context("构建系统托盘图标失败")?;
 
     let tray_menu = Menu::new();
-    let item_show = MenuItem::new("打开 LumaDesk 流光远程", true, None);
+    let item_show = MenuItem::new("打开 Strata 叠境", true, None);
     let item_pin = MenuItem::new("刷新安全验证码", true, None);
     let item_disc = MenuItem::new("断开当前远程连接", true, None);
-    let item_quit = MenuItem::new("退出流光远程", true, None);
+    let item_quit = MenuItem::new("退出 Strata 叠境", true, None);
     let id_show = item_show.id().clone();
     let id_pin = item_pin.id().clone();
     let id_disc = item_disc.id().clone();
@@ -607,7 +561,7 @@ fn run_app(headless: bool) -> Result<()> {
 
     let tray_icon = match TrayIconBuilder::new()
         .with_menu(Box::new(tray_menu))
-        .with_tooltip("LumaDesk 流光远程 — 等待连接")
+        .with_tooltip("Strata 叠境 — 等待连接")
         .with_icon(tray_img)
         .build()
     {
@@ -643,9 +597,9 @@ fn run_app(headless: bool) -> Result<()> {
         }
     }));
 
-    // Main frameless UU-4.0 style desktop window served via zero-port `lumadesk` custom protocol
+    // Main frameless desktop window served via zero-port custom protocol
     let main_window = WindowBuilder::new()
-        .with_title("LumaDesk 流光远程")
+        .with_title("Strata 叠境")
         .with_decorations(false)
         .with_window_icon(win_icon)
         .with_inner_size(LogicalSize::new(1080.0, 700.0))
@@ -688,7 +642,7 @@ fn run_app(headless: bool) -> Result<()> {
         .unwrap_or_else(|| LogicalPosition::new(400.0, 640.0));
 
     let pill_window = WindowBuilder::new()
-        .with_title("LumaDesk Status")
+        .with_title("Strata Status")
         .with_decorations(false)
         .with_transparent(true)
         .with_always_on_top(true)

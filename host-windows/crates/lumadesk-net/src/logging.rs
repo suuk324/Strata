@@ -1,4 +1,4 @@
-//! Structured size-bounded rolling file logger (5 MB × 5 files max) in `%APPDATA%\LumaDesk\logs\`.
+//! Structured size-bounded rolling file logger (5 MB × 5 files max) in `%APPDATA%\Strata\logs\`.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -10,11 +10,20 @@ const MAX_ROTATED_FILES: usize = 5;
 
 pub fn default_appdata_dir() -> PathBuf {
     if let Ok(appdata) = std::env::var("APPDATA") {
-        let dir = PathBuf::from(appdata).join("LumaDesk");
+        let root = PathBuf::from(&appdata);
+        let dir = root.join("Strata");
         let _ = std::fs::create_dir_all(&dir);
+
+        // Seamless one-time migration from legacy %APPDATA%\LumaDesk so paired devices & settings persist
+        let legacy_dir = root.join("LumaDesk");
+        let new_cfg = dir.join("host_config.json");
+        let legacy_cfg = legacy_dir.join("host_config.json");
+        if !new_cfg.exists() && legacy_cfg.exists() {
+            let _ = std::fs::copy(&legacy_cfg, &new_cfg);
+        }
         return dir;
     }
-    PathBuf::from("LumaDeskData")
+    PathBuf::from("StrataData")
 }
 
 pub fn default_logs_dir() -> PathBuf {
@@ -105,7 +114,7 @@ impl Write for RollingLogWriter {
 
 /// Collects a sanitized diagnostic summary string (strictly stripping PINs, passwords, tokens, and private keys).
 pub fn read_recent_logs_sanitized(max_bytes: usize) -> String {
-    let path = default_logs_dir().join("lumadesk.log");
+    let path = default_logs_dir().join("strata.log");
     let raw = std::fs::read_to_string(&path).unwrap_or_default();
     let tail = if raw.len() > max_bytes {
         &raw[raw.len() - max_bytes..]

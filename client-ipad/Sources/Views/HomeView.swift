@@ -128,7 +128,7 @@ struct HomeView: View {
                 pendingDiscoveredHost = nil
             }
         } message: {
-            Text("在电脑端「流光远程 → 远程协助」查看当前验证码，首次配对后下次一键直连。")
+            Text("在电脑端「叠境 (Strata) → 远程协助」查看当前验证码，首次配对后下次一键直连。")
         }
         .alert("功能提示", isPresented: Binding(
             get: { comingSoonAlert != nil },
@@ -144,17 +144,15 @@ struct HomeView: View {
     private var ipadSidebar: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10)
-                        .fill(LinearGradient(colors: [LumaTheme.brandBlue, LumaTheme.brandCyan], startPoint: .topLeading, endPoint: .bottomTrailing))
-                        .frame(width: 36, height: 36)
-                    Image(systemName: "bolt.fill")
-                        .font(.system(size: 17, weight: .bold))
-                        .foregroundStyle(.white)
-                }
+                Image("LaunchIcon")
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 36, height: 36)
+                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .shadow(color: Color.black.opacity(0.18), radius: 6, y: 2)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("流光远程").font(.system(size: 16, weight: .bold))
-                    Text("LumaDesk 2.0").font(.caption2).foregroundStyle(.secondary)
+                    Text("Strata").font(.system(size: 16, weight: .bold))
+                    Text("叠境 · 2.1").font(.caption2).foregroundStyle(.secondary)
                 }
             }
             .padding(.horizontal, 10)
@@ -346,7 +344,7 @@ struct HomeView: View {
                     if discovery.discoveredHosts.isEmpty {
                         HStack(spacing: 12) {
                             ProgressView()
-                            Text("正在搜索同一 Wi-Fi 下运行的「流光远程」Windows 电脑端...")
+                            Text("正在搜索同一 Wi-Fi 下运行的「叠境 (Strata)」Windows 电脑端...")
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                         }
@@ -409,7 +407,7 @@ struct HomeView: View {
                 .padding(isCompact ? 16 : 24)
             }
             .background(LumaTheme.canvas(scheme))
-            .navigationTitle(isCompact ? "流光远程" : "")
+            .navigationTitle(isCompact ? "叠境" : "")
             .navigationBarTitleDisplayMode(.inline)
         }
     }

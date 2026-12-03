@@ -151,7 +151,7 @@ pub fn evaluate_network_health(
         "当前物理网卡暂未分到公网 IPv6（局域网可正常高速直连；外网建议开启光猫/路由器 IPv6 或通过免费加密信令 STUN 打洞）。".to_string()
     };
     if inv.tun_proxy_detected {
-        diag.push_str(" 检测到代理 TUN 虚拟网卡 (198.18.x.x)，已自动过滤避开；外网打洞建议将 LumaDesk 加入代理直连规则。");
+        diag.push_str(" 检测到代理 TUN 虚拟网卡 (198.18.x.x)，已自动过滤避开；外网打洞建议将 Strata 加入代理直连规则。");
     }
     NetworkHealth {
         has_global_ipv6,
