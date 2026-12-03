@@ -25,6 +25,9 @@ struct StreamSurfaceView: UIViewRepresentable {
     @Binding var zoomScale: CGFloat
     var viewOnly: Bool = false
     var pointerSensitivity: Double = 1.65
+    var naturalScrolling: Bool = true
+    var smoothPacing: Bool = false
+    var onThreeFingerSwipeUp: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(session: session, pipManager: pipManager)
@@ -41,7 +44,10 @@ struct StreamSurfaceView: UIViewRepresentable {
         uiView.controlMode = controlMode
         uiView.viewOnly = viewOnly
         uiView.pointerSensitivity = CGFloat(pointerSensitivity)
+        uiView.naturalScrolling = naturalScrolling
+        uiView.onThreeFingerSwipeUp = onThreeFingerSwipeUp
         uiView.renderer?.fillScreen = fillScreen
+        uiView.renderer?.smoothPacing = smoothPacing
         uiView.renderer?.zoomScale = Float(zoomScale)
     }
 
@@ -77,19 +83,31 @@ struct StreamSurfaceView: UIViewRepresentable {
     }
 }
 
-final class StreamMTKContainerView: UIView, UIGestureRecognizerDelegate {
+/// Stage 3 Hardcore Touch & Gesture Surface:
+/// - Trackpad Tap-and-Hold Drag (double-tap + drag holds Left Mouse cleanly for text/window selection!)
+/// - Two-finger scroll with Natural/Traditional toggle + damped momentum inertia
+/// - Three-finger swipe gestures (Left/Right -> Alt+Tab, Up -> toggle shortcut keyboard)
+/// - Direct touch subtle visual tap ripple + Apple Pencil hover/direct precision/double-tap right-click
+final class StreamMTKContainerView: UIView, UIGestureRecognizerDelegate, UIPencilInteractionDelegate {
     let mtkView = MTKView()
     var renderer: MetalVideoRenderer?
     let session: LumaStreamSession
     var controlMode: TouchControlMode = .trackpad
     var viewOnly: Bool = false
     var pointerSensitivity: CGFloat = 1.65
+    var naturalScrolling: Bool = true
+    var onThreeFingerSwipeUp: (() -> Void)?
 
     private var activeTouchPrev: CGPoint = .zero
     private var twoFingerPrevY: CGFloat = 0
     private var isDraggingLeft = false
     private var touchStartTime: CFTimeInterval = 0
+    private var lastTapEndTime: CFTimeInterval = 0
     private var touchMovedDist: CGFloat = 0
+
+    // Scroll inertia state
+    private var scrollVelocityY: CGFloat = 0
+    private var inertiaTimer: Timer?
 
     init(session: LumaStreamSession) {
         self.session = session
@@ -109,9 +127,17 @@ final class StreamMTKContainerView: UIView, UIGestureRecognizerDelegate {
 
         self.renderer = MetalVideoRenderer(mtkView: mtkView)
         setupGestures()
+
+        let pencil = UIPencilInteraction()
+        pencil.delegate = self
+        addInteraction(pencil)
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    deinit {
+        inertiaTimer?.invalidate()
+    }
 
     private func setupGestures() {
         // Two-finger tap -> Right Click
@@ -120,12 +146,32 @@ final class StreamMTKContainerView: UIView, UIGestureRecognizerDelegate {
         twoTap.delegate = self
         addGestureRecognizer(twoTap)
 
-        // Two-finger pan -> Mouse Wheel scroll
+        // Two-finger pan -> Mouse Wheel scroll with momentum inertia
         let twoPan = UIPanGestureRecognizer(target: self, action: #selector(handleTwoFingerPan(_:)))
         twoPan.minimumNumberOfTouches = 2
         twoPan.maximumNumberOfTouches = 2
         twoPan.delegate = self
         addGestureRecognizer(twoPan)
+
+        // Three-finger swipe up -> Virtual Keyboard Bar
+        let threeUp = UISwipeGestureRecognizer(target: self, action: #selector(handleThreeFingerUp))
+        threeUp.numberOfTouchesRequired = 3
+        threeUp.direction = .up
+        threeUp.delegate = self
+        addGestureRecognizer(threeUp)
+
+        // Three-finger swipe left/right -> Alt+Tab window switch
+        let threeLeft = UISwipeGestureRecognizer(target: self, action: #selector(handleThreeFingerAltTab))
+        threeLeft.numberOfTouchesRequired = 3
+        threeLeft.direction = .left
+        threeLeft.delegate = self
+        addGestureRecognizer(threeLeft)
+
+        let threeRight = UISwipeGestureRecognizer(target: self, action: #selector(handleThreeFingerAltTab))
+        threeRight.numberOfTouchesRequired = 3
+        threeRight.direction = .right
+        threeRight.delegate = self
+        addGestureRecognizer(threeRight)
 
         // Pinch -> Zoom office desktop
         let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
@@ -141,29 +187,82 @@ final class StreamMTKContainerView: UIView, UIGestureRecognizerDelegate {
         true
     }
 
-    @objc private func handleTwoFingerTap() {
+    // Apple Pencil double-tap -> Right Click
+    func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {
         guard !viewOnly else { return }
+        StrataHaptics.light()
         session.sendInput([
             .mouseButton(button: 2, down: true),
             .mouseButton(button: 2, down: false)
         ])
     }
 
+    @objc private func handleTwoFingerTap() {
+        guard !viewOnly else { return }
+        StrataHaptics.light()
+        session.sendInput([
+            .mouseButton(button: 2, down: true),
+            .mouseButton(button: 2, down: false)
+        ])
+    }
+
+    @objc private func handleThreeFingerUp() {
+        StrataHaptics.light()
+        onThreeFingerSwipeUp?()
+    }
+
+    @objc private func handleThreeFingerAltTab() {
+        guard !viewOnly else { return }
+        StrataHaptics.light()
+        session.sendInput([
+            .keyEvent(vk: 0, scancode: 0x38, down: true, extended: false),  // Alt down
+            .keyEvent(vk: 0, scancode: 0x0F, down: true, extended: false),  // Tab down
+            .keyEvent(vk: 0, scancode: 0x0F, down: false, extended: false), // Tab up
+            .keyEvent(vk: 0, scancode: 0x38, down: false, extended: false)  // Alt up
+        ])
+    }
+
     @objc private func handleTwoFingerPan(_ gr: UIPanGestureRecognizer) {
         guard !viewOnly else { return }
         let loc = gr.location(in: self)
+        let sign: CGFloat = naturalScrolling ? 1.0 : -1.0
         switch gr.state {
         case .began:
+            inertiaTimer?.invalidate()
+            inertiaTimer = nil
             twoFingerPrevY = loc.y
         case .changed:
-            let dy = loc.y - twoFingerPrevY
+            let dy = (loc.y - twoFingerPrevY) * sign
             twoFingerPrevY = loc.y
-            let wheel = Int16(clamping: Int(dy * 6.0))
+            let wheel = Int16(clamping: Int(dy * 5.8))
             if wheel != 0 {
                 session.sendInput([.mouseWheel(dx: 0, dy: wheel)])
             }
+        case .ended:
+            let velY = gr.velocity(in: self).y * sign
+            if abs(velY) > 220 {
+                startScrollInertia(initialVelocity: velY)
+            }
         default:
             break
+        }
+    }
+
+    private func startScrollInertia(initialVelocity: CGFloat) {
+        inertiaTimer?.invalidate()
+        scrollVelocityY = max(-1800, min(1800, initialVelocity))
+        inertiaTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] timer in
+            guard let self = self else { timer.invalidate(); return }
+            let delta = self.scrollVelocityY * (1.0 / 60.0) * 3.5
+            let wheel = Int16(clamping: Int(delta))
+            if wheel != 0 {
+                self.session.sendInput([.mouseWheel(dx: 0, dy: wheel)])
+            }
+            self.scrollVelocityY *= 0.88
+            if abs(self.scrollVelocityY) < 40 {
+                timer.invalidate()
+                self.inertiaTimer = nil
+            }
         }
     }
 
@@ -172,7 +271,10 @@ final class StreamMTKContainerView: UIView, UIGestureRecognizerDelegate {
         if gr.state == .changed {
             let next = max(1.0, min(4.0, r.zoomScale * Float(gr.scale)))
             r.zoomScale = next
-            if next <= 1.02 { r.panOffset = .zero }
+            if next <= 1.03 {
+                r.zoomScale = 1.0
+                r.panOffset = .zero
+            }
             gr.scale = 1.0
         }
     }
@@ -195,21 +297,61 @@ final class StreamMTKContainerView: UIView, UIGestureRecognizerDelegate {
         return (UInt16(cx * 65535.0), UInt16(cy * 65535.0))
     }
 
+    private func showTapRipple(at point: CGPoint) {
+        let ripple = CAShapeLayer()
+        let r: CGFloat = 14
+        ripple.path = UIBezierPath(ovalIn: CGRect(x: -r, y: -r, width: r * 2, height: r * 2)).cgPath
+        ripple.position = point
+        ripple.fillColor = UIColor.systemBlue.withAlphaComponent(0.18).cgColor
+        ripple.strokeColor = UIColor.white.withAlphaComponent(0.75).cgColor
+        ripple.lineWidth = 1.6
+        layer.addSublayer(ripple)
+
+        let scale = CABasicAnimation(keyPath: "transform.scale")
+        scale.fromValue = 0.45
+        scale.toValue = 1.65
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0.9
+        fade.toValue = 0.0
+        let group = CAAnimationGroup()
+        group.animations = [scale, fade]
+        group.duration = 0.28
+        group.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        group.isRemovedOnCompletion = false
+        group.fillMode = .forwards
+        ripple.add(group, forKey: "ripple")
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) {
+            ripple.removeFromSuperlayer()
+        }
+    }
+
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        inertiaTimer?.invalidate()
+        inertiaTimer = nil
         guard !viewOnly, touches.count == 1, let t = touches.first, (event?.allTouches?.count ?? 1) == 1 else { return }
         let pt = t.location(in: self)
+        let now = CACurrentMediaTime()
         activeTouchPrev = pt
-        touchStartTime = CACurrentMediaTime()
+        touchStartTime = now
         touchMovedDist = 0
 
         // Apple Pencil automatically uses precision direct touch even when finger is in Trackpad mode!
         if controlMode == .directTouch || t.type == .pencil {
             let norm = normalizedPoint(for: pt)
             isDraggingLeft = true
+            if t.type != .pencil {
+                showTapRipple(at: pt)
+            }
             session.sendInput([
                 .mouseMoveAbs(xNorm: norm.x, yNorm: norm.y),
                 .mouseButton(button: 1, down: true)
             ])
+        } else if controlMode == .trackpad && (now - lastTapEndTime) < 0.28 {
+            // Stage 3: Trackpad Tap-and-Hold Drag! Second quick touch holds Left Mouse down for effortless dragging.
+            isDraggingLeft = true
+            StrataHaptics.light()
+            session.sendInput([.mouseButton(button: 1, down: true)])
         }
     }
 
@@ -248,13 +390,16 @@ final class StreamMTKContainerView: UIView, UIGestureRecognizerDelegate {
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard !viewOnly else { return }
         if isDraggingLeft {
             isDraggingLeft = false
             session.sendInput([.mouseButton(button: 1, down: false)])
+            lastTapEndTime = 0
             return
         }
         let dt = CACurrentMediaTime() - touchStartTime
-        if controlMode == .trackpad && dt < 0.25 && touchMovedDist < 10 {
+        if controlMode == .trackpad && dt < 0.24 && touchMovedDist < 10 {
+            lastTapEndTime = CACurrentMediaTime()
             session.sendInput([
                 .mouseButton(button: 1, down: true),
                 .mouseButton(button: 1, down: false)

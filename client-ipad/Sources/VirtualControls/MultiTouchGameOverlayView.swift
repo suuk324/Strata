@@ -17,6 +17,7 @@ import UIKit
 struct MultiTouchGameOverlayRepresentable: UIViewRepresentable {
     @ObservedObject var store: VirtualProfileStore
     @Binding var editMode: Bool
+    @Binding var selectedItemId: UUID?
     var sensitivity: Double
     let sendInput: ([InputEvent]) -> Void
 
@@ -30,10 +31,18 @@ struct MultiTouchGameOverlayRepresentable: UIViewRepresentable {
                 store.currentProfile = profile
             }
         }
+        view.onItemSelected = { id in
+            DispatchQueue.main.async {
+                selectedItemId = id
+            }
+        }
         view.onItemDeleteRequested = { id in
             var profile = store.currentProfile
             profile.items.removeAll { $0.id == id }
             store.currentProfile = profile
+            if selectedItemId == id {
+                selectedItemId = nil
+            }
         }
         return view
     }
@@ -42,6 +51,7 @@ struct MultiTouchGameOverlayRepresentable: UIViewRepresentable {
         let isPhone = UIDevice.current.userInterfaceIdiom == .phone
         uiView.sensitivity = CGFloat(sensitivity)
         uiView.editMode = editMode
+        uiView.selectedEditItemId = selectedItemId
         uiView.applyProfile(store.currentProfile, isCompactPhone: isPhone)
     }
 }
@@ -49,7 +59,12 @@ struct MultiTouchGameOverlayRepresentable: UIViewRepresentable {
 final class MultiTouchGameOverlayUIView: UIView {
     private let sendInput: ([InputEvent]) -> Void
     var onItemMoved: ((UUID, Double, Double) -> Void)?
+    var onItemSelected: ((UUID?) -> Void)?
     var onItemDeleteRequested: ((UUID) -> Void)?
+
+    var selectedEditItemId: UUID? {
+        didSet { if selectedEditItemId != oldValue { setNeedsDisplay() } }
+    }
 
     var editMode: Bool = false {
         didSet {
@@ -165,7 +180,14 @@ final class MultiTouchGameOverlayUIView: UIView {
                 }
                 if let hit = hitTestItem(at: pt) {
                     editingItemId = hit.id
+                    selectedEditItemId = hit.id
+                    onItemSelected?(hit.id)
+                } else {
+                    editingItemId = nil
+                    selectedEditItemId = nil
+                    onItemSelected?(nil)
                 }
+                setNeedsDisplay()
                 continue
             }
 
@@ -506,6 +528,12 @@ final class MultiTouchGameOverlayUIView: UIView {
             }
 
             if editMode {
+                if selectedEditItemId == item.id {
+                    let selPath = UIBezierPath(roundedRect: r.insetBy(dx: -5, dy: -5), cornerRadius: min(r.width, r.height) * 0.5 + 5)
+                    UIColor.systemCyan.withAlphaComponent(0.92).setStroke()
+                    selPath.lineWidth = 2.4
+                    selPath.stroke()
+                }
                 let badge = deleteBadgeCenter(for: item)
                 let br = CGRect(x: badge.x - 10, y: badge.y - 10, width: 20, height: 20)
                 UIColor.systemRed.setFill()
@@ -520,21 +548,29 @@ final class MultiTouchGameOverlayUIView: UIView {
         let radius = rect.width * 0.5
         let baseRect = CGRect(x: baseCenter.x - radius, y: baseCenter.y - radius, width: rect.width, height: rect.width)
 
-        UIColor.black.withAlphaComponent(0.32 * alpha).setFill()
+        ctx.saveGState()
+        // Frosted obsidian glass base
+        UIColor(red: 0.08, green: 0.10, blue: 0.15, alpha: 0.42 * alpha).setFill()
         let basePath = UIBezierPath(ovalIn: baseRect)
         basePath.fill()
 
-        let ringColor: UIColor = (active?.activeSprint == true) ? .systemOrange : .white.withAlphaComponent(0.45 * alpha)
+        // Inner frosted specular highlight ring
+        let innerRect = baseRect.insetBy(dx: 2.5, dy: 2.5)
+        UIColor.white.withAlphaComponent(0.14 * alpha).setStroke()
+        let innerPath = UIBezierPath(ovalIn: innerRect)
+        innerPath.lineWidth = 1.0
+        innerPath.stroke()
+
+        let ringColor: UIColor = (active?.activeSprint == true) ? .systemOrange : .white.withAlphaComponent(0.46 * alpha)
         ringColor.setStroke()
-        basePath.lineWidth = (active?.activeSprint == true) ? 2.5 : 1.8
+        basePath.lineWidth = (active?.activeSprint == true) ? 2.6 : 1.6
         basePath.stroke()
 
-        // Cardinal labels
-        let lblColor = UIColor.white.withAlphaComponent(0.62 * alpha)
-        drawCenteredLabel("W", in: CGRect(x: baseCenter.x - 12, y: baseRect.minY + 6, width: 24, height: 16), fontSize: 11, color: lblColor)
-        drawCenteredLabel("S", in: CGRect(x: baseCenter.x - 12, y: baseRect.maxY - 22, width: 24, height: 16), fontSize: 11, color: lblColor)
-        drawCenteredLabel("A", in: CGRect(x: baseRect.minX + 6, y: baseCenter.y - 8, width: 20, height: 16), fontSize: 11, color: lblColor)
-        drawCenteredLabel("D", in: CGRect(x: baseRect.maxX - 26, y: baseCenter.y - 8, width: 20, height: 16), fontSize: 11, color: lblColor)
+        let lblColor = UIColor.white.withAlphaComponent(0.58 * alpha)
+        drawCenteredLabel("W", in: CGRect(x: baseCenter.x - 12, y: baseRect.minY + 7, width: 24, height: 16), fontSize: 10.5, color: lblColor)
+        drawCenteredLabel("S", in: CGRect(x: baseCenter.x - 12, y: baseRect.maxY - 23, width: 24, height: 16), fontSize: 10.5, color: lblColor)
+        drawCenteredLabel("A", in: CGRect(x: baseRect.minX + 7, y: baseCenter.y - 8, width: 20, height: 16), fontSize: 10.5, color: lblColor)
+        drawCenteredLabel("D", in: CGRect(x: baseRect.maxX - 27, y: baseCenter.y - 8, width: 20, height: 16), fontSize: 10.5, color: lblColor)
 
         var knobCenter = baseCenter
         if let st = active {
@@ -547,26 +583,46 @@ final class MultiTouchGameOverlayUIView: UIView {
         }
         let knobR = radius * 0.34
         let knobRect = CGRect(x: knobCenter.x - knobR, y: knobCenter.y - knobR, width: knobR * 2, height: knobR * 2)
-        let knobColor = (active?.activeSprint == true) ? UIColor.systemOrange : UIColor(red: 0.09, green: 0.47, blue: 1.0, alpha: 1.0)
-        knobColor.withAlphaComponent(0.72 * alpha).setFill()
-        UIBezierPath(ovalIn: knobRect).fill()
+        let knobColor = (active?.activeSprint == true) ? UIColor.systemOrange : UIColor(red: 0.16, green: 0.52, blue: 1.0, alpha: 1.0)
+        ctx.setShadow(offset: CGSize(width: 0, height: 2), blur: 10, color: knobColor.withAlphaComponent(0.55).cgColor)
+        knobColor.withAlphaComponent(0.78 * alpha).setFill()
+        let knobPath = UIBezierPath(ovalIn: knobRect)
+        knobPath.fill()
+        UIColor.white.withAlphaComponent(0.75 * alpha).setStroke()
+        knobPath.lineWidth = 1.6
+        knobPath.stroke()
+        ctx.restoreGState()
     }
 
     private func drawCircleButton(ctx: CGContext, rect: CGRect, label: String, pressed: Bool, accent: UIColor, alpha: CGFloat) {
-        let path = UIBezierPath(ovalIn: rect)
+        ctx.saveGState()
+        let drawRect = pressed ? rect.insetBy(dx: 2.0, dy: 2.0) : rect
+        let path = UIBezierPath(ovalIn: drawRect)
+
+        // Subtle frosted glass shadow + glow on press
         if pressed {
-            accent.withAlphaComponent(0.75).setFill()
+            ctx.setShadow(offset: .zero, blur: 14, color: accent.withAlphaComponent(0.75).cgColor)
+            accent.withAlphaComponent(0.78).setFill()
         } else {
-            UIColor.black.withAlphaComponent(0.42 * alpha).setFill()
+            ctx.setShadow(offset: CGSize(width: 0, height: 3), blur: 8, color: UIColor.black.withAlphaComponent(0.32).cgColor)
+            UIColor(red: 0.10, green: 0.12, blue: 0.18, alpha: 0.50 * alpha).setFill()
         }
         path.fill()
 
-        (pressed ? UIColor.white : UIColor.white.withAlphaComponent(0.55 * alpha)).setStroke()
-        path.lineWidth = pressed ? 2.2 : 1.5
-        path.stroke()
+        // Top inner specular glass rim
+        let innerPath = UIBezierPath(ovalIn: drawRect.insetBy(dx: 1.8, dy: 1.8))
+        UIColor.white.withAlphaComponent(pressed ? 0.45 : 0.18 * alpha).setStroke()
+        innerPath.lineWidth = 1.0
+        innerPath.stroke()
 
-        let fontSize = max(10, min(15, rect.width * 0.23))
-        drawCenteredLabel(label, in: rect.insetBy(dx: 4, dy: 4), fontSize: fontSize, color: .white.withAlphaComponent(pressed ? 1.0 : max(0.85, alpha)))
+        // Outer glass edge stroke
+        (pressed ? UIColor.white : UIColor.white.withAlphaComponent(0.54 * alpha)).setStroke()
+        path.lineWidth = pressed ? 2.2 : 1.4
+        path.stroke()
+        ctx.restoreGState()
+
+        let fontSize = max(10, min(15, drawRect.width * 0.23))
+        drawCenteredLabel(label, in: drawRect.insetBy(dx: 4, dy: 4), fontSize: fontSize, color: .white.withAlphaComponent(pressed ? 1.0 : max(0.88, alpha)))
     }
 
     private func drawCrosshair(ctx: CGContext, center: CGPoint, size: CGFloat) {

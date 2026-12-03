@@ -1,23 +1,34 @@
 import CoreHaptics
+import CoreMotion
 import Foundation
 import GameController
 
 /// Captures physical Magic Keyboard / Bluetooth Keyboard, Bluetooth Mouse (FPS relative delta!),
-/// and Xbox/PlayStation/MFi Gamepads natively via Apple's GameController + CoreHaptics frameworks.
-/// V5 M3 upgrades:
+/// CoreMotion Gyro Aiming, and Xbox/PlayStation/MFi Gamepads natively via Apple's frameworks.
+/// Stage 3 upgrades:
+/// - `L1 + R1 + Menu` gamepad combo hotkey toggles Control Center without touching screen
+/// - Native `CoreMotion` Gyro Aiming mapped smoothly to relative mouse deltas
 /// - `Cmd + .` or `Ctrl + [` universal `Esc` shortcut fallback for Magic Keyboard users
-/// - `fn` / Globe key mapping + `Cmd <-> Win` option
-/// - Dual-motor gamepad haptic rumble receiver (`playRumble(left:right:)`) ready for M7 ViGEmBus
+/// - Dual-motor gamepad haptic rumble receiver (`playRumble(left:right:)`)
 final class HardwareInputManager {
     private let sendInput: ([InputEvent]) -> Void
     private var observers: [NSObjectProtocol] = []
     private var gamepadTimer: Timer?
     private var hapticEngine: CHHapticEngine?
+    private let motionManager = CMMotionManager()
     private var heldCmd = false
     private var heldCtrl = false
+    private var lastComboTriggered = false
 
     var cmdMapsToWin: Bool = true
     var fnMapsToEsc: Bool = true
+    var gyroAimEnabled: Bool = false {
+        didSet {
+            if gyroAimEnabled { startGyroIfAvailable() } else { stopGyro() }
+        }
+    }
+    var gyroSensitivity: Double = 1.0
+    var onToggleControlCenter: (() -> Void)?
 
     init(sendInput: @escaping ([InputEvent]) -> Void) {
         self.sendInput = sendInput
@@ -43,6 +54,7 @@ final class HardwareInputManager {
     }
 
     func stop() {
+        stopGyro()
         observers.forEach { NotificationCenter.default.removeObserver($0) }
         observers.removeAll()
         gamepadTimer?.invalidate()
@@ -56,6 +68,30 @@ final class HardwareInputManager {
             m.mouseInput?.rightButton?.pressedChangedHandler = nil
             m.mouseInput?.middleButton?.pressedChangedHandler = nil
             m.mouseInput?.scroll.valueChangedHandler = nil
+        }
+    }
+
+    private func startGyroIfAvailable() {
+        guard motionManager.isDeviceMotionAvailable, !motionManager.isDeviceMotionActive else { return }
+        motionManager.deviceMotionUpdateInterval = 1.0 / 90.0
+        motionManager.startDeviceMotionUpdates(to: .main) { [weak self] motion, _ in
+            guard let self = self, self.gyroAimEnabled, let m = motion else { return }
+            let rate = m.rotationRate
+            // Deadzone suppresses micro-hand tremor while preserving crisp sniper/aim tracking
+            let gain = 14.0 * self.gyroSensitivity
+            let rawDx = -rate.z * gain
+            let rawDy = -rate.x * gain
+            let dx = abs(rawDx) > 0.35 ? Int16(clamping: Int(rawDx.rounded())) : 0
+            let dy = abs(rawDy) > 0.35 ? Int16(clamping: Int(rawDy.rounded())) : 0
+            if dx != 0 || dy != 0 {
+                self.sendInput([.mouseMoveRel(dx: dx, dy: dy)])
+            }
+        }
+    }
+
+    private func stopGyro() {
+        if motionManager.isDeviceMotionActive {
+            motionManager.stopDeviceMotionUpdates()
         }
     }
 
@@ -164,6 +200,15 @@ final class HardwareInputManager {
             if gp.rightThumbstickButton?.isPressed == true { buttons |= 0x0080 }
             if gp.leftShoulder.isPressed { buttons |= 0x0100 }
             if gp.rightShoulder.isPressed { buttons |= 0x0200 }
+
+            // Couch-gaming hotkey: L1 + R1 + Menu toggles Control Center without touching iPad screen!
+            let comboDown = gp.leftShoulder.isPressed && gp.rightShoulder.isPressed && gp.buttonMenu.isPressed
+            if comboDown && !self.lastComboTriggered {
+                self.lastComboTriggered = true
+                DispatchQueue.main.async { self.onToggleControlCenter?() }
+            } else if !comboDown {
+                self.lastComboTriggered = false
+            }
             if gp.buttonA.isPressed { buttons |= 0x1000 }
             if gp.buttonB.isPressed { buttons |= 0x2000 }
             if gp.buttonX.isPressed { buttons |= 0x4000 }

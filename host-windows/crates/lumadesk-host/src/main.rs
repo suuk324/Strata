@@ -352,7 +352,145 @@ fn handle_custom_protocol(
             .to_string();
             build_resp(200, "application/json; charset=utf-8", body.into_bytes())
         }
+        ("POST", "/api/enable-ipv6") => {
+            let s_bg = shared.clone();
+            std::thread::spawn(move || {
+                enable_windows_ipv6_binding();
+                std::thread::sleep(Duration::from_secs(2));
+                s_bg.refresh_snapshot_now();
+            });
+            let body = serde_json::json!({
+                "message": "已弹出管理员授权窗口，确认后将开启物理网卡 IPv6 并自动刷新状态！"
+            })
+            .to_string();
+            build_resp(200, "application/json; charset=utf-8", body.into_bytes())
+        }
+        ("POST", "/api/autostart") => {
+            let enabled = serde_json::from_str::<serde_json::Value>(&body_str)
+                .ok()
+                .and_then(|v| v.get("enabled").and_then(|b| b.as_bool()))
+                .unwrap_or(false);
+            let ok = set_windows_autostart(enabled);
+            let mut st = server.store.state().settings;
+            st.auto_start = enabled && ok;
+            server.store.update_settings(st);
+            let s_bg = shared.clone();
+            std::thread::spawn(move || s_bg.refresh_snapshot_now());
+            let msg = if ok {
+                if enabled { "已开启开机自动启动" } else { "已关闭开机自动启动" }
+            } else {
+                "设置开机自启失败"
+            };
+            let body = serde_json::json!({ "ok": ok, "message": msg }).to_string();
+            build_resp(200, "application/json; charset=utf-8", body.into_bytes())
+        }
+        ("POST", "/api/create-shortcut") => {
+            let ok = create_desktop_shortcut();
+            let msg = if ok {
+                "已在桌面创建「Strata 叠境」快捷方式"
+            } else {
+                "创建桌面快捷方式失败"
+            };
+            let body = serde_json::json!({ "ok": ok, "message": msg }).to_string();
+            build_resp(200, "application/json; charset=utf-8", body.into_bytes())
+        }
+        ("POST", "/api/service-action") => {
+            let action = serde_json::from_str::<serde_json::Value>(&body_str)
+                .ok()
+                .and_then(|v| v.get("action").and_then(|s| s.as_str()).map(|s| s.to_string()))
+                .unwrap_or_else(|| "install".to_string());
+            let msg = trigger_system_service_action(&action);
+            let body = serde_json::json!({ "ok": true, "message": msg }).to_string();
+            build_resp(200, "application/json; charset=utf-8", body.into_bytes())
+        }
         _ => build_resp(404, "text/plain", b"Not Found".to_vec()),
+    }
+}
+
+fn enable_windows_ipv6_binding() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = std::process::Command::new("powershell")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args([
+            "-NoProfile",
+            "-Command",
+            "Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile -Command \"Enable-NetAdapterBinding -Name ''*'' -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue\"' -Wait",
+        ])
+        .status();
+}
+
+fn set_windows_autostart(enabled: bool) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let Ok(exe) = std::env::current_exe() else { return false; };
+    let exe_str = exe.to_string_lossy().replace('\'', "''");
+    let cmd = if enabled {
+        format!(
+            "Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'Strata' -Value '\"{exe_str}\"'"
+        )
+    } else {
+        "Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'Strata' -ErrorAction SilentlyContinue".to_string()
+    };
+    std::process::Command::new("powershell")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-NoProfile", "-Command", &cmd])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn create_desktop_shortcut() -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let Ok(exe) = std::env::current_exe() else { return false; };
+    let exe_str = exe.to_string_lossy().replace('\'', "''");
+    let work_dir = exe
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\'', "''"))
+        .unwrap_or_default();
+    let script = format!(
+        "$ws = New-Object -ComObject WScript.Shell; \
+         $lnk = $ws.CreateShortcut([Environment]::GetFolderPath('Desktop') + '\\Strata 叠境.lnk'); \
+         $lnk.TargetPath = '{exe_str}'; \
+         $lnk.WorkingDirectory = '{work_dir}'; \
+         $lnk.IconLocation = '{exe_str},0'; \
+         $lnk.Description = 'Strata 叠境远程桌面'; \
+         $lnk.Save()"
+    );
+    std::process::Command::new("powershell")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-NoProfile", "-Command", &script])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn trigger_system_service_action(action: &str) -> String {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let flag = if action == "uninstall" { "--uninstall" } else { "--install" };
+    let svc_exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("lumadesk-svc.exe")));
+    let Some(svc_path) = svc_exe.filter(|p| p.exists()) else {
+        return "当前为绿色单文件模式，需将 lumadesk-svc.exe 置于同目录后才可安装锁屏/UAC 系统服务。".to_string();
+    };
+    let path_str = svc_path.to_string_lossy().replace('\'', "''");
+    std::thread::spawn(move || {
+        let _ = std::process::Command::new("powershell")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "-NoProfile",
+                "-Command",
+                &format!("Start-Process -FilePath '{path_str}' -ArgumentList '{flag}' -Verb RunAs -Wait"),
+            ])
+            .status();
+    });
+    if action == "uninstall" {
+        "已弹出管理员授权窗口，确认后将卸载后台系统服务。".to_string()
+    } else {
+        "已弹出管理员授权窗口，确认后将安装锁屏与 UAC 远程支持服务。".to_string()
     }
 }
 

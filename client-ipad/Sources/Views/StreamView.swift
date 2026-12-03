@@ -168,6 +168,14 @@ struct StreamView: View {
             }
             hw.fnMapsToEsc = appState.preferences.fnMapsToEsc
             hw.cmdMapsToWin = appState.preferences.cmdMapsToWin
+            hw.gyroAimEnabled = appState.preferences.gyroAimEnabled
+            hw.gyroSensitivity = appState.preferences.gyroSensitivity
+            hw.onToggleControlCenter = {
+                StrataHaptics.light()
+                withAnimation(.spring(response: 0.26, dampingFraction: 0.88)) {
+                    showControlCenter.toggle()
+                }
+            }
             hw.start()
             hardwareInput = hw
             session.onGamepadHaptics = { [weak hw] l, r in
@@ -232,6 +240,9 @@ struct StreamView: View {
         .onChange(of: controlMode) { mode in
             if mode == .gameMouse { session.notifyGameModeImeEnglish() }
         }
+        .onChange(of: appState.preferences.gyroAimEnabled) { enabled in
+            hardwareInput?.gyroAimEnabled = enabled
+        }
         .onChange(of: session.latestThumbnailB64) { b64 in
             if let b64 = b64 {
                 appState.updateThumbnail(hostId: host.id, jpegB64: b64)
@@ -281,7 +292,12 @@ struct StreamView: View {
                 fillScreen: $fillScreen,
                 zoomScale: $zoomScale,
                 viewOnly: viewOnly,
-                pointerSensitivity: appState.preferences.pointerSensitivity
+                pointerSensitivity: appState.preferences.pointerSensitivity,
+                naturalScrolling: appState.preferences.naturalScrolling,
+                smoothPacing: appState.preferences.framePacingMode == .smooth,
+                onThreeFingerSwipeUp: {
+                    withAnimation { showKeyboardBar.toggle() }
+                }
             )
             .ignoresSafeArea()
 
@@ -455,7 +471,12 @@ struct StreamView: View {
                 fillScreen: $fillScreen,
                 zoomScale: $zoomScale,
                 viewOnly: viewOnly,
-                pointerSensitivity: appState.preferences.pointerSensitivity
+                pointerSensitivity: appState.preferences.pointerSensitivity,
+                naturalScrolling: appState.preferences.naturalScrolling,
+                smoothPacing: appState.preferences.framePacingMode == .smooth,
+                onThreeFingerSwipeUp: {
+                    withAnimation { showKeyboardBar.toggle() }
+                }
             )
             .frame(height: geo.size.height * 0.42)
             .clipped()

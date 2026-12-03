@@ -43,6 +43,7 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
 
     private let lock = NSLock()
     private var latestPixelBuffer: CVPixelBuffer?
+    private var smoothQueue: [(CVPixelBuffer, Bool, Bool)] = []
     private var videoSize: CGSize = CGSize(width: 1920, height: 1080)
     private var isFullRange: Bool = true
     private var isHdr10: Bool = false
@@ -59,6 +60,7 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
     var zoomScale: Float = 1.0 { didSet { markDirty() } }
     var panOffset: SIMD2<Float> = .zero { didSet { markDirty() } }
     var fillScreen: Bool = false { didSet { markDirty() } }
+    var smoothPacing: Bool = false
 
     private(set) var renderedRectNormalized: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)
 
@@ -137,9 +139,23 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
 
     func enqueue(_ pixelBuffer: CVPixelBuffer, isFullRange: Bool = true, isHdr10: Bool = false) {
         lock.lock()
-        latestPixelBuffer = pixelBuffer
-        self.isFullRange = isFullRange
-        self.isHdr10 = isHdr10
+        if smoothPacing {
+            // Smooth anti-jitter mode (VoidLink style): cap ring queue at 2 frames so jitter is absorbed without adding latency
+            if smoothQueue.count >= 2 {
+                smoothQueue.removeFirst()
+            }
+            smoothQueue.append((pixelBuffer, isFullRange, isHdr10))
+            if latestPixelBuffer == nil {
+                latestPixelBuffer = pixelBuffer
+                self.isFullRange = isFullRange
+                self.isHdr10 = isHdr10
+            }
+        } else {
+            smoothQueue.removeAll(keepingCapacity: true)
+            latestPixelBuffer = pixelBuffer
+            self.isFullRange = isFullRange
+            self.isHdr10 = isHdr10
+        }
         videoSize = CGSize(
             width: CVPixelBufferGetWidth(pixelBuffer),
             height: CVPixelBufferGetHeight(pixelBuffer)
@@ -196,8 +212,15 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
 
     @objc private func onDisplayLinkTick() {
         lock.lock()
+        if smoothPacing && !smoothQueue.isEmpty {
+            let next = smoothQueue.removeFirst()
+            latestPixelBuffer = next.0
+            isFullRange = next.1
+            isHdr10 = next.2
+            dirty = true
+        }
         let shouldDraw = dirty && latestPixelBuffer != nil
-        if shouldDraw { dirty = false }
+        if shouldDraw { dirty = !smoothQueue.isEmpty }
         lock.unlock()
 
         if shouldDraw {

@@ -617,9 +617,10 @@
               <button class="btn" onclick="openQrModal()">显示二维码</button>
             </div>
             <div id="assistAddrList"></div>
-            <div class="health-box" id="assistHealthBox">正在检测局域网 Bonjour 与公网 IPv6 状态...</div>
+            <div class="health-box" id="assistHealthBox">正在检测局域网与外网直连状态...</div>
             <div style="margin-top:14px; display:flex; gap:8px;">
-              <button class="btn btn-primary" style="flex:1" onclick="setupFirewall()">一键放行 Windows 防火墙</button>
+              <button class="btn btn-primary" style="flex:1" onclick="setupFirewall()">一键放行防火墙</button>
+              <button class="btn" id="btnAssistIpv6" style="flex:1" onclick="enableIpv6()">一键开启本机 IPv6</button>
             </div>
           </div>
         </div>
@@ -663,11 +664,15 @@
             <div class="set-pane active" id="sub-general">
               <div class="panel-title">常规设置</div>
               <div class="row">
-                <div><div class="row-title">外观主题</div><div class="row-desc">自由切换 UU 4.0 浅色清爽风或深色高级灰</div></div>
+                <div><div class="row-title">外观主题</div><div class="row-desc">自由切换浅色清爽或深空石墨主题</div></div>
                 <select id="sTheme" onchange="applyThemeSetting(this.value)">
-                  <option value="light">浅色清爽风（默认）</option>
-                  <option value="dark">深色高级灰</option>
+                  <option value="light">浅色清爽（默认）</option>
+                  <option value="dark">深空石墨</option>
                 </select>
+              </div>
+              <div class="row">
+                <div><div class="row-title">开机自动启动 Strata</div><div class="row-desc">开机自动在后台静默待命，随时可远程连接（无需管理员）</div></div>
+                <label class="sw"><input type="checkbox" id="sAutoStart" onchange="toggleAutoStart(this.checked)"><span class="sw-track"></span></label>
               </div>
               <div class="row">
                 <div><div class="row-title">关闭主窗口时最小化到系统托盘</div><div class="row-desc">保持后台待命，iPad / 手机随时可连，右键托盘可彻底退出</div></div>
@@ -680,13 +685,24 @@
                   <button class="btn" onclick="saveHostName()">保存</button>
                 </div>
               </div>
+              <div class="row">
+                <div><div class="row-title">桌面快捷方式</div><div class="row-desc">一键在 Windows 桌面创建带 Strata 图标的启动入口</div></div>
+                <button class="btn" onclick="createDesktopShortcut()">创建桌面快捷方式</button>
+              </div>
+              <div class="row">
+                <div><div class="row-title">锁屏与 UAC 弹窗远程支持（可选系统服务）</div><div class="row-desc">免命令行一键安装或卸载后台服务，支持锁屏界面输入密码与管理员弹窗操作</div></div>
+                <div style="display:flex; gap:6px;">
+                  <button class="btn btn-primary" onclick="serviceAction('install')">安装服务</button>
+                  <button class="btn" onclick="serviceAction('uninstall')">卸载</button>
+                </div>
+              </div>
             </div>
 
             <!-- 显示与画质 -->
             <div class="set-pane" id="sub-display">
               <div class="panel-title">显示与画质</div>
               <div class="row">
-                <div><div class="row-title">默认画质档位</div><div class="row-desc">对齐 UU 远程 5 档画质标准，默认开放原画级不限速</div></div>
+                <div><div class="row-title">默认画质档位</div><div class="row-desc">5 档画质标准，默认开放原画级不限速</div></div>
                 <select id="sQuality" onchange="saveSettingPatch({quality_preset: this.value})">
                   <option value="original">原画（无损高码率推荐）</option>
                   <option value="bluray">蓝光（高帧游戏）</option>
@@ -696,7 +712,7 @@
                 </select>
               </div>
               <div class="row">
-                <div><div class="row-title">默认硬件编码格式</div><div class="row-desc">RTX 4060 原生硬编，HEVC 同画质更省 40% 带宽</div></div>
+                <div><div class="row-title">默认硬件编码格式</div><div class="row-desc">GPU 显存零拷贝硬编，HEVC 同画质更省 40% 带宽</div></div>
                 <select id="sCodec" onchange="saveSettingPatch({default_codec: this.value})">
                   <option value="hevc">HEVC / H.265（推荐）</option>
                   <option value="h264">H.264（极速兼容）</option>
@@ -711,12 +727,8 @@
                 </select>
               </div>
               <div class="row">
-                <div><div class="row-title">4:4:4 真彩模式</div><div class="row-desc">消除红蓝细字色晕，写代码、修图、看表格文字锐利如本地</div></div>
-                <label class="sw"><input type="checkbox" id="sTrueColor" onchange="saveSettingPatch({true_color_444: this.checked})"><span class="sw-track"></span></label>
-              </div>
-              <div class="row">
-                <div><div class="row-title">10-bit HDR 高动态范围</div><div class="row-desc">匹配 iPad / iPhone HDR 屏幕明暗层次</div></div>
-                <label class="sw"><input type="checkbox" id="sHdr" onchange="saveSettingPatch({hdr_enabled: this.checked})"><span class="sw-track"></span></label>
+                <div><div class="row-title">全色域原画色彩（BT.709 Full-Range）</div><div class="row-desc">暗部通透、文字锐利无发灰，全系显卡真零拷贝支持</div></div>
+                <label class="sw"><input type="checkbox" id="sFullRange" onchange="saveSettingPatch({full_range_sdr: this.checked})"><span class="sw-track"></span></label>
               </div>
               <div class="health-box" style="border-color: rgba(16,185,129,0.3); background: var(--green-soft); color: var(--text);">
                 <b>显示安全红线已启用：</b>采用三层无侵入硬件采屏（DXGI → WGC → GDI），绝不修改物理显示器拓扑，开机绝不黑屏。
@@ -795,10 +807,15 @@
                   <div class="row-title">单 UDP 端口复用与网络体检</div>
                   <div class="row-desc" id="netDiagDesc">检测中...</div>
                 </div>
-                <div style="display:flex; gap:6px;">
-                  <button class="btn" onclick="setupFirewall()">放行 UDP 端口</button>
-                  <button class="btn btn-primary" onclick="exportDiagnostics()">导出脱敏诊断包</button>
+                <div style="display:flex; gap:6px; flex-wrap:wrap; justify-content:flex-end;">
+                  <button class="btn" onclick="enableIpv6()">一键开 IPv6</button>
+                  <button class="btn" onclick="setupFirewall()">放行防火墙</button>
+                  <button class="btn btn-primary" onclick="exportDiagnostics()">导出诊断包</button>
                 </div>
+              </div>
+              <div class="row">
+                <div><div class="row-title">网卡 MAC 地址（局域网 WOL 远程开机）</div><div class="row-desc" id="macAddrDesc" style="font-family:Consolas,monospace">检测中...</div></div>
+                <span class="tag tag-blue">自动同步给 iPad</span>
               </div>
             </div>
           </div>
@@ -1007,6 +1024,38 @@ async function setupFirewall() {
   toast(j.message || '防火墙规则已处理');
 }
 
+async function enableIpv6() {
+  const res = await fetch('/api/enable-ipv6', { method: 'POST' });
+  const j = await res.json();
+  toast(j.message || '正在开启物理网卡 IPv6');
+}
+
+async function toggleAutoStart(enabled) {
+  const res = await fetch('/api/autostart', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled })
+  });
+  const j = await res.json();
+  toast(j.message || '开机自启状态已更新');
+}
+
+async function createDesktopShortcut() {
+  const res = await fetch('/api/create-shortcut', { method: 'POST' });
+  const j = await res.json();
+  toast(j.message || '快捷方式已创建');
+}
+
+async function serviceAction(action) {
+  const res = await fetch('/api/service-action', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action })
+  });
+  const j = await res.json();
+  toast(j.message || '系统服务命令已执行');
+}
+
 async function openSaveDir() {
   await fetch('/api/open-save-dir', { method: 'POST' });
 }
@@ -1144,6 +1193,10 @@ async function refreshAll(forceThumb) {
     document.getElementById('netDiagDesc').textContent = nh.ipv6_diagnostic || '';
     const idEl = document.getElementById('idFpDesc');
     if (idEl && data.identity_fingerprint) idEl.textContent = `SHA-256 指纹：${data.identity_fingerprint}`;
+    const macEl = document.getElementById('macAddrDesc');
+    if (macEl) macEl.textContent = nh.primary_mac ? `${nh.primary_mac}（扫码已自动同步）` : '未检测到活跃物理网卡 MAC';
+    const ipv6Btn = document.getElementById('btnAssistIpv6');
+    if (ipv6Btn) ipv6Btn.style.display = nh.has_global_ipv6 ? 'none' : 'inline-flex';
 
     document.getElementById('audioSinkDesc').textContent = nh.virtual_audio_sink
       ? `已自动检测到本机虚拟声卡「${nh.virtual_audio_sink}」，可零驱动实现电脑静音、iPad 正常听声！`
@@ -1153,13 +1206,13 @@ async function refreshAll(forceThumb) {
       const s = data.settings;
       setThemeDom(s.theme);
       document.getElementById('sTheme').value = s.theme;
+      document.getElementById('sAutoStart').checked = !!s.auto_start;
       document.getElementById('sTray').checked = s.minimize_to_tray;
       document.getElementById('sHostName').value = data.host_name;
       document.getElementById('sQuality').value = s.quality_preset;
       document.getElementById('sCodec').value = s.default_codec;
       document.getElementById('sMaxFps').value = String(s.max_fps);
-      document.getElementById('sTrueColor').checked = s.true_color_444;
-      document.getElementById('sHdr').checked = s.hdr_enabled;
+      document.getElementById('sFullRange').checked = s.full_range_sdr !== false;
       document.getElementById('sAllowInput').checked = s.allow_input_control;
       document.getElementById('sAllowClip').checked = s.allow_clipboard;
       document.getElementById('sAllowFile').checked = s.allow_file_transfer;
