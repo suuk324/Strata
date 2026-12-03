@@ -134,9 +134,9 @@ struct VirtualGamepadOverlayView: View {
                                     }
                                 )
                             ) {
-                                Text("按住").tag(ButtonTriggerMode.hold)
-                                Text("切换").tag(ButtonTriggerMode.toggle)
-                                Text("连发").tag(ButtonTriggerMode.turbo)
+                                Text("按住").tag(KeyTriggerMode.hold)
+                                Text("切换").tag(KeyTriggerMode.toggle)
+                                Text("连发").tag(KeyTriggerMode.turbo)
                             }
                             .pickerStyle(.segmented)
                             .frame(width: 140)
