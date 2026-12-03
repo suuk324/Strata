@@ -1,6 +1,7 @@
 pub mod discovery;
 pub mod dpapi;
 pub mod logging;
+pub mod pacer;
 pub mod server;
 pub mod state;
 

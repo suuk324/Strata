@@ -13,24 +13,27 @@ use lumadesk_capture::{
     ScreenCapturer,
 };
 use lumadesk_encode::{bgra_to_nv12_cpu, EncoderConfig, VideoEncoder};
-use lumadesk_input::{get_clipboard_text, lock_workstation, set_clipboard_text, InputInjector};
+use lumadesk_input::{
+    get_clipboard_text, lock_workstation, set_clipboard_text, switch_foreground_ime_english,
+    InputInjector,
+};
 use lumadesk_proto::arq::{
     ArqPacket, ArqStreamEngine, STREAM_CONTROL, STREAM_FILE, STREAM_TERMINAL,
 };
 use lumadesk_proto::audio_codec::encode_stereo_packet;
 use lumadesk_proto::control::{
     decode_control_payload, encode_control_payload, AudioControlMsg, AuthRequest, AuthResponse,
-    ClientHello, ControlMsgType, HostCapabilities, PingPong, PowerActionMsg, PrivacyModeMsg,
-    ServerHello, StartStreamRequest, StatsReport, StreamStartedResponse, ThumbnailResponse,
-    UpdateStreamConfig, ClipboardSync,
+    ClientHello, ClipboardSync, ControlMsgType, CursorShapeMsg, HostCapabilities, PingPong,
+    PowerActionMsg, PrivacyModeMsg, ServerHello, StartStreamRequest, StatsReport,
+    StreamStartedResponse, ThumbnailResponse, UpdateStreamConfig,
 };
 use lumadesk_proto::crypto::{
     random_bytes, EphemeralKeyPair, ReplayWindow, SessionCipher, DIRECTION_C2S, DIRECTION_S2C,
 };
 use lumadesk_proto::media::{
     build_plain_udp_packet, decode_input_batch, open_udp_packet, packetize_video_frame,
-    seal_udp_packet, AudioCodecId, AudioPacket, InputEvent, NackBitmapPacket, UdpChannel,
-    UdpEnvelopeHeader, VideoCodecId, VideoShard, UDP_HEADER_LEN, VIDEO_FLAG_FULL_RANGE,
+    seal_udp_packet, AudioCodecId, AudioPacket, CursorPosPacket, InputEvent, NackBitmapPacket,
+    UdpChannel, UdpEnvelopeHeader, VideoCodecId, VideoShard, UDP_HEADER_LEN, VIDEO_FLAG_FULL_RANGE,
     VIDEO_FLAG_HDR10, VIDEO_FLAG_YUV444,
 };
 use lumadesk_proto::ratelimit::AuthRateLimiter;
@@ -42,6 +45,7 @@ use tracing::{debug, error, info, warn};
 use windows::Win32::Networking::WinSock::{WSAIoctl, SIO_UDP_CONNRESET, SOCKET};
 
 use crate::discovery::{spawn_lan_discovery, start_bonjour_advertiser};
+use crate::pacer::{compress_raw_deflate, GccRateController, HighResFrameTimer};
 use crate::state::HostStateStore;
 
 /// Disables Windows `WSAECONNRESET (10054)` on a shared UDP socket so an ICMP Port Unreachable
@@ -171,6 +175,8 @@ struct ActiveSession {
     arq_terminal: Mutex<ArqStreamEngine>,
     keyframe_requested: AtomicBool,
     loss_pct_x100: AtomicU32,
+    delay_grad_x100: AtomicU32,
+    cursor_seq: AtomicU32,
     last_rx_unix_ms: AtomicU64,
     input_idle_released: AtomicBool,
     input_tx: mpsc::Sender<InputTaskCmd>,
@@ -761,6 +767,8 @@ impl HostServer {
             arq_terminal: Mutex::new(ArqStreamEngine::new(STREAM_TERMINAL)),
             keyframe_requested: AtomicBool::new(false),
             loss_pct_x100: AtomicU32::new(0),
+            delay_grad_x100: AtomicU32::new(0),
+            cursor_seq: AtomicU32::new(1),
             last_rx_unix_ms: AtomicU64::new(now_ms()),
             input_idle_released: AtomicBool::new(false),
             input_tx,
@@ -942,11 +950,20 @@ impl HostServer {
                 if let Ok(st) = serde_json::from_slice::<StatsReport>(mbody) {
                     sess.loss_pct_x100
                         .store((st.loss_pct.max(0.0) * 100.0) as u32, Ordering::Relaxed);
+                    sess.delay_grad_x100.store(
+                        (st.delay_gradient_ms.max(0.0) * 100.0) as u32,
+                        Ordering::Relaxed,
+                    );
                     self.store.update_telemetry(|t| {
                         t.rtt_ms = st.rtt_ms;
                         t.loss_pct = st.loss_pct;
                         t.jitter_ms = st.jitter_ms;
                     });
+                }
+            }
+            ControlMsgType::GameModeImeSwitch => {
+                if self.store.state().settings.auto_en_ime_in_game {
+                    switch_foreground_ime_english();
                 }
             }
             ControlMsgType::Ping => {
@@ -1188,14 +1205,42 @@ fn start_stream_pipeline(
     let target_bitrate = Arc::new(AtomicU32::new(bitrate_kbps));
     let target_fps = Arc::new(AtomicU32::new(fps));
 
-    let (pkt_tx, mut pkt_rx) = mpsc::channel::<Vec<u8>>(512);
+    enum OutboundUdpJob {
+        Single(Vec<u8>),
+        PacedBatch(Vec<Vec<u8>>),
+    }
+
+    let (pkt_tx, mut pkt_rx) = mpsc::channel::<OutboundUdpJob>(512);
     {
         let sock = udp_socket.clone();
         let s_ref = sess.clone();
         tokio::spawn(async move {
-            while let Some(pkt) = pkt_rx.recv().await {
+            while let Some(job) = pkt_rx.recv().await {
                 let peer = *s_ref.client_addr.lock().unwrap();
-                let _ = sock.send_to(&pkt, peer).await;
+                match job {
+                    OutboundUdpJob::Single(pkt) => {
+                        let _ = sock.send_to(&pkt, peer).await;
+                    }
+                    OutboundUdpJob::PacedBatch(batch) => {
+                        // Microsecond UDP Packet Pacing: spread large IDR/P-frame bursts evenly
+                        // so Wi-Fi/5G/router buffers never tail-drop consecutive shards.
+                        let total = batch.len();
+                        let chunk_sz = if total > 24 { 4 } else { total.max(1) };
+                        let pace_us = if total > 64 {
+                            160u64
+                        } else if total > 24 {
+                            100u64
+                        } else {
+                            0u64
+                        };
+                        for (idx, pkt) in batch.into_iter().enumerate() {
+                            let _ = sock.send_to(&pkt, peer).await;
+                            if pace_us > 0 && (idx + 1) % chunk_sz == 0 && idx + 1 < total {
+                                tokio::time::sleep(Duration::from_micros(pace_us)).await;
+                            }
+                        }
+                    }
+                }
             }
         });
     }
@@ -1242,7 +1287,7 @@ fn start_stream_pipeline(
                 seq,
                 &pkt.encode(),
             ) {
-                let _ = a_tx.try_send(sealed);
+                let _ = a_tx.try_send(OutboundUdpJob::Single(sealed));
             }
         }) {
             Ok(cap) => Some(cap),
@@ -1262,23 +1307,34 @@ fn start_stream_pipeline(
     let v_sess = sess.clone();
     let v_tx = pkt_tx;
     let disp_idx = target.info.index;
+    let full_range = req.full_range_sdr;
+    let hw_cursor = req.hardware_cursor && store.state().settings.hardware_cursor;
 
     let video_thread = std::thread::Builder::new()
         .name("lumadesk-video".to_string())
         .spawn(move || {
+            let send_single = |pkt: Vec<u8>| {
+                let _ = v_tx.try_send(OutboundUdpJob::Single(pkt));
+            };
+            let send_batch = |batch: Vec<Vec<u8>>| {
+                let _ = v_tx.try_send(OutboundUdpJob::PacedBatch(batch));
+            };
             if let Err(e) = run_video_pipeline(
                 disp_idx,
                 codec_id,
                 out_w,
                 out_h,
                 fec_enabled,
+                full_range,
+                hw_cursor,
                 extra_flags,
                 v_stop,
                 v_br,
                 v_fps,
                 v_store,
                 v_sess,
-                v_tx,
+                &send_single,
+                &send_batch,
             ) {
                 error!("Video pipeline stopped with error: {e:#}");
             }
@@ -1314,51 +1370,54 @@ fn start_stream_pipeline(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_video_pipeline(
+fn run_video_pipeline<F1, F2>(
     display_index: u32,
     mut codec_id: VideoCodecId,
     out_w: u32,
     out_h: u32,
     fec_enabled: bool,
+    full_range: bool,
+    hw_cursor: bool,
     extra_flags: u8,
     stop_flag: Arc<AtomicBool>,
     target_bitrate: Arc<AtomicU32>,
     target_fps: Arc<AtomicU32>,
     store: HostStateStore,
     sess: Arc<ActiveSession>,
-    pkt_tx: mpsc::Sender<Vec<u8>>,
-) -> Result<()> {
+    send_single: &F1,
+    send_batch: &F2,
+) -> Result<()>
+where
+    F1: Fn(Vec<u8>),
+    F2: Fn(Vec<Vec<u8>>),
+{
     let mut capturer = ScreenCapturer::new(display_index)?;
     let init_fps = target_fps.load(Ordering::Relaxed);
     let init_br = target_bitrate.load(Ordering::Relaxed);
 
-    let make_cfg = |codec: VideoCodecId| EncoderConfig {
-        codec,
-        src_width: capturer.target.info.width,
-        src_height: capturer.target.info.height,
-        out_width: out_w,
-        out_height: out_h,
-        fps: init_fps,
-        bitrate_kbps: init_br,
+    let build_encoder = |cap: &ScreenCapturer, cid: &mut VideoCodecId, br: u32, fps: u32| -> Result<VideoEncoder> {
+        let make_cfg = |codec: VideoCodecId| EncoderConfig {
+            codec,
+            src_width: cap.target.info.width,
+            src_height: cap.target.info.height,
+            out_width: out_w,
+            out_height: out_h,
+            fps,
+            bitrate_kbps: br,
+            full_range,
+        };
+        match VideoEncoder::new(make_cfg(*cid), Some(&cap.device), Some(&cap.context)) {
+            Ok(enc) => Ok(enc),
+            Err(e) if *cid == VideoCodecId::Hevc => {
+                warn!("HEVC encoder init failed ({e}), automatically falling back to H.264");
+                *cid = VideoCodecId::H264;
+                VideoEncoder::new(make_cfg(*cid), Some(&cap.device), Some(&cap.context))
+            }
+            Err(e) => Err(e),
+        }
     };
 
-    let mut encoder = match VideoEncoder::new(
-        make_cfg(codec_id),
-        Some(&capturer.device),
-        Some(&capturer.context),
-    ) {
-        Ok(enc) => enc,
-        Err(e) if codec_id == VideoCodecId::Hevc => {
-            warn!("HEVC encoder init failed ({e}), automatically falling back to H.264");
-            codec_id = VideoCodecId::H264;
-            VideoEncoder::new(
-                make_cfg(codec_id),
-                Some(&capturer.device),
-                Some(&capturer.context),
-            )?
-        }
-        Err(e) => return Err(e),
-    };
+    let mut encoder = build_encoder(&capturer, &mut codec_id, init_br, init_fps)?;
 
     store.update_telemetry(|t| {
         t.codec = if codec_id == VideoCodecId::Hevc {
@@ -1373,6 +1432,8 @@ fn run_video_pipeline(
 
     let mut frame_id = 0u32;
     let mut last_applied_br = init_br;
+    let mut gcc = GccRateController::new(init_br);
+    let mut frame_timer = HighResFrameTimer::new();
     let mut stat_window_start = Instant::now();
     let mut stat_frames = 0u32;
     let mut stat_bytes = 0usize;
@@ -1386,18 +1447,11 @@ fn run_video_pipeline(
     while !stop_flag.load(Ordering::Relaxed) {
         let cur_fps = target_fps.load(Ordering::Relaxed).clamp(15, 144);
         let frame_interval = Duration::from_micros(1_000_000 / cur_fps as u64);
-        let loop_start = Instant::now();
 
         let requested_br = target_bitrate.load(Ordering::Relaxed);
         let loss_pct = sess.loss_pct_x100.load(Ordering::Relaxed) as f32 / 100.0;
-        let effective_br = if loss_pct > 5.0 {
-            (requested_br as f32 * 0.72) as u32
-        } else if loss_pct > 2.0 {
-            (requested_br as f32 * 0.88) as u32
-        } else {
-            requested_br
-        }
-        .max(1500);
+        let delay_grad = sess.delay_grad_x100.load(Ordering::Relaxed) as f32 / 100.0;
+        let effective_br = gcc.update(requested_br, loss_pct, delay_grad);
 
         if effective_br.abs_diff(last_applied_br) >= 500 {
             encoder.set_bitrate_kbps(effective_br);
@@ -1409,7 +1463,7 @@ fn run_video_pipeline(
             encoder.force_keyframe();
         }
 
-        let timeout_ms = (frame_interval.as_millis() as u32).clamp(4, 25);
+        let timeout_ms = (frame_interval.as_millis() as u32).clamp(3, 16);
         let tex_opt = match capturer.capture_frame(timeout_ms)? {
             CaptureResult::Frame(t) => Some(t),
             CaptureResult::Timeout => {
@@ -1419,7 +1473,58 @@ fn run_video_pipeline(
                     None
                 }
             }
+            CaptureResult::DeviceLost => {
+                warn!("GPU DeviceLost detected, rebuilding ScreenCapturer + VideoEncoder cleanly...");
+                std::thread::sleep(Duration::from_millis(250));
+                if let Ok(new_cap) = ScreenCapturer::new(display_index) {
+                    if let Ok(new_enc) = build_encoder(&new_cap, &mut codec_id, last_applied_br, cur_fps) {
+                        capturer = new_cap;
+                        encoder = new_enc;
+                        encoder.force_keyframe();
+                        frame_timer.reset();
+                    }
+                }
+                None
+            }
         };
+
+        // Hardware Cursor Separation: ship cursor shape changes over ARQ + 12B pos over CursorPos (0x13)
+        if hw_cursor {
+            if let Some(cu) = capturer.take_cursor_update() {
+                if let Some(shape) = cu.shape_changed {
+                    let deflated = compress_raw_deflate(&shape.rgba32);
+                    let shape_msg = CursorShapeMsg {
+                        shape_id: shape.shape_id,
+                        width: shape.width,
+                        height: shape.height,
+                        hotspot_x: shape.hotspot_x,
+                        hotspot_y: shape.hotspot_y,
+                        rgba_deflate_b64: base64::engine::general_purpose::STANDARD.encode(deflated),
+                    };
+                    if let Ok(p) = encode_control_payload(ControlMsgType::CursorShape, &shape_msg) {
+                        sess.arq_control.lock().unwrap().queue_message(&p);
+                    }
+                }
+                let cseq = sess.cursor_seq.fetch_add(1, Ordering::Relaxed);
+                let pos_pkt = CursorPosPacket {
+                    cursor_seq: cseq,
+                    shape_id: cu.shape_id,
+                    x_norm: cu.x_norm,
+                    y_norm: cu.y_norm,
+                };
+                let seq = sess.tx_seq.next(UdpChannel::CursorPos);
+                if let Ok(sealed) = seal_udp_packet(
+                    &sess.cipher,
+                    DIRECTION_S2C,
+                    sess.session_id,
+                    UdpChannel::CursorPos,
+                    seq,
+                    &pos_pkt.encode(),
+                ) {
+                    send_single(sealed);
+                }
+            }
+        }
 
         if let Some(tex) = tex_opt {
             let t_enc = Instant::now();
@@ -1466,6 +1571,7 @@ fn run_video_pipeline(
                     .unwrap()
                     .insert(frame_id, shards.clone());
 
+                let mut batch = Vec::with_capacity(shards.len());
                 for shard in shards {
                     let seq = sess.tx_seq.next(UdpChannel::Video);
                     let sealed = seal_udp_packet(
@@ -1476,10 +1582,9 @@ fn run_video_pipeline(
                         seq,
                         &shard.encode(),
                     )?;
-                    if pkt_tx.try_send(sealed).is_err() {
-                        break;
-                    }
+                    batch.push(sealed);
                 }
+                send_batch(batch);
             }
         }
 
@@ -1503,10 +1608,7 @@ fn run_video_pipeline(
             stat_encode_ms_sum = 0.0;
         }
 
-        let elapsed = loop_start.elapsed();
-        if elapsed < frame_interval {
-            std::thread::sleep(frame_interval - elapsed);
-        }
+        frame_timer.wait_next_frame(frame_interval);
     }
 
     Ok(())

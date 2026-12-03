@@ -1,3 +1,6 @@
+pub mod cursor;
+pub use cursor::{CursorShapeData, CursorStateUpdate};
+
 use std::sync::{Arc, Condvar, Mutex, Once};
 use std::time::Duration;
 
@@ -16,15 +19,17 @@ pub use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
-    D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput1, IDXGIOutput5,
-    IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL,
-    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED,
+    DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_WAIT_TIMEOUT,
+    DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
 };
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
@@ -198,6 +203,7 @@ pub fn detect_best_gpu_name() -> String {
 pub enum CaptureResult {
     Frame(ID3D11Texture2D),
     Timeout,
+    DeviceLost,
 }
 
 enum CaptureBackend {
@@ -404,6 +410,9 @@ pub struct ScreenCapturer {
     frame_texture: ID3D11Texture2D,
     staging_texture: Option<ID3D11Texture2D>,
     has_frame: bool,
+    pointer_shape_buf: Vec<u8>,
+    last_cursor_shape_id: u32,
+    pending_cursor_update: Option<CursorStateUpdate>,
 }
 
 impl ScreenCapturer {
@@ -476,7 +485,7 @@ impl ScreenCapturer {
                     Quality: 0,
                 },
                 Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
                 CPUAccessFlags: 0,
                 MiscFlags: 0,
             };
@@ -533,6 +542,9 @@ impl ScreenCapturer {
                 frame_texture,
                 staging_texture: None,
                 has_frame: false,
+                pointer_shape_buf: Vec::new(),
+                last_cursor_shape_id: 0,
+                pending_cursor_update: None,
             })
         }
     }
@@ -559,8 +571,16 @@ impl ScreenCapturer {
         }
     }
 
-    /// Captures the next desktop frame on GPU.
+    /// Returns the latest hardware cursor position/shape update if the cursor moved or changed.
+    pub fn take_cursor_update(&mut self) -> Option<CursorStateUpdate> {
+        self.pending_cursor_update.take()
+    }
+
+    /// Captures the next desktop frame on GPU and extracts hardware cursor metadata.
     pub fn capture_frame(&mut self, timeout_ms: u32) -> Result<CaptureResult> {
+        let mon_w = self.target.info.width.saturating_sub(1).max(1) as f64;
+        let mon_h = self.target.info.height.saturating_sub(1).max(1) as f64;
+
         match &mut self.backend {
             CaptureBackend::Dxgi(duplication) => unsafe {
                 let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -568,23 +588,86 @@ impl ScreenCapturer {
 
                 match duplication.AcquireNextFrame(timeout_ms, &mut info, &mut resource) {
                     Ok(()) => {
+                        // Extract hardware cursor shape & position before ReleaseFrame()
+                        let mut shape_changed: Option<CursorShapeData> = None;
+                        if info.PointerShapeBufferSize > 0 {
+                            let need = info.PointerShapeBufferSize as usize;
+                            if self.pointer_shape_buf.len() < need {
+                                self.pointer_shape_buf.resize(need, 0);
+                            }
+                            let mut req_size = 0u32;
+                            let mut shape_info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
+                            if duplication
+                                .GetFramePointerShape(
+                                    self.pointer_shape_buf.len() as u32,
+                                    self.pointer_shape_buf.as_mut_ptr().cast(),
+                                    &mut req_size,
+                                    &mut shape_info,
+                                )
+                                .is_ok()
+                            {
+                                if let Some(shape) = cursor::convert_dxgi_pointer_shape(
+                                    &self.pointer_shape_buf[..req_size as usize],
+                                    &shape_info,
+                                ) {
+                                    if shape.shape_id != self.last_cursor_shape_id {
+                                        self.last_cursor_shape_id = shape.shape_id;
+                                        shape_changed = Some(shape);
+                                    }
+                                }
+                            }
+                        }
+
+                        if info.LastMouseUpdateTime != 0 || shape_changed.is_some() {
+                            let visible = info.PointerPosition.Visible.as_bool();
+                            let x_norm = ((info.PointerPosition.Position.x.max(0) as f64 / mon_w)
+                                * 65535.0)
+                                .round()
+                                .clamp(0.0, 65535.0) as u16;
+                            let y_norm = ((info.PointerPosition.Position.y.max(0) as f64 / mon_h)
+                                * 65535.0)
+                                .round()
+                                .clamp(0.0, 65535.0) as u16;
+                            self.pending_cursor_update = Some(CursorStateUpdate {
+                                visible,
+                                x_norm,
+                                y_norm,
+                                shape_id: if visible {
+                                    self.last_cursor_shape_id
+                                } else {
+                                    0
+                                },
+                                shape_changed,
+                            });
+                        }
+
+                        let has_desktop_pixels = info.LastPresentTime != 0 || !self.has_frame;
                         let copy_res = (|| -> Result<()> {
-                            if let Some(res) = resource {
-                                let src_tex: ID3D11Texture2D = res.cast()?;
-                                self.context.CopyResource(&self.frame_texture, &src_tex);
-                                self.has_frame = true;
+                            if has_desktop_pixels {
+                                if let Some(res) = resource {
+                                    let src_tex: ID3D11Texture2D = res.cast()?;
+                                    self.context.CopyResource(&self.frame_texture, &src_tex);
+                                    self.has_frame = true;
+                                }
                             }
                             Ok(())
                         })();
                         let _ = duplication.ReleaseFrame();
                         copy_res?;
-                        if self.has_frame {
+                        if has_desktop_pixels && self.has_frame {
                             Ok(CaptureResult::Frame(self.frame_texture.clone()))
                         } else {
                             Ok(CaptureResult::Timeout)
                         }
                     }
                     Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => Ok(CaptureResult::Timeout),
+                    Err(e)
+                        if e.code() == DXGI_ERROR_DEVICE_REMOVED
+                            || e.code() == DXGI_ERROR_DEVICE_RESET =>
+                    {
+                        warn!("GPU device removed/reset ({:?}), signalling full rebuild", e.code());
+                        Ok(CaptureResult::DeviceLost)
+                    }
                     Err(e)
                         if e.code() == DXGI_ERROR_ACCESS_LOST
                             || e.code() == DXGI_ERROR_INVALID_CALL =>

@@ -2,25 +2,63 @@ import CoreVideo
 import Foundation
 import Metal
 import MetalKit
+import QuartzCore
 
 struct MetalViewTransform {
     var scale: SIMD2<Float>
     var offset: SIMD2<Float>
 }
 
+struct MetalColorParams {
+    var fullRange: UInt32
+    var isHdr10: UInt32
+}
+
+struct MetalCursorUniform {
+    var centerNdc: SIMD2<Float>
+    var halfSizeNdc: SIMD2<Float>
+}
+
+private struct CursorTextureEntry {
+    let texture: MTLTexture
+    let width: Int
+    let height: Int
+    let hotspotX: Int
+    let hotspotY: Int
+}
+
+/// V5 Event-Driven 120Hz ProMotion Metal Video + Hardware Cursor Renderer:
+/// - `mtkView.isPaused = true` driven by dirty-flag `CADisplayLink` so static desktop = near-zero GPU power!
+/// - Periodic `CVMetalTextureCacheFlush` prevents IOSurface buildup over multi-hour sessions.
+/// - Supports BT.709 Full-Range SDR, Studio-Range SDR, and 10-bit P010 HDR10 textures.
+/// - Renders separated Windows DXGI hardware cursor on top at native 120Hz.
 final class MetalVideoRenderer: NSObject, MTKViewDelegate {
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
-    private let pipelineState: MTLRenderPipelineState
+    private let videoPipelineState: MTLRenderPipelineState
+    private let cursorPipelineState: MTLRenderPipelineState?
     private var textureCache: CVMetalTextureCache?
+    private weak var mtkView: MTKView?
+    private var displayLink: CADisplayLink?
 
     private let lock = NSLock()
     private var latestPixelBuffer: CVPixelBuffer?
     private var videoSize: CGSize = CGSize(width: 1920, height: 1080)
+    private var isFullRange: Bool = true
+    private var isHdr10: Bool = false
+    private var dirty: Bool = false
+    private var drawCounter: UInt64 = 0
 
-    var zoomScale: Float = 1.0
-    var panOffset: SIMD2<Float> = .zero
-    var fillScreen: Bool = false
+    // Independent hardware cursor layer state
+    private var cursorCache: [UInt32: CursorTextureEntry] = [:]
+    private var activeCursorShapeId: UInt32 = 0
+    private var cursorNormX: Float = 0.5
+    private var cursorNormY: Float = 0.5
+    private var cursorVisible: Bool = false
+
+    var zoomScale: Float = 1.0 { didSet { markDirty() } }
+    var panOffset: SIMD2<Float> = .zero { didSet { markDirty() } }
+    var fillScreen: Bool = false { didSet { markDirty() } }
 
     private(set) var renderedRectNormalized: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)
 
@@ -35,6 +73,7 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
 
         self.device = dev
         self.commandQueue = queue
+        self.mtkView = mtkView
 
         let desc = MTLRenderPipelineDescriptor()
         desc.vertexFunction = vFunc
@@ -42,9 +81,30 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         desc.colorAttachments[0].pixelFormat = mtkView.colorPixelFormat
 
         do {
-            self.pipelineState = try dev.makeRenderPipelineState(descriptor: desc)
+            self.videoPipelineState = try dev.makeRenderPipelineState(descriptor: desc)
         } catch {
             return nil
+        }
+
+        // Alpha-blended hardware cursor pipeline
+        if let cvFunc = library.makeFunction(name: "luma_cursor_vertex"),
+           let cfFunc = library.makeFunction(name: "luma_cursor_fragment") {
+            let cDesc = MTLRenderPipelineDescriptor()
+            cDesc.vertexFunction = cvFunc
+            cDesc.fragmentFunction = cfFunc
+            if let att = cDesc.colorAttachments[0] {
+                att.pixelFormat = mtkView.colorPixelFormat
+                att.isBlendingEnabled = true
+                att.sourceRGBBlendFactor = .sourceAlpha
+                att.destinationRGBBlendFactor = .oneMinusSourceAlpha
+                att.rgbBlendOperation = .add
+                att.sourceAlphaBlendFactor = .one
+                att.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+                att.alphaBlendOperation = .add
+            }
+            self.cursorPipelineState = try? dev.makeRenderPipelineState(descriptor: cDesc)
+        } else {
+            self.cursorPipelineState = nil
         }
 
         super.init()
@@ -52,29 +112,113 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
 
         mtkView.device = dev
         mtkView.framebufferOnly = true
-        mtkView.preferredFramesPerSecond = 120
-        mtkView.isPaused = false
+        mtkView.isPaused = true
         mtkView.enableSetNeedsDisplay = false
         mtkView.clearColor = MTLClearColor(red: 0.03, green: 0.04, blue: 0.07, alpha: 1.0)
         mtkView.delegate = self
+
+        // Event-driven ProMotion CADisplayLink (120Hz when dirty, zero draw calls when idle!)
+        let link = CADisplayLink(target: self, selector: #selector(onDisplayLinkTick))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        link.add(to: .main, forMode: .common)
+        self.displayLink = link
     }
 
-    func enqueue(_ pixelBuffer: CVPixelBuffer) {
+    deinit {
+        displayLink?.invalidate()
+        displayLink = nil
+    }
+
+    func markDirty() {
+        lock.lock()
+        dirty = true
+        lock.unlock()
+    }
+
+    func enqueue(_ pixelBuffer: CVPixelBuffer, isFullRange: Bool = true, isHdr10: Bool = false) {
         lock.lock()
         latestPixelBuffer = pixelBuffer
+        self.isFullRange = isFullRange
+        self.isHdr10 = isHdr10
         videoSize = CGSize(
             width: CVPixelBufferGetWidth(pixelBuffer),
             height: CVPixelBufferGetHeight(pixelBuffer)
         )
+        dirty = true
         lock.unlock()
     }
 
-    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+    func updateCursorShape(shapeId: UInt32, width: Int, height: Int, hotspotX: Int, hotspotY: Int, rgbaData: Data) {
+        guard width > 0, height > 0, rgbaData.count >= width * height * 4 else { return }
+        let texDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba8Unorm,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        texDesc.usage = [.shaderRead]
+        guard let tex = device.makeTexture(descriptor: texDesc) else { return }
+        rgbaData.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                tex.replace(
+                    region: MTLRegionMake2D(0, 0, width, height),
+                    mipmapLevel: 0,
+                    withBytes: base,
+                    bytesPerRow: width * 4
+                )
+            }
+        }
+        let entry = CursorTextureEntry(
+            texture: tex,
+            width: width,
+            height: height,
+            hotspotX: hotspotX,
+            hotspotY: hotspotY
+        )
+        lock.lock()
+        if cursorCache.count > 48 {
+            cursorCache.removeAll(keepingCapacity: true)
+        }
+        cursorCache[shapeId] = entry
+        dirty = true
+        lock.unlock()
+    }
+
+    func updateCursorPosition(shapeId: UInt32, xNorm: UInt16, yNorm: UInt16) {
+        lock.lock()
+        activeCursorShapeId = shapeId
+        cursorVisible = (shapeId != 0)
+        cursorNormX = Float(xNorm) / 65535.0
+        cursorNormY = Float(yNorm) / 65535.0
+        dirty = true
+        lock.unlock()
+    }
+
+    @objc private func onDisplayLinkTick() {
+        lock.lock()
+        let shouldDraw = dirty && latestPixelBuffer != nil
+        if shouldDraw { dirty = false }
+        lock.unlock()
+
+        if shouldDraw {
+            mtkView?.draw()
+        }
+    }
+
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        markDirty()
+    }
 
     func draw(in view: MTKView) {
         lock.lock()
         let pb = latestPixelBuffer
         let vSize = videoSize
+        let fullRange = isFullRange
+        let hdr10 = isHdr10
+        let cVis = cursorVisible
+        let cEntry = cVis ? cursorCache[activeCursorShapeId] : nil
+        let cX = cursorNormX
+        let cY = cursorNormY
         lock.unlock()
 
         guard let pb = pb,
@@ -84,16 +228,26 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
             return
         }
 
+        drawCounter += 1
+        if drawCounter % 60 == 0 {
+            CVMetalTextureCacheFlush(cache, 0)
+        }
+
         let width = CVPixelBufferGetWidth(pb)
         let height = CVPixelBufferGetHeight(pb)
+        let pixFmt = CVPixelBufferGetPixelFormatType(pb)
+        let is10Bit = (pixFmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+            || pixFmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
+        let yFormat: MTLPixelFormat = is10Bit ? .r16Unorm : .r8Unorm
+        let uvFormat: MTLPixelFormat = is10Bit ? .rg16Unorm : .rg8Unorm
+
         var yCvTex: CVMetalTexture?
         var uvCvTex: CVMetalTexture?
-
         let stY = CVMetalTextureCacheCreateTextureFromImage(
-            kCFAllocatorDefault, cache, pb, nil, .r8Unorm, width, height, 0, &yCvTex
+            kCFAllocatorDefault, cache, pb, nil, yFormat, width, height, 0, &yCvTex
         )
         let stUV = CVMetalTextureCacheCreateTextureFromImage(
-            kCFAllocatorDefault, cache, pb, nil, .rg8Unorm, width / 2, height / 2, 1, &uvCvTex
+            kCFAllocatorDefault, cache, pb, nil, uvFormat, width / 2, height / 2, 1, &uvCvTex
         )
         guard stY == kCVReturnSuccess, stUV == kCVReturnSuccess,
               let yTex = yCvTex.flatMap({ CVMetalTextureGetTexture($0) }),
@@ -101,7 +255,6 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
             return
         }
 
-        // Aspect fit / fill calculation
         let viewW = max(Float(view.drawableSize.width), 1)
         let viewH = max(Float(view.drawableSize.height), 1)
         let viewAspect = viewW / viewH
@@ -126,7 +279,6 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         sx *= zoomScale
         sy *= zoomScale
 
-        // Store normalized video rect inside the view for accurate Direct Touch coordinate mapping
         let rectW = CGFloat(sx)
         let rectH = CGFloat(sy)
         let rectX = CGFloat(0.5 - sx * 0.5 + panOffset.x * 0.5)
@@ -134,16 +286,51 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         renderedRectNormalized = CGRect(x: rectX, y: rectY, width: rectW, height: rectH)
 
         var xf = MetalViewTransform(scale: SIMD2<Float>(sx, sy), offset: panOffset)
+        var colorParams = MetalColorParams(
+            fullRange: fullRange ? 1 : 0,
+            isHdr10: (hdr10 || is10Bit) ? 1 : 0
+        )
 
         guard let cmdBuf = commandQueue.makeCommandBuffer(),
               let enc = cmdBuf.makeRenderCommandEncoder(descriptor: rpd) else {
             return
         }
-        enc.setRenderPipelineState(pipelineState)
+
+        // Pass 1: Video Frame
+        enc.setRenderPipelineState(videoPipelineState)
         enc.setVertexBytes(&xf, length: MemoryLayout<MetalViewTransform>.stride, index: 0)
         enc.setFragmentTexture(yTex, index: 0)
         enc.setFragmentTexture(uvTex, index: 1)
+        enc.setFragmentBytes(&colorParams, length: MemoryLayout<MetalColorParams>.stride, index: 0)
         enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+
+        // Pass 2: Independent 120Hz Hardware Cursor Overlay
+        if let cPipe = cursorPipelineState, let cursor = cEntry {
+            let videoLeftNdc = -sx + panOffset.x
+            let videoTopNdc = sy + panOffset.y
+            let videoSpanX = 2.0 * sx
+            let videoSpanY = 2.0 * sy
+
+            let cursorWFrac = Float(cursor.width) / max(Float(vSize.width), 1.0)
+            let cursorHFrac = Float(cursor.height) / max(Float(vSize.height), 1.0)
+            let hotXFrac = Float(cursor.hotspotX) / max(Float(vSize.width), 1.0)
+            let hotYFrac = Float(cursor.hotspotY) / max(Float(vSize.height), 1.0)
+
+            let halfW = cursorWFrac * videoSpanX * 0.5
+            let halfH = cursorHFrac * videoSpanY * 0.5
+            let centerX = videoLeftNdc + (cX - hotXFrac + cursorWFrac * 0.5) * videoSpanX
+            let centerY = videoTopNdc - (cY - hotYFrac + cursorHFrac * 0.5) * videoSpanY
+
+            var cu = MetalCursorUniform(
+                centerNdc: SIMD2<Float>(centerX, centerY),
+                halfSizeNdc: SIMD2<Float>(halfW, halfH)
+            )
+            enc.setRenderPipelineState(cPipe)
+            enc.setVertexBytes(&cu, length: MemoryLayout<MetalCursorUniform>.stride, index: 0)
+            enc.setFragmentTexture(cursor.texture, index: 0)
+            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        }
+
         enc.endEncoding()
         cmdBuf.present(drawable)
         cmdBuf.commit()

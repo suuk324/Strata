@@ -2,24 +2,61 @@ import CoreMedia
 import CoreVideo
 import Foundation
 import QuartzCore
+import UIKit
 import VideoToolbox
 
+/// V5 Hardware VideoToolbox Decoder:
+/// - Cached `CMVideoFormatDescription` (rebuilt only on SPS/PPS/VPS change)
+/// - Full-Range BT.709 & 10-bit P010 HDR output format support
+/// - Automatic `kVTInvalidSessionErr (-12903)` & foreground lifecycle recovery + PLI trigger
+/// - Optional `CMSampleBuffer` tap for M6 Native iOS Picture-in-Picture (`AVSampleBufferDisplayLayer`)
 final class HardwareVideoDecoder {
     private var session: VTDecompressionSession?
     private var formatDesc: CMVideoFormatDescription?
     private var activeCodec: VideoCodecId?
+    private var activeFullRange: Bool = true
+    private var activeHdr10: Bool = false
 
     private var cachedVps: Data?
     private var cachedSps: Data?
     private var cachedPps: Data?
 
-    var onDecodedFrame: ((CVPixelBuffer, Double) -> Void)?
+    var onDecodedFrame: ((CVPixelBuffer, Double, Bool, Bool) -> Void)?
+    var onSampleBuffer: ((CMSampleBuffer) -> Void)?
     var onDecodeError: (() -> Void)?
 
     private let decodeQueue = DispatchQueue(label: "com.lumadesk.vtdecode", qos: .userInteractive)
+    private var fgObserver: NSObjectProtocol?
+
+    init() {
+        fgObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.handleForegroundRecovery()
+        }
+    }
 
     deinit {
+        if let obs = fgObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
         invalidate()
+    }
+
+    private func handleForegroundRecovery() {
+        decodeQueue.async { [weak self] in
+            guard let self = self else { return }
+            if let s = self.session {
+                VTDecompressionSessionInvalidate(s)
+                self.session = nil
+            }
+            if let codec = self.activeCodec {
+                self.rebuildSession(codec: codec)
+            }
+            self.onDecodeError?()
+        }
     }
 
     func invalidate() {
@@ -35,22 +72,26 @@ final class HardwareVideoDecoder {
         }
     }
 
-    func decodeAnnexB(_ data: Data, codec: VideoCodecId) {
+    func decodeAnnexB(_ data: Data, codec: VideoCodecId, isFullRange: Bool = true, isHdr10: Bool = false) {
         decodeQueue.async { [weak self] in
-            self?.decodeSync(data, codec: codec)
+            self?.decodeSync(data, codec: codec, isFullRange: isFullRange, isHdr10: isHdr10)
         }
     }
 
-    private func decodeSync(_ data: Data, codec: VideoCodecId) {
+    private func decodeSync(_ data: Data, codec: VideoCodecId, isFullRange: Bool, isHdr10: Bool) {
         let t0 = CACurrentMediaTime()
-        if activeCodec != codec {
+        if activeCodec != codec || activeFullRange != isFullRange || activeHdr10 != isHdr10 {
             if let s = session { VTDecompressionSessionInvalidate(s) }
             session = nil
             formatDesc = nil
-            cachedVps = nil
-            cachedSps = nil
-            cachedPps = nil
+            if activeCodec != codec {
+                cachedVps = nil
+                cachedSps = nil
+                cachedPps = nil
+            }
             activeCodec = codec
+            activeFullRange = isFullRange
+            activeHdr10 = isHdr10
         }
 
         let nalus = splitAnnexB(data)
@@ -94,7 +135,6 @@ final class HardwareVideoDecoder {
             return
         }
 
-        // Convert VCL NALUs to 4-byte big-endian length-prefixed AVCC/HVCC sample buffer
         var avcc = Data()
         for nalu in vclNalus {
             var lenBE = UInt32(nalu.count).bigEndian
@@ -132,20 +172,39 @@ final class HardwareVideoDecoder {
 
         var sampleBuffer: CMSampleBuffer?
         var sampleSize = count
+        var timing = CMSampleTimingInfo(
+            duration: CMTime(value: 1, timescale: 120),
+            presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
+            decodeTimeStamp: .invalid
+        )
         let st3 = CMSampleBufferCreateReady(
             allocator: kCFAllocatorDefault,
             dataBuffer: bb,
             formatDescription: formatDesc,
             sampleCount: 1,
-            sampleTimingEntryCount: 0,
-            sampleTimingArray: nil,
+            sampleTimingEntryCount: 1,
+            sampleTimingArray: &timing,
             sampleSizeEntryCount: 1,
             sampleSizeArray: &sampleSize,
             sampleBufferOut: &sampleBuffer
         )
         guard st3 == noErr, let sb = sampleBuffer else { return }
 
+        if let tap = onSampleBuffer {
+            if let attachments = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: true) {
+                let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
+                CFDictionarySetValue(
+                    dict,
+                    Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                    Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
+                )
+            }
+            tap(sb)
+        }
+
         var flagsOut = VTDecodeInfoFlags()
+        let fullRangeCopy = isFullRange
+        let hdr10Copy = isHdr10
         let decodeStatus = VTDecompressionSessionDecodeFrame(
             session,
             sampleBuffer: sb,
@@ -154,15 +213,21 @@ final class HardwareVideoDecoder {
         ) { [weak self] status, _, imageBuffer, _, _ in
             guard let self = self else { return }
             if status != noErr {
-                self.onDecodeError?()
+                if status == kVTInvalidSessionErr {
+                    self.handleForegroundRecovery()
+                } else {
+                    self.onDecodeError?()
+                }
                 return
             }
             if let pb = imageBuffer {
                 let ms = (CACurrentMediaTime() - t0) * 1000.0
-                self.onDecodedFrame?(pb, ms)
+                self.onDecodedFrame?(pb, ms, fullRangeCopy, hdr10Copy)
             }
         }
-        if decodeStatus != noErr {
+        if decodeStatus == kVTInvalidSessionErr {
+            handleForegroundRecovery()
+        } else if decodeStatus != noErr {
             onDecodeError?()
         }
     }
@@ -224,8 +289,19 @@ final class HardwareVideoDecoder {
         }
         formatDesc = desc
 
+        let pixFmt: OSType
+        if activeHdr10 {
+            pixFmt = activeFullRange
+                ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+                : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        } else {
+            pixFmt = activeFullRange
+                ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        }
+
         let dstAttrs: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            kCVPixelBufferPixelFormatTypeKey as String: pixFmt,
             kCVPixelBufferMetalCompatibilityKey as String: true
         ]
         var newSession: VTDecompressionSession?

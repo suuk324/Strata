@@ -49,9 +49,22 @@ struct StreamSurfaceView: UIViewRepresentable {
             self.session = session
         }
         func attach(container: StreamMTKContainerView) {
-            session.videoDecoder.onDecodedFrame = { [weak container, weak session] pb, ms in
-                container?.renderer?.enqueue(pb)
+            session.videoDecoder.onDecodedFrame = { [weak container, weak session] pb, ms, fullRange, hdr10 in
+                container?.renderer?.enqueue(pb, isFullRange: fullRange, isHdr10: hdr10)
                 session?.recordDecodeLatency(ms)
+            }
+            session.onCursorShape = { [weak container] shapeId, w, h, hx, hy, rgba in
+                container?.renderer?.updateCursorShape(
+                    shapeId: shapeId,
+                    width: w,
+                    height: h,
+                    hotspotX: hx,
+                    hotspotY: hy,
+                    rgbaData: rgba
+                )
+            }
+            session.onCursorPos = { [weak container] shapeId, xNorm, yNorm in
+                container?.renderer?.updateCursorPosition(shapeId: shapeId, xNorm: xNorm, yNorm: yNorm)
             }
         }
     }
@@ -182,7 +195,8 @@ final class StreamMTKContainerView: UIView, UIGestureRecognizerDelegate {
         touchStartTime = CACurrentMediaTime()
         touchMovedDist = 0
 
-        if controlMode == .directTouch {
+        // Apple Pencil automatically uses precision direct touch even when finger is in Trackpad mode!
+        if controlMode == .directTouch || t.type == .pencil {
             let norm = normalizedPoint(for: pt)
             isDraggingLeft = true
             session.sendInput([
@@ -199,6 +213,12 @@ final class StreamMTKContainerView: UIView, UIGestureRecognizerDelegate {
         let dy = pt.y - activeTouchPrev.y
         activeTouchPrev = pt
         touchMovedDist += hypot(dx, dy)
+
+        if t.type == .pencil {
+            let norm = normalizedPoint(for: pt)
+            session.sendInput([.mouseMoveAbs(xNorm: norm.x, yNorm: norm.y)])
+            return
+        }
 
         switch controlMode {
         case .directTouch:

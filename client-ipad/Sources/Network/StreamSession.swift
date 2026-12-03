@@ -1,4 +1,5 @@
 import Combine
+import Compression
 import Foundation
 import Network
 import UIKit
@@ -26,23 +27,39 @@ private final class FrameBucket {
     let frameId: UInt32
     let codec: VideoCodecId
     let isKeyframe: Bool
+    let isFullRange: Bool
+    let isHdr10: Bool
     let k: Int
     let m: Int
     let byteLen: Int
     var shards: [[UInt8]?]
     var receivedDataCount: Int = 0
     var receivedTotalCount: Int = 0
+    var nackSent: Bool = false
     let createdAt: CFAbsoluteTime
 
     init(shard: VideoShard) {
         self.frameId = shard.frameId
         self.codec = shard.codec
         self.isKeyframe = shard.isKeyframe
+        self.isFullRange = shard.isFullRange
+        self.isHdr10 = shard.isHdr10
         self.k = Int(shard.dataShards)
         self.m = Int(shard.parityShards)
         self.byteLen = Int(shard.frameByteLen)
         self.shards = Array(repeating: nil, count: self.k + self.m)
         self.createdAt = CFAbsoluteTimeGetCurrent()
+    }
+
+    func missingDataMask(base: Int = 0) -> UInt64 {
+        var mask: UInt64 = 0
+        for bit in 0..<64 {
+            let idx = base + bit
+            if idx < k && shards[idx] == nil {
+                mask |= (1 << UInt64(bit))
+            }
+        }
+        return mask
     }
 
     func add(_ shard: VideoShard) -> Bool {
@@ -100,6 +117,10 @@ final class LumaStreamSession: ObservableObject {
     let videoDecoder = HardwareVideoDecoder()
     let audioPlayer = LowLatencyAudioPlayer()
 
+    /// Callbacks wired by `StreamSurfaceView` for independent 120Hz hardware cursor rendering
+    var onCursorShape: ((UInt32, Int, Int, Int, Int, Data) -> Void)?
+    var onCursorPos: ((UInt32, UInt16, UInt16) -> Void)?
+
     private var udpConn: NWConnection?
     private var cipher: SessionCipher?
     private var sessionId: UInt32 = 0
@@ -145,6 +166,9 @@ final class LumaStreamSession: ObservableObject {
     private var lastKeyframeReqTime: CFAbsoluteTime = 0
     private var lastRttMs: Double = 0
     private var rttJitterMs: Double = 0
+    private var prevFrameSendUs: UInt64 = 0
+    private var prevFrameRecvUs: UInt64 = 0
+    private var smoothDelayGradMs: Double = 0
 
     private var arqTimer: DispatchSourceTimer?
     private var telemetryTimer: DispatchSourceTimer?
@@ -405,6 +429,11 @@ final class LumaStreamSession: ObservableObject {
                 audioPlayer.enqueue(packet: pkt)
             }
 
+        case .cursorPos:
+            if let cp = CursorPosPacket.decode(pt) {
+                onCursorPos?(cp.shapeId, cp.xNorm, cp.yNorm)
+            }
+
         case .udpPong:
             if pt.count >= 8 {
                 let sentTs = pt.readUInt64LE(at: 0)
@@ -412,6 +441,7 @@ final class LumaStreamSession: ObservableObject {
                 let diff = abs(rtt - lastRttMs)
                 rttJitterMs = rttJitterMs * 0.85 + diff * 0.15
                 lastRttMs = rtt
+                audioPlayer.updateNetworkJitterMs(rttJitterMs)
                 DispatchQueue.main.async {
                     self.stats.rttMs = rtt
                     self.stats.jitterMs = self.rttJitterMs
@@ -551,6 +581,13 @@ final class LumaStreamSession: ObservableObject {
                 }
             }
 
+        case .cursorShape:
+            if let cs = try? JSONDecoder().decode(CursorShapeMsg.self, from: body),
+               let compressed = Data(base64Encoded: cs.rgbaDeflateB64),
+               let rgba = Self.inflateRawDeflate(compressed, expectedSize: Int(cs.width) * Int(cs.height) * 4) {
+                onCursorShape?(cs.shapeId, Int(cs.width), Int(cs.height), Int(cs.hotspotX), Int(cs.hotspotY), rgba)
+            }
+
         case .hostNotice:
             if let notice = try? JSONDecoder().decode(HostNoticeMsg.self, from: body) {
                 DispatchQueue.main.async {
@@ -591,10 +628,26 @@ final class LumaStreamSession: ObservableObject {
 
         if bucket.isRecoverable {
             buckets.removeValue(forKey: shard.frameId)
+            // Update one-way inter-frame delay gradient for Windows GCC congestion controller
+            let recvUs = Self.nowUs()
+            if prevFrameSendUs > 0 && shard.timestampUs > prevFrameSendUs && recvUs > prevFrameRecvUs {
+                let dSend = Double(shard.timestampUs - prevFrameSendUs) / 1000.0
+                let dRecv = Double(recvUs - prevFrameRecvUs) / 1000.0
+                let grad = max(-20.0, min(50.0, dRecv - dSend))
+                smoothDelayGradMs = smoothDelayGradMs * 0.85 + grad * 0.15
+            }
+            prevFrameSendUs = shard.timestampUs
+            prevFrameRecvUs = recvUs
+
             if let frameData = bucket.assemble() {
                 lastDeliveredFrameId = max(lastDeliveredFrameId, shard.frameId)
                 framesInWindow += 1
-                videoDecoder.decodeAnnexB(frameData, codec: shard.codec)
+                videoDecoder.decodeAnnexB(
+                    frameData,
+                    codec: shard.codec,
+                    isFullRange: bucket.isFullRange,
+                    isHdr10: bucket.isHdr10
+                )
             } else {
                 requestKeyframe()
             }
@@ -605,6 +658,17 @@ final class LumaStreamSession: ObservableObject {
             }
             if !staleIds.isEmpty {
                 requestKeyframe()
+            }
+        } else {
+            // Selective LAN NACK: if a newer shard arrived and earlier shards are missing after 6ms
+            let now = CFAbsoluteTimeGetCurrent()
+            if !bucket.nackSent && (now - bucket.createdAt) >= 0.006 {
+                let mask = bucket.missingDataMask(base: 0)
+                if mask != 0 {
+                    bucket.nackSent = true
+                    let nack = NackBitmapPacket(frameId: shard.frameId, baseShard: 0, missingMask: mask)
+                    sendEncryptedUdp(channel: .nackBitmap, plaintext: nack.encode())
+                }
             }
         }
     }
@@ -659,7 +723,7 @@ final class LumaStreamSession: ObservableObject {
             rttMs: Float(curRtt),
             lossPct: Float(lossPct),
             jitterMs: Float(curJitter),
-            delayGradientMs: 0,
+            delayGradientMs: Float(max(0.0, smoothDelayGradMs)),
             decodeMs: Float(avgDec),
             renderFps: Float(fps)
         )
@@ -818,5 +882,28 @@ final class LumaStreamSession: ObservableObject {
 
     private static func nowUs() -> UInt64 {
         UInt64(Date().timeIntervalSince1970 * 1_000_000)
+    }
+
+    private static func inflateRawDeflate(_ compressed: Data, expectedSize: Int) -> Data? {
+        guard !compressed.isEmpty, expectedSize > 0, expectedSize <= 512 * 512 * 4 else { return nil }
+        let dstCap = max(expectedSize, 4096)
+        var dst = Data(count: dstCap)
+        let decodedSize: Int = compressed.withUnsafeBytes { srcRaw in
+            guard let srcPtr = srcRaw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+            return dst.withUnsafeMutableBytes { dstRaw in
+                guard let dstPtr = dstRaw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                return compression_decode_buffer(
+                    dstPtr,
+                    dstCap,
+                    srcPtr,
+                    compressed.count,
+                    nil,
+                    COMPRESSION_ZLIB
+                )
+            }
+        }
+        guard decodedSize >= expectedSize else { return nil }
+        dst.count = decodedSize
+        return dst
     }
 }
