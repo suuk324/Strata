@@ -175,11 +175,68 @@ pub async fn probe_stun_servers(servers: &[String]) -> StunProbeResult {
     }
 }
 
+/// Sends RFC 5389 STUN Binding Requests directly on the host's shared `47990` UDP socket
+/// so the discovered public IP:Port matches the live NAT mapping 1:1.
+pub async fn send_stun_probes_on_socket(sock: &UdpSocket, servers: &[String]) {
+    let local_is_v6 = sock.local_addr().map(|a| a.is_ipv6()).unwrap_or(false);
+    for srv in servers.iter().take(5) {
+        let srv_clone = srv.clone();
+        if let Ok(Ok(addrs)) =
+            tokio::task::spawn_blocking(move || srv_clone.to_socket_addrs().map(|it| it.collect::<Vec<_>>())).await
+        {
+            if let Some(addr) = addrs.into_iter().find(|a| a.is_ipv4()) {
+                let target = if local_is_v6 {
+                    match addr {
+                        SocketAddr::V4(v4) => {
+                            SocketAddr::new(IpAddr::V6(v4.ip().to_ipv6_mapped()), v4.port())
+                        }
+                        other => other,
+                    }
+                } else {
+                    addr
+                };
+                let (req, _) = build_stun_binding_request();
+                let _ = sock.send_to(&req, target).await;
+            }
+        }
+    }
+}
+
 /// Fires simultaneous Single-UDP `PunchProbe (0x18)` bursts toward candidate peer endpoints
-/// to open stateful IPv6 firewalls and IPv4 Cone NAT mappings in <100ms.
+/// (plus ±1..±6 neighborhood ports when `predict_neighborhood` is true for Symmetric NAT)
+/// to open stateful IPv6 firewalls and IPv4 NAT mappings in <150ms.
 pub async fn send_udp_hole_punch_burst(sock: &UdpSocket, candidates: &[SocketAddr]) {
+    send_udp_hole_punch_with_prediction(sock, candidates, false).await;
+}
+
+pub async fn send_udp_hole_punch_with_prediction(
+    sock: &UdpSocket,
+    candidates: &[SocketAddr],
+    predict_neighborhood: bool,
+) {
+    let local_is_v6 = sock.local_addr().map(|a| a.is_ipv6()).unwrap_or(false);
+    let mut expanded: Vec<SocketAddr> = Vec::with_capacity(candidates.len() * 8);
+    for &c in candidates {
+        expanded.push(c);
+        if predict_neighborhood && c.is_ipv4() && c.port() > 1024 {
+            for delta in [-4i32, -3, -2, -1, 1, 2, 3, 4, 5, 6] {
+                let p = (c.port() as i32 + delta).clamp(1025, 65534) as u16;
+                expanded.push(SocketAddr::new(c.ip(), p));
+            }
+        }
+    }
     for round in 0..5u64 {
-        for &target in candidates {
+        for &raw_target in &expanded {
+            let target = if local_is_v6 {
+                match raw_target {
+                    SocketAddr::V4(v4) => {
+                        SocketAddr::new(IpAddr::V6(v4.ip().to_ipv6_mapped()), v4.port())
+                    }
+                    other => other,
+                }
+            } else {
+                raw_target
+            };
             let pkt = lumadesk_proto::media::build_plain_udp_packet(
                 0,
                 lumadesk_proto::media::UdpChannel::PunchProbe,

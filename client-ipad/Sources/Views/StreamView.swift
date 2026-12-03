@@ -518,6 +518,8 @@ struct StreamView: View {
         session.connect(
             hostIp: host.hostIp,
             port: host.mediaPort,
+            candidateIps: host.allCandidateEndpoints,
+            deviceCode: host.deviceCode,
             clientId: appState.clientId,
             clientName: appState.clientName,
             platform: appState.platformName,

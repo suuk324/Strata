@@ -6,6 +6,8 @@ struct DiscoveredHost: Identifiable, Equatable {
     let deviceCode: String
     let name: String
     let ip: String
+    let candidateIps: [String]
+    let macAddress: String?
     let mediaPort: UInt16
     let gpuName: String
     let resolution: String
@@ -15,8 +17,12 @@ struct DiscoveredHost: Identifiable, Equatable {
 
 /// Free-Apple-ID-compatible LAN Discovery using Apple's native Bonjour `NWBrowser`
 /// (`_lumadesk._udp`, declared in `Info.plist` `NSBonjourServices` — zero paid multicast entitlement!).
+/// Stage 1 Fix (B2): Reads `lan_ips` / `ipv6_addrs` / `mesh_ips` / `mac` directly from Bonjour TXT
+/// records immediately without fragile connectionless UDP reverse-resolution, and preserves `%en0`
+/// scope on link-local IPv6 addresses when falling back to NWConnection resolution.
 final class LanDiscoveryService: ObservableObject {
     @Published var discoveredHosts: [DiscoveredHost] = []
+    @Published var localNetworkDeniedHint: Bool = false
 
     private var browser: NWBrowser?
     private let queue = DispatchQueue(label: "com.lumadesk.bonjour", qos: .utility)
@@ -51,6 +57,25 @@ final class LanDiscoveryService: ObservableObject {
         params.includePeerToPeer = true
         let b = NWBrowser(for: descriptor, using: params)
 
+        b.stateUpdateHandler = { [weak self] st in
+            DispatchQueue.main.async {
+                switch st {
+                case .ready:
+                    self?.localNetworkDeniedHint = false
+                case .waiting(let err):
+                    if case .dns(let code) = err, code == -65570 {
+                        self?.localNetworkDeniedHint = true
+                    } else if err.localizedDescription.lowercased().contains("policy") {
+                        self?.localNetworkDeniedHint = true
+                    }
+                case .failed:
+                    self?.localNetworkDeniedHint = true
+                default:
+                    break
+                }
+            }
+        }
+
         b.browseResultsChangedHandler = { [weak self] results, _ in
             guard let self = self else { return }
             for res in results {
@@ -76,8 +101,39 @@ final class LanDiscoveryService: ObservableObject {
         let resText = txt["res"] ?? "1920x1080"
         let idFp = txt["id_fp"] ?? ""
         let mediaPort = UInt16(txt["media_port"] ?? "") ?? LumaConstants.defaultMediaPort
+        let macAddr = txt["mac"]?.isEmpty == false ? txt["mac"] : nil
 
-        // Resolve the Bonjour UDP endpoint to an IP + Port via a short-lived NWConnection
+        // Parse direct TXT IP lists first (avoids broken UDP .service resolution on iOS)
+        var candidates: [String] = []
+        for key in ["lan_ips", "ipv6_addrs", "mesh_ips"] {
+            if let raw = txt[key] {
+                for item in raw.split(separator: ",").map({ String($0).trimmingCharacters(in: .whitespaces) }) {
+                    if !item.isEmpty && item != "127.0.0.1" && !candidates.contains(item) {
+                        candidates.append(item)
+                    }
+                }
+            }
+        }
+
+        if let primaryIp = candidates.first {
+            let discovered = DiscoveredHost(
+                id: hostId,
+                deviceCode: deviceCode,
+                name: hostName,
+                ip: primaryIp,
+                candidateIps: candidates,
+                macAddress: macAddr,
+                mediaPort: mediaPort,
+                gpuName: gpu,
+                resolution: resText,
+                identityFingerprint: idFp,
+                lastSeen: Date()
+            )
+            publishDiscovered(discovered)
+            return
+        }
+
+        // Legacy fallback: resolve Bonjour endpoint via short-lived NWConnection
         if activeResolvers[hostId] != nil { return }
         let conn = NWConnection(to: result.endpoint, using: .udp)
         activeResolvers[hostId] = conn
@@ -95,19 +151,15 @@ final class LanDiscoveryService: ObservableObject {
                         deviceCode: deviceCode,
                         name: hostName,
                         ip: ipStr,
+                        candidateIps: [ipStr],
+                        macAddress: macAddr,
                         mediaPort: resolvedPort,
                         gpuName: gpu,
                         resolution: resText,
                         identityFingerprint: idFp,
                         lastSeen: Date()
                     )
-                    DispatchQueue.main.async {
-                        if let idx = self.discoveredHosts.firstIndex(where: { $0.id == discovered.id }) {
-                            self.discoveredHosts[idx] = discovered
-                        } else {
-                            self.discoveredHosts.append(discovered)
-                        }
-                    }
+                    self.publishDiscovered(discovered)
                 }
                 conn.cancel()
                 self.activeResolvers.removeValue(forKey: hostId)
@@ -120,12 +172,27 @@ final class LanDiscoveryService: ObservableObject {
         conn.start(queue: queue)
     }
 
+    private func publishDiscovered(_ discovered: DiscoveredHost) {
+        DispatchQueue.main.async {
+            if let idx = self.discoveredHosts.firstIndex(where: { $0.id == discovered.id }) {
+                self.discoveredHosts[idx] = discovered
+            } else {
+                self.discoveredHosts.append(discovered)
+            }
+        }
+    }
+
     private static func cleanHostString(_ host: NWEndpoint.Host) -> String {
         switch host {
         case .ipv4(let addr):
             return "\(addr)".components(separatedBy: "%").first ?? "\(addr)"
         case .ipv6(let addr):
-            return "\(addr)".components(separatedBy: "%").first ?? "\(addr)"
+            let raw = "\(addr)"
+            // Preserve `%en0` interface scope for link-local fe80:: addresses so iOS can route them!
+            if raw.lowercased().hasPrefix("fe80:") {
+                return raw
+            }
+            return raw.components(separatedBy: "%").first ?? raw
         case .name(let name, _):
             return name
         @unknown default:

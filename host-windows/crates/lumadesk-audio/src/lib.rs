@@ -2,6 +2,7 @@
 //! Outputs clean 48kHz stereo S16LE PCM chunks (10ms = 480 frames per chunk).
 
 pub mod mute;
+pub mod opus_enc;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;

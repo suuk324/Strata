@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use base64::Engine as _;
+use lumadesk_audio::opus_enc::LowLatencyOpusEncoder;
 use lumadesk_audio::{AudioCapturer, TARGET_CHANNELS, TARGET_SAMPLE_RATE};
 use lumadesk_capture::{
     capture_desktop_thumbnail_jpeg, detect_best_gpu_name, enumerate_displays, CaptureResult,
@@ -48,11 +49,15 @@ use windows::Win32::System::Power::{
     SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
 };
 
-use crate::discovery::{spawn_lan_discovery, start_bonjour_advertiser};
+use crate::discovery::{spawn_bonjour_hot_reloader, spawn_lan_discovery};
 use crate::file_transfer::{list_directory, FileTransferManager};
 use crate::pacer::{compress_raw_deflate, GccRateController, HighResFrameTimer};
 use crate::privacy::{apply_privacy_mode, disable_privacy_curtain};
+use crate::signaling::spawn_emqx_signaling_daemon;
 use crate::state::HostStateStore;
+use crate::stun::{
+    classify_nat, is_stun_packet, parse_stun_binding_response, send_stun_probes_on_socket,
+};
 use crate::terminal::RemoteTerminalSession;
 
 /// Disables Windows `WSAECONNRESET (10054)` on a shared UDP socket so an ICMP Port Unreachable
@@ -205,6 +210,9 @@ pub struct HostServer {
     pub store: HostStateStore,
     pub gpu_name: String,
     pub bonjour_active: Arc<AtomicBool>,
+    pub signaling_online: Arc<AtomicBool>,
+    pub stun_public_addr: Arc<Mutex<Option<String>>>,
+    pub nat_type: Arc<Mutex<String>>,
     force_disconnect_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
     udp_socket_ref: Arc<Mutex<Option<Arc<UdpSocket>>>>,
 }
@@ -216,9 +224,20 @@ impl HostServer {
             store,
             gpu_name,
             bonjour_active: Arc::new(AtomicBool::new(false)),
+            signaling_online: Arc::new(AtomicBool::new(false)),
+            stun_public_addr: Arc::new(Mutex::new(None)),
+            nat_type: Arc::new(Mutex::new("检测中".to_string())),
             force_disconnect_tx: Arc::new(Mutex::new(None)),
             udp_socket_ref: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn live_stun_public_addr(&self) -> Option<String> {
+        self.stun_public_addr.lock().unwrap().clone()
+    }
+
+    pub fn live_nat_type(&self) -> String {
+        self.nat_type.lock().unwrap().clone()
     }
 
     pub fn disconnect_active_client(&self) {
@@ -234,9 +253,12 @@ impl HostServer {
 
     pub async fn run(self: Arc<Self>) -> Result<()> {
         let settings = self.store.state().settings;
-        let _bonjour_daemon = start_bonjour_advertiser(&self.store, &self.gpu_name);
-        self.bonjour_active
-            .store(_bonjour_daemon.is_some(), Ordering::Relaxed);
+        // Stage 1: Bonjour hot-reloader automatically re-registers TXT records on Wi-Fi/hotspot switch
+        spawn_bonjour_hot_reloader(
+            self.store.clone(),
+            self.gpu_name.clone(),
+            self.bonjour_active.clone(),
+        );
         spawn_lan_discovery(self.store.clone(), self.gpu_name.clone());
 
         let udp_socket = Arc::new(
@@ -245,8 +267,60 @@ impl HostServer {
         );
         *self.udp_socket_ref.lock().unwrap() = Some(udp_socket.clone());
 
+        // Stage 1: Shared-socket STUN NAT classifier + live E2EE WAN signaling daemon
+        let (stun_resp_tx, mut stun_resp_rx) = mpsc::channel::<SocketAddr>(32);
+        {
+            let stun_sock = udp_socket.clone();
+            let stun_store = self.store.clone();
+            let stun_addr_out = self.stun_public_addr.clone();
+            let nat_type_out = self.nat_type.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let mut ticker = tokio::time::interval(Duration::from_secs(60));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    ticker.tick().await;
+                    let servers = stun_store.state().settings.stun_servers;
+                    // Drain stale responses
+                    while stun_resp_rx.try_recv().is_ok() {}
+                    send_stun_probes_on_socket(&stun_sock, &servers).await;
+                    let mut mapped: Vec<SocketAddr> = Vec::new();
+                    let deadline = tokio::time::Instant::now() + Duration::from_millis(1600);
+                    while tokio::time::Instant::now() < deadline && mapped.len() < 3 {
+                        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        match tokio::time::timeout(rem, stun_resp_rx.recv()).await {
+                            Ok(Some(addr)) => {
+                                if !mapped.contains(&addr) {
+                                    mapped.push(addr);
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                    let nat = classify_nat(&mapped);
+                    let pub_addr = mapped.first().map(|a| a.to_string());
+                    info!(
+                        "Shared-socket STUN (:47990) result: public={:?}, nat={:?} ({} replies)",
+                        pub_addr,
+                        nat,
+                        mapped.len()
+                    );
+                    *stun_addr_out.lock().unwrap() = pub_addr;
+                    *nat_type_out.lock().unwrap() = nat.label().to_string();
+                }
+            });
+        }
+
+        spawn_emqx_signaling_daemon(
+            self.store.clone(),
+            udp_socket.clone(),
+            self.stun_public_addr.clone(),
+            self.nat_type.clone(),
+            self.signaling_online.clone(),
+        );
+
         info!(
-            "LumaDesk V5 Single-UDP Host listening on UDP :{} (all control/media/input/ARQ), GPU={}, ID={}",
+            "Strata V5 Single-UDP Host listening on UDP :{} (all control/media/input/ARQ/STUN), GPU={}, ID={}",
             settings.media_port,
             self.gpu_name,
             self.store.identity().fingerprint()
@@ -316,6 +390,13 @@ impl HostServer {
                     let Ok((len, peer)) = recv_res else {
                         continue;
                     };
+                    // Intercept RFC 5389 STUN Binding Responses sharing UDP 47990
+                    if is_stun_packet(&buf[..len]) {
+                        if let Ok(mapped) = parse_stun_binding_response(&buf[..len], None) {
+                            let _ = stun_resp_tx.try_send(mapped);
+                        }
+                        continue;
+                    }
                     if len < UDP_HEADER_LEN {
                         continue;
                     }
@@ -1370,43 +1451,81 @@ fn start_stream_pipeline(
         PacedBatch(Vec<Vec<u8>>),
     }
 
-    let (pkt_tx, mut pkt_rx) = mpsc::channel::<OutboundUdpJob>(512);
+    // Stage 1 (B4 Fix): Dedicated high-resolution OS sender thread replacing `tokio::time::sleep(160us)`.
+    // Eliminates Windows 1..15.6ms async timer jitter on large IDR keyframes.
+    let (pkt_tx, pkt_rx) = std::sync::mpsc::sync_channel::<OutboundUdpJob>(512);
     {
         let sock = udp_socket.clone();
         let s_ref = sess.clone();
-        tokio::spawn(async move {
-            while let Some(job) = pkt_rx.recv().await {
-                let peer = *s_ref.client_addr.lock().unwrap();
-                match job {
-                    OutboundUdpJob::Single(pkt) => {
-                        let _ = sock.send_to(&pkt, peer).await;
+        let pacer_stop = stop_flag.clone();
+        std::thread::Builder::new()
+            .name("strata-udp-pacer".to_string())
+            .spawn(move || {
+                let send_now = |pkt: &[u8], peer: SocketAddr| {
+                    if let Err(e) = sock.try_send_to(pkt, peer) {
+                        if e.kind() == std::io::ErrorKind::WouldBlock {
+                            std::thread::yield_now();
+                            let _ = sock.try_send_to(pkt, peer);
+                        }
                     }
-                    OutboundUdpJob::PacedBatch(batch) => {
-                        // Microsecond UDP Packet Pacing: spread large IDR/P-frame bursts evenly
-                        // so Wi-Fi/5G/router buffers never tail-drop consecutive shards.
-                        let total = batch.len();
-                        let chunk_sz = if total > 24 { 4 } else { total.max(1) };
-                        let pace_us = if total > 64 {
-                            160u64
-                        } else if total > 24 {
-                            100u64
-                        } else {
-                            0u64
-                        };
-                        for (idx, pkt) in batch.into_iter().enumerate() {
-                            let _ = sock.send_to(&pkt, peer).await;
-                            if pace_us > 0 && (idx + 1) % chunk_sz == 0 && idx + 1 < total {
-                                tokio::time::sleep(Duration::from_micros(pace_us)).await;
+                };
+                let spin_wait_us = |us: u64| {
+                    if us == 0 {
+                        return;
+                    }
+                    let target = Instant::now() + Duration::from_micros(us);
+                    while Instant::now() < target {
+                        std::hint::spin_loop();
+                    }
+                };
+
+                while !pacer_stop.load(Ordering::Relaxed) {
+                    let Ok(job) = pkt_rx.recv_timeout(Duration::from_millis(50)) else {
+                        continue;
+                    };
+                    let peer = *s_ref.client_addr.lock().unwrap();
+                    match job {
+                        OutboundUdpJob::Single(pkt) => send_now(&pkt, peer),
+                        OutboundUdpJob::PacedBatch(batch) => {
+                            let total = batch.len();
+                            let chunk_sz = if total > 24 { 4 } else { total.max(1) };
+                            // Spread large IDR bursts cleanly across ~2ms with <0.05ms precision
+                            let pace_us = if total > 64 {
+                                120u64
+                            } else if total > 24 {
+                                70u64
+                            } else {
+                                0u64
+                            };
+                            for (idx, pkt) in batch.into_iter().enumerate() {
+                                send_now(&pkt, peer);
+                                if pace_us > 0 && (idx + 1) % chunk_sz == 0 && idx + 1 < total {
+                                    spin_wait_us(pace_us);
+                                }
                             }
                         }
                     }
                 }
-            }
-        });
+            })
+            .ok();
     }
+
+    // Stage 1 (B3 Fix): Default to pure-Rust 10ms Opus (~150B/pkt << 1200B MTU).
+    // Even optional lossless PCM is split into two 5ms packets (960B + 52B = 1012B <= 1200B MTU)!
+    let mut opus_encoder = if store.state().settings.audio_enabled
+        && (req.audio_codec.is_empty()
+            || req.audio_codec.eq_ignore_ascii_case("opus")
+            || req.audio_codec.eq_ignore_ascii_case("auto"))
+    {
+        LowLatencyOpusEncoder::new(128_000).ok()
+    } else {
+        None
+    };
 
     let audio_codec_str = if !store.state().settings.audio_enabled || req.audio_codec == "none" {
         "none".to_string()
+    } else if opus_encoder.is_some() {
+        "opus".to_string()
     } else if req.audio_codec == "adpcm" {
         "adpcm".to_string()
     } else {
@@ -1416,38 +1535,60 @@ fn start_stream_pipeline(
     let audio_capturer = if audio_codec_str != "none" {
         let a_tx = pkt_tx.clone();
         let a_sess = sess.clone();
-        let use_adpcm = audio_codec_str == "adpcm";
+        let mode = audio_codec_str.clone();
         let mut audio_frame_id = 0u32;
         match AudioCapturer::start(move |pcm_samples| {
-            audio_frame_id = audio_frame_id.wrapping_add(1);
-            let (codec, data) = if use_adpcm {
-                (AudioCodecId::ImaAdpcm, encode_stereo_packet(pcm_samples))
-            } else {
-                let mut bytes = Vec::with_capacity(pcm_samples.len() * 2);
-                for &s in pcm_samples {
-                    bytes.extend_from_slice(&s.to_le_bytes());
+            let mut emit_audio = |codec: AudioCodecId, sample_count: u16, data: Vec<u8>| {
+                audio_frame_id = audio_frame_id.wrapping_add(1);
+                let pkt = AudioPacket {
+                    frame_id: audio_frame_id,
+                    timestamp_us: now_us(),
+                    codec,
+                    channels: TARGET_CHANNELS,
+                    sample_rate: TARGET_SAMPLE_RATE,
+                    sample_count,
+                    data,
+                };
+                let seq = a_sess.tx_seq.next(UdpChannel::Audio);
+                if let Ok(sealed) = seal_udp_packet(
+                    &a_sess.cipher,
+                    DIRECTION_S2C,
+                    a_sess.session_id,
+                    UdpChannel::Audio,
+                    seq,
+                    &pkt.encode(),
+                ) {
+                    let _ = a_tx.try_send(OutboundUdpJob::Single(sealed));
                 }
-                (AudioCodecId::PcmS16Le, bytes)
             };
-            let pkt = AudioPacket {
-                frame_id: audio_frame_id,
-                timestamp_us: now_us(),
-                codec,
-                channels: TARGET_CHANNELS,
-                sample_rate: TARGET_SAMPLE_RATE,
-                sample_count: (pcm_samples.len() / 2) as u16,
-                data,
-            };
-            let seq = a_sess.tx_seq.next(UdpChannel::Audio);
-            if let Ok(sealed) = seal_udp_packet(
-                &a_sess.cipher,
-                DIRECTION_S2C,
-                a_sess.session_id,
-                UdpChannel::Audio,
-                seq,
-                &pkt.encode(),
-            ) {
-                let _ = a_tx.try_send(OutboundUdpJob::Single(sealed));
+
+            if mode == "opus" {
+                if let Some(ref mut enc) = opus_encoder {
+                    if let Ok(opus_bytes) = enc.encode_10ms_stereo(pcm_samples) {
+                        emit_audio(AudioCodecId::Opus, (pcm_samples.len() / 2) as u16, opus_bytes);
+                        return;
+                    }
+                }
+            }
+            if mode == "adpcm" {
+                emit_audio(
+                    AudioCodecId::ImaAdpcm,
+                    (pcm_samples.len() / 2) as u16,
+                    encode_stereo_packet(pcm_samples),
+                );
+            } else {
+                // Split 10ms PCM (960 i16) into two 5ms MTU-safe sub-packets (480 i16 = 960B <= 1200B MTU)
+                let half = pcm_samples.len() / 2;
+                for slice in [&pcm_samples[..half], &pcm_samples[half..]] {
+                    if slice.is_empty() {
+                        continue;
+                    }
+                    let mut bytes = Vec::with_capacity(slice.len() * 2);
+                    for &s in slice {
+                        bytes.extend_from_slice(&s.to_le_bytes());
+                    }
+                    emit_audio(AudioCodecId::PcmS16Le, (slice.len() / 2) as u16, bytes);
+                }
             }
         }) {
             Ok(cap) => Some(cap),
@@ -1822,4 +1963,131 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod gate3_mtu_tests {
+    use super::*;
+
+    #[test]
+    fn gate3_all_media_udp_packets_strictly_within_1200_mtu() {
+        let key = [0x42u8; 32];
+        let cipher = SessionCipher::new(&key);
+
+        // 1. Video shard (large 120KB keyframe -> packetized shards)
+        let big_frame = vec![0xABu8; 120_000];
+        let shards = packetize_video_frame(
+            1,
+            1000,
+            VideoCodecId::Hevc,
+            true,
+            VIDEO_FLAG_FULL_RANGE,
+            &big_frame,
+            true,
+            0.25,
+        )
+        .unwrap();
+        for (i, shard) in shards.iter().enumerate() {
+            let sealed = seal_udp_packet(
+                &cipher,
+                DIRECTION_S2C,
+                1,
+                UdpChannel::Video,
+                (i + 1) as u64,
+                &shard.encode(),
+            )
+            .unwrap();
+            assert!(
+                sealed.len() <= 1200,
+                "Gate 3 VIOLATION: video shard {} bytes > 1200B MTU",
+                sealed.len()
+            );
+        }
+
+        // 2. Opus 10ms stereo audio packet
+        let mut opus = LowLatencyOpusEncoder::new(128_000).unwrap();
+        let pcm_10ms: Vec<i16> = (0..960).map(|i| ((i * 73) % 20000) as i16).collect();
+        let opus_bytes = opus.encode_10ms_stereo(&pcm_10ms).unwrap();
+        let opus_pkt = AudioPacket {
+            frame_id: 1,
+            timestamp_us: 1000,
+            codec: AudioCodecId::Opus,
+            channels: 2,
+            sample_rate: 48_000,
+            sample_count: 480,
+            data: opus_bytes,
+        };
+        let sealed_opus = seal_udp_packet(
+            &cipher,
+            DIRECTION_S2C,
+            1,
+            UdpChannel::Audio,
+            1,
+            &opus_pkt.encode(),
+        )
+        .unwrap();
+        assert!(
+            sealed_opus.len() <= 1200,
+            "Gate 3 VIOLATION: Opus packet {} bytes > 1200B MTU",
+            sealed_opus.len()
+        );
+
+        // 3. 5ms split PCM stereo audio packet (960B payload + header + AES-GCM)
+        let pcm_5ms_bytes = vec![0u8; 480 * 2]; // 240 stereo frames = 480 i16 = 960 bytes
+        let pcm_pkt = AudioPacket {
+            frame_id: 2,
+            timestamp_us: 2000,
+            codec: AudioCodecId::PcmS16Le,
+            channels: 2,
+            sample_rate: 48_000,
+            sample_count: 240,
+            data: pcm_5ms_bytes,
+        };
+        let sealed_pcm = seal_udp_packet(
+            &cipher,
+            DIRECTION_S2C,
+            1,
+            UdpChannel::Audio,
+            2,
+            &pcm_pkt.encode(),
+        )
+        .unwrap();
+        assert!(
+            sealed_pcm.len() <= 1200,
+            "Gate 3 VIOLATION: 5ms PCM packet {} bytes > 1200B MTU",
+            sealed_pcm.len()
+        );
+
+        // 4. IMA-ADPCM 10ms stereo audio packet
+        let adpcm_pkt = AudioPacket {
+            frame_id: 3,
+            timestamp_us: 3000,
+            codec: AudioCodecId::ImaAdpcm,
+            channels: 2,
+            sample_rate: 48_000,
+            sample_count: 480,
+            data: encode_stereo_packet(&pcm_10ms),
+        };
+        let sealed_adpcm = seal_udp_packet(
+            &cipher,
+            DIRECTION_S2C,
+            1,
+            UdpChannel::Audio,
+            3,
+            &adpcm_pkt.encode(),
+        )
+        .unwrap();
+        assert!(
+            sealed_adpcm.len() <= 1200,
+            "Gate 3 VIOLATION: ADPCM packet {} bytes > 1200B MTU",
+            sealed_adpcm.len()
+        );
+
+        println!(
+            "Gate 3 PASS: max video_shard<=1200B, opus={}B, pcm_5ms={}B, adpcm={}B",
+            sealed_opus.len(),
+            sealed_pcm.len(),
+            sealed_adpcm.len()
+        );
+    }
 }

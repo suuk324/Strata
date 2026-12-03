@@ -5,6 +5,22 @@ import Foundation
 import Network
 import UIKit
 
+enum ConnectStage: Int, Equatable {
+    case routeDiscovery = 0
+    case handshake = 1
+    case verifying = 2
+    case startingStream = 3
+
+    var title: String {
+        switch self {
+        case .routeDiscovery: return "正在探测最佳直连线路"
+        case .handshake: return "正在建立端到端加密通道"
+        case .verifying: return "正在校验主机安全指纹"
+        case .startingStream: return "正在拉起超清桌面画面"
+        }
+    }
+}
+
 enum StreamConnectionState: Equatable {
     case idle
     case connecting(String)
@@ -107,6 +123,9 @@ private final class FrameBucket {
 ///   on every connect & reconnect (zero nonce reuse), and per-channel RFC 6479 256-bit anti-replay.
 final class LumaStreamSession: ObservableObject {
     @Published var state: StreamConnectionState = .idle
+    @Published var connectStage: ConnectStage = .routeDiscovery
+    @Published var activeRouteLabel: String = "局域网"
+    @Published var connectedHostIp: String?
     @Published var stats = StreamStatsSnapshot()
     @Published var displays: [DisplayInfo] = []
     @Published var activeDisplayIndex: UInt32 = 0
@@ -143,9 +162,11 @@ final class LumaStreamSession: ObservableObject {
     private var arqFile = ArqStreamEngine(streamId: ArqStreamId.file)
     private var arqTerminal = ArqStreamEngine(streamId: ArqStreamId.terminal)
 
-    // Saved connection parameters for seamless exponential-backoff auto-reconnect
+    // Saved connection parameters for Happy Eyeballs multi-candidate racing & auto-reconnect
     private var hostIp: String = ""
     private var mediaPort: UInt16 = LumaConstants.defaultMediaPort
+    private var candidateEndpoints: [String] = []
+    private var hostDeviceCode: String?
     private var clientId: String = ""
     private var clientName: String = ""
     private var platformName: String = "ipad"
@@ -159,6 +180,18 @@ final class LumaStreamSession: ObservableObject {
     private var cachedHelloPacket: Data?
     private var lastHelloSentTime: CFAbsoluteTime = 0
     private var lastRxPacketTime: CFAbsoluteTime = 0
+
+    // Happy Eyeballs parallel racing state (accessed only on netQueue)
+    private struct RacerEntry {
+        let key: String
+        let host: String
+        let port: UInt16
+        let routeLabel: String
+        let conn: NWConnection
+    }
+    private var racerConns: [RacerEntry] = []
+    private var attemptedKeys: Set<String> = []
+    private var wanSignaling: WanSignalingClient?
 
     // Frame reassembly & stats (accessed only on netQueue)
     private var buckets: [UInt32: FrameBucket] = [:]
@@ -190,6 +223,8 @@ final class LumaStreamSession: ObservableObject {
     func connect(
         hostIp: String,
         port: UInt16,
+        candidateIps: [String] = [],
+        deviceCode: String? = nil,
         clientId: String,
         clientName: String,
         platform: String,
@@ -204,6 +239,12 @@ final class LumaStreamSession: ObservableObject {
             self.reconnectAttempt = 0
             self.hostIp = hostIp
             self.mediaPort = port
+            var eps = candidateIps
+            if !hostIp.isEmpty && !eps.contains(hostIp) {
+                eps.insert(hostIp, at: 0)
+            }
+            self.candidateEndpoints = eps
+            self.hostDeviceCode = deviceCode
             self.clientId = clientId
             self.clientName = clientName
             self.platformName = platform
@@ -228,6 +269,16 @@ final class LumaStreamSession: ObservableObject {
         }
     }
 
+    private func cancelAllRacersAndSignalingOnNetQueue() {
+        for r in racerConns {
+            r.conn.cancel()
+        }
+        racerConns.removeAll()
+        attemptedKeys.removeAll()
+        wanSignaling?.cancel()
+        wanSignaling = nil
+    }
+
     private func teardownTransportOnNetQueue() {
         arqTimer?.cancel()
         arqTimer = nil
@@ -236,6 +287,7 @@ final class LumaStreamSession: ObservableObject {
         audioPlayer.stop()
         videoDecoder.invalidate()
 
+        cancelAllRacersAndSignalingOnNetQueue()
         udpConn?.cancel()
         udpConn = nil
         cipher = nil
@@ -256,49 +308,19 @@ final class LumaStreamSession: ObservableObject {
     private func startFreshUdpHandshake(isReconnect: Bool) {
         teardownTransportOnNetQueue()
 
-        let targetHost = hostIp
-        let targetPort = mediaPort
         DispatchQueue.main.async {
+            self.connectStage = .routeDiscovery
             if isReconnect {
                 self.state = .reconnecting(self.reconnectAttempt, "网络波动，正在无感重连（第 \(self.reconnectAttempt) 次）...")
             } else {
-                self.state = .connecting("正在连接 \(targetHost):\(targetPort) (Single-UDP)...")
+                self.state = .connecting("正在探测局域网、IPv6 与外网最佳线路...")
             }
         }
 
-        let endpoint = NWEndpoint.hostPort(
-            host: NWEndpoint.Host(targetHost),
-            port: NWEndpoint.Port(rawValue: targetPort) ?? 47990
-        )
-        let udp = NWConnection(to: endpoint, using: .udp)
-        self.udpConn = udp
-        self.lastRxPacketTime = CFAbsoluteTimeGetCurrent()
-
-        udp.stateUpdateHandler = { [weak self] newState in
-            guard let self = self else { return }
-            switch newState {
-            case .ready:
-                self.sendClientHelloOnNetQueue()
-                self.startArqAndWatchdogTimer()
-            case .failed(let err):
-                if !self.userRequestedDisconnect {
-                    self.scheduleReconnectOrFail(reason: "连接失败：\(err.localizedDescription)")
-                }
-            default:
-                break
-            }
-        }
-        udp.start(queue: netQueue)
-        receiveUdpLoop(udp)
-    }
-
-    private func sendClientHelloOnNetQueue() {
-        guard let udp = udpConn else { return }
-        // Brand-new ephemeral X25519 keypair on EVERY connection & reconnect -> zero nonce reuse!
+        // Prepare ONE fresh ephemeral X25519 keypair + ClientHello packet shared across all racing candidates
         let kp = LumaKeyExchange()
         self.pendingKeyExchange = kp
         self.handshakeRetryCount = 0
-
         let hello = ClientHello(
             protocolVersion: LumaConstants.protocolVersion,
             minSupportedVersion: LumaConstants.minSupportedVersion,
@@ -309,10 +331,173 @@ final class LumaStreamSession: ObservableObject {
             nonceId: UInt32.random(in: 1...UInt32.max)
         )
         guard let payload = try? encodeControlPayload(.clientHello, body: hello) else { return }
-        let pkt = buildPlainUdpPacket(sessionId: 0, channel: .handshakePlain, seq: 1, payload: payload)
-        self.cachedHelloPacket = pkt
+        self.cachedHelloPacket = buildPlainUdpPacket(sessionId: 0, channel: .handshakePlain, seq: 1, payload: payload)
         self.lastHelloSentTime = CFAbsoluteTimeGetCurrent()
-        udp.send(content: pkt, completion: .idempotent)
+        self.lastRxPacketTime = CFAbsoluteTimeGetCurrent()
+
+        // Stage 1 Happy Eyeballs: race known LAN/IPv6/Mesh/STUN endpoints immediately
+        let initialList = candidateEndpoints.isEmpty ? [hostIp] : candidateEndpoints
+        for raw in initialList {
+            let parsed = Self.parseCandidate(raw, defaultPort: mediaPort)
+            launchRacerCandidate(host: parsed.host, port: parsed.port, routeLabel: parsed.routeLabel, sendPunchFirst: parsed.isWan)
+        }
+
+        // Concurrently pull live E2EE WAN beacon (EMQX WSS) + fire bidirectional STUN PunchOffer if paired
+        if let pubB64 = pinnedIdentityPubB64,
+           let hostPub = Data(base64Encoded: pubB64),
+           let code = hostDeviceCode,
+           !code.isEmpty {
+            let sigClient = WanSignalingClient()
+            self.wanSignaling = sigClient
+            WanSignalingClient.probeStunPublicEndpoint(queue: netQueue) { [weak self] myStunAddr in
+                guard let self = self, !self.handshakeCompleted, !self.userRequestedDisconnect else { return }
+                let myCandidates = myStunAddr.map { [$0] } ?? []
+                sigClient.fetchHostBeaconAndSendPunch(
+                    hostEd25519Pub: hostPub,
+                    deviceCode: code,
+                    clientId: self.clientId,
+                    clientCandidates: myCandidates
+                ) { [weak self] beacon in
+                    guard let self = self, let beacon = beacon else { return }
+                    self.netQueue.async {
+                        guard !self.handshakeCompleted, !self.userRequestedDisconnect else { return }
+                        var discovered: [(String, UInt16, String, Bool)] = []
+                        for ip in beacon.lanIpv4s where ip != "127.0.0.1" {
+                            discovered.append((ip, beacon.mediaPort, "局域网", false))
+                        }
+                        for ip6 in beacon.ipv6Addrs {
+                            discovered.append((ip6, beacon.mediaPort, "公网 IPv6", true))
+                        }
+                        for mesh in beacon.meshIpv4s ?? [] {
+                            discovered.append((mesh, beacon.mediaPort, "虚拟组网", false))
+                        }
+                        if let stun = beacon.stunPublicAddr {
+                            let p = Self.parseCandidate(stun, defaultPort: beacon.mediaPort)
+                            discovered.append((p.host, p.port, "外网穿透", true))
+                        }
+                        for item in discovered {
+                            self.launchRacerCandidate(
+                                host: item.0,
+                                port: item.1,
+                                routeLabel: item.2,
+                                sendPunchFirst: item.3
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        startArqAndWatchdogTimer()
+    }
+
+    private func launchRacerCandidate(host: String, port: UInt16, routeLabel: String, sendPunchFirst: Bool) {
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, port > 0 else { return }
+        let key = "\(trimmed):\(port)"
+        guard !attemptedKeys.contains(key), !handshakeCompleted else { return }
+        attemptedKeys.insert(key)
+
+        let endpoint = NWEndpoint.hostPort(
+            host: NWEndpoint.Host(trimmed),
+            port: NWEndpoint.Port(rawValue: port) ?? 47990
+        )
+        let conn = NWConnection(to: endpoint, using: .udp)
+        let entry = RacerEntry(key: key, host: trimmed, port: port, routeLabel: routeLabel, conn: conn)
+        racerConns.append(entry)
+
+        conn.stateUpdateHandler = { [weak self] st in
+            guard let self = self else { return }
+            if case .ready = st {
+                guard !self.handshakeCompleted, self.udpConn == nil else { return }
+                DispatchQueue.main.async {
+                    if self.connectStage == .routeDiscovery {
+                        self.connectStage = .handshake
+                    }
+                }
+                if sendPunchFirst {
+                    let punch = buildPlainUdpPacket(sessionId: 0, channel: .punchProbe, seq: 1, payload: Data("LD-PUNCH".utf8))
+                    conn.send(content: punch, completion: .idempotent)
+                }
+                if let helloPkt = self.cachedHelloPacket {
+                    conn.send(content: helloPkt, completion: .idempotent)
+                }
+            }
+        }
+        conn.start(queue: netQueue)
+        receiveRacerLoop(entry)
+    }
+
+    private func receiveRacerLoop(_ entry: RacerEntry) {
+        entry.conn.receiveMessage { [weak self] content, _, _, error in
+            guard let self = self else { return }
+            if let data = content, !data.isEmpty, !self.handshakeCompleted, self.udpConn == nil {
+                if let hdr = UdpEnvelopeHeader.parse(data), hdr.channel == .handshakePlain {
+                    self.promoteWinningRacer(entry, initialDatagram: data)
+                    return
+                }
+            }
+            if error == nil && !self.handshakeCompleted && self.udpConn == nil {
+                self.receiveRacerLoop(entry)
+            }
+        }
+    }
+
+    private func promoteWinningRacer(_ winner: RacerEntry, initialDatagram: Data) {
+        self.udpConn = winner.conn
+        self.hostIp = winner.host
+        self.mediaPort = winner.port
+
+        for other in racerConns where other.conn !== winner.conn {
+            other.conn.cancel()
+        }
+        racerConns.removeAll()
+        wanSignaling?.cancel()
+        wanSignaling = nil
+
+        DispatchQueue.main.async {
+            self.activeRouteLabel = winner.routeLabel
+            self.connectedHostIp = winner.host
+            self.connectStage = .verifying
+            self.state = .connecting("已通过「\(winner.routeLabel)」连上主机，正在安全认证...")
+        }
+
+        // Continue receiving on the winning socket and process ServerHello immediately
+        receiveUdpLoop(winner.conn)
+        handleUdpDatagram(initialDatagram)
+    }
+
+    private static func parseCandidate(_ raw: String, defaultPort: UInt16) -> (host: String, port: UInt16, routeLabel: String, isWan: Bool) {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.hasPrefix("["), let closeBracket = s.firstIndex(of: "]") {
+            let host = String(s[s.index(after: s.startIndex)..<closeBracket])
+            let rest = s[s.index(after: closeBracket)...]
+            let port = rest.hasPrefix(":") ? (UInt16(rest.dropFirst()) ?? defaultPort) : defaultPort
+            return (host, port, "公网 IPv6", true)
+        }
+        let colonCount = s.filter { $0 == ":" }.count
+        if colonCount > 1 {
+            return (s, defaultPort, "公网 IPv6", true)
+        }
+        if colonCount == 1, let idx = s.firstIndex(of: ":") {
+            let host = String(s[..<idx])
+            let port = UInt16(s[s.index(after: idx)...]) ?? defaultPort
+            return (host, port, Self.classifyIpv4Route(host), !Self.isPrivateLanIpv4(host))
+        }
+        return (s, defaultPort, Self.classifyIpv4Route(s), !Self.isPrivateLanIpv4(s))
+    }
+
+    private static func isPrivateLanIpv4(_ ip: String) -> Bool {
+        ip.hasPrefix("192.168.") || ip.hasPrefix("10.") || ip.hasPrefix("172.") || ip.hasPrefix("127.")
+    }
+
+    private static func classifyIpv4Route(_ ip: String) -> String {
+        if isPrivateLanIpv4(ip) { return "局域网" }
+        let parts = ip.split(separator: ".").compactMap { Int($0) }
+        if parts.count == 4 && parts[0] == 100 && (64...127).contains(parts[1]) {
+            return "虚拟组网"
+        }
+        return "外网穿透"
     }
 
     private func startArqAndWatchdogTimer() {
@@ -327,22 +512,28 @@ final class LumaStreamSession: ObservableObject {
     }
 
     private func tickArqAndWatchdog() {
-        guard let udp = udpConn else { return }
         let now = CFAbsoluteTimeGetCurrent()
 
         if !handshakeCompleted {
             if let pkt = cachedHelloPacket, now - lastHelloSentTime >= 0.35 {
                 handshakeRetryCount += 1
-                if handshakeRetryCount > 8 {
-                    scheduleReconnectOrFail(reason: "握手超时，请确认电脑端已启动且 UDP \(mediaPort) 未被防火墙拦截")
+                if handshakeRetryCount > 11 {
+                    scheduleReconnectOrFail(reason: "连接超时：请确认电脑端「叠境」已运行、未开启代理冲突且已授权本地网络权限")
                     return
                 }
                 lastHelloSentTime = now
-                udp.send(content: pkt, completion: .idempotent)
+                if let udp = udpConn {
+                    udp.send(content: pkt, completion: .idempotent)
+                } else {
+                    for entry in racerConns {
+                        entry.conn.send(content: pkt, completion: .idempotent)
+                    }
+                }
             }
             return
         }
 
+        guard udpConn != nil else { return }
         flushArqOnNetQueue()
 
         // 5-second silent reconnect watchdog if active stream goes dark
@@ -552,6 +743,10 @@ final class LumaStreamSession: ObservableObject {
                 return
             }
             self.authenticated = true
+            DispatchQueue.main.async {
+                self.connectStage = .startingStream
+                self.state = .connecting("认证通过，正在拉起超清桌面画面...")
+            }
             self.reconnectAttempt = 0
             if let tok = resp.authToken {
                 self.authToken = tok

@@ -9,6 +9,8 @@ struct SignalEndpointBeacon: Codable {
     let ipv6Addrs: [String]
     let stunPublicAddr: String?
     let lanIpv4s: [String]
+    let meshIpv4s: [String]?
+    let macAddr: String?
     let timestampUnix: UInt64
 
     enum CodingKeys: String, CodingKey {
@@ -18,6 +20,20 @@ struct SignalEndpointBeacon: Codable {
         case ipv6Addrs = "ipv6_addrs"
         case stunPublicAddr = "stun_public_addr"
         case lanIpv4s = "lan_ipv4s"
+        case meshIpv4s = "mesh_ipv4s"
+        case macAddr = "mac_addr"
+        case timestampUnix = "timestamp_unix"
+    }
+}
+
+struct SignalPunchOffer: Codable {
+    let clientId: String
+    let clientCandidates: [String]
+    let timestampUnix: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case clientId = "client_id"
+        case clientCandidates = "client_candidates"
         case timestampUnix = "timestamp_unix"
     }
 }
@@ -36,18 +52,33 @@ struct EncryptedSignalEnvelope: Codable {
     }
 }
 
-/// Zero-dependency pure-Swift WAN Signaling & STUN Client (V5 M5):
-/// - ~120 lines of pure MQTT 3.1.1 over `URLSessionWebSocketTask` (`wss://broker-cn.emqx.io:8084/mqtt`)
+/// Zero-dependency pure-Swift WAN Signaling & RFC 5389 STUN Client (Stage 1):
+/// - Pure MQTT 3.1.1 over `URLSessionWebSocketTask` (`wss://broker-cn.emqx.io:8084/mqtt`)
 /// - Hidden HMAC-SHA256 topic derivation matching Rust `derive_hidden_topic` bit-for-bit
-/// - End-to-end AES-256-GCM + Ed25519 signature verification + ±30s replay rejection
-/// - Also supports self-hosted Cloudflare Workers Durable Object WebSocket URLs
+/// - End-to-end AES-256-GCM + Ed25519 signature verification (retained beacon window <= 120s)
+/// - Client -> Host encrypted `SignalPunchOffer` over `{hidden_topic}/punch` for simultaneous hole punching
+/// - Pure-Swift RFC 5389 STUN probe to discover iOS public IPv4:Port
 final class WanSignalingClient {
     static let defaultEmqxUrl = "wss://broker-cn.emqx.io:8084/mqtt"
+    static let defaultStunHosts: [(String, UInt16)] = [
+        ("stun.chat.bilibili.com", 3478),
+        ("stun.miwifi.com", 3478),
+        ("stun.yy.com", 3478),
+    ]
 
     static func deriveHiddenTopic(hostEd25519Pub: Data, deviceCode: String) -> String {
         let key = SymmetricKey(data: hostEd25519Pub)
         let mac = HMAC<SHA256>.authenticationCode(for: Data("topic:\(deviceCode)".utf8), using: key)
         return "lumadesk/v2/" + Data(mac.prefix(12)).hexString
+    }
+
+    private static func deriveSignalCipher(hostEd25519Pub: Data, deviceCode: String) -> SessionCipher {
+        var hasher = SHA256()
+        hasher.update(data: Data("lumadesk-signal-v2:".utf8))
+        hasher.update(data: hostEd25519Pub)
+        hasher.update(data: Data(deviceCode.utf8))
+        let key = SymmetricKey(data: Data(hasher.finalize()))
+        return SessionCipher(key: key)
     }
 
     static func openBeacon(
@@ -56,7 +87,8 @@ final class WanSignalingClient {
         envelope: EncryptedSignalEnvelope
     ) -> SignalEndpointBeacon? {
         let now = UInt64(Date().timeIntervalSince1970)
-        guard abs(Int64(now) - Int64(envelope.ts)) <= 30,
+        // Allow up to 120s freshness for retained MQTT beacons (host republishes every 20s)
+        guard abs(Int64(now) - Int64(envelope.ts)) <= 120,
               let ct = Data(base64Encoded: envelope.ctB64),
               let sig = Data(base64Encoded: envelope.sigB64),
               let pubKey = try? Curve25519.Signing.PublicKey(rawRepresentation: hostEd25519Pub),
@@ -64,12 +96,7 @@ final class WanSignalingClient {
             return nil
         }
 
-        var hasher = SHA256()
-        hasher.update(data: Data("lumadesk-signal-v2:".utf8))
-        hasher.update(data: hostEd25519Pub)
-        hasher.update(data: Data(deviceCode.utf8))
-        let key = SymmetricKey(data: Data(hasher.finalize()))
-        let cipher = SessionCipher(key: key)
+        let cipher = deriveSignalCipher(hostEd25519Pub: hostEd25519Pub, deviceCode: deviceCode)
         let aad = Data("LD-SIG-V2:\(envelope.ts):\(envelope.seq)".utf8)
 
         guard let pt = try? cipher.decrypt(
@@ -84,14 +111,118 @@ final class WanSignalingClient {
         return try? JSONDecoder().decode(SignalEndpointBeacon.self, from: pt)
     }
 
+    static func sealClientPunchOffer(
+        hostEd25519Pub: Data,
+        deviceCode: String,
+        offer: SignalPunchOffer
+    ) -> EncryptedSignalEnvelope? {
+        let ts = UInt64(Date().timeIntervalSince1970)
+        let seq = UInt64.random(in: 1...UInt64.max) | 1
+        guard let pt = try? JSONEncoder().encode(offer) else { return nil }
+        let aad = Data("LD-PUNCH-V2:\(ts):\(seq)".utf8)
+        let cipher = deriveSignalCipher(hostEd25519Pub: hostEd25519Pub, deviceCode: deviceCode)
+        guard let ct = try? cipher.encrypt(
+            direction: 0x06,
+            channel: 0x56,
+            seq: seq,
+            aad: aad,
+            plaintext: pt
+        ) else {
+            return nil
+        }
+        return EncryptedSignalEnvelope(
+            v: 2,
+            ts: ts,
+            seq: seq,
+            ctB64: ct.base64EncodedString(),
+            sigB64: ""
+        )
+    }
+
+    // MARK: - Pure Swift RFC 5389 STUN Probe
+
+    static func probeStunPublicEndpoint(
+        queue: DispatchQueue,
+        completion: @escaping (String?) -> Void
+    ) {
+        let (host, port) = defaultStunHosts[0]
+        let endpoint = NWEndpoint.hostPort(
+            host: NWEndpoint.Host(host),
+            port: NWEndpoint.Port(rawValue: port) ?? 3478
+        )
+        let conn = NWConnection(to: endpoint, using: .udp)
+        var finished = false
+        let finishOnce: (String?) -> Void = { addr in
+            guard !finished else { return }
+            finished = true
+            conn.cancel()
+            completion(addr)
+        }
+
+        var req = Data(count: 20)
+        req[0] = 0x00; req[1] = 0x01 // Binding Request
+        req[4] = 0x21; req[5] = 0x12; req[6] = 0xA4; req[7] = 0x42 // Magic Cookie
+        for i in 8..<20 { req[i] = UInt8.random(in: 0...255) }
+
+        queue.asyncAfter(deadline: .now() + 1.2) {
+            finishOnce(nil)
+        }
+
+        conn.stateUpdateHandler = { st in
+            switch st {
+            case .ready:
+                conn.send(content: req, completion: .idempotent)
+                conn.receiveMessage { data, _, _, _ in
+                    if let d = data, let mapped = Self.parseStunXorMappedIpv4(d) {
+                        finishOnce(mapped)
+                    } else {
+                        finishOnce(nil)
+                    }
+                }
+            case .failed:
+                finishOnce(nil)
+            default:
+                break
+            }
+        }
+        conn.start(queue: queue)
+    }
+
+    private static func parseStunXorMappedIpv4(_ buf: Data) -> String? {
+        guard buf.count >= 28,
+              buf[0] == 0x01, buf[1] == 0x01,
+              buf[4] == 0x21, buf[5] == 0x12, buf[6] == 0xA4, buf[7] == 0x42 else {
+            return nil
+        }
+        var pos = 20
+        while pos + 4 <= buf.count {
+            let attrType = (UInt16(buf[pos]) << 8) | UInt16(buf[pos + 1])
+            let attrLen = Int((UInt16(buf[pos + 2]) << 8) | UInt16(buf[pos + 3]))
+            pos += 4
+            guard pos + attrLen <= buf.count else { break }
+            if attrType == 0x0020 && attrLen >= 8 && buf[pos + 1] == 0x01 {
+                let xport = ((UInt16(buf[pos + 2]) << 8) | UInt16(buf[pos + 3])) ^ 0x2112
+                let b0 = buf[pos + 4] ^ 0x21
+                let b1 = buf[pos + 5] ^ 0x12
+                let b2 = buf[pos + 6] ^ 0xA4
+                let b3 = buf[pos + 7] ^ 0x42
+                return "\(b0).\(b1).\(b2).\(b3):\(xport)"
+            }
+            pos += (attrLen + 3) & ~3
+        }
+        return nil
+    }
+
     // MARK: - Pure Swift MQTT 3.1.1 over URLSessionWebSocketTask
 
     private var wsTask: URLSessionWebSocketTask?
     private let session = URLSession(configuration: .ephemeral)
 
-    func fetchHostBeaconViaEmqx(
+    func fetchHostBeaconAndSendPunch(
         hostEd25519Pub: Data,
         deviceCode: String,
+        clientId: String,
+        clientCandidates: [String],
         brokerUrl: String = defaultEmqxUrl,
         completion: @escaping (SignalEndpointBeacon?) -> Void
     ) {
@@ -100,6 +231,7 @@ final class WanSignalingClient {
             return
         }
         let topic = Self.deriveHiddenTopic(hostEd25519Pub: hostEd25519Pub, deviceCode: deviceCode)
+        let punchTopic = "\(topic)/punch"
         var req = URLRequest(url: url)
         req.setValue("mqtt", forHTTPHeaderField: "Sec-WebSocket-Protocol")
 
@@ -107,16 +239,63 @@ final class WanSignalingClient {
         self.wsTask = task
         task.resume()
 
-        let connectPkt = Self.buildMqttConnect(clientId: "ld-ios-\(UInt32.random(in: 10000...99999))")
+        var completed = false
+        let finishOnce: (SignalEndpointBeacon?) -> Void = { beacon in
+            guard !completed else { return }
+            completed = true
+            completion(beacon)
+        }
+
+        // Timeout cleanly after 3.0s so racing never hangs
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3.0) { [weak self] in
+            if !completed {
+                self?.cancel()
+                finishOnce(nil)
+            }
+        }
+
+        let connectPkt = Self.buildMqttConnect(clientId: "strata-ios-\(UInt32.random(in: 10000...99999))")
         let subPkt = Self.buildMqttSubscribe(packetId: 1, topic: topic)
 
         task.send(.data(connectPkt)) { [weak self] err in
-            if err != nil { completion(nil); return }
+            if err != nil { finishOnce(nil); return }
             task.send(.data(subPkt)) { err2 in
-                if err2 != nil { completion(nil); return }
-                self?.readLoop(task: task, hostPub: hostEd25519Pub, deviceCode: deviceCode, completion: completion)
+                if err2 != nil { finishOnce(nil); return }
+                // Simultaneously publish encrypted punch offer if we have candidate endpoints
+                if !clientCandidates.isEmpty {
+                    let offer = SignalPunchOffer(
+                        clientId: clientId,
+                        clientCandidates: clientCandidates,
+                        timestampUnix: UInt64(Date().timeIntervalSince1970)
+                    )
+                    if let env = Self.sealClientPunchOffer(
+                        hostEd25519Pub: hostEd25519Pub,
+                        deviceCode: deviceCode,
+                        offer: offer
+                    ), let json = try? JSONEncoder().encode(env) {
+                        let pubPkt = Self.buildMqttPublish(topic: punchTopic, payload: json, retain: false)
+                        task.send(.data(pubPkt)) { _ in }
+                    }
+                }
+                self?.readLoop(task: task, hostPub: hostEd25519Pub, deviceCode: deviceCode, completion: finishOnce)
             }
         }
+    }
+
+    func fetchHostBeaconViaEmqx(
+        hostEd25519Pub: Data,
+        deviceCode: String,
+        brokerUrl: String = defaultEmqxUrl,
+        completion: @escaping (SignalEndpointBeacon?) -> Void
+    ) {
+        fetchHostBeaconAndSendPunch(
+            hostEd25519Pub: hostEd25519Pub,
+            deviceCode: deviceCode,
+            clientId: "strata-ios",
+            clientCandidates: [],
+            brokerUrl: brokerUrl,
+            completion: completion
+        )
     }
 
     func cancel() {
@@ -182,6 +361,20 @@ final class WanSignalingClient {
         body.append(tb)
         body.append(0x00)
         var pkt = Data([0x82])
+        pkt.append(encodeRemainingLength(body.count))
+        pkt.append(body)
+        return pkt
+    }
+
+    private static func buildMqttPublish(topic: String, payload: Data, retain: Bool) -> Data {
+        var body = Data()
+        let tb = Data(topic.utf8)
+        body.append(UInt8((tb.count >> 8) & 0xFF))
+        body.append(UInt8(tb.count & 0xFF))
+        body.append(tb)
+        body.append(payload)
+        let header: UInt8 = retain ? 0x31 : 0x30
+        var pkt = Data([header])
         pkt.append(encodeRemainingLength(body.count))
         pkt.append(body)
         return pkt

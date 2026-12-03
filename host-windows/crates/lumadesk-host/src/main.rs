@@ -120,6 +120,12 @@ fn build_snapshot(shared: &UiShared) -> HostRuntimeSnapshot {
 
     let mut all_ips = inv.lan_ipv4s.clone();
     all_ips.extend(inv.stable_ipv6s.clone());
+    all_ips.extend(inv.mesh_ipv4s.clone());
+    if let Some(stun_addr) = server.live_stun_public_addr() {
+        if !all_ips.contains(&stun_addr) {
+            all_ips.push(stun_addr);
+        }
+    }
 
     let identity_pub_b64 =
         base64::engine::general_purpose::STANDARD.encode(server.store.identity().public_bytes());
@@ -133,6 +139,7 @@ fn build_snapshot(shared: &UiShared) -> HostRuntimeSnapshot {
         port: st.settings.media_port,
         pin: st.pin.clone(),
         identity_pub_b64,
+        mac_addr: inv.primary_mac.clone(),
     };
     let qr_payload_json = serde_json::to_string(&qr_payload).unwrap_or_default();
     let qr_svg = QrCode::new(qr_payload_json.as_bytes())
@@ -150,8 +157,9 @@ fn build_snapshot(shared: &UiShared) -> HostRuntimeSnapshot {
         &inv,
         server.bonjour_active.load(Ordering::Relaxed),
         shared.virtual_audio_sink.clone(),
-        None,
-        "检测中".to_string(),
+        server.live_stun_public_addr(),
+        server.live_nat_type(),
+        server.signaling_online.load(Ordering::Relaxed),
     );
 
     let has_fixed_pin = st.settings.fixed_pin_hash.is_some();
@@ -308,8 +316,9 @@ fn handle_custom_protocol(
                 &inv,
                 server.bonjour_active.load(Ordering::Relaxed),
                 shared.virtual_audio_sink.clone(),
-                None,
-                "Local".to_string(),
+                server.live_stun_public_addr(),
+                server.live_nat_type(),
+                server.signaling_online.load(Ordering::Relaxed),
             );
             let json = server.store.export_sanitized_diagnostics(&health);
             let dir = PathBuf::from(&server.store.state().settings.file_save_dir);

@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use lumadesk_capture::enumerate_displays;
@@ -11,18 +13,49 @@ use tracing::{debug, info, warn};
 
 use crate::state::{HostStateStore, NetworkHealth};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostIpInventory {
     pub lan_ipv4s: Vec<String>,
     pub stable_ipv6s: Vec<String>,
+    pub mesh_ipv4s: Vec<String>,
     pub tun_proxy_detected: bool,
+    pub primary_mac: Option<String>,
 }
 
-/// Collects real physical LAN IPv4 addresses and stable global IPv6 addresses,
-/// strictly filtering out Clash/proxy TUN (198.18.0.0/15), VMware, Hyper-V, and loopback adapters.
+static CACHED_PRIMARY_MAC: OnceLock<Option<String>> = OnceLock::new();
+
+/// Queries the active physical network adapter's MAC address once (zero-window) for WOL wake-on-LAN.
+pub fn detect_primary_mac_address() -> Option<String> {
+    CACHED_PRIMARY_MAC
+        .get_or_init(|| {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let out = std::process::Command::new("powershell")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args([
+                    "-NoProfile",
+                    "-Command",
+                    "Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.HardwareInterface -eq $true } | Select-Object -First 1 -ExpandProperty MacAddress",
+                ])
+                .output()
+                .ok()?;
+            let mac = String::from_utf8_lossy(&out.stdout).trim().replace('-', ":");
+            if mac.len() == 17 {
+                Some(mac.to_uppercase())
+            } else {
+                None
+            }
+        })
+        .clone()
+}
+
+/// Collects real physical LAN IPv4 addresses, stable global IPv6 addresses, and Tailscale/EasyTier
+/// virtual mesh IPs (100.64.0.0/10), while strictly filtering out Clash/proxy TUN (198.18.0.0/15),
+/// VMware, Hyper-V, and loopback adapters.
 pub fn collect_host_ip_inventory() -> HostIpInventory {
     let mut ipv4_candidates: Vec<(u8, String)> = Vec::new();
     let mut ipv6s: Vec<String> = Vec::new();
+    let mut mesh_ipv4s: Vec<String> = Vec::new();
     let mut tun_proxy_detected = false;
 
     if let Ok(ifaces) = if_addrs::get_if_addrs() {
@@ -31,6 +64,10 @@ pub fn collect_host_ip_inventory() -> HostIpInventory {
                 continue;
             }
             let lower = iface.name.to_lowercase();
+            let is_mesh_iface = lower.contains("tailscale")
+                || lower.contains("easytier")
+                || lower.contains("zerotier")
+                || lower.contains("wireguard");
             let is_virtual = lower.contains("vmware")
                 || lower.contains("vmnet")
                 || lower.contains("virtual")
@@ -53,6 +90,15 @@ pub fn collect_host_ip_inventory() -> HostIpInventory {
                     let oct = ip.octets();
                     if oct[0] == 198 && (oct[1] == 18 || oct[1] == 19) {
                         tun_proxy_detected = true;
+                        continue;
+                    }
+                    // Tailscale / EasyTier CGNAT mesh range 100.64.0.0/10
+                    let is_cgnat_mesh = oct[0] == 100 && (64..=127).contains(&oct[1]);
+                    if is_mesh_iface || is_cgnat_mesh {
+                        let s = ip.to_string();
+                        if !mesh_ipv4s.contains(&s) {
+                            mesh_ipv4s.push(s);
+                        }
                         continue;
                     }
                     let prio = if is_virtual {
@@ -95,7 +141,9 @@ pub fn collect_host_ip_inventory() -> HostIpInventory {
     HostIpInventory {
         lan_ipv4s,
         stable_ipv6s: ipv6s,
+        mesh_ipv4s,
         tun_proxy_detected,
+        primary_mac: detect_primary_mac_address(),
     }
 }
 
@@ -143,12 +191,22 @@ pub fn evaluate_network_health(
     virtual_audio_sink: Option<String>,
     stun_public_addr: Option<String>,
     nat_type: String,
+    signaling_online: bool,
 ) -> NetworkHealth {
     let has_global_ipv6 = !inv.stable_ipv6s.is_empty();
+    let has_mesh = !inv.mesh_ipv4s.is_empty();
     let mut diag = if has_global_ipv6 {
-        "已检测到稳定公网 IPv6，支持单 UDP 双向打洞满速直连。".to_string()
+        "已检测到稳定公网 IPv6，支持全球满速直连（无视对称 NAT）。".to_string()
+    } else if has_mesh {
+        "已检测到虚拟组网 IP（Tailscale/EasyTier），支持跨网高速直连。".to_string()
+    } else if signaling_online && stun_public_addr.is_some() {
+        if nat_type.contains("Symmetric") {
+            "外网加密信令已在线（当前为对称型 NAT：建议在设置中一键开启本机 IPv6 以获得外网 100% 满速直连）。".to_string()
+        } else {
+            "外网加密信令与 STUN 双向打洞已就绪，支持跨网直连。".to_string()
+        }
     } else {
-        "当前物理网卡暂未分到公网 IPv6（局域网可正常高速直连；外网建议开启光猫/路由器 IPv6 或通过免费加密信令 STUN 打洞）。".to_string()
+        "当前物理网卡暂未分到公网 IPv6（局域网可正常高速直连；外网建议开启本机/路由器 IPv6 或保持加密信令在线）。".to_string()
     };
     if inv.tun_proxy_detected {
         diag.push_str(" 检测到代理 TUN 虚拟网卡 (198.18.x.x)，已自动过滤避开；外网打洞建议将 Strata 加入代理直连规则。");
@@ -161,22 +219,19 @@ pub fn evaluate_network_health(
         ipv6_diagnostic: diag,
         stun_public_addr,
         nat_type,
+        signaling_online,
+        mesh_ips: inv.mesh_ipv4s.clone(),
+        primary_mac: inv.primary_mac.clone(),
     }
 }
 
-/// V5 Unified Single-UDP Bonjour mDNS advertiser (`_lumadesk._udp.local.`) bound ONLY to the
-/// real physical LAN IPv4 address. Works 100% under Free Apple ID sideloading.
-pub fn start_bonjour_advertiser(store: &HostStateStore, gpu_name: &str) -> Option<ServiceDaemon> {
-    let mdns = match ServiceDaemon::new() {
-        Ok(d) => d,
-        Err(e) => {
-            warn!("Bonjour mDNS daemon init failed: {e}");
-            return None;
-        }
-    };
-
+fn register_bonjour_service(
+    mdns: &ServiceDaemon,
+    store: &HostStateStore,
+    gpu_name: &str,
+    inv: &HostIpInventory,
+) -> bool {
     let st = store.state();
-    let inv = collect_host_ip_inventory();
     let primary_ip = inv
         .lan_ipv4s
         .first()
@@ -197,9 +252,20 @@ pub fn start_bonjour_advertiser(store: &HostStateStore, gpu_name: &str) -> Optio
     props.insert("media_port".to_string(), st.settings.media_port.to_string());
     props.insert("id_fp".to_string(), store.identity().fingerprint());
     props.insert("proto".to_string(), PROTOCOL_VERSION.to_string());
+    // Embed real LAN / IPv6 / Mesh IPs & MAC directly in TXT so iOS reads them immediately without fragile reverse-DNS resolution
+    props.insert("lan_ips".to_string(), inv.lan_ipv4s.join(","));
+    if !inv.stable_ipv6s.is_empty() {
+        props.insert("ipv6_addrs".to_string(), inv.stable_ipv6s.iter().take(2).cloned().collect::<Vec<_>>().join(","));
+    }
+    if !inv.mesh_ipv4s.is_empty() {
+        props.insert("mesh_ips".to_string(), inv.mesh_ipv4s.join(","));
+    }
+    if let Some(ref mac) = inv.primary_mac {
+        props.insert("mac".to_string(), mac.clone());
+    }
 
     let service_type = "_lumadesk._udp.local.";
-    let instance_name = format!("LumaDesk-{}", &st.device_code);
+    let instance_name = format!("Strata-{}", &st.device_code);
     let host_fqdn = format!(
         "{}.local.",
         st.host_name
@@ -210,7 +276,7 @@ pub fn start_bonjour_advertiser(store: &HostStateStore, gpu_name: &str) -> Optio
             .to_lowercase()
     );
     let safe_fqdn = if host_fqdn == ".local." {
-        "lumadesk-pc.local.".to_string()
+        "strata-pc.local.".to_string()
     } else {
         host_fqdn
     };
@@ -226,19 +292,77 @@ pub fn start_bonjour_advertiser(store: &HostStateStore, gpu_name: &str) -> Optio
         Ok(info) => {
             if let Err(e) = mdns.register(info) {
                 warn!("Bonjour mDNS register failed: {e}");
-                return None;
+                return false;
             }
             info!(
-                "Bonjour mDNS active: {} ({}) -> {}:{}",
-                service_type, instance_name, primary_ip, st.settings.media_port
+                "Bonjour mDNS active: {} ({}) -> {}:{} (lan={:?})",
+                service_type, instance_name, primary_ip, st.settings.media_port, inv.lan_ipv4s
             );
-            Some(mdns)
+            true
         }
         Err(e) => {
             warn!("Bonjour ServiceInfo build failed: {e}");
-            None
+            false
         }
     }
+}
+
+/// V5 Unified Single-UDP Bonjour mDNS advertiser (`_lumadesk._udp.local.`) bound ONLY to the
+/// real physical LAN IPv4 address. Works 100% under Free Apple ID sideloading.
+pub fn start_bonjour_advertiser(store: &HostStateStore, gpu_name: &str) -> Option<ServiceDaemon> {
+    let mdns = match ServiceDaemon::new() {
+        Ok(d) => d,
+        Err(e) => {
+            warn!("Bonjour mDNS daemon init failed: {e}");
+            return None;
+        }
+    };
+    let inv = collect_host_ip_inventory();
+    if register_bonjour_service(&mdns, store, gpu_name, &inv) {
+        Some(mdns)
+    } else {
+        None
+    }
+}
+
+/// Keeps Bonjour mDNS TXT records fresh whenever the user switches Wi-Fi, hotspot, or Ethernet.
+pub fn spawn_bonjour_hot_reloader(
+    store: HostStateStore,
+    gpu_name: String,
+    bonjour_active: Arc<AtomicBool>,
+) {
+    tokio::spawn(async move {
+        let mdns = match ServiceDaemon::new() {
+            Ok(d) => d,
+            Err(e) => {
+                warn!("Bonjour hot-reloader daemon init failed: {e}");
+                bonjour_active.store(false, Ordering::Relaxed);
+                return;
+            }
+        };
+        let mut last_inv = collect_host_ip_inventory();
+        let ok = register_bonjour_service(&mdns, &store, &gpu_name, &last_inv);
+        bonjour_active.store(ok, Ordering::Relaxed);
+
+        let mut ticker = tokio::time::interval(Duration::from_secs(5));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            let cur = collect_host_ip_inventory();
+            if cur.lan_ipv4s != last_inv.lan_ipv4s
+                || cur.stable_ipv6s != last_inv.stable_ipv6s
+                || cur.mesh_ipv4s != last_inv.mesh_ipv4s
+            {
+                info!(
+                    "Network adapter change detected (LAN {:?} -> {:?}); re-registering Bonjour mDNS",
+                    last_inv.lan_ipv4s, cur.lan_ipv4s
+                );
+                let re_ok = register_bonjour_service(&mdns, &store, &gpu_name, &cur);
+                bonjour_active.store(re_ok, Ordering::Relaxed);
+                last_inv = cur;
+            }
+        }
+    });
 }
 
 pub fn spawn_lan_discovery(store: HostStateStore, gpu_name: String) {

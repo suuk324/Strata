@@ -358,12 +358,14 @@ struct PairingQrPayload: Codable {
     let port: UInt16
     let pin: String
     let identityPubB64: String?
+    let macAddr: String?
 
     enum CodingKeys: String, CodingKey {
         case v, name, ips, port, pin
         case hostId = "host_id"
         case deviceCode = "device_code"
         case identityPubB64 = "identity_pub_b64"
+        case macAddr = "mac_addr"
     }
 }
 

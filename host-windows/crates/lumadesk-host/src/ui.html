@@ -1105,18 +1105,40 @@ async function refreshAll(forceThumb) {
     // Network health & addresses
     const nh = data.network_health || {};
     const pV6 = document.getElementById('pillIpv6');
-    pV6.textContent = nh.has_global_ipv6 ? '公网 IPv6' : '仅局域网';
-    pV6.className = 'mini-pill ' + (nh.has_global_ipv6 ? 'ok' : 'warn');
-    document.getElementById('pillBonjour').textContent = nh.bonjour_active ? 'Bonjour 发现' : '局域网广播';
+    const hasMesh = (nh.mesh_ips || []).length > 0;
+    if (nh.has_global_ipv6) {
+      pV6.textContent = '公网 IPv6 直连';
+      pV6.className = 'mini-pill ok';
+    } else if (hasMesh) {
+      pV6.textContent = '组网直连';
+      pV6.className = 'mini-pill ok';
+    } else if (nh.signaling_online && nh.stun_public_addr) {
+      pV6.textContent = (nh.nat_type || '').includes('Symmetric') ? '外网信令在线' : '外网打洞就绪';
+      pV6.className = 'mini-pill ok';
+    } else if (nh.signaling_online) {
+      pV6.textContent = '信令在线';
+      pV6.className = 'mini-pill ok';
+    } else {
+      pV6.textContent = '仅局域网';
+      pV6.className = 'mini-pill warn';
+    }
+    document.getElementById('pillBonjour').textContent = nh.bonjour_active ? '局域网已就绪' : '局域网广播';
 
     let addrHtml = '';
     const uport = data.settings.media_port || 47990;
     (data.lan_ips || []).forEach(ip => {
-      addrHtml += `<div class="addr-chip"><span>${ip}:${uport} (UDP)</span><span class="tag tag-blue">局域网单 UDP</span></div>`;
+      addrHtml += `<div class="addr-chip"><span>${ip}:${uport}</span><span class="tag tag-blue">局域网直连</span></div>`;
     });
     (data.ipv6_addrs || []).forEach(ip => {
-      addrHtml += `<div class="addr-chip"><span>[${ip}]:${uport} (UDP)</span><span class="tag tag-green">公网 IPv6 直连</span></div>`;
+      addrHtml += `<div class="addr-chip"><span>[${ip}]:${uport}</span><span class="tag tag-green">公网 IPv6</span></div>`;
     });
+    (nh.mesh_ips || []).forEach(ip => {
+      addrHtml += `<div class="addr-chip"><span>${ip}:${uport}</span><span class="tag tag-green">虚拟组网</span></div>`;
+    });
+    if (nh.stun_public_addr) {
+      const natTag = (nh.nat_type || '').includes('Symmetric') ? '对称 NAT' : 'STUN 打洞';
+      addrHtml += `<div class="addr-chip"><span>${nh.stun_public_addr}</span><span class="tag tag-blue">${natTag}</span></div>`;
+    }
     document.getElementById('assistAddrList').innerHTML = addrHtml;
     document.getElementById('assistHealthBox').textContent = nh.ipv6_diagnostic || '';
     document.getElementById('netDiagDesc').textContent = nh.ipv6_diagnostic || '';

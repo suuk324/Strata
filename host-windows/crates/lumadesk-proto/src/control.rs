@@ -302,6 +302,8 @@ pub struct PairingQrPayload {
     pub pin: String,
     #[serde(default)]
     pub identity_pub_b64: String,
+    #[serde(default)]
+    pub mac_addr: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

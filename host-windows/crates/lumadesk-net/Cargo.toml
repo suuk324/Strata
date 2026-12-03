@@ -18,6 +18,8 @@ uuid.workspace = true
 mdns-sd.workspace = true
 if-addrs.workspace = true
 socket2.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

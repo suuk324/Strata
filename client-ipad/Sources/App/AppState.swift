@@ -6,6 +6,8 @@ struct SavedHost: Identifiable, Codable, Equatable {
     var deviceCode: String?
     var name: String
     var hostIp: String
+    var candidateIps: [String]? = nil
+    var macAddress: String? = nil
     var mediaPort: UInt16
     var authToken: String?
     var lastPin: String?
@@ -16,10 +18,19 @@ struct SavedHost: Identifiable, Codable, Equatable {
     var thumbnailJpegB64: String?
 
     var isIpv6: Bool { hostIp.contains(":") }
+
+    var allCandidateEndpoints: [String] {
+        var list: [String] = []
+        if !hostIp.isEmpty { list.append(hostIp) }
+        for ip in candidateIps ?? [] where !ip.isEmpty && !list.contains(ip) {
+            list.append(ip)
+        }
+        return list
+    }
 }
 
 struct ClientPreferences: Codable {
-    var themeMode: LumaThemeMode = .light
+    var themeMode: LumaThemeMode = .system
     var qualityPreset: QualityPreset = .original
     var codec: String = "hevc" // "hevc" | "h264"
     var fps: UInt32 = 120
@@ -28,7 +39,7 @@ struct ClientPreferences: Codable {
     var hardwareCursor: Bool = true
     var trueColor444: Bool = false
     var hdrEnabled: Bool = false
-    var audioCodec: String = "pcm" // "pcm" | "opus" | "adpcm" | "none"
+    var audioCodec: String = "opus" // "opus" | "pcm" | "adpcm" | "none"
     var fecEnabled: Bool = true
     var fnMapsToEsc: Bool = true
     var cmdMapsToWin: Bool = true
@@ -77,6 +88,10 @@ final class AppState: ObservableObject {
             if merged.thumbnailJpegB64 == nil { merged.thumbnailJpegB64 = savedHosts[idx].thumbnailJpegB64 }
             if merged.authToken == nil { merged.authToken = savedHosts[idx].authToken }
             if merged.pinnedIdentityPubB64 == nil { merged.pinnedIdentityPubB64 = savedHosts[idx].pinnedIdentityPubB64 }
+            if merged.macAddress == nil { merged.macAddress = savedHosts[idx].macAddress }
+            if merged.candidateIps == nil || merged.candidateIps?.isEmpty == true {
+                merged.candidateIps = savedHosts[idx].candidateIps
+            }
             savedHosts[idx] = merged
         } else {
             savedHosts.insert(host, at: 0)

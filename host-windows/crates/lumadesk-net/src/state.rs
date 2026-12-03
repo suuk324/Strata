@@ -124,8 +124,8 @@ fn default_stun_servers() -> Vec<String> {
 }
 fn default_save_dir() -> String {
     std::env::var("USERPROFILE")
-        .map(|p| format!("{p}\\Downloads\\LumaDesk"))
-        .unwrap_or_else(|_| "C:\\Downloads\\LumaDesk".to_string())
+        .map(|p| format!("{p}\\Downloads\\Strata"))
+        .unwrap_or_else(|_| "C:\\Downloads\\Strata".to_string())
 }
 
 impl Default for HostSettings {
@@ -214,6 +214,12 @@ pub struct NetworkHealth {
     pub ipv6_diagnostic: String,
     pub stun_public_addr: Option<String>,
     pub nat_type: String,
+    #[serde(default)]
+    pub signaling_online: bool,
+    #[serde(default)]
+    pub mesh_ips: Vec<String>,
+    #[serde(default)]
+    pub primary_mac: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
