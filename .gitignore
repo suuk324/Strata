@@ -1,7 +1,8 @@
-# Rust build artifacts
+# Rust build artifacts & local standalone Windows exe copy
 host-windows/target/
-**/*.rs.bk
+*.rs.bk
 *.pdb
+流光远程.exe
 
 # Local runtime state / diagnostics (never commit secrets or PINs!)
 **/lumadesk_host_state.json

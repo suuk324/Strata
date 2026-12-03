@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use base64::Engine as _;
 use lumadesk_capture::{capture_desktop_thumbnail_jpeg, enumerate_displays};
 use lumadesk_net::discovery::{
@@ -19,12 +19,12 @@ use lumadesk_proto::PROTOCOL_VERSION;
 use qrcode::render::svg;
 use qrcode::QrCode;
 use tracing::{error, info, warn};
-use windows::core::w;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, SetForegroundWindow, SetWindowDisplayAffinity, ShowWindow, SW_RESTORE,
-    WDA_EXCLUDEFROMCAPTURE,
+    FindWindowW, MessageBoxW, SetForegroundWindow, SetWindowDisplayAffinity, ShowWindow,
+    MB_ICONERROR, MB_OK, SW_RESTORE, WDA_EXCLUDEFROMCAPTURE,
 };
 
 const UI_HTML: &str = include_str!("ui.html");
@@ -430,15 +430,54 @@ fn init_logging_and_panic_hook() {
         lumadesk_audio::mute::restore_original_audio_endpoint();
         prev(info);
     }));
-    // On startup, recover original physical audio device if previous run lost power mid-session
-    lumadesk_audio::mute::restore_original_audio_endpoint();
+    // On startup, recover original physical audio device on a background thread
+    // so main thread COM apartment remains strictly STA for tao/WebView2.
+    std::thread::spawn(|| {
+        lumadesk_audio::mute::restore_original_audio_endpoint();
+    });
 }
 
-fn main() -> Result<()> {
+fn show_error_dialog(message: &str) {
+    let title: Vec<u16> = "LumaDesk 流光远程 — 启动失败\0".encode_utf16().collect();
+    let body: Vec<u16> = format!("{message}\0").encode_utf16().collect();
+    unsafe {
+        MessageBoxW(
+            HWND::default(),
+            PCWSTR(body.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+fn webview_data_dir(subdir: &str) -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA")
+        .map(|d| PathBuf::from(d).join("LumaDesk").join("WebView2"))
+        .unwrap_or_else(|_| default_appdata_dir().join("WebView2"));
+    let dir = base.join(subdir);
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn main() {
+    let headless = std::env::args().any(|a| a == "--headless");
+    if let Err(e) = run_app(headless) {
+        error!("LumaDesk Host fatal startup error: {e:#}");
+        if headless {
+            eprintln!("Error: {e:#}");
+        } else {
+            show_error_dialog(&format!(
+                "程序启动遇到问题：\n\n{e:#}\n\n请确认系统已安装 Microsoft Edge WebView2 Runtime。\n详细日志：%APPDATA%\\LumaDesk\\logs\\lumadesk.log"
+            ));
+        }
+        std::process::exit(1);
+    }
+}
+
+fn run_app(headless: bool) -> Result<()> {
     lumadesk_capture::ensure_dpi_aware();
     init_logging_and_panic_hook();
 
-    let headless = std::env::args().any(|a| a == "--headless");
     let _instance_guard = if !headless {
         match SingleInstanceGuard::acquire() {
             Some(g) => Some(g),
@@ -463,7 +502,8 @@ fn main() -> Result<()> {
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?;
+        .build()
+        .context("初始化 Tokio 异步运行时失败")?;
 
     let srv_bg = server.clone();
     rt.spawn(async move {
@@ -492,14 +532,14 @@ fn main() -> Result<()> {
     use tao::window::{Icon as WinIcon, WindowBuilder};
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon as TrayIconImg, MouseButton, TrayIconBuilder, TrayIconEvent};
-    use wry::WebViewBuilder;
+    use wry::{WebContext, WebViewBuilder};
 
     let event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
     let (rgba, iw, ih) = build_brand_rgba_icon();
     let win_icon = WinIcon::from_rgba(rgba.clone(), iw, ih).ok();
-    let tray_img = TrayIconImg::from_rgba(rgba, iw, ih)?;
+    let tray_img = TrayIconImg::from_rgba(rgba, iw, ih).context("构建系统托盘图标失败")?;
 
     let tray_menu = Menu::new();
     let item_show = MenuItem::new("打开 LumaDesk 流光远程", true, None);
@@ -516,11 +556,19 @@ fn main() -> Result<()> {
     let _ = tray_menu.append(&PredefinedMenuItem::separator());
     let _ = tray_menu.append(&item_quit);
 
-    let _tray_icon = TrayIconBuilder::new()
+    let tray_icon = match TrayIconBuilder::new()
         .with_menu(Box::new(tray_menu))
         .with_tooltip("LumaDesk 流光远程 — 等待连接")
         .with_icon(tray_img)
-        .build()?;
+        .build()
+    {
+        Ok(t) => Some(t),
+        Err(e) => {
+            warn!("TrayIconBuilder failed (continuing without tray icon): {e}");
+            None
+        }
+    };
+    let has_tray = tray_icon.is_some();
 
     let proxy_menu = proxy.clone();
     MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
@@ -553,11 +601,13 @@ fn main() -> Result<()> {
         .with_window_icon(win_icon)
         .with_inner_size(LogicalSize::new(1040.0, 680.0))
         .with_min_inner_size(LogicalSize::new(900.0, 600.0))
-        .build(&event_loop)?;
+        .build(&event_loop)
+        .context("创建主窗口失败")?;
 
+    let mut main_web_ctx = WebContext::new(Some(webview_data_dir("main")));
     let proxy_ipc = proxy.clone();
     let shared_main = shared.clone();
-    let _main_webview = WebViewBuilder::new()
+    let _main_webview = WebViewBuilder::with_web_context(&mut main_web_ctx)
         .with_custom_protocol("lumadesk".into(), move |_id, req| {
             handle_custom_protocol(&shared_main, req)
         })
@@ -565,7 +615,8 @@ fn main() -> Result<()> {
         .with_ipc_handler(move |req| {
             let _ = proxy_ipc.send_event(AppEvent::Ipc(req.body().to_string()));
         })
-        .build(&main_window)?;
+        .build(&main_window)
+        .context("初始化主界面 WebView2 失败")?;
 
     // Bottom floating status pill window — protected by WDA_EXCLUDEFROMCAPTURE so remote viewers never see it!
     let pill_w = 360.0f64;
@@ -588,27 +639,43 @@ fn main() -> Result<()> {
         .with_visible(false)
         .with_inner_size(LogicalSize::new(pill_w, pill_h))
         .with_position(pill_pos)
-        .build(&event_loop)?;
+        .build(&event_loop)
+        .ok();
 
-    unsafe {
-        let hwnd = HWND(pill_window.hwnd() as *mut core::ffi::c_void);
-        if let Err(e) = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) {
-            warn!("SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) on status pill failed: {e}");
+    let mut pill_web_ctx = WebContext::new(Some(webview_data_dir("pill")));
+    let _pill_webview = if let Some(ref pw) = pill_window {
+        let proxy_pill_ipc = proxy.clone();
+        let shared_pill = shared.clone();
+        match WebViewBuilder::with_web_context(&mut pill_web_ctx)
+            .with_custom_protocol("lumadesk".into(), move |_id, req| {
+                handle_custom_protocol(&shared_pill, req)
+            })
+            .with_url("http://lumadesk.localhost/pill")
+            .with_transparent(true)
+            .with_ipc_handler(move |req| {
+                let _ = proxy_pill_ipc.send_event(AppEvent::Ipc(req.body().to_string()));
+            })
+            .build(pw)
+        {
+            Ok(wv) => {
+                unsafe {
+                    let hwnd = HWND(pw.hwnd() as *mut core::ffi::c_void);
+                    if let Err(e) = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) {
+                        warn!("SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) on status pill failed: {e}");
+                    }
+                }
+                Some(wv)
+            }
+            Err(e) => {
+                warn!("Status pill WebView2 init skipped: {e}");
+                None
+            }
         }
-    }
+    } else {
+        None
+    };
 
-    let proxy_pill_ipc = proxy.clone();
-    let shared_pill = shared.clone();
-    let _pill_webview = WebViewBuilder::new()
-        .with_custom_protocol("lumadesk".into(), move |_id, req| {
-            handle_custom_protocol(&shared_pill, req)
-        })
-        .with_url("http://lumadesk.localhost/pill")
-        .with_transparent(true)
-        .with_ipc_handler(move |req| {
-            let _ = proxy_pill_ipc.send_event(AppEvent::Ipc(req.body().to_string()));
-        })
-        .build(&pill_window)?;
+    info!("LumaDesk Desktop GUI initialized and visible.");
 
     // Background watcher syncing the bottom floating status pill with live connection state
     {
@@ -632,6 +699,7 @@ fn main() -> Result<()> {
     let srv_ev = server.clone();
 
     event_loop.run(move |event, _, control_flow| {
+        let _ = (&tray_icon, &_main_webview, &_pill_webview, &_instance_guard);
         *control_flow = ControlFlow::Wait;
         match event {
             Event::UserEvent(ev) => match ev {
@@ -640,7 +708,9 @@ fn main() -> Result<()> {
                         let _ = main_window.drag_window();
                     }
                     "pill_drag" => {
-                        let _ = pill_window.drag_window();
+                        if let Some(ref pw) = pill_window {
+                            let _ = pw.drag_window();
+                        }
                     }
                     "minimize" => main_window.set_minimized(true),
                     "maximize" => main_window.set_maximized(!main_window.is_maximized()),
@@ -650,7 +720,7 @@ fn main() -> Result<()> {
                         main_window.set_focus();
                     }
                     "close" => {
-                        if srv_ev.store.state().settings.minimize_to_tray {
+                        if has_tray && srv_ev.store.state().settings.minimize_to_tray {
                             main_window.set_visible(false);
                         } else {
                             *control_flow = ControlFlow::Exit;
@@ -673,7 +743,9 @@ fn main() -> Result<()> {
                     *control_flow = ControlFlow::Exit;
                 }
                 AppEvent::SyncPillVisibility(visible) => {
-                    pill_window.set_visible(visible);
+                    if let Some(ref pw) = pill_window {
+                        pw.set_visible(visible);
+                    }
                 }
             },
             Event::WindowEvent {
@@ -681,7 +753,7 @@ fn main() -> Result<()> {
                 event: WindowEvent::CloseRequested,
                 ..
             } if window_id == main_id => {
-                if srv_ev.store.state().settings.minimize_to_tray {
+                if has_tray && srv_ev.store.state().settings.minimize_to_tray {
                     main_window.set_visible(false);
                 } else {
                     *control_flow = ControlFlow::Exit;

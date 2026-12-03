@@ -18,7 +18,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 tao = "0.30"
 wry = "0.47"
-tray-icon = "0.19"
+tray-icon = "0.21"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_System_Threading",

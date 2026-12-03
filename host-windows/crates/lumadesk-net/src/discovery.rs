@@ -113,7 +113,10 @@ fn is_global_ipv6(ip: Ipv6Addr) -> bool {
 }
 
 pub fn detect_virtual_audio_sink() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let out = std::process::Command::new("powershell")
+        .creation_flags(CREATE_NO_WINDOW)
         .args([
             "-NoProfile",
             "-Command",
