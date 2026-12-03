@@ -438,7 +438,7 @@
       </div>
       <div>
         <div class="brand-name">Strata</div>
-        <div class="brand-sub">叠境 · 2.1</div>
+        <div class="brand-sub">叠境 · 2.2</div>
       </div>
     </div>
 
@@ -1410,8 +1410,10 @@ async function refreshAll(forceThumb) {
       document.getElementById('sCodec').value = s.default_codec;
       document.getElementById('sMaxFps').value = String(s.max_fps);
       document.getElementById('sFullRange').checked = s.full_range_sdr !== false;
-      document.getElementById('sHdr10').checked = !!s.hdr_enabled;
-      document.getElementById('sYuv444').checked = !!s.true_color_444;
+      const init444 = !!s.true_color_444;
+      const initHdr = !!s.hdr_enabled && !init444;
+      document.getElementById('sHdr10').checked = initHdr;
+      document.getElementById('sYuv444').checked = init444;
       const tMode = s.turn_mode || 'off';
       document.getElementById('sTurnMode').value = tMode;
       onTurnModeChange(tMode);
