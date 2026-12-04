@@ -37,6 +37,12 @@ private struct CursorTextureEntry {
 /// - Adaptive mobile cursor scaling (`cursorScale`, default 1.65x iPhone / 1.25x iPad) with exact hotspot alignment.
 /// - Clamped pan bounds + smooth cursor-edge Auto-Pan when zoomed in (>1.05x).
 /// - Lossless remote frame capture (`captureCurrentFrameImage`) with zero HUD overlays.
+private final class WeakDisplayLinkProxy: NSObject {
+    weak var owner: MetalVideoRenderer?
+    init(owner: MetalVideoRenderer) { self.owner = owner }
+    @objc func tick() { owner?.onDisplayLinkTick() }
+}
+
 final class MetalVideoRenderer: NSObject, MTKViewDelegate {
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
@@ -54,6 +60,8 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
     private var isFullRange: Bool = true
     private var isHdr10: Bool = false
     private var dirty: Bool = false
+    private var idleLinkTicks: Int = 0
+    private var linkPaused: Bool = false
     private var drawCounter: UInt64 = 0
 
     // Independent hardware cursor layer state
@@ -150,7 +158,8 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         mtkView.clearColor = MTLClearColor(red: 0.03, green: 0.04, blue: 0.07, alpha: 1.0)
         mtkView.delegate = self
 
-        let link = CADisplayLink(target: self, selector: #selector(onDisplayLinkTick))
+        let proxy = WeakDisplayLinkProxy(owner: self)
+        let link = CADisplayLink(target: proxy, selector: #selector(WeakDisplayLinkProxy.tick))
         link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
         link.add(to: .main, forMode: .common)
         self.displayLink = link
@@ -161,9 +170,20 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         displayLink = nil
     }
 
+    private func wakeDisplayLinkIfPaused() {
+        guard linkPaused else { return }
+        linkPaused = false
+        idleLinkTicks = 0
+        DispatchQueue.main.async { [weak self] in
+            self?.displayLink?.isPaused = false
+        }
+    }
+
     func markDirty() {
         lock.lock()
         dirty = true
+        idleLinkTicks = 0
+        wakeDisplayLinkIfPaused()
         lock.unlock()
     }
 
@@ -221,6 +241,8 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
             height: CVPixelBufferGetHeight(pixelBuffer)
         )
         dirty = true
+        idleLinkTicks = 0
+        wakeDisplayLinkIfPaused()
         lock.unlock()
     }
 
@@ -257,6 +279,8 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         }
         cursorCache[shapeId] = entry
         dirty = true
+        idleLinkTicks = 0
+        wakeDisplayLinkIfPaused()
         lock.unlock()
     }
 
@@ -270,6 +294,8 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         cursorNormX = nx
         cursorNormY = ny
         dirty = true
+        idleLinkTicks = 0
+        wakeDisplayLinkIfPaused()
         lock.unlock()
 
         // Smooth edge Auto-Pan when user is zoomed into a corner of a 2K/4K desktop
@@ -309,7 +335,7 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         }
     }
 
-    @objc private func onDisplayLinkTick() {
+    @objc fileprivate func onDisplayLinkTick() {
         lock.lock()
         if smoothPacing && !smoothQueue.isEmpty {
             let next = smoothQueue.removeFirst()
@@ -319,7 +345,18 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
             dirty = true
         }
         let shouldDraw = dirty && latestPixelBuffer != nil
-        if shouldDraw { dirty = !smoothQueue.isEmpty }
+        if shouldDraw {
+            dirty = !smoothQueue.isEmpty
+            idleLinkTicks = 0
+        } else {
+            idleLinkTicks += 1
+            if idleLinkTicks > 120 && !linkPaused {
+                linkPaused = true
+                lock.unlock()
+                displayLink?.isPaused = true
+                return
+            }
+        }
         lock.unlock()
 
         if shouldDraw {

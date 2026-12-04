@@ -129,7 +129,15 @@ where
         let mut temp_stereo: Vec<(f32, f32)> = Vec::new();
 
         while !stop_flag.load(Ordering::Relaxed) {
-            let mut packet_len = capture_client.GetNextPacketSize().unwrap_or(0);
+            let mut packet_len = match capture_client.GetNextPacketSize() {
+                Ok(n) => n,
+                Err(e) => {
+                    warn!("WASAPI GetNextPacketSize failed ({e:?}), re-opening default audio endpoint");
+                    let _ = audio_client.Stop();
+                    thread::sleep(Duration::from_millis(120));
+                    return Ok(());
+                }
+            };
             if packet_len == 0 {
                 thread::sleep(Duration::from_millis(4));
                 continue;

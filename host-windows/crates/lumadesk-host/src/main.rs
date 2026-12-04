@@ -276,9 +276,25 @@ fn handle_custom_protocol(
         }
         ("POST", "/api/settings") => {
             if let Ok(settings) = serde_json::from_str::<HostSettings>(&body_str) {
+                let prev = server.store.state().settings;
+                if prev.privacy_mode != settings.privacy_mode {
+                    if settings.privacy_mode == "off" {
+                        lumadesk_net::privacy::disable_privacy_curtain();
+                    } else if server.store.telemetry().connected {
+                        lumadesk_net::privacy::apply_privacy_mode(&settings.privacy_mode);
+                    }
+                }
+                if prev.host_mute_enabled != settings.host_mute_enabled
+                    && server.store.telemetry().connected
+                {
+                    if settings.host_mute_enabled {
+                        let _ = lumadesk_audio::mute::enable_host_mute();
+                    } else {
+                        lumadesk_audio::mute::restore_original_audio_endpoint();
+                    }
+                }
                 server.store.update_settings(settings);
-                let s_bg = shared.clone();
-                std::thread::spawn(move || s_bg.refresh_snapshot_now());
+                shared.refresh_snapshot_now();
             }
             build_resp(
                 200,
@@ -616,59 +632,61 @@ fn probe_firewall_rule_ok() -> bool {
         .unwrap_or(true)
 }
 
+fn encode_powershell_utf16_b64(script: &str) -> String {
+    use base64::Engine as _;
+    let utf16: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    base64::engine::general_purpose::STANDARD.encode(utf16)
+}
+
+fn run_elevated_powershell_script(script: &str) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let encoded = encode_powershell_utf16_b64(script);
+    let launcher = format!(
+        "Start-Process powershell -Verb RunAs -WindowStyle Hidden -ArgumentList '-NoProfile','-EncodedCommand','{encoded}' -Wait"
+    );
+    std::process::Command::new("powershell")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-NoProfile", "-Command", &launcher])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 fn probe_ipv6_binding_disabled() -> bool {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let script = "$a = Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object {$_.Status -eq 'Up'}; \
+    let script = "$a = Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object {$_.Status -eq 'Up' -and ($_.MediaType -match '802' -or $_.NdisPhysicalMedium -in @(1,9,14))}; \
                   if ($a) { $d = $a | Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Where-Object {-not $_.Enabled}; \
                   if ($d) { 'DISABLED' } else { 'OK' } } else { 'OK' }";
+    let encoded = encode_powershell_utf16_b64(script);
     std::process::Command::new("powershell")
         .creation_flags(CREATE_NO_WINDOW)
-        .args(["-NoProfile", "-Command", script])
+        .args(["-NoProfile", "-EncodedCommand", &encoded])
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "DISABLED")
         .unwrap_or(false)
 }
 
 fn run_one_click_network_init(server: &HostServer) -> String {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let port = server.store.state().settings.media_port;
     let script = format!(
-        "Enable-NetAdapterBinding -Name '*' -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue; \
+        "Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object {{$_.MediaType -match '802' -or $_.NdisPhysicalMedium -in @(1,9,14)}} | ForEach-Object {{ Enable-NetAdapterBinding -Name $_.Name -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue }}; \
          netsh advfirewall firewall delete rule name=\"LumaDesk TCP\" >$null 2>&1; \
          netsh advfirewall firewall delete rule name=\"LumaDesk UDP\" >$null 2>&1; \
          netsh advfirewall firewall delete rule name=\"Strata UDP\" >$null 2>&1; \
          netsh advfirewall firewall add rule name=\"Strata UDP\" dir=in action=allow protocol=UDP localport=5353,47988,{port}"
     );
-    let status = std::process::Command::new("powershell")
-        .creation_flags(CREATE_NO_WINDOW)
-        .args([
-            "-NoProfile",
-            "-Command",
-            &format!(
-                "Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile -Command \"{}\"' -Wait",
-                script.replace('"', "\\\"")
-            ),
-        ])
-        .status();
-    match status {
-        Ok(s) if s.success() => format!("已永久启用 IPv6 并放行 UDP 5353,47988,{port}"),
-        _ => "管理员初始化取消或失败".to_string(),
+    if run_elevated_powershell_script(&script) {
+        format!("已永久启用 IPv6 并放行 UDP 5353,47988,{port}")
+    } else {
+        "管理员初始化取消或失败".to_string()
     }
 }
 
 fn enable_windows_ipv6_binding() {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let _ = std::process::Command::new("powershell")
-        .creation_flags(CREATE_NO_WINDOW)
-        .args([
-            "-NoProfile",
-            "-Command",
-            "Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile -Command \"Enable-NetAdapterBinding -Name ''*'' -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue\"' -Wait",
-        ])
-        .status();
+    let script = "Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object {$_.MediaType -match '802' -or $_.NdisPhysicalMedium -in @(1,9,14)} | ForEach-Object { Enable-NetAdapterBinding -Name $_.Name -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue }";
+    let _ = run_elevated_powershell_script(script);
 }
 
 fn set_windows_autostart(enabled: bool) -> bool {
@@ -754,23 +772,13 @@ fn configure_windows_firewall(server: &HostServer) -> String {
          netsh advfirewall firewall add rule name=\"Strata UDP\" dir=in action=allow protocol=UDP localport=5353,47988,{}",
         st.media_port
     );
-    let status = std::process::Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-Command",
-            &format!(
-                "Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile -Command \"{}\"' -Wait",
-                script.replace('"', "\\\"")
-            ),
-        ])
-        .status();
-
-    match status {
-        Ok(s) if s.success() => format!(
+    if run_elevated_powershell_script(&script) {
+        format!(
             "已放行单 UDP 核心端口 5353,47988,{} 防火墙规则（无需开放任何 TCP 端口）！",
             st.media_port
-        ),
-        _ => "防火墙授权取消或失败，请以管理员身份手动放行 UDP 47990。".to_string(),
+        )
+    } else {
+        "防火墙授权取消或失败，请以管理员身份手动放行 UDP 47990。".to_string()
     }
 }
 
@@ -1136,6 +1144,7 @@ fn run_app(headless: bool) -> Result<()> {
                         if has_tray && srv_ev.store.state().settings.minimize_to_tray {
                             main_window.set_visible(false);
                         } else {
+                            srv_ev.graceful_shutdown();
                             *control_flow = ControlFlow::Exit;
                         }
                     }
@@ -1156,6 +1165,7 @@ fn run_app(headless: bool) -> Result<()> {
                     srv_ev.disconnect_active_client();
                 }
                 AppEvent::TrayQuit => {
+                    srv_ev.graceful_shutdown();
                     *control_flow = ControlFlow::Exit;
                 }
                 AppEvent::SyncPillVisibility(visible) => {
@@ -1172,6 +1182,7 @@ fn run_app(headless: bool) -> Result<()> {
                 if has_tray && srv_ev.store.state().settings.minimize_to_tray {
                     main_window.set_visible(false);
                 } else {
+                    srv_ev.graceful_shutdown();
                     *control_flow = ControlFlow::Exit;
                 }
             }

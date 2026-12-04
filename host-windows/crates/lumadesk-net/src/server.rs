@@ -49,19 +49,22 @@ use windows::Win32::System::Power::{
     SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
 };
 
-use crate::discovery::{spawn_bonjour_hot_reloader, spawn_lan_discovery};
+use crate::discovery::{
+    collect_host_ip_inventory, spawn_bonjour_hot_reloader, spawn_lan_discovery,
+};
 use crate::file_transfer::{list_directory, FileTransferManager};
 use crate::pacer::{compress_raw_deflate, GccRateController, HighResFrameTimer};
 use crate::privacy::{apply_privacy_mode, disable_privacy_curtain};
 use crate::signaling::spawn_emqx_signaling_daemon;
 use crate::state::HostStateStore;
 use crate::stun::{
-    classify_nat, is_stun_packet, parse_stun_binding_response, send_stun_probes_on_socket,
+    classify_nat, is_stun_packet, parse_stun_binding_response, probe_stun_bypassing_tun,
+    send_stun_probes_on_socket,
 };
 use crate::terminal::RemoteTerminalSession;
 use crate::turn::{
-    is_turn_control_or_indication, parse_channel_data, parse_turn_message, spawn_turn_relay_daemon,
-    TurnMessage, TurnRelayManager,
+    canonical_socket_addr, is_turn_control_or_indication, parse_channel_data, parse_turn_message,
+    send_normalized, spawn_turn_relay_daemon, try_send_normalized, TurnMessage, TurnRelayManager,
 };
 
 /// Disables Windows `WSAECONNRESET (10054)` on a shared UDP socket so an ICMP Port Unreachable
@@ -262,6 +265,15 @@ impl HostServer {
         }
     }
 
+    pub fn graceful_shutdown(&self) {
+        self.disconnect_active_client();
+        disable_privacy_curtain();
+        lumadesk_audio::mute::restore_original_audio_endpoint();
+        unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS);
+        }
+    }
+
     /// Exposes the bound shared single-UDP socket (47990) for STUN & WAN hole punching (M5).
     pub fn shared_udp_socket(&self) -> Option<Arc<UdpSocket>> {
         self.udp_socket_ref.lock().unwrap().clone()
@@ -283,13 +295,15 @@ impl HostServer {
         );
         *self.udp_socket_ref.lock().unwrap() = Some(udp_socket.clone());
 
-        // Stage 1: Shared-socket STUN NAT classifier + live E2EE WAN signaling daemon
+        // Stage 1: Shared-socket STUN NAT classifier + TUN-bypassed physical NIC cross-check
         let (stun_resp_tx, mut stun_resp_rx) = mpsc::channel::<SocketAddr>(32);
+        let active_stun_txs: Arc<Mutex<Vec<[u8; 12]>>> = Arc::new(Mutex::new(Vec::new()));
         {
             let stun_sock = udp_socket.clone();
             let stun_store = self.store.clone();
             let stun_addr_out = self.stun_public_addr.clone();
             let nat_type_out = self.nat_type.clone();
+            let stun_txs_ref = active_stun_txs.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 let mut ticker = tokio::time::interval(Duration::from_secs(60));
@@ -297,9 +311,9 @@ impl HostServer {
                 loop {
                     ticker.tick().await;
                     let servers = stun_store.state().settings.stun_servers;
-                    // Drain stale responses
                     while stun_resp_rx.try_recv().is_ok() {}
-                    send_stun_probes_on_socket(&stun_sock, &servers).await;
+                    let tx_ids = send_stun_probes_on_socket(&stun_sock, &servers).await;
+                    *stun_txs_ref.lock().unwrap() = tx_ids;
                     let mut mapped: Vec<SocketAddr> = Vec::new();
                     let deadline = tokio::time::Instant::now() + Duration::from_millis(1600);
                     while tokio::time::Instant::now() < deadline && mapped.len() < 3 {
@@ -313,13 +327,32 @@ impl HostServer {
                             _ => break,
                         }
                     }
-                    let nat = classify_nat(&mapped);
-                    let pub_addr = mapped.first().map(|a| a.to_string());
+                    let inv = collect_host_ip_inventory();
+                    let mut nat = classify_nat(&mapped);
+                    let mut pub_addr = mapped.first().map(|a| a.to_string());
+                    if inv.tun_proxy_detected || mapped.len() < 2 {
+                        if let Some(lan_v4) = inv
+                            .lan_ipv4s
+                            .first()
+                            .and_then(|s| s.parse::<Ipv4Addr>().ok())
+                        {
+                            let phys = probe_stun_bypassing_tun(&servers, lan_v4).await;
+                            if !phys.mapped_addrs.is_empty() {
+                                if pub_addr.is_none() || inv.tun_proxy_detected {
+                                    pub_addr = phys.mapped_addrs.first().map(|a| a.to_string());
+                                }
+                                if phys.mapped_addrs.len() >= 2 {
+                                    nat = phys.nat_type;
+                                }
+                            }
+                        }
+                    }
                     info!(
-                        "Shared-socket STUN (:47990) result: public={:?}, nat={:?} ({} replies)",
+                        "STUN NAT probe result: public={:?}, nat={:?} (shared_replies={}, tun={})",
                         pub_addr,
                         nat,
-                        mapped.len()
+                        mapped.len(),
+                        inv.tun_proxy_detected
                     );
                     *stun_addr_out.lock().unwrap() = pub_addr;
                     *nat_type_out.lock().unwrap() = nat.label().to_string();
@@ -420,8 +453,8 @@ impl HostServer {
                     // when the datagram originates from our configured TURN server (note: V5 UDP_MAGIC "LD"
                     // is 0x4C44 which overlaps 0x4000..=0x7FFF ChannelData, so source-addr check is mandatory!).
                     let mut unwrapped_owned: Option<Vec<u8>> = None;
-                    let mut peer = raw_peer;
-                    let from_turn_server = self.turn_mgr.server_addr() == Some(raw_peer);
+                    let mut peer = canonical_socket_addr(raw_peer);
+                    let from_turn_server = self.turn_mgr.is_from_server(raw_peer);
                     if from_turn_server {
                         if let Some((ch, inner)) = parse_channel_data(&buf[..raw_len]) {
                             if let Some(relayed_peer) = self.turn_mgr.lookup_channel_peer(ch) {
@@ -436,7 +469,7 @@ impl HostServer {
                                     TurnMessage::DataIndication { peer_addr, data } => {
                                         // Auto-upgrade this relayed peer to 4-byte ChannelData framing
                                         if let Some((turn_srv, bind_pkt)) = self.turn_mgr.register_relayed_peer(peer_addr) {
-                                            let _ = udp_socket.send_to(&bind_pkt, turn_srv).await;
+                                            let _ = send_normalized(&udp_socket, turn_srv, &bind_pkt).await;
                                         }
                                         peer = peer_addr;
                                         unwrapped_owned = Some(data);
@@ -457,8 +490,13 @@ impl HostServer {
                         }
                         continue;
                     } else if is_stun_packet(&buf[..raw_len]) {
-                        // Intercept RFC 5389 STUN Binding Responses sharing UDP 47990
-                        if let Ok(mapped) = parse_stun_binding_response(&buf[..raw_len], None) {
+                        // Intercept RFC 5389 STUN Binding Responses sharing UDP 47990 with strict tx_id verification
+                        let txs = active_stun_txs.lock().unwrap();
+                        let matched = txs.iter().find_map(|tx| {
+                            parse_stun_binding_response(&buf[..raw_len], Some(tx)).ok()
+                        });
+                        drop(txs);
+                        if let Some(mapped) = matched {
                             let _ = stun_resp_tx.try_send(mapped);
                         }
                         continue;
@@ -1453,9 +1491,9 @@ async fn send_udp_or_turn(
     payload: &[u8],
 ) {
     if let Some((turn_srv, wrapped)) = turn_mgr.wrap_outbound_if_relayed(peer, payload) {
-        let _ = udp_socket.send_to(&wrapped, turn_srv).await;
+        let _ = send_normalized(udp_socket, turn_srv, &wrapped).await;
     } else {
-        let _ = udp_socket.send_to(payload, peer).await;
+        let _ = send_normalized(udp_socket, peer, payload).await;
     }
 }
 
@@ -1533,6 +1571,14 @@ impl Drop for StreamPipelineHandle {
     }
 }
 
+struct VideoInitMeta {
+    encoder_name: String,
+    codec: String,
+    hdr10: bool,
+    yuv444: bool,
+    full_range: bool,
+}
+
 fn start_stream_pipeline(
     req: StartStreamRequest,
     store: HostStateStore,
@@ -1573,8 +1619,13 @@ fn start_stream_pipeline(
     } & !1;
     let fps = req.fps.clamp(15, store.state().settings.max_fps.max(30));
     let bitrate_kbps = req.bitrate_kbps.clamp(1500, 120_000);
+    let codec_pref = if req.codec.is_empty() || req.codec.eq_ignore_ascii_case("auto") {
+        st_settings.default_codec.as_str()
+    } else {
+        req.codec.as_str()
+    };
     let codec_id =
-        if req.codec.eq_ignore_ascii_case("hevc") || req.codec.eq_ignore_ascii_case("h265") {
+        if codec_pref.eq_ignore_ascii_case("hevc") || codec_pref.eq_ignore_ascii_case("h265") {
             VideoCodecId::Hevc
         } else {
             VideoCodecId::H264
@@ -1609,16 +1660,16 @@ fn start_stream_pipeline(
             .spawn(move || {
                 let send_now = |pkt: &[u8], peer: SocketAddr| {
                     if let Some((turn_srv, wrapped)) = pacer_turn.wrap_outbound_if_relayed(peer, pkt) {
-                        if let Err(e) = sock.try_send_to(&wrapped, turn_srv) {
+                        if let Err(e) = try_send_normalized(&sock, turn_srv, &wrapped) {
                             if e.kind() == std::io::ErrorKind::WouldBlock {
                                 std::thread::yield_now();
-                                let _ = sock.try_send_to(&wrapped, turn_srv);
+                                let _ = try_send_normalized(&sock, turn_srv, &wrapped);
                             }
                         }
-                    } else if let Err(e) = sock.try_send_to(pkt, peer) {
+                    } else if let Err(e) = try_send_normalized(&sock, peer, pkt) {
                         if e.kind() == std::io::ErrorKind::WouldBlock {
                             std::thread::yield_now();
-                            let _ = sock.try_send_to(pkt, peer);
+                            let _ = try_send_normalized(&sock, peer, pkt);
                         }
                     }
                 };
@@ -1688,9 +1739,13 @@ fn start_stream_pipeline(
     let audio_capturer = if audio_codec_str != "none" {
         let a_tx = pkt_tx.clone();
         let a_sess = sess.clone();
+        let a_store = store.clone();
         let mode = audio_codec_str.clone();
         let mut audio_frame_id = 0u32;
         match AudioCapturer::start(move |pcm_samples| {
+            if !a_store.state().settings.audio_enabled {
+                return;
+            }
             let mut emit_audio = |codec: AudioCodecId, sample_count: u16, data: Vec<u8>| {
                 audio_frame_id = audio_frame_id.wrapping_add(1);
                 let pkt = AudioPacket {
@@ -1770,6 +1825,8 @@ fn start_stream_pipeline(
         && nv_caps.supports_hdr10();
     let hw_cursor = req.hardware_cursor && store.state().settings.hardware_cursor;
 
+    let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<VideoInitMeta, String>>(1);
+
     let video_thread = std::thread::Builder::new()
         .name("lumadesk-video".to_string())
         .spawn(move || {
@@ -1784,6 +1841,8 @@ fn start_stream_pipeline(
                 codec_id,
                 out_w,
                 out_h,
+                req.width,
+                req.height,
                 fec_enabled,
                 full_range,
                 req_hdr10,
@@ -1797,27 +1856,29 @@ fn start_stream_pipeline(
                 v_sess,
                 &send_single,
                 &send_batch,
+                Some(init_tx),
             ) {
                 error!("Video pipeline stopped with error: {e:#}");
             }
         })?;
 
+    let meta = init_rx
+        .recv_timeout(Duration::from_secs(6))
+        .map_err(|_| anyhow!("video pipeline init timeout"))?
+        .map_err(|msg| anyhow!(msg))?;
+
     let started = StreamStartedResponse {
         width: out_w,
         height: out_h,
         fps,
-        codec: if codec_id == VideoCodecId::Hevc {
-            "hevc".to_string()
-        } else {
-            "h264".to_string()
-        },
+        codec: meta.codec,
         audio_codec: audio_codec_str,
         sample_rate: TARGET_SAMPLE_RATE,
         channels: TARGET_CHANNELS,
-        encoder_name: store.telemetry().encoder_name,
-        full_range: req.full_range_sdr && !req_hdr10,
-        hdr10: req_hdr10,
-        yuv444: req_yuv444,
+        encoder_name: meta.encoder_name,
+        full_range: meta.full_range,
+        hdr10: meta.hdr10,
+        yuv444: meta.yuv444,
     };
 
     let handle = StreamPipelineHandle {
@@ -1835,8 +1896,10 @@ fn start_stream_pipeline(
 fn run_video_pipeline<F1, F2>(
     display_index: u32,
     mut codec_id: VideoCodecId,
-    out_w: u32,
-    out_h: u32,
+    mut out_w: u32,
+    mut out_h: u32,
+    req_w: u32,
+    req_h: u32,
     fec_enabled: bool,
     full_range: bool,
     hdr10: bool,
@@ -1850,22 +1913,37 @@ fn run_video_pipeline<F1, F2>(
     sess: Arc<ActiveSession>,
     send_single: &F1,
     send_batch: &F2,
+    init_tx: Option<std::sync::mpsc::SyncSender<Result<VideoInitMeta, String>>>,
 ) -> Result<()>
 where
     F1: Fn(Vec<u8>),
     F2: Fn(Vec<Vec<u8>>),
 {
-    let mut capturer = ScreenCapturer::new(display_index)?;
+    let mut capturer = match ScreenCapturer::new(display_index) {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(tx) = init_tx {
+                let _ = tx.send(Err(format!("{e:#}")));
+            }
+            return Err(e);
+        }
+    };
     let init_fps = target_fps.load(Ordering::Relaxed);
     let init_br = target_bitrate.load(Ordering::Relaxed);
 
-    let build_encoder = |cap: &ScreenCapturer, cid: &mut VideoCodecId, br: u32, fps: u32| -> Result<VideoEncoder> {
+    let build_encoder = |cap: &ScreenCapturer,
+                         cid: &mut VideoCodecId,
+                         ow: u32,
+                         oh: u32,
+                         br: u32,
+                         fps: u32|
+     -> Result<VideoEncoder> {
         let make_cfg = |codec: VideoCodecId| EncoderConfig {
             codec,
             src_width: cap.target.info.width,
             src_height: cap.target.info.height,
-            out_width: out_w,
-            out_height: out_h,
+            out_width: ow,
+            out_height: oh,
             fps,
             bitrate_kbps: br,
             full_range,
@@ -1883,14 +1961,27 @@ where
         }
     };
 
-    let mut encoder = build_encoder(&capturer, &mut codec_id, init_br, init_fps)?;
-    let extra_flags = (if full_range && !encoder.is_hdr10 {
+    let mut encoder = match build_encoder(&capturer, &mut codec_id, out_w, out_h, init_br, init_fps) {
+        Ok(enc) => enc,
+        Err(e) => {
+            if let Some(tx) = init_tx {
+                let _ = tx.send(Err(format!("{e:#}")));
+            }
+            return Err(e);
+        }
+    };
+    let mut extra_flags = (if full_range && !encoder.is_hdr10 {
         VIDEO_FLAG_FULL_RANGE
     } else {
         0
     }) | (if encoder.is_hdr10 { VIDEO_FLAG_HDR10 } else { 0 })
         | (if encoder.is_yuv444 { VIDEO_FLAG_YUV444 } else { 0 });
 
+    let codec_str = if codec_id == VideoCodecId::Hevc {
+        "hevc".to_string()
+    } else {
+        "h264".to_string()
+    };
     store.update_telemetry(|t| {
         t.codec = if codec_id == VideoCodecId::Hevc {
             "HEVC".to_string()
@@ -1901,6 +1992,15 @@ where
         t.width = out_w;
         t.height = out_h;
     });
+    if let Some(tx) = init_tx {
+        let _ = tx.send(Ok(VideoInitMeta {
+            encoder_name: encoder.encoder_name.clone(),
+            codec: codec_str,
+            hdr10: encoder.is_hdr10,
+            yuv444: encoder.is_yuv444,
+            full_range: full_range && !encoder.is_hdr10,
+        }));
+    }
 
     let mut frame_id = 0u32;
     let mut last_applied_br = init_br;
@@ -1951,12 +2051,31 @@ where
                 }
             }
             CaptureResult::DeviceLost => {
-                warn!("GPU DeviceLost detected, rebuilding ScreenCapturer + VideoEncoder cleanly...");
+                warn!("GPU DeviceLost/resolution change detected, rebuilding ScreenCapturer + VideoEncoder cleanly...");
                 std::thread::sleep(Duration::from_millis(250));
                 if let Ok(new_cap) = ScreenCapturer::new(display_index) {
-                    if let Ok(new_enc) = build_encoder(&new_cap, &mut codec_id, last_applied_br, cur_fps) {
+                    let nw = new_cap.target.info.width;
+                    let nh = new_cap.target.info.height;
+                    let next_w = if req_w == 0 { nw } else { req_w.min(nw) } & !1;
+                    let next_h = if req_h == 0 { nh } else { req_h.min(nh) } & !1;
+                    if let Ok(new_enc) =
+                        build_encoder(&new_cap, &mut codec_id, next_w, next_h, last_applied_br, cur_fps)
+                    {
+                        out_w = next_w;
+                        out_h = next_h;
                         capturer = new_cap;
                         encoder = new_enc;
+                        extra_flags = (if full_range && !encoder.is_hdr10 {
+                            VIDEO_FLAG_FULL_RANGE
+                        } else {
+                            0
+                        }) | (if encoder.is_hdr10 { VIDEO_FLAG_HDR10 } else { 0 })
+                            | (if encoder.is_yuv444 { VIDEO_FLAG_YUV444 } else { 0 });
+                        store.update_telemetry(|t| {
+                            t.encoder_name = encoder.encoder_name.clone();
+                            t.width = out_w;
+                            t.height = out_h;
+                        });
                         encoder.force_keyframe();
                         frame_timer.reset();
                     }

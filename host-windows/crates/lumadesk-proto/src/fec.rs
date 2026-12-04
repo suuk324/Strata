@@ -223,7 +223,7 @@ pub fn decode_missing_data(
 
 /// Computes recommended parity shard count for a frame with `k` data shards.
 pub fn recommended_parity(k: usize, is_keyframe: bool, loss_pct: f32) -> usize {
-    if k == 0 || k > 200 {
+    if k == 0 || k > 245 {
         return 0;
     }
     let base_ratio = if is_keyframe {

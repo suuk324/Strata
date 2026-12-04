@@ -57,7 +57,7 @@ final class ArqStreamEngine {
     private var assemblingMsg = Data()
     private var ackDirty = false
     var maxWindow: Int
-    var rtoSec: Double = 0.08
+    var rtoSec: Double = 0.12
 
     init(streamId: UInt8) {
         self.streamId = streamId
@@ -116,7 +116,7 @@ final class ArqStreamEngine {
         var completed: [Data] = []
         if pkt.msgSeq > 0 && !pkt.payload.isEmpty {
             ackDirty = true
-            if pkt.msgSeq >= nextRxSeq && rxOoo[pkt.msgSeq] == nil {
+            if rxOoo.count < 512 && pkt.msgSeq >= nextRxSeq && rxOoo[pkt.msgSeq] == nil {
                 rxOoo[pkt.msgSeq] = pkt
                 while let nextPkt = rxOoo.removeValue(forKey: nextRxSeq) {
                     nextRxSeq += 1
@@ -141,7 +141,9 @@ final class ArqStreamEngine {
 
         let sortedKeys = inFlight.keys.sorted()
         for k in sortedKeys {
-            if var entry = inFlight[k], now - entry.lastSent >= rtoSec {
+            if var entry = inFlight[k] {
+                let effRto = min(0.90, rtoSec * Double(1 << min(entry.retries, 3)))
+                guard now - entry.lastSent >= effRto else { continue }
                 entry.pkt.ackSeq = ack
                 entry.pkt.ackSackMask = sack
                 entry.lastSent = now

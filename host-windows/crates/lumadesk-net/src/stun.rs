@@ -25,8 +25,8 @@ impl NatType {
     pub fn label(&self) -> &'static str {
         match self {
             Self::ConeDirect => "Cone NAT（支持单 UDP 双向打洞直连）",
-            Self::Symmetric => "Symmetric NAT（对称型，建议优先使用公网 IPv6 或 EasyTier/Tailscale）",
-            Self::Unknown => "局域网 / 检测中",
+            Self::Symmetric => "Symmetric NAT（对称型，建议优先使用公网 IPv6 或免费中继）",
+            Self::Unknown => "单节点或受限探测（暂无法确认穿透能力）",
         }
     }
 }
@@ -116,18 +116,106 @@ pub fn parse_stun_binding_response(buf: &[u8], expected_tx_id: Option<&[u8; 12]>
 }
 
 /// Classifies Cone vs Symmetric NAT from multiple STUN responses received on the same local port.
+/// Requires >= 2 STUN servers returning the exact same public port; a single reply stays `Unknown`
+/// so proxy/packet-loss environments never trigger a false green "ConeDirect" light!
 pub fn classify_nat(mapped: &[SocketAddr]) -> NatType {
-    if mapped.is_empty() {
+    if mapped.len() < 2 {
         return NatType::Unknown;
-    }
-    if mapped.len() == 1 {
-        return NatType::ConeDirect;
     }
     let first_port = mapped[0].port();
     if mapped.iter().all(|a| a.port() == first_port) {
         NatType::ConeDirect
     } else {
         NatType::Symmetric
+    }
+}
+
+/// Resolves the Windows physical interface index for `local_ipv4` via `GetBestInterface`
+/// and applies `IP_UNICAST_IF` so outbound packets bypass active VPN/Clash TUN default routes!
+pub fn pin_std_udp_to_physical_ipv4(sock: &std::net::UdpSocket, local_ipv4: Ipv4Addr) -> bool {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use std::os::windows::io::AsRawSocket;
+        use windows::Win32::NetworkManagement::IpHelper::GetBestInterface;
+        use windows::Win32::Networking::WinSock::{setsockopt, IPPROTO_IP, SOCKET};
+
+        const IP_UNICAST_IF: i32 = 31;
+        let dest_ip = u32::from_ne_bytes(local_ipv4.octets());
+        let mut if_idx = 0u32;
+        if GetBestInterface(dest_ip, &mut if_idx) == 0 && if_idx != 0 {
+            let be_idx = if_idx.to_be_bytes();
+            let raw = SOCKET(sock.as_raw_socket() as usize);
+            return setsockopt(raw, IPPROTO_IP.0, IP_UNICAST_IF, Some(&be_idx)) == 0;
+        }
+        false
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (sock, local_ipv4);
+        false
+    }
+}
+
+/// Runs a TUN-bypassed STUN probe bound directly to the primary physical LAN IPv4 adapter
+/// using `IP_UNICAST_IF`, preventing Clash/Mihomo/Xxyun 198.18.x.x TUN hijacking!
+pub async fn probe_stun_bypassing_tun(servers: &[String], lan_ipv4: Ipv4Addr) -> StunProbeResult {
+    let std_sock = match std::net::UdpSocket::bind((lan_ipv4, 0)) {
+        Ok(s) => s,
+        Err(_) => return probe_stun_servers(servers).await,
+    };
+    let pinned = pin_std_udp_to_physical_ipv4(&std_sock, lan_ipv4);
+    let _ = std_sock.set_nonblocking(true);
+    let Ok(sock) = UdpSocket::from_std(std_sock) else {
+        return StunProbeResult {
+            mapped_addrs: Vec::new(),
+            nat_type: NatType::Unknown,
+        };
+    };
+
+    let mut tx_ids = Vec::new();
+    for srv in servers.iter().take(5) {
+        let srv_c = srv.clone();
+        if let Ok(Ok(addrs)) =
+            tokio::task::spawn_blocking(move || srv_c.to_socket_addrs().map(|it| it.collect::<Vec<_>>())).await
+        {
+            if let Some(addr) = addrs.into_iter().find(|a| a.is_ipv4()) {
+                let (req, tx_id) = build_stun_binding_request();
+                tx_ids.push(tx_id);
+                let _ = sock.send_to(&req, addr).await;
+            }
+        }
+    }
+
+    let mut mapped = Vec::new();
+    let mut buf = [0u8; 512];
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1400);
+    while tokio::time::Instant::now() < deadline && mapped.len() < 3 {
+        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remain, sock.recv_from(&mut buf)).await {
+            Ok(Ok((n, _))) => {
+                if let Some(tx) = tx_ids
+                    .iter()
+                    .find(|t| parse_stun_binding_response(&buf[..n], Some(t)).is_ok())
+                {
+                    if let Ok(addr) = parse_stun_binding_response(&buf[..n], Some(tx)) {
+                        mapped.push(addr);
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    let nat_type = classify_nat(&mapped);
+    tracing::debug!(
+        "Physical-NIC STUN probe (lan={}, ip_unicast_if={}): replies={}, nat={:?}",
+        lan_ipv4,
+        pinned,
+        mapped.len(),
+        nat_type
+    );
+    StunProbeResult {
+        mapped_addrs: mapped,
+        nat_type,
     }
 }
 
@@ -158,8 +246,11 @@ pub async fn probe_stun_servers(servers: &[String]) -> StunProbeResult {
         let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
         match tokio::time::timeout(remain, sock.recv_from(&mut buf)).await {
             Ok(Ok((n, _))) => {
-                if let Ok(addr) = parse_stun_binding_response(&buf[..n], None) {
-                    if !mapped.contains(&addr) {
+                if let Some(tx) = tx_ids
+                    .iter()
+                    .find(|t| parse_stun_binding_response(&buf[..n], Some(t)).is_ok())
+                {
+                    if let Ok(addr) = parse_stun_binding_response(&buf[..n], Some(tx)) {
                         mapped.push(addr);
                     }
                 }
@@ -177,8 +268,10 @@ pub async fn probe_stun_servers(servers: &[String]) -> StunProbeResult {
 
 /// Sends RFC 5389 STUN Binding Requests directly on the host's shared `47990` UDP socket
 /// so the discovered public IP:Port matches the live NAT mapping 1:1.
-pub async fn send_stun_probes_on_socket(sock: &UdpSocket, servers: &[String]) {
+/// Returns the generated 12-byte Transaction IDs so callers can strictly validate incoming responses.
+pub async fn send_stun_probes_on_socket(sock: &UdpSocket, servers: &[String]) -> Vec<[u8; 12]> {
     let local_is_v6 = sock.local_addr().map(|a| a.is_ipv6()).unwrap_or(false);
+    let mut tx_ids = Vec::new();
     for srv in servers.iter().take(5) {
         let srv_clone = srv.clone();
         if let Ok(Ok(addrs)) =
@@ -195,11 +288,13 @@ pub async fn send_stun_probes_on_socket(sock: &UdpSocket, servers: &[String]) {
                 } else {
                     addr
                 };
-                let (req, _) = build_stun_binding_request();
+                let (req, tx_id) = build_stun_binding_request();
+                tx_ids.push(tx_id);
                 let _ = sock.send_to(&req, target).await;
             }
         }
     }
+    tx_ids
 }
 
 /// Fires simultaneous Single-UDP `PunchProbe (0x18)` bursts toward candidate peer endpoints

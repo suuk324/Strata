@@ -94,7 +94,7 @@ impl ArqStreamEngine {
             ready_messages: VecDeque::new(),
             ack_dirty: false,
             max_window: if stream_id == STREAM_FILE { 32 } else { 64 },
-            rto: Duration::from_millis(80),
+            rto: Duration::from_millis(120),
         }
     }
 
@@ -166,7 +166,7 @@ impl ArqStreamEngine {
         // 2. Process data payload if not pure ACK
         if pkt.msg_seq > 0 && !pkt.payload.is_empty() {
             self.ack_dirty = true;
-            if pkt.msg_seq >= self.next_rx_seq {
+            if pkt.msg_seq >= self.next_rx_seq && self.rx_ooo.len() < 512 {
                 self.rx_ooo.entry(pkt.msg_seq).or_insert(pkt);
                 while let Some(next_pkt) = self.rx_ooo.remove(&self.next_rx_seq) {
                     self.next_rx_seq += 1;
@@ -191,13 +191,15 @@ impl ArqStreamEngine {
         let ack = self.cumulative_ack();
         let sack = self.sack_mask();
 
-        // 1. Retransmit expired in-flight packets
+        // 1. Retransmit expired in-flight packets with exponential backoff (avoids WAN RTO storm)
         for chunk in self.in_flight.values_mut() {
-            if now.duration_since(chunk.last_sent) >= self.rto {
+            let eff_rto = (self.rto.saturating_mul(1u32 << chunk.retries.min(3)))
+                .min(Duration::from_millis(900));
+            if now.duration_since(chunk.last_sent) >= eff_rto {
                 chunk.pkt.ack_seq = ack;
                 chunk.pkt.ack_sack_mask = sack;
                 chunk.last_sent = now;
-                chunk.retries += 1;
+                chunk.retries = chunk.retries.saturating_add(1);
                 out.push(chunk.pkt.clone());
                 self.ack_dirty = false;
             }
@@ -269,7 +271,7 @@ mod tests {
         for a in acks {
             tx.on_receive(a);
         }
-        let retx = tx.poll_transmit(t0 + Duration::from_millis(100));
+        let retx = tx.poll_transmit(t0 + Duration::from_millis(130));
         assert_eq!(retx.len(), 1);
         assert_eq!(retx[0].msg_seq, 2);
 

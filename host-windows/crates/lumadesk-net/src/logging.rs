@@ -117,9 +117,27 @@ pub fn read_recent_logs_sanitized(max_bytes: usize) -> String {
     let path = default_logs_dir().join("strata.log");
     let raw = std::fs::read_to_string(&path).unwrap_or_default();
     let tail = if raw.len() > max_bytes {
-        &raw[raw.len() - max_bytes..]
+        let mut start = raw.len() - max_bytes;
+        while start < raw.len() && !raw.is_char_boundary(start) {
+            start += 1;
+        }
+        &raw[start..]
     } else {
         &raw
     };
-    tail.to_string()
+    let mut scrubbed = String::with_capacity(tail.len());
+    for line in tail.lines() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("token=")
+            || lower.contains("credential=")
+            || lower.contains("pin=")
+            || lower.contains("password=")
+        {
+            scrubbed.push_str("[REDACTED_SENSITIVE_LINE]\n");
+        } else {
+            scrubbed.push_str(line);
+            scrubbed.push('\n');
+        }
+    }
+    scrubbed
 }

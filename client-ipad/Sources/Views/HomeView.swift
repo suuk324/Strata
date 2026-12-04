@@ -113,7 +113,12 @@ struct HomeView: View {
         }
         .onDisappear { discovery.stop() }
         .onChange(of: selectedTab) { _ in StrataHaptics.selection() }
-        .sheet(isPresented: $showOnboarding) {
+        .sheet(isPresented: $showOnboarding, onDismiss: {
+            if !appState.preferences.hasCompletedOnboarding {
+                appState.preferences.hasCompletedOnboarding = true
+                appState.savePreferences()
+            }
+        }) {
             OnboardingWelcomeSheet {
                 appState.preferences.hasCompletedOnboarding = true
                 appState.savePreferences()
@@ -129,11 +134,8 @@ struct HomeView: View {
         }
         .sheet(isPresented: $showQRScanner) {
             QRScannerSheet { payload in
-                var candidates = payload.ips
-                if let relay = payload.turnRelay, !relay.isEmpty, !candidates.contains(relay) {
-                    candidates.append(relay)
-                }
-                let ip = candidates.first ?? "127.0.0.1"
+                let candidates = payload.ips.filter { $0 != payload.turnRelay }
+                let ip = candidates.first ?? payload.turnRelay ?? "127.0.0.1"
                 let host = SavedHost(
                     id: payload.hostId,
                     deviceCode: payload.deviceCode,
@@ -820,7 +822,8 @@ struct HomeView: View {
                         }
                     }
                 } footer: {
-                    Text("Strata 叠境 v2.3.0 · 端到端加密零月费远程桌面")
+                    let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.4.0"
+                    Text("Strata 叠境 v\(ver) · 端到端加密零月费远程桌面")
                 }
             }
             .navigationTitle("我的")
@@ -828,6 +831,7 @@ struct HomeView: View {
             .onChange(of: appState.preferences.themeMode) { _ in appState.savePreferences() }
             .onChange(of: appState.preferences.codec) { _ in appState.savePreferences() }
             .onChange(of: appState.preferences.fps) { _ in appState.savePreferences() }
+            .onChange(of: appState.preferences.bitrateKbps) { _ in appState.savePreferences() }
             .onChange(of: appState.preferences.framePacingMode) { _ in appState.savePreferences() }
             .onChange(of: appState.preferences.audioCodec) { _ in appState.savePreferences() }
             .onChange(of: appState.preferences.fecEnabled) { _ in appState.savePreferences() }

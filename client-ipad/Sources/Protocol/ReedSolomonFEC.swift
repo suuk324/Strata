@@ -59,7 +59,7 @@ enum ReedSolomonFEC {
     }
 
     static func decodeMissingData(shards: inout [[UInt8]?], k: Int, m: Int) -> Bool {
-        guard shards.count == k + m, k > 0 else { return false }
+        guard k > 0, m > 0, k + m <= 255, shards.count == k + m else { return false }
         var missingData: [Int] = []
         var presentData: [Int] = []
         var shardLen = 0

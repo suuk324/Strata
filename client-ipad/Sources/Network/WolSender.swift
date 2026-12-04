@@ -39,20 +39,48 @@ enum WolSender {
         }
         let magic = buildMagicPacket(macBytes: macBytes)
         var targets: [String] = []
-        if let ip = lastKnownIp {
-            let octets = ip.split(separator: ".")
+        if let ip = lastKnownIp?.trimmingCharacters(in: .whitespacesAndNewlines), !ip.isEmpty {
+            let cleanIp = ip
+                .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+                .components(separatedBy: ":").count == 2
+                ? String(ip.split(separator: ":").first ?? Substring(ip))
+                : ip
+            let octets = cleanIp.split(separator: ".")
             if octets.count == 4 {
                 targets.append("\(octets[0]).\(octets[1]).\(octets[2]).255")
-            }
-            if !ip.isEmpty {
-                targets.append(ip)
+                targets.append(cleanIp)
+            } else if cleanIp.contains(":") {
+                // IPv6 host: also target link-local all-nodes multicast alongside LAN broadcast
+                targets.append("ff02::1")
             }
         }
-        if targets.isEmpty {
+        if !targets.contains("255.255.255.255") {
             targets.append("255.255.255.255")
         }
 
         let queue = DispatchQueue(label: "com.strata.wol", qos: .userInitiated)
+        let lock = NSLock()
+        var succeeded = false
+        var lastError: String?
+        var completedOnce = false
+
+        let finish: () -> Void = {
+            lock.lock()
+            let already = completedOnce
+            completedOnce = true
+            let ok = succeeded
+            let err = lastError
+            lock.unlock()
+            guard !already else { return }
+            DispatchQueue.main.async {
+                if ok {
+                    completion(true, "已向 \(macString.uppercased()) 发送局域网唤醒包（WOL），请等待电脑开机")
+                } else {
+                    completion(false, "发送唤醒包失败（\(err ?? "网络未就绪或缺少本地网络权限")）")
+                }
+            }
+        }
+
         for host in targets {
             for port: UInt16 in [9, 7] {
                 let ep = NWEndpoint.hostPort(
@@ -61,21 +89,37 @@ enum WolSender {
                 )
                 let conn = NWConnection(to: ep, using: .udp)
                 conn.stateUpdateHandler = { st in
-                    if case .ready = st {
-                        for _ in 0..<3 {
-                            conn.send(content: magic, completion: .idempotent)
+                    switch st {
+                    case .ready:
+                        for i in 0..<3 {
+                            conn.send(content: magic, completion: .contentProcessed { sendErr in
+                                lock.lock()
+                                if let sendErr = sendErr {
+                                    lastError = sendErr.localizedDescription
+                                } else {
+                                    succeeded = true
+                                }
+                                lock.unlock()
+                                if i == 2 {
+                                    conn.cancel()
+                                }
+                            })
                         }
-                        queue.asyncAfter(deadline: .now() + 0.3) { conn.cancel() }
-                    } else if case .failed = st {
+                    case .failed(let err):
+                        lock.lock()
+                        lastError = err.localizedDescription
+                        lock.unlock()
                         conn.cancel()
+                    default:
+                        break
                     }
                 }
                 conn.start(queue: queue)
             }
         }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-            completion(true, "已向 \(macString.uppercased()) 发送局域网唤醒包（WOL），请等待电脑开机")
+        queue.asyncAfter(deadline: .now() + 0.65) {
+            finish()
         }
     }
 }

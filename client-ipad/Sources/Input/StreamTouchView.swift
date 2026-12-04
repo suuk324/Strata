@@ -143,8 +143,11 @@ struct StreamSurfaceView: UIViewRepresentable {
                 container?.renderer?.enqueue(pb, isFullRange: fullRange, isHdr10: hdr10)
                 session?.recordDecodeLatency(ms)
             }
-            session.videoDecoder.onSampleBuffer = { [weak pipManager] sb in
-                pipManager?.enqueueSampleBuffer(sb)
+            session.videoDecoder.onSampleBuffer = { [weak pipManager] sb, isIdr in
+                pipManager?.enqueueSampleBuffer(sb, isIdr: isIdr)
+            }
+            pipManager.onRequestKeyframe = { [weak session] in
+                session?.requestKeyframe()
             }
             session.onCursorShape = { [weak container] shapeId, w, h, hx, hy, rgba in
                 container?.renderer?.updateCursorShape(

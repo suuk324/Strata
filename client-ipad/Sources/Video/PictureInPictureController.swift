@@ -15,9 +15,11 @@ final class LumaPictureInPictureManager: NSObject, AVPictureInPictureControllerD
     private var pipController: AVPictureInPictureController?
     private weak var hostView: UIView?
     private var hasEnqueuedFrame = false
+    private var isStartingPiP = false
 
     var onPiPStateChanged: ((Bool) -> Void)?
     var onPiPError: ((String) -> Void)?
+    var onRequestKeyframe: (() -> Void)?
 
     var isSupported: Bool {
         AVPictureInPictureController.isPictureInPictureSupported()
@@ -38,6 +40,16 @@ final class LumaPictureInPictureManager: NSObject, AVPictureInPictureControllerD
         displayLayer.isHidden = false
         displayLayer.opacity = 1.0
         displayLayer.backgroundColor = UIColor.black.cgColor
+        var tb: CMTimebase?
+        if CMTimebaseCreateWithSourceClock(
+            allocator: kCFAllocatorDefault,
+            sourceClock: CMClockGetHostTimeClock(),
+            timebaseOut: &tb
+        ) == noErr, let tb = tb {
+            CMTimebaseSetTime(tb, time: CMClockGetTime(CMClockGetHostTimeClock()))
+            CMTimebaseSetRate(tb, rate: 1.0)
+            displayLayer.controlTimebase = tb
+        }
         updateLayout(bounds: view.bounds)
         // Insert beneath mtkView (index 0) so Metal renders on top with zero visual conflict,
         // while AVKit sees a real, visible, non-zero-frame sample buffer display layer!
@@ -63,13 +75,20 @@ final class LumaPictureInPictureManager: NSObject, AVPictureInPictureControllerD
         CATransaction.commit()
     }
 
-    func enqueueSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
-        if displayLayer.status == .failed {
-            displayLayer.flush()
-        }
-        if displayLayer.isReadyForMoreMediaData {
-            displayLayer.enqueue(sampleBuffer)
-            hasEnqueuedFrame = true
+    func enqueueSampleBuffer(_ sampleBuffer: CMSampleBuffer, isIdr: Bool = false) {
+        // Feed AVSampleBufferDisplayLayer on demand (always accept initial/keyframe IDRs so PiP stays armed,
+        // and stream full P/B frames while PiP is actively starting or running).
+        let pipEngaged = isStartingPiP || isActive || !hasEnqueuedFrame || isIdr
+        guard pipEngaged else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if self.displayLayer.status == .failed {
+                self.displayLayer.flush()
+            }
+            if self.displayLayer.isReadyForMoreMediaData {
+                self.displayLayer.enqueue(sampleBuffer)
+                self.hasEnqueuedFrame = true
+            }
         }
     }
 
@@ -81,7 +100,10 @@ final class LumaPictureInPictureManager: NSObject, AVPictureInPictureControllerD
                 return
             }
             if ctrl.isPictureInPictureActive { return }
+            self.isStartingPiP = true
+            self.onRequestKeyframe?()
             if !self.hasEnqueuedFrame {
+                self.isStartingPiP = false
                 self.onPiPError?("请等待桌面画面加载完成后再开启小窗")
                 return
             }
@@ -101,6 +123,7 @@ final class LumaPictureInPictureManager: NSObject, AVPictureInPictureControllerD
                     if c.isPictureInPicturePossible {
                         c.startPictureInPicture()
                     } else {
+                        self.isStartingPiP = false
                         self.onPiPError?("画中画尚未就绪，请检查系统设置→通用→画中画是否已开启")
                     }
                 }
@@ -119,12 +142,14 @@ final class LumaPictureInPictureManager: NSObject, AVPictureInPictureControllerD
 
     func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         DispatchQueue.main.async { [weak self] in
+            self?.isStartingPiP = false
             self?.onPiPStateChanged?(true)
         }
     }
 
     func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         DispatchQueue.main.async { [weak self] in
+            self?.isStartingPiP = false
             self?.onPiPStateChanged?(false)
         }
     }
@@ -134,6 +159,7 @@ final class LumaPictureInPictureManager: NSObject, AVPictureInPictureControllerD
         failedToStartPictureInPictureWithError error: Error
     ) {
         DispatchQueue.main.async { [weak self] in
+            self?.isStartingPiP = false
             self?.onPiPStateChanged?(false)
             self?.onPiPError?("小窗启动失败：\(error.localizedDescription)")
         }

@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import Network
 
@@ -155,53 +156,123 @@ final class WanSignalingClient {
         )
     }
 
-    // MARK: - Pure Swift RFC 5389 STUN Probe
+    // MARK: - Pure Swift POSIX BSD Multi-STUN Probe (keeps mapped NAT port alive for punching)
+
+    struct StunProbeResult {
+        let mappedAddrs: [String]
+        let primaryMappedAddr: String?
+        let localPort: UInt16?
+        let isSymmetricNat: Bool
+    }
+
+    static func probeStunMultiEndpoint(
+        queue: DispatchQueue,
+        completion: @escaping (StunProbeResult) -> Void
+    ) {
+        queue.async {
+            let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+            guard fd >= 0 else {
+                completion(StunProbeResult(mappedAddrs: [], primaryMappedAddr: nil, localPort: nil, isSymmetricNat: false))
+                return
+            }
+            defer { Darwin.close(fd) }
+
+            var bindAddr = sockaddr_in()
+            bindAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            bindAddr.sin_family = sa_family_t(AF_INET)
+            bindAddr.sin_port = 0
+            bindAddr.sin_addr = in_addr(s_addr: INADDR_ANY.bigEndian)
+
+            let bindOk = withUnsafePointer(to: &bindAddr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            guard bindOk == 0 else {
+                completion(StunProbeResult(mappedAddrs: [], primaryMappedAddr: nil, localPort: nil, isSymmetricNat: false))
+                return
+            }
+
+            var assigned = sockaddr_in()
+            var assignedLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            _ = withUnsafeMutablePointer(to: &assigned) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.getsockname(fd, sa, &assignedLen)
+                }
+            }
+            let localPort = UInt16(bigEndian: assigned.sin_port)
+
+            let flags = Darwin.fcntl(fd, F_GETFL, 0)
+            if flags >= 0 {
+                _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+            }
+
+            // Send parallel RFC 5389 Binding Requests to 3 independent STUN servers on the SAME localPort
+            var txIds: [Data] = []
+            for (host, port) in defaultStunHosts.prefix(3) {
+                var hints = addrinfo(
+                    ai_flags: 0,
+                    ai_family: AF_INET,
+                    ai_socktype: SOCK_DGRAM,
+                    ai_protocol: IPPROTO_UDP,
+                    ai_addrlen: 0,
+                    ai_canonname: nil,
+                    ai_addr: nil,
+                    ai_next: nil
+                )
+                var res: UnsafeMutablePointer<addrinfo>?
+                if Darwin.getaddrinfo(host, String(port), &hints, &res) == 0, let first = res {
+                    defer { Darwin.freeaddrinfo(res) }
+                    var req = Data(count: 20)
+                    req[0] = 0x00; req[1] = 0x01
+                    req[4] = 0x21; req[5] = 0x12; req[6] = 0xA4; req[7] = 0x42
+                    for i in 8..<20 { req[i] = UInt8.random(in: 0...255) }
+                    txIds.append(req.subdata(in: 8..<20))
+                    _ = req.withUnsafeBytes { rawPtr in
+                        Darwin.sendto(fd, rawPtr.baseAddress, req.count, 0, first.pointee.ai_addr, first.pointee.ai_addrlen)
+                    }
+                }
+            }
+
+            var mapped: [String] = []
+            let deadline = CFAbsoluteTimeGetCurrent() + 0.85
+            var recvBuf = [UInt8](repeating: 0, count: 512)
+            while mapped.count < 3 {
+                let remMs = Int32((deadline - CFAbsoluteTimeGetCurrent()) * 1000.0)
+                if remMs <= 0 { break }
+                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                let rc = Darwin.poll(&pfd, 1, remMs)
+                if rc <= 0 { break }
+                while true {
+                    let n = Darwin.recvfrom(fd, &recvBuf, recvBuf.count, 0, nil, nil)
+                    if n <= 0 { break }
+                    let pkt = Data(recvBuf[0..<n])
+                    guard pkt.count >= 28 else { continue }
+                    let rxTx = pkt.subdata(in: 8..<20)
+                    guard txIds.contains(rxTx) else { continue }
+                    if let addr = Self.parseStunXorMappedIpv4(pkt), !mapped.contains(addr) {
+                        mapped.append(addr)
+                    }
+                }
+            }
+
+            let isSym = mapped.count >= 2 && Set(mapped).count > 1
+            completion(StunProbeResult(
+                mappedAddrs: mapped,
+                primaryMappedAddr: mapped.first,
+                localPort: localPort > 0 ? localPort : nil,
+                isSymmetricNat: isSym
+            ))
+        }
+    }
 
     static func probeStunPublicEndpoint(
         queue: DispatchQueue,
         completion: @escaping (String?) -> Void
     ) {
-        let (host, port) = defaultStunHosts[0]
-        let endpoint = NWEndpoint.hostPort(
-            host: NWEndpoint.Host(host),
-            port: NWEndpoint.Port(rawValue: port) ?? 3478
-        )
-        let conn = NWConnection(to: endpoint, using: .udp)
-        var finished = false
-        let finishOnce: (String?) -> Void = { addr in
-            guard !finished else { return }
-            finished = true
-            conn.cancel()
-            completion(addr)
+        probeStunMultiEndpoint(queue: queue) { res in
+            completion(res.primaryMappedAddr)
         }
-
-        var req = Data(count: 20)
-        req[0] = 0x00; req[1] = 0x01 // Binding Request
-        req[4] = 0x21; req[5] = 0x12; req[6] = 0xA4; req[7] = 0x42 // Magic Cookie
-        for i in 8..<20 { req[i] = UInt8.random(in: 0...255) }
-
-        queue.asyncAfter(deadline: .now() + 1.2) {
-            finishOnce(nil)
-        }
-
-        conn.stateUpdateHandler = { st in
-            switch st {
-            case .ready:
-                conn.send(content: req, completion: .idempotent)
-                conn.receiveMessage { data, _, _, _ in
-                    if let d = data, let mapped = Self.parseStunXorMappedIpv4(d) {
-                        finishOnce(mapped)
-                    } else {
-                        finishOnce(nil)
-                    }
-                }
-            case .failed:
-                finishOnce(nil)
-            default:
-                break
-            }
-        }
-        conn.start(queue: queue)
     }
 
     private static func parseStunXorMappedIpv4(_ buf: Data) -> String? {

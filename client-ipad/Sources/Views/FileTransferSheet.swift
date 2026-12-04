@@ -66,11 +66,15 @@ struct FileTransferSheet: View {
                 }
 
                 List {
-                    if session.remoteFileEntries.isEmpty {
+                    if session.isLoadingFileList && session.remoteFileEntries.isEmpty {
                         HStack(spacing: 10) {
                             ProgressView()
                             Text("正在读取电脑端目录...").font(.subheadline).foregroundStyle(.secondary)
                         }
+                    } else if session.remoteFileEntries.isEmpty {
+                        Text("此目录为空或无访问权限")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
                     } else {
                         ForEach(session.remoteFileEntries) { entry in
                             Button {
@@ -123,6 +127,11 @@ struct FileTransferSheet: View {
             }
             .onAppear {
                 session.requestFileList(path: currentPath)
+            }
+            .onChange(of: session.fileTransferStatus) { newStatus in
+                if newStatus != nil {
+                    statusBanner = nil
+                }
             }
             .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.item]) { result in
                 if case .success(let url) = result {

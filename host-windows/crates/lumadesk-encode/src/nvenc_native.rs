@@ -369,7 +369,7 @@ impl GpuSurfaceConverter {
                 .context("CreateVideoProcessorInputView failed")?;
             let iv = iv.unwrap();
 
-            let streams = [D3D11_VIDEO_PROCESSOR_STREAM {
+            let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
                 pInputSurface: std::mem::ManuallyDrop::new(Some(iv)),
                 ..Default::default()
@@ -377,7 +377,7 @@ impl GpuSurfaceConverter {
             let blt = self
                 .video_context
                 .VideoProcessorBlt(&self.processor, out_view, 0, &streams);
-            let _ = std::mem::ManuallyDrop::into_inner(streams[0].pInputSurface.clone());
+            std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurface);
             blt.context("VideoProcessorBlt failed")?;
             Ok(out_tex.clone())
         }

@@ -13,7 +13,7 @@ use tracing::{info, warn};
 use windows::core::{GUID, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::{
-    eConsole, eMultimedia, eRender, ERole, IMMDeviceEnumerator, MMDeviceEnumerator,
+    eCommunications, eConsole, eMultimedia, eRender, ERole, IMMDeviceEnumerator, MMDeviceEnumerator,
     DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
@@ -53,8 +53,8 @@ struct IPolicyConfigRaw {
 
 fn saved_audio_backup_path() -> PathBuf {
     let base = std::env::var("APPDATA")
-        .map(|a| PathBuf::from(a).join("LumaDesk"))
-        .unwrap_or_else(|_| PathBuf::from("LumaDeskData"));
+        .map(|a| PathBuf::from(a).join("Strata"))
+        .unwrap_or_else(|_| PathBuf::from("StrataData"));
     let _ = std::fs::create_dir_all(&base);
     base.join("saved_audio_device.txt")
 }
@@ -164,9 +164,10 @@ pub fn set_default_render_endpoint(device_id: &str) -> Result<()> {
         let vtbl = (*obj).vtbl;
         let hr1 = ((*vtbl).set_default_endpoint)(raw_ptr, PCWSTR(wide.as_ptr()), eConsole);
         let hr2 = ((*vtbl).set_default_endpoint)(raw_ptr, PCWSTR(wide.as_ptr()), eMultimedia);
+        let hr3 = ((*vtbl).set_default_endpoint)(raw_ptr, PCWSTR(wide.as_ptr()), eCommunications);
         ((*vtbl).release)(raw_ptr);
 
-        if hr1.is_err() && hr2.is_err() {
+        if hr1.is_err() && hr2.is_err() && hr3.is_err() {
             return Err(anyhow!("IPolicyConfig::SetDefaultEndpoint failed: {hr1:?}"));
         }
         Ok(())

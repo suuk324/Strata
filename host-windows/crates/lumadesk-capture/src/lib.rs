@@ -549,12 +549,37 @@ impl ScreenCapturer {
         }
     }
 
-    fn recreate_dxgi(&mut self) -> Result<()> {
+    fn recreate_dxgi(&mut self) -> Result<bool> {
         unsafe {
             try_attach_input_desktop();
             let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
             let adapter: IDXGIAdapter1 = factory.EnumAdapters1(self.target.adapter_index)?;
             let output = adapter.EnumOutputs(self.target.output_index)?;
+            let desc = output.GetDesc()?;
+            let new_w = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left).max(1) as u32;
+            let new_h = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top).max(1) as u32;
+            let resolution_changed = new_w != self.target.info.width || new_h != self.target.info.height;
+            if resolution_changed {
+                self.target.rect = desc.DesktopCoordinates;
+                self.target.info.width = new_w;
+                self.target.info.height = new_h;
+                let tex_desc = D3D11_TEXTURE2D_DESC {
+                    Width: new_w,
+                    Height: new_h,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32 | D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                };
+                let mut new_tex = None;
+                self.device.CreateTexture2D(&tex_desc, None, Some(&mut new_tex))?;
+                self.frame_texture = new_tex.ok_or_else(|| anyhow!("CreateTexture2D failed on resize"))?;
+                self.has_frame = false;
+            }
             let dup = if let Ok(out5) = output.cast::<IDXGIOutput5>() {
                 let fmts = [DXGI_FORMAT_B8G8R8A8_UNORM];
                 out5.DuplicateOutput1(&self.device, 0, &fmts)
@@ -567,7 +592,7 @@ impl ScreenCapturer {
                 out1.DuplicateOutput(&self.device)?
             };
             self.backend = CaptureBackend::Dxgi(dup);
-            Ok(())
+            Ok(resolution_changed)
         }
     }
 
@@ -674,8 +699,15 @@ impl ScreenCapturer {
                     {
                         warn!("DXGI capture access lost ({:?}), recreating...", e.code());
                         std::thread::sleep(Duration::from_millis(40));
-                        if let Err(re) = self.recreate_dxgi() {
-                            debug!("DXGI recreate retry pending: {re}");
+                        match self.recreate_dxgi() {
+                            Ok(true) => {
+                                warn!("Display resolution changed during ACCESS_LOST, rebuilding stream");
+                                return Ok(CaptureResult::DeviceLost);
+                            }
+                            Ok(false) => {}
+                            Err(re) => {
+                                debug!("DXGI recreate retry pending: {re}");
+                            }
                         }
                         Ok(CaptureResult::Timeout)
                     }

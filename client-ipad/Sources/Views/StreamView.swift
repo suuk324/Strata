@@ -50,6 +50,7 @@ struct StreamView: View {
     // Real-time RTT sparkline history (last 30 samples)
     @State private var rttHistory: [Double] = []
     @State private var noticeToast: String?
+    @State private var showRouteLogs = false
 
     init(host: SavedHost, initialPanel: LaunchPanel = .desktop, appState: AppState, onExit: @escaping () -> Void) {
         self.host = host
@@ -85,11 +86,8 @@ struct StreamView: View {
                 .frame(width: 1, height: 1)
                 .allowsHitTesting(false)
 
-                if isIphonePortrait {
-                    iphonePortraitLayout(geo: geo)
-                } else {
-                    immersiveFullscreenLayout(geo: geo, clampedBall: clampedBall)
-                }
+                // Single persistent StreamSurfaceView across portrait <-> landscape rotations (never destroys Metal/PiP)
+                unifiedSurfaceAndChrome(geo: geo, isPortrait: isIphonePortrait, clampedBall: clampedBall)
 
                 // Mode B: Professional Frosted Multi-Touch PC Full Keyboard
                 if activeKeyboardMode == .pcFull {
@@ -297,6 +295,9 @@ struct StreamView: View {
         .onChange(of: session.state) { newState in
             if newState == .streaming {
                 StrataHaptics.success()
+                if appState.preferences.autoClipboardSync {
+                    session.sendClipboardFromiPad()
+                }
                 if !initialPanelTriggered {
                     initialPanelTriggered = true
                     if initialPanel == .files {
@@ -341,6 +342,15 @@ struct StreamView: View {
         }
         .onChange(of: appState.preferences.gyroAimEnabled) { enabled in
             hardwareInput?.gyroAimEnabled = enabled
+        }
+        .onChange(of: appState.preferences.fnMapsToEsc) { enabled in
+            hardwareInput?.fnMapsToEsc = enabled
+        }
+        .onChange(of: appState.preferences.cmdMapsToWin) { enabled in
+            hardwareInput?.cmdMapsToWin = enabled
+        }
+        .onChange(of: appState.preferences.autoDimFloatingBall) { _ in
+            scheduleBallAutoDim()
         }
         .onChange(of: session.latestThumbnailB64) { b64 in
             if let b64 = b64 {
@@ -401,88 +411,239 @@ struct StreamView: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: work)
     }
 
-    // MARK: - iPad & Landscape Fullscreen Immersive Mode
-    private func immersiveFullscreenLayout(geo: GeometryProxy, clampedBall: CGPoint) -> some View {
+    // MARK: - Unified Persistent Metal Surface + Adaptive Portrait / Fullscreen Chrome
+    private func unifiedSurfaceAndChrome(geo: GeometryProxy, isPortrait: Bool, clampedBall: CGPoint) -> some View {
         let safe = geo.safeAreaInsets
-        return ZStack {
-            StreamSurfaceView(
-                session: session,
-                pipManager: pipManager,
-                bridge: surfaceBridge,
-                controlMode: $controlMode,
-                fillScreen: $fillScreen,
-                zoomScale: $zoomScale,
-                viewOnly: viewOnly,
-                pointerSensitivity: appState.preferences.pointerSensitivity,
-                cursorScale: appState.preferences.cursorScale,
-                naturalScrolling: appState.preferences.naturalScrolling,
-                smoothPacing: appState.preferences.framePacingMode == .smooth,
-                keyboardInsetHeight: activeKeyboardMode == .nativeIme ? keyboardInsetHeight : 0,
-                onThreeFingerSwipeUp: {
-                    withAnimation {
-                        activeKeyboardMode = (activeKeyboardMode == .hidden) ? .nativeIme : .hidden
+        return VStack(spacing: 0) {
+            ZStack(alignment: .top) {
+                StreamSurfaceView(
+                    session: session,
+                    pipManager: pipManager,
+                    bridge: surfaceBridge,
+                    controlMode: $controlMode,
+                    fillScreen: $fillScreen,
+                    zoomScale: $zoomScale,
+                    viewOnly: viewOnly,
+                    pointerSensitivity: appState.preferences.pointerSensitivity,
+                    cursorScale: appState.preferences.cursorScale,
+                    naturalScrolling: appState.preferences.naturalScrolling,
+                    smoothPacing: appState.preferences.framePacingMode == .smooth,
+                    keyboardInsetHeight: activeKeyboardMode == .nativeIme ? keyboardInsetHeight : 0,
+                    onThreeFingerSwipeUp: {
+                        withAnimation {
+                            activeKeyboardMode = (activeKeyboardMode == .hidden) ? .nativeIme : .hidden
+                        }
+                    },
+                    onThreeFingerSwipeDown: {
+                        withAnimation { activeKeyboardMode = .hidden }
                     }
-                },
-                onThreeFingerSwipeDown: {
-                    withAnimation { activeKeyboardMode = .hidden }
-                }
-            )
-            .ignoresSafeArea()
-
-            if showVirtualGamepad {
-                VirtualGamepadOverlayView(
-                    store: profileStore,
-                    editMode: $editVirtualGamepad,
-                    sensitivity: appState.preferences.pointerSensitivity,
-                    sendInput: { if !viewOnly { session.sendInput($0) } }
                 )
                 .ignoresSafeArea()
-            }
 
-            // Safe-Area-Aware Tappable Telemetry Capsule + Zoom Reset Pill + Sparkline HUD
-            if showStatsOverlay && session.state == .streaming {
-                VStack(alignment: .trailing, spacing: 8) {
+                if isPortrait {
+                    // Minimal Translucent Top Status Bar (respects Dynamic Island safe area)
                     HStack(spacing: 8) {
+                        Button {
+                            disconnectAndExit()
+                        } label: {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 13.5, weight: .bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 30, height: 30)
+                                .background(Color.black.opacity(0.55), in: Circle())
+                        }
+
+                        if showStatsOverlay {
+                            telemetryPill
+                        }
+
                         Spacer()
+
                         if zoomScale > 1.05 {
                             Button {
                                 StrataHaptics.light()
                                 surfaceBridge.resetZoom()
                             } label: {
-                                Label(String(format: "%.1fx 复原", zoomScale), systemImage: "arrow.down.right.and.arrow.up.left")
+                                Text(String(format: "%.1fx 复原", zoomScale))
                                     .font(.system(size: 10.5, weight: .bold))
                                     .foregroundStyle(.white)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5.5)
-                                    .background(LumaTheme.brandBlue.opacity(0.86), in: Capsule())
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(LumaTheme.brandBlue.opacity(0.85), in: Capsule())
                             }
                         }
-                        telemetryPill
-                            .onTapGesture {
-                                StrataHaptics.light()
-                                withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-                                    showExpandedMetrics.toggle()
-                                }
-                            }
                     }
-                    .padding(.top, max(10, safe.top + 4))
-                    .padding(.trailing, max(14, safe.trailing + 8))
+                    .padding(.horizontal, 12)
+                    .padding(.top, max(8, safe.top + 2))
+                } else {
+                    if showVirtualGamepad {
+                        VirtualGamepadOverlayView(
+                            store: profileStore,
+                            editMode: $editVirtualGamepad,
+                            sensitivity: appState.preferences.pointerSensitivity,
+                            sendInput: { if !viewOnly { session.sendInput($0) } }
+                        )
+                        .ignoresSafeArea()
+                    }
 
-                    if showExpandedMetrics {
-                        HStack {
+                    if showStatsOverlay && session.state == .streaming {
+                        VStack(alignment: .trailing, spacing: 8) {
+                            HStack(spacing: 8) {
+                                Spacer()
+                                if zoomScale > 1.05 {
+                                    Button {
+                                        StrataHaptics.light()
+                                        surfaceBridge.resetZoom()
+                                    } label: {
+                                        Label(String(format: "%.1fx 复原", zoomScale), systemImage: "arrow.down.right.and.arrow.up.left")
+                                            .font(.system(size: 10.5, weight: .bold))
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 5.5)
+                                            .background(LumaTheme.brandBlue.opacity(0.86), in: Capsule())
+                                    }
+                                }
+                                telemetryPill
+                                    .onTapGesture {
+                                        StrataHaptics.light()
+                                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                            showExpandedMetrics.toggle()
+                                        }
+                                    }
+                            }
+                            .padding(.top, max(10, safe.top + 4))
+                            .padding(.trailing, max(14, safe.trailing + 8))
+
+                            if showExpandedMetrics {
+                                HStack {
+                                    Spacer()
+                                    expandedSparklineHud
+                                        .padding(.trailing, max(14, safe.trailing + 8))
+                                }
+                                .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .topTrailing)))
+                            }
                             Spacer()
-                            expandedSparklineHud
-                                .padding(.trailing, max(14, safe.trailing + 8))
                         }
-                        .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .topTrailing)))
                     }
-                    Spacer()
+
+                    floatingControlBall(geo: geo, clampedPos: clampedBall)
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
 
-            // Safe-Area-Aware Magnetic Strata Floating Ball 2.0
-            floatingControlBall(geo: geo, clampedPos: clampedBall)
+            if isPortrait {
+                if showPortraitTrackpadDrawer {
+                    VStack(spacing: 8) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .fill(Color.white.opacity(0.08))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                        .stroke(Color.white.opacity(0.14), lineWidth: 1)
+                                )
+                            VStack(spacing: 4) {
+                                Image(systemName: "hand.draw")
+                                    .font(.title3)
+                                    .foregroundStyle(.white.opacity(0.26))
+                                Text("单指滑移加速 · 轻点左键 · 长按拖拽 · 双指右键/滚轮")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.white.opacity(0.4))
+                            }
+                            .allowsHitTesting(false)
+
+                            PortraitTrackpadSurfaceView(
+                                session: session,
+                                viewOnly: viewOnly,
+                                pointerSensitivity: appState.preferences.pointerSensitivity,
+                                naturalScrolling: appState.preferences.naturalScrolling
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        }
+                        .frame(height: max(180, geo.size.height * 0.28))
+
+                        HStack(spacing: 8) {
+                            mouseDeckButton("左键", button: 1)
+                            mouseDeckButton("滚轮 ↑", wheel: 120)
+                            mouseDeckButton("滚轮 ↓", wheel: -120)
+                            mouseDeckButton("右键", button: 2)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.top, 10)
+                    .padding(.bottom, 6)
+                    .background(Color(red: 0.07, green: 0.08, blue: 0.12))
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+
+                // Sleek UU-Style Bottom Quick Action Bar (Portrait)
+                HStack(spacing: 6) {
+                    portraitBarButton(
+                        icon: "keyboard",
+                        title: "键盘",
+                        active: activeKeyboardMode != .hidden
+                    ) {
+                        StrataHaptics.light()
+                        withAnimation {
+                            showPortraitTrackpadDrawer = false
+                            activeKeyboardMode = (activeKeyboardMode == .hidden) ? .nativeIme : .hidden
+                        }
+                    }
+
+                    portraitBarButton(
+                        icon: controlMode.icon,
+                        title: controlMode.shortLabel,
+                        active: false
+                    ) {
+                        StrataHaptics.selection()
+                        controlMode = (controlMode == .trackpad) ? .directTouch : .trackpad
+                        appState.updatePerHostPreference(hostId: host.id) { $0.controlModeRaw = controlMode.rawValue }
+                        showToast("已切换为「\(controlMode.rawValue)」")
+                    }
+
+                    portraitBarButton(
+                        icon: "rectangle.and.hand.point.up.left",
+                        title: "触控板",
+                        active: showPortraitTrackpadDrawer
+                    ) {
+                        StrataHaptics.light()
+                        withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                            activeKeyboardMode = .hidden
+                            showPortraitTrackpadDrawer.toggle()
+                        }
+                    }
+
+                    portraitBarButton(
+                        icon: "iphone.landscape",
+                        title: "横屏",
+                        active: false
+                    ) {
+                        StrataHaptics.light()
+                        showPortraitTrackpadDrawer = false
+                        orientation.toggleLandscapePortrait()
+                    }
+
+                    portraitBarButton(
+                        icon: "square.grid.2x2.fill",
+                        title: "菜单",
+                        active: showControlCenter
+                    ) {
+                        StrataHaptics.light()
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+                            showControlCenter.toggle()
+                        }
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.top, 8)
+                .padding(.bottom, max(10, safe.bottom + 4))
+                .background(Color(red: 0.08, green: 0.09, blue: 0.13))
+                .overlay(alignment: .top) {
+                    Divider().overlay(Color.white.opacity(0.1))
+                }
+            }
         }
+        .ignoresSafeArea(edges: isPortrait ? .bottom : .all)
     }
 
     private func floatingControlBall(geo: GeometryProxy, clampedPos: CGPoint) -> some View {
@@ -554,186 +715,6 @@ struct StreamView: View {
                     scheduleBallAutoDim()
                 }
         )
-    }
-
-    // MARK: - iPhone Portrait UU-Parity Fullscreen Desktop + Sleek Bottom Quick Bar + On-Demand Trackpad
-    private func iphonePortraitLayout(geo: GeometryProxy) -> some View {
-        let safe = geo.safeAreaInsets
-        return VStack(spacing: 0) {
-            // Fullscreen Zoomable Desktop Canvas with Translucent Top Overlay
-            ZStack(alignment: .top) {
-                StreamSurfaceView(
-                    session: session,
-                    pipManager: pipManager,
-                    bridge: surfaceBridge,
-                    controlMode: $controlMode,
-                    fillScreen: $fillScreen,
-                    zoomScale: $zoomScale,
-                    viewOnly: viewOnly,
-                    pointerSensitivity: appState.preferences.pointerSensitivity,
-                    cursorScale: appState.preferences.cursorScale,
-                    naturalScrolling: appState.preferences.naturalScrolling,
-                    smoothPacing: appState.preferences.framePacingMode == .smooth,
-                    keyboardInsetHeight: activeKeyboardMode == .nativeIme ? keyboardInsetHeight : 0,
-                    onThreeFingerSwipeUp: {
-                        withAnimation {
-                            activeKeyboardMode = (activeKeyboardMode == .hidden) ? .nativeIme : .hidden
-                        }
-                    },
-                    onThreeFingerSwipeDown: {
-                        withAnimation { activeKeyboardMode = .hidden }
-                    }
-                )
-
-                // Minimal Translucent Top Status Bar (respects Dynamic Island safe area)
-                HStack(spacing: 8) {
-                    Button {
-                        disconnectAndExit()
-                    } label: {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 13.5, weight: .bold))
-                            .foregroundStyle(.white)
-                            .frame(width: 30, height: 30)
-                            .background(Color.black.opacity(0.55), in: Circle())
-                    }
-
-                    if showStatsOverlay {
-                        telemetryPill
-                    }
-
-                    Spacer()
-
-                    if zoomScale > 1.05 {
-                        Button {
-                            StrataHaptics.light()
-                            surfaceBridge.resetZoom()
-                        } label: {
-                            Text(String(format: "%.1fx 复原", zoomScale))
-                                .font(.system(size: 10.5, weight: .bold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 5)
-                                .background(LumaTheme.brandBlue.opacity(0.85), in: Capsule())
-                        }
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.top, max(8, safe.top + 2))
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .clipped()
-
-            // On-Demand Full UIKit One-Hand Trackpad Drawer (slides up cleanly when requested)
-            if showPortraitTrackpadDrawer {
-                VStack(spacing: 8) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .fill(Color.white.opacity(0.08))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                    .stroke(Color.white.opacity(0.14), lineWidth: 1)
-                            )
-                        VStack(spacing: 4) {
-                            Image(systemName: "hand.draw")
-                                .font(.title3)
-                                .foregroundStyle(.white.opacity(0.26))
-                            Text("单指滑移加速 · 轻点左键 · 长按拖拽 · 双指右键/滚轮")
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.white.opacity(0.4))
-                        }
-                        .allowsHitTesting(false)
-
-                        PortraitTrackpadSurfaceView(
-                            session: session,
-                            viewOnly: viewOnly,
-                            pointerSensitivity: appState.preferences.pointerSensitivity,
-                            naturalScrolling: appState.preferences.naturalScrolling
-                        )
-                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    }
-                    .frame(height: max(180, geo.size.height * 0.28))
-
-                    HStack(spacing: 8) {
-                        mouseDeckButton("左键", button: 1)
-                        mouseDeckButton("滚轮 ↑", wheel: 120)
-                        mouseDeckButton("滚轮 ↓", wheel: -120)
-                        mouseDeckButton("右键", button: 2)
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.top, 10)
-                .padding(.bottom, 6)
-                .background(Color(red: 0.07, green: 0.08, blue: 0.12))
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-
-            // Sleek UU-Style Bottom Quick Action Bar (Portrait)
-            HStack(spacing: 6) {
-                portraitBarButton(
-                    icon: "keyboard",
-                    title: "键盘",
-                    active: activeKeyboardMode != .hidden
-                ) {
-                    StrataHaptics.light()
-                    withAnimation {
-                        showPortraitTrackpadDrawer = false
-                        activeKeyboardMode = (activeKeyboardMode == .hidden) ? .nativeIme : .hidden
-                    }
-                }
-
-                portraitBarButton(
-                    icon: controlMode.icon,
-                    title: controlMode.shortLabel,
-                    active: false
-                ) {
-                    StrataHaptics.selection()
-                    controlMode = (controlMode == .trackpad) ? .directTouch : .trackpad
-                    appState.updatePerHostPreference(hostId: host.id) { $0.controlModeRaw = controlMode.rawValue }
-                    showToast("已切换为「\(controlMode.rawValue)」")
-                }
-
-                portraitBarButton(
-                    icon: "rectangle.and.hand.point.up.left",
-                    title: "触控板",
-                    active: showPortraitTrackpadDrawer
-                ) {
-                    StrataHaptics.light()
-                    withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
-                        activeKeyboardMode = .hidden
-                        showPortraitTrackpadDrawer.toggle()
-                    }
-                }
-
-                portraitBarButton(
-                    icon: "iphone.landscape",
-                    title: "横屏",
-                    active: false
-                ) {
-                    StrataHaptics.light()
-                    showPortraitTrackpadDrawer = false
-                    orientation.toggleLandscapePortrait()
-                }
-
-                portraitBarButton(
-                    icon: "square.grid.2x2.fill",
-                    title: "菜单",
-                    active: showControlCenter
-                ) {
-                    StrataHaptics.light()
-                    withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
-                        showControlCenter.toggle()
-                    }
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.top, 8)
-            .padding(.bottom, max(10, safe.bottom + 4))
-            .background(Color(red: 0.08, green: 0.09, blue: 0.13))
-            .overlay(alignment: .top) {
-                Divider().overlay(Color.white.opacity(0.1))
-            }
-        }
-        .ignoresSafeArea(edges: .bottom)
     }
 
     private func portraitBarButton(icon: String, title: String, active: Bool, action: @escaping () -> Void) -> some View {
@@ -1049,6 +1030,27 @@ struct StreamView: View {
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+            if !session.routeProbeLog.isEmpty {
+                DisclosureGroup("查看线路探测明细（\(session.routeProbeLog.count) 条）", isExpanded: $showRouteLogs) {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 3) {
+                            ForEach(session.routeProbeLog, id: \.self) { line in
+                                Text(line)
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(.white.opacity(0.75))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 92)
+                }
+                .font(.caption2)
+                .foregroundStyle(.white.opacity(0.85))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
 
             VStack(spacing: 8) {
                 Button {

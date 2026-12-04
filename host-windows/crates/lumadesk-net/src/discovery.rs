@@ -199,17 +199,19 @@ pub fn evaluate_network_health(
         "已检测到稳定公网 IPv6，支持全球满速直连（无视对称 NAT）。".to_string()
     } else if has_mesh {
         "已检测到虚拟组网 IP（Tailscale/EasyTier），支持跨网高速直连。".to_string()
+    } else if inv.tun_proxy_detected {
+        "检测到本机开启了代理 TUN 虚拟网卡 (198.18.x.x)，且暂无公网 IPv6：外网打洞流量易被代理接管，建议启用自定义 TURN 中继或将 Strata 加入代理直连规则。".to_string()
     } else if signaling_online && stun_public_addr.is_some() {
         if nat_type.contains("Symmetric") {
-            "外网加密信令已在线（当前为对称型 NAT：建议在设置中一键开启本机 IPv6 以获得外网 100% 满速直连）。".to_string()
+            "外网加密信令已在线（当前为对称型 NAT：建议在设置中一键开启本机 IPv6 或启用 TURN 中继以获得外网稳定直连）。".to_string()
         } else {
             "外网加密信令与 STUN 双向打洞已就绪，支持跨网直连。".to_string()
         }
     } else {
         "当前物理网卡暂未分到公网 IPv6（局域网可正常高速直连；外网建议开启本机/路由器 IPv6 或保持加密信令在线）。".to_string()
     };
-    if inv.tun_proxy_detected {
-        diag.push_str(" 检测到代理 TUN 虚拟网卡 (198.18.x.x)，已自动过滤避开；外网打洞建议将 Strata 加入代理直连规则。");
+    if inv.tun_proxy_detected && (has_global_ipv6 || has_mesh) {
+        diag.push_str(" 已自动过滤代理 TUN 虚拟网卡 (198.18.x.x)。");
     }
     NetworkHealth {
         has_global_ipv6,

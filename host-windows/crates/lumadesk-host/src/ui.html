@@ -458,7 +458,7 @@
       </div>
       <div>
         <div class="brand-name">Strata</div>
-        <div class="brand-sub">叠境 · 2.3</div>
+        <div class="brand-sub">叠境 · 2.4</div>
       </div>
     </div>
 
@@ -837,7 +837,7 @@
                 </div>
                 <label class="sw"><input type="checkbox" id="sHostMute" onchange="saveSettingPatch({host_mute_enabled: this.checked})"><span class="sw-track"></span></label>
               </div>
-              <div class="row">
+              <div class="row" style="display:none;">
                 <div><div class="row-title">允许手机 / 平板麦克风回传</div><div class="row-desc">支持远控语音开黑与远程会议发言</div></div>
                 <label class="sw"><input type="checkbox" id="sMic" onchange="saveSettingPatch({mic_passthrough: this.checked})"><span class="sw-track"></span></label>
               </div>
@@ -987,6 +987,15 @@ function toast(msg) {
   el.textContent = msg;
   el.classList.add('show');
   setTimeout(() => el.classList.remove('show'), 2200);
+}
+
+function escapeHtml(s) {
+  return String(s || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 function formatCode(c) {
@@ -1289,10 +1298,10 @@ function renderPairedDevices() {
       <div class="client-card">
         <div class="client-icon">${iconSvg}</div>
         <div class="client-meta">
-          <div class="client-name">${d.client_name}</div>
+          <div class="client-name">${escapeHtml(d.client_name)}</div>
           <div class="client-sub">已信任 · 免验证码一键直连</div>
         </div>
-        <button class="btn btn-danger-soft" onclick="revokeDevice('${d.client_id}')">移除</button>
+        <button class="btn btn-danger-soft" onclick="revokeDevice('${escapeHtml(d.client_id)}')">移除</button>
       </div>
     `;
   }).join('');
@@ -1430,6 +1439,11 @@ async function refreshAll(forceThumb) {
         wanTitle.textContent = '外网已就绪 · 虚拟组网直连';
         wanDesc.textContent = '检测到 Tailscale / EasyTier 组网地址，出门可直接高速访问。';
         wanBtn.style.display = 'none';
+      } else if (nh.tun_proxy_detected) {
+        wanDot.className = 'wan-dot warn';
+        wanTitle.textContent = '检测到代理 TUN 网卡 · 外网穿透可能受阻';
+        wanDesc.textContent = '本机正开启 Clash/Mihomo 等虚拟网卡 (198.18.x.x) 且无公网 IPv6，建议配置自定义中继或关闭代理后直连。';
+        wanBtn.style.display = 'inline-flex';
       } else if (nh.signaling_online && nh.stun_public_addr && !isSym) {
         wanDot.className = 'wan-dot';
         wanTitle.textContent = '外网已就绪 · STUN 双向打洞直连';
@@ -1504,52 +1518,61 @@ async function refreshAll(forceThumb) {
       ? `已自动检测到本机虚拟声卡「${nh.virtual_audio_sink}」，可零驱动实现电脑静音、iPad 正常听声！`
       : '未检测到虚拟声卡（如 Steam Streaming Speakers / VB-Cable），建议安装以支持电脑静音不外放。';
 
-    if (!hydrated) {
-      const s = data.settings;
-      setThemeDom(s.theme);
-      document.getElementById('sTheme').value = s.theme;
-      document.getElementById('sAutoStart').checked = !!s.auto_start;
-      document.getElementById('sTray').checked = s.minimize_to_tray;
-      document.getElementById('sHostName').value = data.host_name;
-      document.getElementById('sQuality').value = s.quality_preset;
-      document.getElementById('sCodec').value = s.default_codec;
-      document.getElementById('sMaxFps').value = String(s.max_fps);
-      document.getElementById('sFullRange').checked = s.full_range_sdr !== false;
-      const init444 = !!s.true_color_444;
-      const initHdr = !!s.hdr_enabled && !init444;
-      document.getElementById('sHdr10').checked = initHdr;
-      document.getElementById('sYuv444').checked = init444;
-      const tMode = s.turn_mode || 'off';
+    const s = data.settings;
+    const activeId = document.activeElement ? document.activeElement.id : '';
+    const syncTextInput = (id, val) => {
+      const el = document.getElementById(id);
+      if (el && activeId !== id) el.value = val;
+    };
+    const syncSelect = (id, val) => {
+      const el = document.getElementById(id);
+      if (el && activeId !== id) el.value = val;
+    };
+    setThemeDom(s.theme);
+    syncSelect('sTheme', s.theme);
+    document.getElementById('sAutoStart').checked = !!s.auto_start;
+    document.getElementById('sTray').checked = s.minimize_to_tray;
+    syncTextInput('sHostName', data.host_name);
+    syncSelect('sQuality', s.quality_preset);
+    syncSelect('sCodec', s.default_codec);
+    syncSelect('sMaxFps', String(s.max_fps));
+    document.getElementById('sFullRange').checked = s.full_range_sdr !== false;
+    const init444 = !!s.true_color_444;
+    const initHdr = !!s.hdr_enabled && !init444;
+    document.getElementById('sHdr10').checked = initHdr;
+    document.getElementById('sYuv444').checked = init444;
+    const tMode = s.turn_mode || 'off';
+    if (!hydrated || activeId !== 'sTurnMode') {
       document.getElementById('sTurnMode').value = tMode;
       onTurnModeChange(tMode);
-      document.getElementById('sCfKeyId').value = s.cf_turn_key_id || '';
-      if (s.cf_turn_api_token_dpapi_b64) {
-        document.getElementById('sCfApiToken').placeholder = '已 DPAPI 加密保存（留空保持不变）';
-      }
-      document.getElementById('sTurnUrl').value = s.turn_server_url || '';
-      document.getElementById('sTurnUser').value = s.turn_username || '';
-      if (s.turn_credential_dpapi_b64) {
-        document.getElementById('sTurnPass').placeholder = '已 DPAPI 加密保存（留空保持不变）';
-      }
-      document.getElementById('sAllowInput').checked = s.allow_input_control;
-      document.getElementById('sAllowClip').checked = s.allow_clipboard;
-      document.getElementById('sAllowFile').checked = s.allow_file_transfer;
-      document.getElementById('sAllowTerm').checked = s.allow_terminal;
-      document.getElementById('sLockDisc').checked = s.lock_on_disconnect;
-      document.getElementById('aLockDisc').checked = s.lock_on_disconnect;
-      document.getElementById('aAllowRemote').checked = s.allow_remote_control;
-      document.getElementById('aUseFixedPin').checked = s.use_fixed_pin;
-      document.getElementById('aFixedPinInput').placeholder = data.has_fixed_pin ? '已设置固定密码（输入新密码可覆盖）' : '输入 6~16 位固定密码';
-      document.getElementById('fixedPinRow').style.display = s.use_fixed_pin ? 'flex' : 'none';
-      document.getElementById('sAudio').checked = s.audio_enabled;
-      document.getElementById('sHostMute').checked = s.host_mute_enabled;
-      document.getElementById('sMic').checked = s.mic_passthrough;
-      document.getElementById('sFec').checked = s.fec_enabled;
-      ['off','black','wallpaper'].forEach(m => {
-        document.getElementById('pm-' + m).classList.toggle('selected', m === s.privacy_mode);
-      });
-      hydrated = true;
     }
+    syncTextInput('sCfKeyId', s.cf_turn_key_id || '');
+    document.getElementById('sCfApiToken').placeholder = s.cf_turn_api_token_dpapi_b64
+      ? '已 DPAPI 加密保存（留空保持不变）'
+      : '输入拥有 TURN 管理权限的 API Token';
+    syncTextInput('sTurnUrl', s.turn_server_url || '');
+    syncTextInput('sTurnUser', s.turn_username || '');
+    document.getElementById('sTurnPass').placeholder = s.turn_credential_dpapi_b64
+      ? '已 DPAPI 加密保存（留空保持不变）'
+      : '输入 TURN Password';
+    document.getElementById('sAllowInput').checked = s.allow_input_control;
+    document.getElementById('sAllowClip').checked = s.allow_clipboard;
+    document.getElementById('sAllowFile').checked = s.allow_file_transfer;
+    document.getElementById('sAllowTerm').checked = s.allow_terminal;
+    document.getElementById('sLockDisc').checked = s.lock_on_disconnect;
+    document.getElementById('aLockDisc').checked = s.lock_on_disconnect;
+    document.getElementById('aAllowRemote').checked = s.allow_remote_control;
+    document.getElementById('aUseFixedPin').checked = s.use_fixed_pin;
+    document.getElementById('aFixedPinInput').placeholder = data.has_fixed_pin ? '已设置固定密码（输入新密码可覆盖）' : '输入 6~16 位固定密码';
+    document.getElementById('fixedPinRow').style.display = s.use_fixed_pin ? 'flex' : 'none';
+    document.getElementById('sAudio').checked = s.audio_enabled;
+    document.getElementById('sHostMute').checked = s.host_mute_enabled;
+    document.getElementById('sMic').checked = s.mic_passthrough;
+    document.getElementById('sFec').checked = s.fec_enabled;
+    ['off','black','wallpaper'].forEach(m => {
+      document.getElementById('pm-' + m).classList.toggle('selected', m === s.privacy_mode);
+    });
+    hydrated = true;
   } catch (e) {
     hostIpc('js_err:refreshAll:' + String(e));
   }

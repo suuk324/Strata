@@ -23,7 +23,7 @@ final class HardwareVideoDecoder {
     private var cachedPps: Data?
 
     var onDecodedFrame: ((CVPixelBuffer, Double, Bool, Bool) -> Void)?
-    var onSampleBuffer: ((CMSampleBuffer) -> Void)?
+    var onSampleBuffer: ((CMSampleBuffer, Bool) -> Void)?
     var onDecodeError: (() -> Void)?
 
     private let decodeQueue = DispatchQueue(label: "com.lumadesk.vtdecode", qos: .userInteractive)
@@ -101,6 +101,7 @@ final class HardwareVideoDecoder {
 
         var paramChanged = false
         var vclNalus: [Data] = []
+        var isIdrFrame = false
 
         for nalu in nalus {
             guard !nalu.isEmpty else { continue }
@@ -113,6 +114,7 @@ final class HardwareVideoDecoder {
                 } else if naluType == 8 {
                     if cachedPps != nalu { cachedPps = nalu; paramChanged = true }
                 } else if naluType == 1 || naluType == 5 {
+                    if naluType == 5 { isIdrFrame = true }
                     vclNalus.append(nalu)
                 }
             case .hevc:
@@ -124,6 +126,7 @@ final class HardwareVideoDecoder {
                 } else if naluType == 34 {
                     if cachedPps != nalu { cachedPps = nalu; paramChanged = true }
                 } else if naluType <= 21 {
+                    if naluType == 19 || naluType == 20 { isIdrFrame = true }
                     vclNalus.append(nalu)
                 }
             }
@@ -200,8 +203,15 @@ final class HardwareVideoDecoder {
                     Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
                     Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
                 )
+                if !isIdrFrame {
+                    CFDictionarySetValue(
+                        dict,
+                        Unmanaged.passUnretained(kCMSampleAttachmentKey_NotSync).toOpaque(),
+                        Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
+                    )
+                }
             }
-            tap(sb)
+            tap(sb, isIdrFrame)
         }
 
         var flagsOut = VTDecodeInfoFlags()

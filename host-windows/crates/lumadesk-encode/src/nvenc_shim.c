@@ -404,7 +404,7 @@ int nvenc_shim_encode_d3d11(
     pic.version = NV_ENC_PIC_PARAMS_VER;
     pic.inputWidth = h->width;
     pic.inputHeight = h->height;
-    pic.inputPitch = h->width;
+    pic.inputPitch = 0;
     pic.inputBuffer = map.mappedResource;
     pic.outputBitstream = h->bitstream_buf;
     pic.bufferFmt = map.mappedBufferFmt;

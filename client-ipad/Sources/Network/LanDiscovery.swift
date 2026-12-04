@@ -76,10 +76,37 @@ final class LanDiscoveryService: ObservableObject {
             }
         }
 
-        b.browseResultsChangedHandler = { [weak self] results, _ in
+        b.browseResultsChangedHandler = { [weak self] results, changes in
             guard let self = self else { return }
+            var currentIds = Set<String>()
             for res in results {
+                if case .bonjour(let record) = res.metadata,
+                   let hid = record.dictionary["host_id"], !hid.isEmpty {
+                    currentIds.insert(hid)
+                } else {
+                    currentIds.insert(res.endpoint.debugDescription)
+                }
                 self.handleBonjourResult(res)
+            }
+            for change in changes {
+                if case .removed(let oldRes) = change {
+                    let removedId: String
+                    if case .bonjour(let record) = oldRes.metadata,
+                       let hid = record.dictionary["host_id"], !hid.isEmpty {
+                        removedId = hid
+                    } else {
+                        removedId = oldRes.endpoint.debugDescription
+                    }
+                    DispatchQueue.main.async {
+                        self.discoveredHosts.removeAll { $0.id == removedId }
+                    }
+                }
+            }
+            DispatchQueue.main.async {
+                let cutoff = Date().addingTimeInterval(-10)
+                self.discoveredHosts.removeAll { h in
+                    !currentIds.contains(h.id) && h.lastSeen < cutoff
+                }
             }
         }
         b.start(queue: queue)

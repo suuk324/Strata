@@ -15,8 +15,53 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context, Result};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::net::UdpSocket;
 use tracing::{debug, info, warn};
+
+/// Converts an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) back into canonical `SocketAddr::V4`
+/// so HashMap keys and peer comparisons work uniformly regardless of dual-stack socket representation.
+#[inline]
+pub fn canonical_socket_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => {
+            if let Some(v4) = v6.ip().to_ipv4_mapped() {
+                SocketAddr::new(IpAddr::V4(v4), v6.port())
+            } else {
+                SocketAddr::V6(v6)
+            }
+        }
+        other => other,
+    }
+}
+
+/// Converts `SocketAddr::V4` to IPv4-mapped IPv6 (`::ffff:a.b.c.d`) when sending through
+/// a dual-stack `[::]` UDP socket on Windows (avoids `WSAEAFNOSUPPORT` 10047).
+#[inline]
+pub fn normalize_addr_for_socket(addr: SocketAddr, local_is_v6: bool) -> SocketAddr {
+    if local_is_v6 {
+        match addr {
+            SocketAddr::V4(v4) => {
+                SocketAddr::new(IpAddr::V6(v4.ip().to_ipv6_mapped()), v4.port())
+            }
+            other => other,
+        }
+    } else {
+        canonical_socket_addr(addr)
+    }
+}
+
+/// Sends a datagram over a Tokio UDP socket, automatically adapting `SocketAddr::V4` -> `::ffff:` on dual-stack `[::]`.
+pub async fn send_normalized(sock: &UdpSocket, raw_target: SocketAddr, data: &[u8]) -> std::io::Result<usize> {
+    let local_is_v6 = sock.local_addr().map(|a| a.is_ipv6()).unwrap_or(false);
+    sock.send_to(data, normalize_addr_for_socket(raw_target, local_is_v6)).await
+}
+
+/// Non-blocking `try_send_to` equivalent normalizing `SocketAddr::V4` -> `::ffff:` on dual-stack `[::]`.
+pub fn try_send_normalized(sock: &UdpSocket, raw_target: SocketAddr, data: &[u8]) -> std::io::Result<usize> {
+    let local_is_v6 = sock.local_addr().map(|a| a.is_ipv6()).unwrap_or(false);
+    sock.try_send_to(data, normalize_addr_for_socket(raw_target, local_is_v6))
+}
 
 pub const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
 pub const STUN_MAGIC_BYTES: [u8; 4] = [0x21, 0x12, 0xA4, 0x42];
@@ -936,6 +981,7 @@ struct LiveAllocation {
     ha1: [u8; 16],
     expires_at: Instant,
     next_channel: u16,
+    next_keepalive_bind: Instant,
     peer_to_chan: HashMap<SocketAddr, (u16, bool)>, // (channel_num, bound_confirmed)
     chan_to_peer: HashMap<u16, SocketAddr>,
     permitted_ips: HashMap<IpAddr, Instant>,
@@ -975,6 +1021,62 @@ impl TurnRelayManager {
         self.inner.lock().unwrap().as_ref().map(|a| a.server_addr)
     }
 
+    pub fn is_from_server(&self, raw_peer: SocketAddr) -> bool {
+        let canon = canonical_socket_addr(raw_peer);
+        self.inner
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|a| canonical_socket_addr(a.server_addr) == canon)
+    }
+
+    pub fn update_nonce(&self, new_nonce: String) {
+        if let Some(a) = self.inner.lock().unwrap().as_mut() {
+            a.nonce = new_nonce;
+        }
+    }
+
+    /// Builds periodic `CreatePermission` (every 200s) and `ChannelBind` (every 420s) keepalive packets
+    /// so long-lived TURN relays never silently drop traffic after 5–10 minutes per RFC 5766.
+    pub fn build_keepalive_packets(&self) -> Vec<(SocketAddr, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut g = self.inner.lock().unwrap();
+        let Some(a) = g.as_mut() else {
+            return out;
+        };
+        let auth = TurnAuthContext {
+            username: &a.ice.username,
+            realm: &a.realm,
+            nonce: &a.nonce,
+            ha1_key: &a.ha1,
+        };
+        let now = Instant::now();
+        let ips: Vec<IpAddr> = a
+            .permitted_ips
+            .iter()
+            .filter_map(|(&ip, &ts)| {
+                if now.duration_since(ts) < Duration::from_secs(600) && ts.elapsed() >= Duration::from_secs(200) {
+                    Some(ip)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for ip in ips {
+            a.permitted_ips.insert(ip, now);
+            let tx = new_tx_id();
+            out.push((a.server_addr, build_create_permission_request(&tx, ip, &auth)));
+        }
+        if a.next_keepalive_bind.elapsed() >= Duration::from_secs(420) {
+            a.next_keepalive_bind = now;
+            for (&peer, &(ch, _)) in &a.peer_to_chan {
+                let tx = new_tx_id();
+                out.push((a.server_addr, build_channel_bind_request(&tx, ch, peer, &auth)));
+            }
+        }
+        out
+    }
+
     pub fn clear(&self) {
         *self.inner.lock().unwrap() = None;
     }
@@ -991,14 +1093,15 @@ impl TurnRelayManager {
     ) {
         let mut g = self.inner.lock().unwrap();
         *g = Some(LiveAllocation {
-            server_addr,
-            relayed_addr,
+            server_addr: canonical_socket_addr(server_addr),
+            relayed_addr: canonical_socket_addr(relayed_addr),
             ice,
             realm,
             nonce,
             ha1,
             expires_at: Instant::now() + Duration::from_secs(lifetime_secs.max(60) as u64),
             next_channel: 0x4000,
+            next_keepalive_bind: Instant::now(),
             peer_to_chan: HashMap::new(),
             chan_to_peer: HashMap::new(),
             permitted_ips: HashMap::new(),
@@ -1048,9 +1151,11 @@ impl TurnRelayManager {
 
     /// Registers a peer discovered via TURN `DataIndication` and returns a `ChannelBind` request
     /// to upgrade it to 4-byte `ChannelData` framing.
-    pub fn register_relayed_peer(&self, peer_addr: SocketAddr) -> Option<(SocketAddr, Vec<u8>)> {
+    pub fn register_relayed_peer(&self, raw_peer: SocketAddr) -> Option<(SocketAddr, Vec<u8>)> {
+        let peer_addr = canonical_socket_addr(raw_peer);
         let mut g = self.inner.lock().unwrap();
         let a = g.as_mut()?;
+        a.permitted_ips.insert(peer_addr.ip(), Instant::now());
         if let Some(&(ch, _)) = a.peer_to_chan.get(&peer_addr) {
             let auth = TurnAuthContext {
                 username: &a.ice.username,
@@ -1096,9 +1201,10 @@ impl TurnRelayManager {
     /// Otherwise returns `None` (direct LAN/IPv6/STUN send).
     pub fn wrap_outbound_if_relayed(
         &self,
-        peer_addr: SocketAddr,
+        raw_peer: SocketAddr,
         payload: &[u8],
     ) -> Option<(SocketAddr, Vec<u8>)> {
+        let peer_addr = canonical_socket_addr(raw_peer);
         let g = self.inner.lock().unwrap();
         let a = g.as_ref()?;
         let &(ch, bound) = a.peer_to_chan.get(&peer_addr)?;
@@ -1131,13 +1237,17 @@ pub fn spawn_turn_relay_daemon(
             let fp = match &spec {
                 TurnProviderSpec::Off => "off".to_string(),
                 TurnProviderSpec::Cloudflare { key_id, api_token } => {
-                    format!("cf:{key_id}:{}", api_token.len())
+                    let h = hex::encode(Sha256::digest(api_token.as_bytes()));
+                    format!("cf:{key_id}:{h}")
                 }
                 TurnProviderSpec::Custom {
                     turn_url,
                     username,
                     credential,
-                } => format!("custom:{turn_url}:{username}:{}", credential.len()),
+                } => {
+                    let h = hex::encode(Sha256::digest(credential.as_bytes()));
+                    format!("custom:{turn_url}:{username}:{h}")
+                }
             };
 
             if fp != last_cfg_fingerprint {
@@ -1151,7 +1261,7 @@ pub fn spawn_turn_relay_daemon(
                 continue;
             }
 
-            // Drain any asynchronous ChannelBind / Refresh confirmations
+            // Drain any asynchronous ChannelBind / Refresh / 438 Stale-Nonce confirmations
             while let Ok((_, msg)) = turn_ctrl_rx.try_recv() {
                 match msg {
                     TurnMessage::ChannelBindSuccess { .. } => {
@@ -1160,18 +1270,36 @@ pub fn spawn_turn_relay_daemon(
                     TurnMessage::RefreshSuccess { lifetime_secs, .. } => {
                         turn_mgr.update_refresh(lifetime_secs);
                     }
+                    TurnMessage::ErrorResponse {
+                        code: 438,
+                        nonce: Some(new_nonce),
+                        ..
+                    } => {
+                        info!("TURN 438 Stale Nonce received, updating nonce & retrying Refresh");
+                        turn_mgr.update_nonce(new_nonce);
+                        if let Some((srv, pkt)) = turn_mgr.build_refresh_packet(600) {
+                            let _ = send_normalized(&udp_socket, srv, &pkt).await;
+                        }
+                    }
+                    TurnMessage::ErrorResponse { code: 437, .. } => {
+                        warn!("TURN Allocation mismatch/expired (437), forcing clean re-allocate");
+                        turn_mgr.clear();
+                    }
                     _ => {}
                 }
             }
 
-            // Periodic Refresh every 240s if active
+            // Periodic Refresh (every 220s) + CreatePermission / ChannelBind keepalives
             if turn_mgr.is_active() {
-                if last_refresh.elapsed() >= Duration::from_secs(240) {
+                if last_refresh.elapsed() >= Duration::from_secs(220) {
                     if let Some((srv, pkt)) = turn_mgr.build_refresh_packet(600) {
-                        let _ = udp_socket.send_to(&pkt, srv).await;
+                        let _ = send_normalized(&udp_socket, srv, &pkt).await;
                         last_refresh = Instant::now();
                         debug!("Sent TURN Refresh keepalive to {srv}");
                     }
+                }
+                for (srv, pkt) in turn_mgr.build_keepalive_packets() {
+                    let _ = send_normalized(&udp_socket, srv, &pkt).await;
                 }
                 continue;
             }
@@ -1214,7 +1342,10 @@ pub fn spawn_turn_relay_daemon(
 
             let tx1 = new_tx_id();
             let req1 = build_allocate_request(&tx1, 600, None);
-            let _ = udp_socket.send_to(&req1, server_addr).await;
+            if let Err(e) = send_normalized(&udp_socket, server_addr, &req1).await {
+                warn!("BYOR TURN send Allocate step 1 failed ({server_addr}): {e}");
+                continue;
+            }
 
             let resp1 = match tokio::time::timeout(Duration::from_secs(3), turn_ctrl_rx.recv()).await {
                 Ok(Some((_, m))) => m,
@@ -1264,7 +1395,7 @@ pub fn spawn_turn_relay_daemon(
             };
             let tx2 = new_tx_id();
             let req2 = build_allocate_request(&tx2, 600, Some(&auth));
-            let _ = udp_socket.send_to(&req2, server_addr).await;
+            let _ = send_normalized(&udp_socket, server_addr, &req2).await;
 
             match tokio::time::timeout(Duration::from_secs(3), turn_ctrl_rx.recv()).await {
                 Ok(Some((_, TurnMessage::AllocateSuccess {

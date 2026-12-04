@@ -28,7 +28,7 @@ use tracing::{debug, info, warn};
 use crate::discovery::collect_host_ip_inventory;
 use crate::state::HostStateStore;
 use crate::stun::send_udp_hole_punch_with_prediction;
-use crate::turn::{TurnIceCredentials, TurnRelayManager};
+use crate::turn::{send_normalized, TurnIceCredentials, TurnRelayManager};
 
 pub const DEFAULT_EMQX_WSS_URL: &str = "wss://broker-cn.emqx.io:8084/mqtt";
 
@@ -349,7 +349,11 @@ async fn run_emqx_session(
     let identity = store.identity();
     let hidden_topic = derive_hidden_topic(&identity.public_bytes(), &st.device_code);
     let punch_topic = format!("{hidden_topic}/punch");
-    let client_id = format!("strata-host-{}", &st.device_code);
+    let nonce_bytes: [u8; 4] = random_bytes();
+    let client_id = format!(
+        "strata-host-{}-{:02x}{:02x}{:02x}{:02x}",
+        &st.device_code, nonce_bytes[0], nonce_bytes[1], nonce_bytes[2], nonce_bytes[3]
+    );
 
     ws_tx
         .send(WsMessage::Binary(mqtt311::build_connect(&client_id)))
@@ -433,7 +437,7 @@ async fn run_emqx_session(
                                             // Stage 4 (Route 3A): Also authorize client public IPs on our active BYOR TURN relay!
                                             for cand in &candidates {
                                                 if let Some((turn_srv, perm_pkt)) = turn_mgr.build_permission_packet(cand.ip()) {
-                                                    let _ = udp_socket.send_to(&perm_pkt, turn_srv).await;
+                                                    let _ = send_normalized(&udp_socket, turn_srv, &perm_pkt).await;
                                                     info!("Issued TURN CreatePermission for client IP {}", cand.ip());
                                                 }
                                             }
