@@ -1,3 +1,4 @@
+import CoreImage
 import CoreVideo
 import Foundation
 import Metal
@@ -30,16 +31,18 @@ private struct CursorTextureEntry {
     let hotspotY: Int
 }
 
-/// V5 Event-Driven 120Hz ProMotion Metal Video + Hardware Cursor Renderer:
-/// - `mtkView.isPaused = true` driven by dirty-flag `CADisplayLink` so static desktop = near-zero GPU power!
-/// - Periodic `CVMetalTextureCacheFlush` prevents IOSurface buildup over multi-hour sessions.
-/// - Supports BT.709 Full-Range SDR, Studio-Range SDR, and 10-bit P010 HDR10 textures.
-/// - Renders separated Windows DXGI hardware cursor on top at native 120Hz.
+/// V6 Event-Driven 120Hz ProMotion Metal Video + Adaptive Hardware Cursor Renderer:
+/// - `mtkView.isPaused = true` driven by dirty-flag `CADisplayLink` so static desktop = near-zero GPU power.
+/// - Supports BT.709 Full-Range SDR, Studio-Range SDR, 10-bit P010 HDR10 (EDR), and True 4:4:4 textures.
+/// - Adaptive mobile cursor scaling (`cursorScale`, default 1.65x iPhone / 1.25x iPad) with exact hotspot alignment.
+/// - Clamped pan bounds + smooth cursor-edge Auto-Pan when zoomed in (>1.05x).
+/// - Lossless remote frame capture (`captureCurrentFrameImage`) with zero HUD overlays.
 final class MetalVideoRenderer: NSObject, MTKViewDelegate {
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
     private let videoPipelineState: MTLRenderPipelineState
     private let cursorPipelineState: MTLRenderPipelineState?
+    private let ciContext: CIContext
     private var textureCache: CVMetalTextureCache?
     private weak var mtkView: MTKView?
     private var displayLink: CADisplayLink?
@@ -60,12 +63,30 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
     private var cursorNormY: Float = 0.5
     private var cursorVisible: Bool = false
 
-    var zoomScale: Float = 1.0 { didSet { markDirty() } }
+    // Last computed aspect scale (without zoom) for accurate pan clamping & Auto-Pan
+    private var lastBaseScale: SIMD2<Float> = SIMD2<Float>(1.0, 1.0)
+
+    var zoomScale: Float = 1.0 {
+        didSet {
+            panOffset = clampPanOffset(panOffset, forZoom: zoomScale)
+            markDirty()
+        }
+    }
     var panOffset: SIMD2<Float> = .zero { didSet { markDirty() } }
+    var keyboardShiftNdcY: Float = 0.0 { didSet { markDirty() } }
     var fillScreen: Bool = false { didSet { markDirty() } }
     var smoothPacing: Bool = false
+    var cursorScale: Float = (UIDevice.current.userInterfaceIdiom == .pad ? 1.25 : 1.65) {
+        didSet { markDirty() }
+    }
 
     private(set) var renderedRectNormalized: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+
+    var currentCursorNormalizedY: Float {
+        lock.lock()
+        defer { lock.unlock() }
+        return cursorNormY
+    }
 
     init?(mtkView: MTKView) {
         guard let dev = MTLCreateSystemDefaultDevice(),
@@ -79,9 +100,8 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         self.device = dev
         self.commandQueue = queue
         self.mtkView = mtkView
+        self.ciContext = CIContext(mtlDevice: dev)
 
-        // Stage 4: Enable 16-bit Extended Dynamic Range (EDR) on HDR/XDR OLED displays
-        // Uses `extendedSRGB` so SDR [0..1] renders identically while HDR10 >1.0 pops into true EDR highlights!
         if UIScreen.main.potentialEDRHeadroom > 1.08,
            let metalLayer = mtkView.layer as? CAMetalLayer {
             mtkView.colorPixelFormat = .rgba16Float
@@ -100,7 +120,6 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
             return nil
         }
 
-        // Alpha-blended hardware cursor pipeline
         if let cvFunc = library.makeFunction(name: "luma_cursor_vertex"),
            let cfFunc = library.makeFunction(name: "luma_cursor_fragment") {
             let cDesc = MTLRenderPipelineDescriptor()
@@ -131,7 +150,6 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         mtkView.clearColor = MTLClearColor(red: 0.03, green: 0.04, blue: 0.07, alpha: 1.0)
         mtkView.delegate = self
 
-        // Event-driven ProMotion CADisplayLink (120Hz when dirty, zero draw calls when idle!)
         let link = CADisplayLink(target: self, selector: #selector(onDisplayLinkTick))
         link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
         link.add(to: .main, forMode: .common)
@@ -149,10 +167,40 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         lock.unlock()
     }
 
+    func clampPanOffset(_ raw: SIMD2<Float>, forZoom z: Float? = nil) -> SIMD2<Float> {
+        let zoom = z ?? zoomScale
+        let sx = lastBaseScale.x * zoom
+        let sy = lastBaseScale.y * zoom
+        let maxX = max(0.0, sx - 1.0)
+        let maxY = max(0.0, sy - 1.0)
+        return SIMD2<Float>(
+            max(-maxX, min(maxX, raw.x)),
+            max(-maxY, min(maxY, raw.y))
+        )
+    }
+
+    func resetZoomAndPan() {
+        zoomScale = 1.0
+        panOffset = .zero
+        markDirty()
+    }
+
+    /// Lossless snapshot of the latest decoded remote desktop frame (no HUD / floating ball).
+    func captureCurrentFrameImage() -> UIImage? {
+        lock.lock()
+        let pb = latestPixelBuffer
+        lock.unlock()
+        guard let pixelBuffer = pb else { return nil }
+        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+        guard let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent) else {
+            return nil
+        }
+        return UIImage(cgImage: cgImage)
+    }
+
     func enqueue(_ pixelBuffer: CVPixelBuffer, isFullRange: Bool = true, isHdr10: Bool = false) {
         lock.lock()
         if smoothPacing {
-            // Smooth anti-jitter mode (VoidLink style): cap ring queue at 2 frames so jitter is absorbed without adding latency
             if smoothQueue.count >= 2 {
                 smoothQueue.removeFirst()
             }
@@ -213,13 +261,52 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
     }
 
     func updateCursorPosition(shapeId: UInt32, xNorm: UInt16, yNorm: UInt16) {
+        let nx = Float(xNorm) / 65535.0
+        let ny = Float(yNorm) / 65535.0
+
         lock.lock()
         activeCursorShapeId = shapeId
         cursorVisible = (shapeId != 0)
-        cursorNormX = Float(xNorm) / 65535.0
-        cursorNormY = Float(yNorm) / 65535.0
+        cursorNormX = nx
+        cursorNormY = ny
         dirty = true
         lock.unlock()
+
+        // Smooth edge Auto-Pan when user is zoomed into a corner of a 2K/4K desktop
+        if zoomScale > 1.05 {
+            DispatchQueue.main.async { [weak self] in
+                self?.autoPanTowardCursor(nx: nx, ny: ny)
+            }
+        }
+    }
+
+    private func autoPanTowardCursor(nx: Float, ny: Float) {
+        guard zoomScale > 1.05 else { return }
+        let sx = lastBaseScale.x * zoomScale
+        let sy = lastBaseScale.y * zoomScale
+        var offset = panOffset
+        let cursorNdcX = -sx + offset.x + nx * (2.0 * sx)
+        let cursorNdcY = sy + offset.y - ny * (2.0 * sy)
+        let edge: Float = 0.76 // outer 12% zone
+        var changed = false
+
+        if cursorNdcX > edge {
+            offset.x -= (cursorNdcX - edge) * 0.45
+            changed = true
+        } else if cursorNdcX < -edge {
+            offset.x += (-edge - cursorNdcX) * 0.45
+            changed = true
+        }
+        if cursorNdcY > edge {
+            offset.y -= (cursorNdcY - edge) * 0.45
+            changed = true
+        } else if cursorNdcY < -edge {
+            offset.y += (-edge - cursorNdcY) * 0.45
+            changed = true
+        }
+        if changed {
+            panOffset = clampPanOffset(offset)
+        }
     }
 
     @objc private func onDisplayLinkTick() {
@@ -278,7 +365,6 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         let yFormat: MTLPixelFormat = is10Bit ? .r16Unorm : .r8Unorm
         let uvFormat: MTLPixelFormat = is10Bit ? .rg16Unorm : .rg8Unorm
 
-        // Dynamic plane dimensions automatically support BOTH 4:2:0 (w/2 x h/2) AND true 4:4:4 (w x h)!
         let planeCount = CVPixelBufferGetPlaneCount(pb)
         let uvW = planeCount >= 2 ? max(CVPixelBufferGetWidthOfPlane(pb, 1), 1) : max(width / 2, 1)
         let uvH = planeCount >= 2 ? max(CVPixelBufferGetHeightOfPlane(pb, 1), 1) : max(height / 2, 1)
@@ -302,32 +388,35 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         let viewAspect = viewW / viewH
         let videoAspect = Float(vSize.width / max(vSize.height, 1))
 
-        var sx: Float = 1.0
-        var sy: Float = 1.0
+        var baseSx: Float = 1.0
+        var baseSy: Float = 1.0
         if fillScreen {
             if videoAspect > viewAspect {
-                sx = videoAspect / viewAspect
+                baseSx = videoAspect / viewAspect
             } else {
-                sy = viewAspect / videoAspect
+                baseSy = viewAspect / videoAspect
             }
         } else {
             if videoAspect > viewAspect {
-                sy = viewAspect / videoAspect
+                baseSy = viewAspect / videoAspect
             } else {
-                sx = videoAspect / viewAspect
+                baseSx = videoAspect / viewAspect
             }
         }
+        lastBaseScale = SIMD2<Float>(baseSx, baseSy)
 
-        sx *= zoomScale
-        sy *= zoomScale
+        let sx = baseSx * zoomScale
+        let sy = baseSy * zoomScale
+        let clampedPan = clampPanOffset(panOffset, forZoom: zoomScale)
+        let finalOffset = SIMD2<Float>(clampedPan.x, clampedPan.y + keyboardShiftNdcY)
 
         let rectW = CGFloat(sx)
         let rectH = CGFloat(sy)
-        let rectX = CGFloat(0.5 - sx * 0.5 + panOffset.x * 0.5)
-        let rectY = CGFloat(0.5 - sy * 0.5 - panOffset.y * 0.5)
+        let rectX = CGFloat(0.5 - sx * 0.5 + finalOffset.x * 0.5)
+        let rectY = CGFloat(0.5 - sy * 0.5 - finalOffset.y * 0.5)
         renderedRectNormalized = CGRect(x: rectX, y: rectY, width: rectW, height: rectH)
 
-        var xf = MetalViewTransform(scale: SIMD2<Float>(sx, sy), offset: panOffset)
+        var xf = MetalViewTransform(scale: SIMD2<Float>(sx, sy), offset: finalOffset)
         var edrHeadroom: Float = 1.0
         if (hdr10 || is10Bit), let metalLayer = view.layer as? CAMetalLayer {
             let potential = Float(view.window?.screen.potentialEDRHeadroom ?? UIScreen.main.potentialEDRHeadroom)
@@ -355,17 +444,18 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         enc.setFragmentBytes(&colorParams, length: MemoryLayout<MetalColorParams>.stride, index: 0)
         enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
 
-        // Pass 2: Independent 120Hz Hardware Cursor Overlay
+        // Pass 2: Independent 120Hz Hardware Cursor Overlay (with mobile adaptive scaling)
         if let cPipe = cursorPipelineState, let cursor = cEntry {
-            let videoLeftNdc = -sx + panOffset.x
-            let videoTopNdc = sy + panOffset.y
+            let videoLeftNdc = -sx + finalOffset.x
+            let videoTopNdc = sy + finalOffset.y
             let videoSpanX = 2.0 * sx
             let videoSpanY = 2.0 * sy
 
-            let cursorWFrac = Float(cursor.width) / max(Float(vSize.width), 1.0)
-            let cursorHFrac = Float(cursor.height) / max(Float(vSize.height), 1.0)
-            let hotXFrac = Float(cursor.hotspotX) / max(Float(vSize.width), 1.0)
-            let hotYFrac = Float(cursor.hotspotY) / max(Float(vSize.height), 1.0)
+            let cScale = max(0.8, min(2.4, cursorScale))
+            let cursorWFrac = (Float(cursor.width) * cScale) / max(Float(vSize.width), 1.0)
+            let cursorHFrac = (Float(cursor.height) * cScale) / max(Float(vSize.height), 1.0)
+            let hotXFrac = (Float(cursor.hotspotX) * cScale) / max(Float(vSize.width), 1.0)
+            let hotYFrac = (Float(cursor.hotspotY) * cScale) / max(Float(vSize.height), 1.0)
 
             let halfW = cursorWFrac * videoSpanX * 0.5
             let halfH = cursorHFrac * videoSpanY * 0.5

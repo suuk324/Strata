@@ -136,6 +136,7 @@ final class LumaStreamSession: ObservableObject {
     @Published var verifiedIdentityPubB64: String?
     @Published var latestThumbnailB64: String?
     @Published var latestHostNotice: String?
+    @Published var wanDiagnosticHint: String?
     @Published var remoteFileEntries: [FileEntryInfo] = []
     @Published var fileTransferStatus: String?
     @Published var terminalOutput: String = ""
@@ -365,6 +366,17 @@ final class LumaStreamSession: ObservableObject {
                     self.netQueue.async {
                         guard !self.handshakeCompleted, !self.userRequestedDisconnect else { return }
                         var discovered: [(String, UInt16, String, Bool)] = []
+                        let hasPublicV6 = !beacon.ipv6Addrs.isEmpty
+                        let hasRelay = (beacon.turnRelayAddr != nil && !(beacon.turnRelayAddr?.isEmpty ?? true))
+                        let hint: String?
+                        if !hasPublicV6 && !hasRelay {
+                            hint = "电脑已在线但尚未检测到公网 IPv6 且未配置自定义中继；若出门使用 5G 处于严格 NAT 环境可能直连受阻，建议回到电脑端完成「一键网络初始化」或 1 分钟配置免费 Cloudflare 中继。"
+                        } else if hasPublicV6 && !hasRelay {
+                            hint = "电脑已发布公网 IPv6 地址；若当前手机网络不支持 IPv6 且直连受阻，可在电脑端配置免费 Cloudflare 中继兜底。"
+                        } else {
+                            hint = nil
+                        }
+                        DispatchQueue.main.async { self.wanDiagnosticHint = hint }
                         for ip in beacon.lanIpv4s where ip != "127.0.0.1" {
                             discovered.append((ip, beacon.mediaPort, "局域网", false))
                         }
@@ -1067,6 +1079,48 @@ final class LumaStreamSession: ObservableObject {
             )
             self.sendControlMessage(.updateStreamConfig, body: upd)
             self.flushArqOnNetQueue()
+        }
+    }
+
+    func updateFullRangeSdr(_ fullRange: Bool) {
+        netQueue.async { [weak self] in
+            guard let self = self, self.authenticated, let req = self.targetStreamReq else { return }
+            let next = StartStreamRequest(
+                displayIndex: req.displayIndex,
+                codec: req.codec,
+                width: req.width,
+                height: req.height,
+                fps: req.fps,
+                bitrateKbps: req.bitrateKbps,
+                audioCodec: req.audioCodec,
+                fecEnabled: req.fecEnabled,
+                fullRangeSdr: fullRange,
+                hdr10: req.hdr10,
+                yuv444: req.yuv444,
+                hardwareCursor: req.hardwareCursor
+            )
+            self.targetStreamReq = next
+            self.sendControlMessage(.startStream, body: next)
+            self.flushArqOnNetQueue()
+        }
+    }
+
+    func handleForegroundResume(localAudioMuted: Bool) {
+        if !localAudioMuted {
+            audioPlayer.ensureRunningIfNeeded()
+        }
+        netQueue.async { [weak self] in
+            guard let self = self, !self.userRequestedDisconnect, self.authenticated, self.udpConn != nil else { return }
+            let resumeTs = CFAbsoluteTimeGetCurrent()
+            self.sendUdpPing()
+            self.sendEncryptedUdp(channel: .keyframeReq, plaintext: Data([1]))
+            // Fast 1.8s probe: if iOS backgrounding broke the UDP socket, silently reconnect immediately instead of waiting 5s
+            self.netQueue.asyncAfter(deadline: .now() + 1.8) { [weak self] in
+                guard let self = self, !self.userRequestedDisconnect, self.authenticated else { return }
+                if self.lastRxPacketTime < resumeTs {
+                    self.scheduleReconnectOrFail(reason: "切回前台快速恢复连接")
+                }
+            }
         }
     }
 

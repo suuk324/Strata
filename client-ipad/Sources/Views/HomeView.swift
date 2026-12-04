@@ -769,6 +769,14 @@ struct HomeView: View {
                 }
 
                 Section("操控与外设") {
+                    if UIDevice.current.userInterfaceIdiom == .phone {
+                        Picker("进远控默认屏幕方向", selection: $appState.preferences.streamOrientationMode) {
+                            ForEach(StreamOrientationMode.allCases) { mode in
+                                Text(mode.rawValue).tag(mode)
+                            }
+                        }
+                    }
+                    Toggle("指针模式显示虚拟左/右/拖键", isOn: $appState.preferences.showVirtualMouseButtons)
                     Toggle("切回 App 自动同步剪贴板", isOn: $appState.preferences.autoClipboardSync)
                     Toggle("双指自然滚动方向", isOn: $appState.preferences.naturalScrolling)
                     Toggle("妙控键盘 fn / 地球仪映射为 Esc", isOn: $appState.preferences.fnMapsToEsc)
@@ -812,7 +820,7 @@ struct HomeView: View {
                         }
                     }
                 } footer: {
-                    Text("Strata 叠境 v2.1.0 · 端到端加密零月费远程桌面")
+                    Text("Strata 叠境 v2.3.0 · 端到端加密零月费远程桌面")
                 }
             }
             .navigationTitle("我的")
@@ -831,6 +839,8 @@ struct HomeView: View {
             .onChange(of: appState.preferences.autoClipboardSync) { _ in appState.savePreferences() }
             .onChange(of: appState.preferences.naturalScrolling) { _ in appState.savePreferences() }
             .onChange(of: appState.preferences.gyroAimEnabled) { _ in appState.savePreferences() }
+            .onChange(of: appState.preferences.streamOrientationMode) { _ in appState.savePreferences() }
+            .onChange(of: appState.preferences.showVirtualMouseButtons) { _ in appState.savePreferences() }
         }
     }
 

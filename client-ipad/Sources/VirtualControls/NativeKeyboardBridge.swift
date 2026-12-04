@@ -1,0 +1,434 @@
+import SwiftUI
+import UIKit
+
+enum ActiveKeyboardMode: Equatable {
+    case hidden
+    case nativeIme
+    case pcFull
+}
+
+/// SwiftUI wrapper around an invisible `ZeroLatencyImeTextView` that pulls up the real iOS
+/// system keyboard (Chinese Pinyin / Wubi / Handwriting / Voice / English / Emoji) and streams
+/// committed text, Backspace, Enter, and modifier+key combos straight to Windows with 0ms relay!
+struct NativeKeyboardBridgeView: UIViewRepresentable {
+    @Binding var mode: ActiveKeyboardMode
+    let sendInput: ([InputEvent]) -> Void
+    let onSendClipboard: () -> Void
+    let onSendCtrlAltDel: () -> Void
+    let onKeyboardHeightChanged: (CGFloat) -> Void
+
+    func makeUIView(context: Context) -> ZeroLatencyImeHostView {
+        let host = ZeroLatencyImeHostView()
+        host.sendInput = sendInput
+        host.onSendClipboard = onSendClipboard
+        host.onSendCtrlAltDel = onSendCtrlAltDel
+        host.onSwitchToPcKeyboard = {
+            DispatchQueue.main.async {
+                mode = .pcFull
+            }
+        }
+        host.onDismissKeyboard = {
+            DispatchQueue.main.async {
+                if mode == .nativeIme {
+                    mode = .hidden
+                }
+            }
+        }
+        host.onKeyboardHeightChanged = onKeyboardHeightChanged
+        return host
+    }
+
+    func updateUIView(_ uiView: ZeroLatencyImeHostView, context: Context) {
+        uiView.sendInput = sendInput
+        uiView.onSendClipboard = onSendClipboard
+        uiView.onSendCtrlAltDel = onSendCtrlAltDel
+        uiView.onKeyboardHeightChanged = onKeyboardHeightChanged
+        uiView.setNativeKeyboardActive(mode == .nativeIme)
+    }
+}
+
+final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
+    var sendInput: (([InputEvent]) -> Void)?
+    var onSendClipboard: (() -> Void)?
+    var onSendCtrlAltDel: (() -> Void)?
+    var onSwitchToPcKeyboard: (() -> Void)?
+    var onDismissKeyboard: (() -> Void)?
+    var onKeyboardHeightChanged: ((CGFloat) -> Void)?
+
+    private let textView = ZeroLatencyImeTextView()
+    private var stickyCtrl = false
+    private var stickyAlt = false
+    private var stickyShift = false
+    private var stickyWin = false
+    private var stickyButtons: [String: UIButton] = [:]
+    private var isFlushing = false
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isUserInteractionEnabled = false
+
+        textView.frame = CGRect(x: -240, y: 0, width: 120, height: 34)
+        textView.alpha = 0.01
+        textView.autocorrectionType = .default
+        textView.autocapitalizationType = .none
+        textView.spellCheckingType = .no
+        textView.smartQuotesType = .no
+        textView.smartDashesType = .no
+        textView.smartInsertDeleteType = .no
+        textView.keyboardAppearance = .dark
+        textView.returnKeyType = .default
+        textView.delegate = self
+        textView.onUnmarkedBackspace = { [weak self] in
+            self?.sendHardwareKey(scancode: 0x0E, extended: false)
+        }
+        textView.inputAccessoryView = buildAccessoryToolbar()
+        addSubview(textView)
+
+        let nc = NotificationCenter.default
+        nc.addObserver(self, selector: #selector(handleKeyboardFrameChange(_:)), name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleKeyboardHide(_:)), name: UIResponder.keyboardWillHideNotification, object: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        releaseAllStickyModifiers()
+    }
+
+    func setNativeKeyboardActive(_ active: Bool) {
+        if active {
+            if !textView.isFirstResponder {
+                DispatchQueue.main.async { [weak self] in
+                    self?.textView.becomeFirstResponder()
+                }
+            }
+        } else {
+            if textView.isFirstResponder {
+                releaseAllStickyModifiers()
+                DispatchQueue.main.async { [weak self] in
+                    self?.textView.resignFirstResponder()
+                }
+            }
+        }
+    }
+
+    // MARK: - Keyboard Height Notification (Viewport Avoidance)
+
+    @objc private func handleKeyboardFrameChange(_ note: Notification) {
+        guard let info = note.userInfo,
+              let endFrame = info[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
+        let screenH = window?.screen.bounds.height ?? UIScreen.main.bounds.height
+        let visibleH = max(0, screenH - endFrame.origin.y)
+        DispatchQueue.main.async { [weak self] in
+            self?.onKeyboardHeightChanged?(visibleH)
+        }
+    }
+
+    @objc private func handleKeyboardHide(_ note: Notification) {
+        releaseAllStickyModifiers()
+        DispatchQueue.main.async { [weak self] in
+            self?.onKeyboardHeightChanged?(0)
+            self?.onDismissKeyboard?()
+        }
+    }
+
+    // MARK: - UITextViewDelegate (Zero-Delay Commit + Chinese Pinyin Safe)
+
+    func textViewDidChange(_ textView: UITextView) {
+        guard !isFlushing else { return }
+        // While user is composing Chinese Pinyin/Japanese candidates, do not transmit yet!
+        guard textView.markedTextRange == nil else { return }
+        let committed = textView.text ?? ""
+        guard !committed.isEmpty else { return }
+
+        isFlushing = true
+        textView.text = ""
+        isFlushing = false
+
+        dispatchCommittedText(committed)
+    }
+
+    private func dispatchCommittedText(_ text: String) {
+        if text == "\n" {
+            sendHardwareKey(scancode: 0x1C, extended: false)
+            releaseStickyAfterComboIfNeeded()
+            return
+        }
+        if text == "\t" {
+            sendHardwareKey(scancode: 0x0F, extended: false)
+            releaseStickyAfterComboIfNeeded()
+            return
+        }
+
+        // If Ctrl / Alt / Win sticky modifier is armed and user tapped a single ASCII key (e.g. Ctrl + C),
+        // convert to real hardware scancode so Windows shortcuts work natively from the iOS keyboard!
+        if (stickyCtrl || stickyAlt || stickyWin), text.count == 1,
+           let ascii = text.lowercased().first,
+           let sc = Self.asciiScancodeMap[ascii] {
+            sendHardwareKey(scancode: sc, extended: false)
+            releaseStickyAfterComboIfNeeded()
+            return
+        }
+
+        // Split around newlines so pasted/dictated multi-line text presses real Enter between lines
+        if text.contains("\n") {
+            let parts = text.components(separatedBy: "\n")
+            var events: [InputEvent] = []
+            for (i, part) in parts.enumerated() {
+                if !part.isEmpty {
+                    events.append(.unicodeText(text: part))
+                }
+                if i < parts.count - 1 {
+                    events.append(.keyEvent(vk: 0, scancode: 0x1C, down: true, extended: false))
+                    events.append(.keyEvent(vk: 0, scancode: 0x1C, down: false, extended: false))
+                }
+            }
+            if !events.isEmpty { sendInput?(events) }
+        } else {
+            sendInput?([.unicodeText(text: text)])
+        }
+        releaseStickyAfterComboIfNeeded()
+    }
+
+    private func sendHardwareKey(scancode: UInt16, extended: Bool) {
+        sendInput?([
+            .keyEvent(vk: 0, scancode: scancode, down: true, extended: extended),
+            .keyEvent(vk: 0, scancode: scancode, down: false, extended: extended)
+        ])
+    }
+
+    private func sendCombo(_ keys: [(UInt16, Bool)]) {
+        StrataHaptics.light()
+        var evs: [InputEvent] = []
+        for k in keys { evs.append(.keyEvent(vk: 0, scancode: k.0, down: true, extended: k.1)) }
+        for k in keys.reversed() { evs.append(.keyEvent(vk: 0, scancode: k.0, down: false, extended: k.1)) }
+        sendInput?(evs)
+    }
+
+    private func toggleSticky(_ name: String, scancode: UInt16, extended: Bool) {
+        StrataHaptics.selection()
+        let next: Bool
+        switch name {
+        case "Ctrl": stickyCtrl.toggle(); next = stickyCtrl
+        case "Alt": stickyAlt.toggle(); next = stickyAlt
+        case "Shift": stickyShift.toggle(); next = stickyShift
+        case "Win": stickyWin.toggle(); next = stickyWin
+        default: return
+        }
+        sendInput?([.keyEvent(vk: 0, scancode: scancode, down: next, extended: extended)])
+        refreshStickyButtonVisuals()
+    }
+
+    private func releaseStickyAfterComboIfNeeded() {
+        guard stickyCtrl || stickyAlt || stickyShift || stickyWin else { return }
+        releaseAllStickyModifiers()
+    }
+
+    private func releaseAllStickyModifiers() {
+        var evs: [InputEvent] = []
+        if stickyCtrl { stickyCtrl = false; evs.append(.keyEvent(vk: 0, scancode: 0x1D, down: false, extended: false)) }
+        if stickyAlt { stickyAlt = false; evs.append(.keyEvent(vk: 0, scancode: 0x38, down: false, extended: false)) }
+        if stickyShift { stickyShift = false; evs.append(.keyEvent(vk: 0, scancode: 0x2A, down: false, extended: false)) }
+        if stickyWin { stickyWin = false; evs.append(.keyEvent(vk: 0, scancode: 0x5B, down: false, extended: true)) }
+        if !evs.isEmpty { sendInput?(evs) }
+        refreshStickyButtonVisuals()
+    }
+
+    private func refreshStickyButtonVisuals() {
+        let states: [String: Bool] = [
+            "Ctrl": stickyCtrl,
+            "Alt": stickyAlt,
+            "Shift": stickyShift,
+            "Win": stickyWin
+        ]
+        for (k, btn) in stickyButtons {
+            let active = states[k] ?? false
+            btn.backgroundColor = active
+                ? UIColor(red: 0.16, green: 0.50, blue: 1.0, alpha: 0.95)
+                : UIColor.white.withAlphaComponent(0.14)
+        }
+    }
+
+    // MARK: - 42pt Frosted Native Accessory Bar Glued to Top of iOS Keyboard
+
+    private func buildAccessoryToolbar() -> UIView {
+        let bar = UIInputView(frame: CGRect(x: 0, y: 0, width: UIScreen.main.bounds.width, height: 44), inputViewStyle: .keyboard)
+        bar.allowsSelfSizing = true
+
+        let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterialDark))
+        blur.translatesAutoresizingMaskIntoConstraints = false
+        bar.addSubview(blur)
+        NSLayoutConstraint.activate([
+            blur.leadingAnchor.constraint(equalTo: bar.leadingAnchor),
+            blur.trailingAnchor.constraint(equalTo: bar.trailingAnchor),
+            blur.topAnchor.constraint(equalTo: bar.topAnchor),
+            blur.bottomAnchor.constraint(equalTo: bar.bottomAnchor),
+            bar.heightAnchor.constraint(equalToConstant: 44)
+        ])
+
+        let outer = UIStackView()
+        outer.axis = .horizontal
+        outer.spacing = 6
+        outer.alignment = .center
+        outer.translatesAutoresizingMaskIntoConstraints = false
+        blur.contentView.addSubview(outer)
+        NSLayoutConstraint.activate([
+            outer.leadingAnchor.constraint(equalTo: blur.contentView.safeAreaLayoutGuide.leadingAnchor, constant: 6),
+            outer.trailingAnchor.constraint(equalTo: blur.contentView.safeAreaLayoutGuide.trailingAnchor, constant: -6),
+            outer.topAnchor.constraint(equalTo: blur.contentView.topAnchor, constant: 4),
+            outer.bottomAnchor.constraint(equalTo: blur.contentView.bottomAnchor, constant: -4)
+        ])
+
+        // Pinned Left: Switch to PC Full Keyboard
+        let pcBtn = makeKeyButton(title: "PC键盘", bg: UIColor(red: 0.16, green: 0.50, blue: 1.0, alpha: 0.38)) { [weak self] in
+            StrataHaptics.light()
+            self?.releaseAllStickyModifiers()
+            self?.textView.resignFirstResponder()
+            self?.onSwitchToPcKeyboard?()
+        }
+        outer.addArrangedSubview(pcBtn)
+
+        // Scrollable Middle: Esc / Tab / Modifiers / Arrows / Combos
+        let scroll = UIScrollView()
+        scroll.showsHorizontalScrollIndicator = false
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        let stack = UIStackView()
+        stack.axis = .horizontal
+        stack.spacing = 5
+        stack.alignment = .center
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        scroll.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
+            stack.heightAnchor.constraint(equalTo: scroll.frameLayoutGuide.heightAnchor)
+        ])
+        outer.addArrangedSubview(scroll)
+
+        stack.addArrangedSubview(makeKeyButton(title: "Esc") { [weak self] in
+            StrataHaptics.light()
+            self?.sendHardwareKey(scancode: 0x01, extended: false)
+        })
+        stack.addArrangedSubview(makeKeyButton(title: "Tab") { [weak self] in
+            StrataHaptics.light()
+            self?.sendHardwareKey(scancode: 0x0F, extended: false)
+        })
+
+        for mod in [("Ctrl", UInt16(0x1D), false), ("Alt", UInt16(0x38), false), ("Shift", UInt16(0x2A), false), ("Win", UInt16(0x5B), true)] {
+            let b = makeKeyButton(title: mod.0) { [weak self] in
+                self?.toggleSticky(mod.0, scancode: mod.1, extended: mod.2)
+            }
+            stickyButtons[mod.0] = b
+            stack.addArrangedSubview(b)
+        }
+
+        for arrow in [("←", UInt16(0x4B)), ("↑", UInt16(0x48)), ("↓", UInt16(0x50)), ("→", UInt16(0x4D))] {
+            stack.addArrangedSubview(makeKeyButton(title: arrow.0) { [weak self] in
+                StrataHaptics.light()
+                self?.sendHardwareKey(scancode: arrow.1, extended: true)
+            })
+        }
+
+        stack.addArrangedSubview(makeKeyButton(title: "Del") { [weak self] in
+            StrataHaptics.light()
+            self?.sendHardwareKey(scancode: 0x53, extended: true)
+        })
+        stack.addArrangedSubview(makeKeyButton(title: "复制") { [weak self] in
+            self?.sendCombo([(0x1D, false), (0x2E, false)])
+        })
+        stack.addArrangedSubview(makeKeyButton(title: "粘贴") { [weak self] in
+            self?.sendCombo([(0x1D, false), (0x2F, false)])
+        })
+        stack.addArrangedSubview(makeKeyButton(title: "撤销") { [weak self] in
+            self?.sendCombo([(0x1D, false), (0x2C, false)])
+        })
+        stack.addArrangedSubview(makeKeyButton(title: "全选") { [weak self] in
+            self?.sendCombo([(0x1D, false), (0x1E, false)])
+        })
+        stack.addArrangedSubview(makeKeyButton(title: "Alt+Tab") { [weak self] in
+            self?.sendCombo([(0x38, false), (0x0F, false)])
+        })
+        stack.addArrangedSubview(makeKeyButton(title: "桌面") { [weak self] in
+            self?.sendCombo([(0x5B, true), (0x20, false)])
+        })
+        stack.addArrangedSubview(makeKeyButton(title: "剪贴板") { [weak self] in
+            StrataHaptics.light()
+            self?.onSendClipboard?()
+        })
+        stack.addArrangedSubview(makeKeyButton(title: "CAD", bg: UIColor.systemRed.withAlphaComponent(0.38)) { [weak self] in
+            StrataHaptics.medium()
+            self?.onSendCtrlAltDel?()
+        })
+
+        // Pinned Right: Hide Keyboard
+        let hideBtn = makeKeyButton(title: "收起", bg: UIColor.white.withAlphaComponent(0.18)) { [weak self] in
+            StrataHaptics.light()
+            self?.releaseAllStickyModifiers()
+            self?.textView.resignFirstResponder()
+            self?.onDismissKeyboard?()
+        }
+        outer.addArrangedSubview(hideBtn)
+
+        return bar
+    }
+
+    private func makeKeyButton(title: String, bg: UIColor = UIColor.white.withAlphaComponent(0.14), action: @escaping () -> Void) -> UIButton {
+        let btn = ClosureKeyButton(type: .system)
+        btn.setTitle(title, for: .normal)
+        btn.setTitleColor(.white, for: .normal)
+        btn.titleLabel?.font = .systemFont(ofSize: 12, weight: .semibold)
+        btn.backgroundColor = bg
+        btn.layer.cornerRadius = 7
+        btn.contentEdgeInsets = UIEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
+        btn.onTap = action
+        btn.setContentHuggingPriority(.required, for: .horizontal)
+        btn.setContentCompressionResistancePriority(.required, for: .horizontal)
+        return btn
+    }
+
+    private static let asciiScancodeMap: [Character: UInt16] = [
+        "1": 0x02, "2": 0x03, "3": 0x04, "4": 0x05, "5": 0x06,
+        "6": 0x07, "7": 0x08, "8": 0x09, "9": 0x0A, "0": 0x0B,
+        "-": 0x0C, "=": 0x0D,
+        "q": 0x10, "w": 0x11, "e": 0x12, "r": 0x13, "t": 0x14,
+        "y": 0x15, "u": 0x16, "i": 0x17, "o": 0x18, "p": 0x19,
+        "[": 0x1A, "]": 0x1B,
+        "a": 0x1E, "s": 0x1F, "d": 0x20, "f": 0x21, "g": 0x22,
+        "h": 0x23, "j": 0x24, "k": 0x25, "l": 0x26, ";": 0x27, "'": 0x28, "`": 0x29,
+        "\\": 0x2B,
+        "z": 0x2C, "x": 0x2D, "c": 0x2E, "v": 0x2F, "b": 0x30,
+        "n": 0x31, "m": 0x32, ",": 0x33, ".": 0x34, "/": 0x35,
+        " ": 0x39
+    ]
+}
+
+private final class ZeroLatencyImeTextView: UITextView {
+    var onUnmarkedBackspace: (() -> Void)?
+
+    override func deleteBackward() {
+        if markedTextRange != nil || !(text ?? "").isEmpty {
+            super.deleteBackward()
+        } else {
+            onUnmarkedBackspace?()
+        }
+    }
+}
+
+private final class ClosureKeyButton: UIButton {
+    var onTap: (() -> Void)?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        addTarget(self, action: #selector(handleTap), for: .touchUpInside)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    @objc private func handleTap() {
+        onTap?()
+    }
+}

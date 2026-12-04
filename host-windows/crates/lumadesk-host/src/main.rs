@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -61,9 +61,17 @@ struct UiShared {
     virtual_audio_sink: Option<String>,
     thumb_bytes: Mutex<Vec<u8>>,
     snapshot_json: Mutex<Vec<u8>>,
+    firewall_rule_ok: AtomicBool,
+    ipv6_binding_disabled: AtomicBool,
 }
 
 impl UiShared {
+    fn refresh_system_net_checks(&self) {
+        self.firewall_rule_ok
+            .store(probe_firewall_rule_ok(), Ordering::Relaxed);
+        self.ipv6_binding_disabled
+            .store(probe_ipv6_binding_disabled(), Ordering::Relaxed);
+    }
     fn get_thumbnail_jpeg(&self) -> Vec<u8> {
         self.thumb_bytes.lock().unwrap().clone()
     }
@@ -168,6 +176,8 @@ fn build_snapshot(shared: &UiShared) -> HostRuntimeSnapshot {
     network_health.turn_relay_addr = turn_relay_addr;
     network_health.supports_hdr10 = nv_caps.supports_hdr10();
     network_health.supports_yuv444 = nv_caps.supports_yuv444();
+    network_health.firewall_rule_ok = shared.firewall_rule_ok.load(Ordering::Relaxed);
+    network_health.ipv6_binding_disabled = shared.ipv6_binding_disabled.load(Ordering::Relaxed);
     if network_health.turn_relay_active {
         if let Some(ref addr) = network_health.turn_relay_addr {
             network_health.ipv6_diagnostic = format!(
@@ -356,12 +366,32 @@ fn handle_custom_protocol(
         }
         ("POST", "/api/firewall") => {
             let srv_fw = server.clone();
+            let s_bg = shared.clone();
             std::thread::spawn(move || {
                 let msg = configure_windows_firewall(&srv_fw);
                 info!("Firewall action completed: {msg}");
+                s_bg.refresh_system_net_checks();
+                s_bg.refresh_snapshot_now();
             });
             let body = serde_json::json!({
                 "message": "已弹出管理员权限窗口，确认后将自动放行 UDP 47990 端口！"
+            })
+            .to_string();
+            build_resp(200, "application/json; charset=utf-8", body.into_bytes())
+        }
+        ("POST", "/api/network-init") => {
+            let srv_init = server.clone();
+            let s_bg = shared.clone();
+            std::thread::spawn(move || {
+                let msg = run_one_click_network_init(&srv_init);
+                info!("One-click network init completed: {msg}");
+                std::thread::sleep(Duration::from_millis(1600));
+                s_bg.refresh_system_net_checks();
+                s_bg.refresh_snapshot_now();
+            });
+            let body = serde_json::json!({
+                "ok": true,
+                "message": "已弹出管理员确认窗口，同意后将一次性永久开启 IPv6 并放行防火墙（重启电脑后同样永久生效）！"
             })
             .to_string();
             build_resp(200, "application/json; charset=utf-8", body.into_bytes())
@@ -371,6 +401,7 @@ fn handle_custom_protocol(
             std::thread::spawn(move || {
                 enable_windows_ipv6_binding();
                 std::thread::sleep(Duration::from_secs(2));
+                s_bg.refresh_system_net_checks();
                 s_bg.refresh_snapshot_now();
             });
             let body = serde_json::json!({
@@ -571,6 +602,59 @@ fn handle_custom_protocol(
             build_resp(200, "application/json; charset=utf-8", body)
         }
         _ => build_resp(404, "text/plain", b"Not Found".to_vec()),
+    }
+}
+
+fn probe_firewall_rule_ok() -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new("netsh")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["advfirewall", "firewall", "show", "rule", "name=Strata UDP"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(true)
+}
+
+fn probe_ipv6_binding_disabled() -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let script = "$a = Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object {$_.Status -eq 'Up'}; \
+                  if ($a) { $d = $a | Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Where-Object {-not $_.Enabled}; \
+                  if ($d) { 'DISABLED' } else { 'OK' } } else { 'OK' }";
+    std::process::Command::new("powershell")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-NoProfile", "-Command", script])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "DISABLED")
+        .unwrap_or(false)
+}
+
+fn run_one_click_network_init(server: &HostServer) -> String {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let port = server.store.state().settings.media_port;
+    let script = format!(
+        "Enable-NetAdapterBinding -Name '*' -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue; \
+         netsh advfirewall firewall delete rule name=\"LumaDesk TCP\" >$null 2>&1; \
+         netsh advfirewall firewall delete rule name=\"LumaDesk UDP\" >$null 2>&1; \
+         netsh advfirewall firewall delete rule name=\"Strata UDP\" >$null 2>&1; \
+         netsh advfirewall firewall add rule name=\"Strata UDP\" dir=in action=allow protocol=UDP localport=5353,47988,{port}"
+    );
+    let status = std::process::Command::new("powershell")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args([
+            "-NoProfile",
+            "-Command",
+            &format!(
+                "Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile -Command \"{}\"' -Wait",
+                script.replace('"', "\\\"")
+            ),
+        ])
+        .status();
+    match status {
+        Ok(s) if s.success() => format!("已永久启用 IPv6 并放行 UDP 5353,47988,{port}"),
+        _ => "管理员初始化取消或失败".to_string(),
     }
 }
 
@@ -793,6 +877,8 @@ fn run_app(headless: bool) -> Result<()> {
         virtual_audio_sink,
         thumb_bytes: Mutex::new(Vec::new()),
         snapshot_json: Mutex::new(Vec::new()),
+        firewall_rule_ok: AtomicBool::new(true),
+        ipv6_binding_disabled: AtomicBool::new(false),
     });
 
     // Dedicated background thread for snapshot & desktop thumbnail refresh.
@@ -802,6 +888,7 @@ fn run_app(headless: bool) -> Result<()> {
         std::thread::Builder::new()
             .name("lumadesk-ui-cache".into())
             .spawn(move || {
+                shared_bg.refresh_system_net_checks();
                 shared_bg.refresh_snapshot_now();
                 shared_bg.refresh_thumbnail_now();
                 let mut tick: u64 = 0;

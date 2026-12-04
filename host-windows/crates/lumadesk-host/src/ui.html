@@ -209,6 +209,26 @@
   .page { display: none; }
   .page.active { display: block; }
 
+  .init-banner {
+    display: none; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 12px 16px; border-radius: 13px; margin-bottom: 14px;
+    background: var(--brand-soft); border: 1px solid rgba(22, 119, 255, 0.28);
+  }
+  .init-banner.show { display: flex; }
+  .init-banner-text { font-size: 12.5px; color: var(--text); line-height: 1.5; }
+  .init-banner-text strong { color: var(--brand); }
+  .wan-strip {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 11px 15px; border-radius: 13px; margin-bottom: 16px;
+    background: var(--surface); border: 1px solid var(--border);
+    box-shadow: var(--shadow-sm);
+  }
+  .wan-strip-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .wan-dot { width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; background: #10B981; }
+  .wan-dot.warn { background: #F59E0B; }
+  .wan-title { font-size: 13px; font-weight: 700; color: var(--text); }
+  .wan-desc { font-size: 11.5px; color: var(--text-2); margin-top: 2px; }
+
   .section-bar {
     display: flex; align-items: center; justify-content: space-between;
     margin-bottom: 14px;
@@ -438,7 +458,7 @@
       </div>
       <div>
         <div class="brand-name">Strata</div>
-        <div class="brand-sub">叠境 · 2.2</div>
+        <div class="brand-sub">叠境 · 2.3</div>
       </div>
     </div>
 
@@ -514,9 +534,27 @@
     <div class="content">
       <!-- ===== PAGE 1: 我的设备 ===== -->
       <section class="page active" id="page-devices">
+        <div class="init-banner" id="netInitBanner">
+          <div class="init-banner-text">
+            <strong>外网直连一键初始化：</strong><span id="netInitDesc">检测到防火墙或本机 IPv6 尚未初始化，点一次永久写入系统（重启电脑同样有效），出门在外随时稳连。</span>
+          </div>
+          <button class="btn btn-primary" onclick="runOneClickNetworkInit()">立即一键初始化</button>
+        </div>
+
+        <div class="wan-strip" id="wanReadinessCard">
+          <div class="wan-strip-left">
+            <span class="wan-dot" id="wanDot"></span>
+            <div>
+              <div class="wan-title" id="wanReadyTitle">出门外网可达性检测中...</div>
+              <div class="wan-desc" id="wanReadyDesc">正在自动检查公网 IPv6、STUN 穿透与自定义中继状态</div>
+            </div>
+          </div>
+          <button class="btn" id="wanActionBtn" style="display:none" onclick="openNetworkTurnSettings()">1 分钟配置免费中继</button>
+        </div>
+
         <div class="section-bar">
           <div class="section-title">本机电脑 <span class="section-sub">实时桌面缩略图 · 零黑屏安全采屏</span></div>
-          <button class="btn" onclick="setupFirewall()">一键放行防火墙</button>
+          <button class="btn" onclick="runOneClickNetworkInit()">一键网络初始化</button>
         </div>
 
         <div class="device-grid">
@@ -965,7 +1003,7 @@ async function copyText(text, label) {
 
 function switchPage(pageId, btn) {
   document.querySelectorAll('.nav-item').forEach(b => b.classList.remove('active'));
-  btn.classList.add('active');
+  if (btn) btn.classList.add('active');
   document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
   document.getElementById('page-' + pageId).classList.add('active');
   const titles = { devices: '我的设备', assist: '远程协助', files: '文件传输', settings: '设置中心' };
@@ -975,7 +1013,7 @@ function switchPage(pageId, btn) {
 
 function switchSubTab(id, btn) {
   document.querySelectorAll('.sub-tab').forEach(b => b.classList.remove('active'));
-  btn.classList.add('active');
+  if (btn) btn.classList.add('active');
   document.querySelectorAll('.set-pane').forEach(p => p.classList.remove('active'));
   document.getElementById('sub-' + id).classList.add('active');
 }
@@ -1102,6 +1140,20 @@ async function setupFirewall() {
   const res = await fetch('/api/firewall', { method: 'POST' });
   const j = await res.json();
   toast(j.message || '防火墙规则已处理');
+}
+
+async function runOneClickNetworkInit() {
+  const res = await fetch('/api/network-init', { method: 'POST' });
+  const j = await res.json();
+  toast(j.message || '正在执行一键网络初始化');
+  setTimeout(() => refreshAll(false), 2600);
+}
+
+function openNetworkTurnSettings() {
+  const navBtn = Array.from(document.querySelectorAll('.nav-item')).find(b => (b.getAttribute('onclick') || '').includes("'settings'"));
+  switchPage('settings', navBtn);
+  const subBtn = Array.from(document.querySelectorAll('.sub-tab')).find(b => (b.getAttribute('onclick') || '').includes("'network'"));
+  switchSubTab('network', subBtn);
 }
 
 async function enableIpv6() {
@@ -1337,6 +1389,59 @@ async function refreshAll(forceThumb) {
       pV6.className = 'mini-pill warn';
     }
     document.getElementById('pillBonjour').textContent = nh.bonjour_active ? '局域网已就绪' : '局域网广播';
+
+    // First-launch / Auto-check Init Banner & Out-of-Home WAN Readiness Card (P5)
+    const initBanner = document.getElementById('netInitBanner');
+    const initDesc = document.getElementById('netInitDesc');
+    const needFw = nh.firewall_rule_ok === false;
+    const needV6 = nh.ipv6_binding_disabled === true;
+    if (initBanner) {
+      if (needFw || needV6) {
+        initBanner.classList.add('show');
+        if (initDesc) {
+          const missing = [];
+          if (needV6) missing.push('开启物理网卡 IPv6');
+          if (needFw) missing.push('放行 Strata UDP 防火墙');
+          initDesc.textContent = `检测到尚未完成「${missing.join(' + ')}」，点击一次永久写入系统（重启电脑也永不失效），出门在外不失联。`;
+        }
+      } else {
+        initBanner.classList.remove('show');
+      }
+    }
+
+    const wanDot = document.getElementById('wanDot');
+    const wanTitle = document.getElementById('wanReadyTitle');
+    const wanDesc = document.getElementById('wanReadyDesc');
+    const wanBtn = document.getElementById('wanActionBtn');
+    if (wanDot && wanTitle && wanDesc && wanBtn) {
+      const isSym = (nh.nat_type || '').includes('Symmetric');
+      if (nh.has_global_ipv6) {
+        wanDot.className = 'wan-dot';
+        wanTitle.textContent = '外网已就绪 · 公网 IPv6 满速直连（已永久生效）';
+        wanDesc.textContent = '出门使用 5G 或异地 Wi-Fi 可直接高速连接本机，无需任何额外操作。';
+        wanBtn.style.display = 'none';
+      } else if (nh.turn_relay_active) {
+        wanDot.className = 'wan-dot';
+        wanTitle.textContent = '外网已就绪 · 自定义加密中继在线';
+        wanDesc.textContent = '已打通全球加密中继兜底，即使双对称 NAT 也可 100% 稳定连接。';
+        wanBtn.style.display = 'none';
+      } else if (hasMesh) {
+        wanDot.className = 'wan-dot';
+        wanTitle.textContent = '外网已就绪 · 虚拟组网直连';
+        wanDesc.textContent = '检测到 Tailscale / EasyTier 组网地址，出门可直接高速访问。';
+        wanBtn.style.display = 'none';
+      } else if (nh.signaling_online && nh.stun_public_addr && !isSym) {
+        wanDot.className = 'wan-dot';
+        wanTitle.textContent = '外网已就绪 · STUN 双向打洞直连';
+        wanDesc.textContent = '当前为友好型 NAT 且外网信令在线，出门用 5G 可直接穿透连接。';
+        wanBtn.style.display = 'none';
+      } else {
+        wanDot.className = 'wan-dot warn';
+        wanTitle.textContent = '外网受限预警 · 建议配置免费中继兜底';
+        wanDesc.textContent = '当前路由器未分配公网 IPv6 且可能为严格 NAT，同 Wi-Fi 正常，但出门用 5G 可能受阻。';
+        wanBtn.style.display = 'inline-flex';
+      }
+    }
 
     let addrHtml = '';
     const uport = data.settings.media_port || 47990;

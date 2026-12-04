@@ -721,4 +721,40 @@ mod tests {
             assert!(rfi_ok, "expected nvEncInvalidateRefFrames to succeed");
         }
     }
+
+    #[test]
+    fn nvenc_native_12_cycle_session_leak_guard() {
+        let caps = probe_native_nvenc_capabilities();
+        if !caps.is_available() {
+            println!("Skipping 12-cycle NVENC leak guard (non-NVIDIA GPU)");
+            return;
+        }
+        let (dev, ctx, bgra) = make_test_d3d11_and_bgra(1920, 1080);
+        let cfg = EncoderConfig {
+            codec: VideoCodecId::Hevc,
+            src_width: 1920,
+            src_height: 1080,
+            out_width: 1920,
+            out_height: 1080,
+            fps: 120,
+            bitrate_kbps: 20_000,
+            full_range: true,
+            hdr10: false,
+            yuv444: false,
+        };
+        for cycle in 1..=12u32 {
+            let mut enc = NativeNvencEncoder::try_new(&cfg, &dev, &ctx)
+                .unwrap_or_else(|e| panic!("NVENC session leak detected on cycle {cycle}/12: {e:#}"));
+            let mut bytes = 0usize;
+            for f in 0..3u64 {
+                let out = enc.encode_d3d11_texture(&bgra, (f + 1) * 8_333).unwrap();
+                for pkt in out {
+                    bytes += pkt.data.len();
+                }
+            }
+            assert!(bytes > 200, "cycle {cycle} produced empty bitstream");
+            drop(enc);
+        }
+        println!("B12 PASS: 12 consecutive Native NVENC create/encode/destroy cycles succeeded with 0 session leaks!");
+    }
 }

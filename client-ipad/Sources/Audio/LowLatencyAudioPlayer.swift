@@ -16,6 +16,8 @@ final class LowLatencyAudioPlayer {
     private var opusFormat: AVAudioFormat?
     private var opusConverter: AVAudioConverter?
     private var isStarted = false
+    private var shouldBePlaying = false
+    private var lastAllowMic = false
     private let queue = DispatchQueue(label: "com.lumadesk.audio", qos: .userInteractive)
     private var scheduledCount = 0
     private var targetMaxQueuedPackets = 4 // dynamically adapts 2..6 (20ms..60ms)
@@ -32,6 +34,77 @@ final class LowLatencyAudioPlayer {
         engine.attach(playerNode)
         engine.connect(playerNode, to: engine.mainMixerNode, format: pcmFormat)
         setupOpusDecoder()
+        registerAudioSessionObservers()
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    private func registerAudioSessionObservers() {
+        let nc = NotificationCenter.default
+        nc.addObserver(
+            self,
+            selector: #selector(handleAudioInterruption(_:)),
+            name: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance()
+        )
+        nc.addObserver(
+            self,
+            selector: #selector(handleRouteChange(_:)),
+            name: AVAudioSession.routeChangeNotification,
+            object: AVAudioSession.sharedInstance()
+        )
+        nc.addObserver(
+            self,
+            selector: #selector(handleMediaServicesReset),
+            name: AVAudioSession.mediaServicesWereResetNotification,
+            object: AVAudioSession.sharedInstance()
+        )
+    }
+
+    @objc private func handleAudioInterruption(_ note: Notification) {
+        guard let info = note.userInfo,
+              let raw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+        switch type {
+        case .began:
+            queue.async { [weak self] in
+                guard let self = self else { return }
+                self.playerNode.pause()
+                self.engine.pause()
+                self.isStarted = false
+            }
+        case .ended:
+            ensureRunningIfNeeded()
+        @unknown default:
+            break
+        }
+    }
+
+    @objc private func handleRouteChange(_ note: Notification) {
+        ensureRunningIfNeeded()
+    }
+
+    @objc private func handleMediaServicesReset() {
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            self.isStarted = false
+            self.scheduledCount = 0
+            self.setupOpusDecoder()
+        }
+        ensureRunningIfNeeded()
+    }
+
+    func ensureRunningIfNeeded() {
+        queue.async { [weak self] in
+            guard let self = self, self.shouldBePlaying else { return }
+            if !self.engine.isRunning || !self.playerNode.isPlaying || !self.isStarted {
+                self.isStarted = false
+                self.scheduledCount = 0
+                self.startInternalOnQueue(allowMicPassthrough: self.lastAllowMic)
+            }
+        }
     }
 
     private func setupOpusDecoder() {
@@ -69,33 +142,44 @@ final class LowLatencyAudioPlayer {
 
     func start(allowMicPassthrough: Bool = false) {
         queue.async { [weak self] in
-            guard let self = self, !self.isStarted else { return }
-            let session = AVAudioSession.sharedInstance()
-            if allowMicPassthrough {
-                // Opt-in mic mode (M7): explicitly pass .allowBluetoothA2DP so output stays stereo
-                try? session.setCategory(
-                    .playAndRecord,
-                    mode: .default,
-                    options: [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP]
-                )
-            } else {
-                // V5 Iron Rule: .playback + .default protects AirPods A2DP 48kHz stereo!
-                try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-            }
-            try? session.setPreferredSampleRate(48_000)
-            try? session.setPreferredIOBufferDuration(0.005)
-            try? session.setActive(true)
-            do {
-                try self.engine.start()
-                self.playerNode.play()
-                self.isStarted = true
-            } catch {}
+            guard let self = self else { return }
+            self.shouldBePlaying = true
+            self.lastAllowMic = allowMicPassthrough
+            guard !self.isStarted || !self.engine.isRunning else { return }
+            self.startInternalOnQueue(allowMicPassthrough: allowMicPassthrough)
+        }
+    }
+
+    private func startInternalOnQueue(allowMicPassthrough: Bool) {
+        let session = AVAudioSession.sharedInstance()
+        if allowMicPassthrough {
+            // Opt-in mic mode (M7): explicitly pass .allowBluetoothA2DP so output stays stereo
+            try? session.setCategory(
+                .playAndRecord,
+                mode: .default,
+                options: [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP]
+            )
+        } else {
+            // V5 Iron Rule: .playback + .default protects AirPods A2DP 48kHz stereo!
+            try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        }
+        try? session.setPreferredSampleRate(48_000)
+        try? session.setPreferredIOBufferDuration(0.005)
+        try? session.setActive(true)
+        do {
+            try self.engine.start()
+            self.playerNode.play()
+            self.isStarted = true
+        } catch {
+            self.isStarted = false
         }
     }
 
     func stop() {
         queue.async { [weak self] in
-            guard let self = self, self.isStarted else { return }
+            guard let self = self else { return }
+            self.shouldBePlaying = false
+            guard self.isStarted || self.engine.isRunning else { return }
             self.playerNode.stop()
             self.engine.stop()
             self.scheduledCount = 0

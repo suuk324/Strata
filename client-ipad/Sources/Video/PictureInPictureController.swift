@@ -4,14 +4,20 @@ import CoreMedia
 import Foundation
 import UIKit
 
-/// Native iOS / iPadOS Picture-in-Picture (PiP) Controller (V5 M6):
-/// Uses `AVPictureInPictureController` + `AVSampleBufferDisplayLayer` fed directly by
-/// `HardwareVideoDecoder.onSampleBuffer` so users can monitor/hang-out in games or tasks
-/// inside a floating iOS PiP window — 100% Free Apple ID compatible (zero paid entitlements)!
+/// Native iOS / iPadOS Picture-in-Picture (PiP) Controller (v2.3.0 Fixed):
+/// - Fixes the real-device blank/failed PiP bug by inserting a VISIBLE (`isHidden = false`)
+///   `AVSampleBufferDisplayLayer` directly beneath `mtkView` at index 0 with real video-aspect bounds.
+/// - Ensures `AVAudioSession(.playback, options: [.mixWithOthers])` is active before starting PiP
+///   so PiP launches reliably even when local stream audio is muted.
+/// - 100% Free Apple ID compatible (zero paid entitlements).
 final class LumaPictureInPictureManager: NSObject, AVPictureInPictureControllerDelegate, AVPictureInPictureSampleBufferPlaybackDelegate {
     private let displayLayer = AVSampleBufferDisplayLayer()
     private var pipController: AVPictureInPictureController?
     private weak var hostView: UIView?
+    private var hasEnqueuedFrame = false
+
+    var onPiPStateChanged: ((Bool) -> Void)?
+    var onPiPError: ((String) -> Void)?
 
     var isSupported: Bool {
         AVPictureInPictureController.isPictureInPictureSupported()
@@ -22,12 +28,20 @@ final class LumaPictureInPictureManager: NSObject, AVPictureInPictureControllerD
     }
 
     func attach(to view: UIView) {
-        guard hostView !== view else { return }
+        guard hostView !== view else {
+            updateLayout(bounds: view.bounds)
+            return
+        }
         hostView = view
-        displayLayer.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
+        displayLayer.removeFromSuperlayer()
         displayLayer.videoGravity = .resizeAspect
-        displayLayer.isHidden = true
-        view.layer.addSublayer(displayLayer)
+        displayLayer.isHidden = false
+        displayLayer.opacity = 1.0
+        displayLayer.backgroundColor = UIColor.black.cgColor
+        updateLayout(bounds: view.bounds)
+        // Insert beneath mtkView (index 0) so Metal renders on top with zero visual conflict,
+        // while AVKit sees a real, visible, non-zero-frame sample buffer display layer!
+        view.layer.insertSublayer(displayLayer, at: 0)
 
         guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
         let contentSource = AVPictureInPictureController.ContentSource(
@@ -40,17 +54,57 @@ final class LumaPictureInPictureManager: NSObject, AVPictureInPictureControllerD
         self.pipController = ctrl
     }
 
+    func updateLayout(bounds: CGRect) {
+        let w = max(bounds.width, 320)
+        let h = max(bounds.height, 180)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        displayLayer.frame = CGRect(x: 0, y: 0, width: w, height: h)
+        CATransaction.commit()
+    }
+
     func enqueueSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
         if displayLayer.status == .failed {
             displayLayer.flush()
         }
-        displayLayer.enqueue(sampleBuffer)
+        if displayLayer.isReadyForMoreMediaData {
+            displayLayer.enqueue(sampleBuffer)
+            hasEnqueuedFrame = true
+        }
     }
 
     func startPiP() {
         DispatchQueue.main.async { [weak self] in
-            guard let ctrl = self?.pipController, !ctrl.isPictureInPictureActive else { return }
-            ctrl.startPictureInPicture()
+            guard let self = self else { return }
+            guard let ctrl = self.pipController else {
+                self.onPiPError?("当前设备暂不支持系统画中画小窗")
+                return
+            }
+            if ctrl.isPictureInPictureActive { return }
+            if !self.hasEnqueuedFrame {
+                self.onPiPError?("请等待桌面画面加载完成后再开启小窗")
+                return
+            }
+            // Activate playback audio session so iOS permits PiP even when stream audio is muted
+            let session = AVAudioSession.sharedInstance()
+            try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try? session.setActive(true)
+            if let v = self.hostView {
+                self.updateLayout(bounds: v.bounds)
+            }
+            if ctrl.isPictureInPicturePossible {
+                ctrl.startPictureInPicture()
+            } else {
+                // Retry once after a short runloop tick when AVKit finishes binding displayLayer
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
+                    guard let self = self, let c = self.pipController else { return }
+                    if c.isPictureInPicturePossible {
+                        c.startPictureInPicture()
+                    } else {
+                        self.onPiPError?("画中画尚未就绪，请检查系统设置→通用→画中画是否已开启")
+                    }
+                }
+            }
         }
     }
 
@@ -59,6 +113,37 @@ final class LumaPictureInPictureManager: NSObject, AVPictureInPictureControllerD
             guard let ctrl = self?.pipController, ctrl.isPictureInPictureActive else { return }
             ctrl.stopPictureInPicture()
         }
+    }
+
+    // MARK: - AVPictureInPictureControllerDelegate
+
+    func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        DispatchQueue.main.async { [weak self] in
+            self?.onPiPStateChanged?(true)
+        }
+    }
+
+    func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        DispatchQueue.main.async { [weak self] in
+            self?.onPiPStateChanged?(false)
+        }
+    }
+
+    func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        failedToStartPictureInPictureWithError error: Error
+    ) {
+        DispatchQueue.main.async { [weak self] in
+            self?.onPiPStateChanged?(false)
+            self?.onPiPError?("小窗启动失败：\(error.localizedDescription)")
+        }
+    }
+
+    func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
+    ) {
+        completionHandler(true)
     }
 
     // MARK: - AVPictureInPictureSampleBufferPlaybackDelegate

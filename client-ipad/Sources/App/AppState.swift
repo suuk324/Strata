@@ -92,6 +92,10 @@ struct ClientPreferences: Codable {
     var defaultControlModeRaw: String = "触控板"
     var gyroAimEnabled: Bool = false
     var gyroSensitivity: Double = 1.0
+    var streamOrientationMode: StreamOrientationMode = .autoLandscape
+    var cursorScale: Double = UIDevice.current.userInterfaceIdiom == .pad ? 1.25 : 1.65
+    var showVirtualMouseButtons: Bool = false
+    var pcKeyboardOpacity: Double = 0.86
     var hasCompletedOnboarding: Bool = false
     var perHostPreferences: [String: PerHostPreference] = [:]
 
@@ -122,6 +126,11 @@ struct ClientPreferences: Codable {
         defaultControlModeRaw = (try? c.decode(String.self, forKey: .defaultControlModeRaw)) ?? "触控板"
         gyroAimEnabled = (try? c.decode(Bool.self, forKey: .gyroAimEnabled)) ?? false
         gyroSensitivity = (try? c.decode(Double.self, forKey: .gyroSensitivity)) ?? 1.0
+        streamOrientationMode = (try? c.decode(StreamOrientationMode.self, forKey: .streamOrientationMode)) ?? .autoLandscape
+        let defaultCursorScale: Double = UIDevice.current.userInterfaceIdiom == .pad ? 1.25 : 1.65
+        cursorScale = (try? c.decode(Double.self, forKey: .cursorScale)) ?? defaultCursorScale
+        showVirtualMouseButtons = (try? c.decode(Bool.self, forKey: .showVirtualMouseButtons)) ?? false
+        pcKeyboardOpacity = (try? c.decode(Double.self, forKey: .pcKeyboardOpacity)) ?? 0.86
         hasCompletedOnboarding = (try? c.decode(Bool.self, forKey: .hasCompletedOnboarding)) ?? false
         perHostPreferences = (try? c.decode([String: PerHostPreference].self, forKey: .perHostPreferences)) ?? [:]
     }

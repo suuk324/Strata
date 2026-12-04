@@ -226,6 +226,8 @@ pub fn evaluate_network_health(
         turn_relay_addr: None,
         supports_hdr10: false,
         supports_yuv444: false,
+        firewall_rule_ok: true,
+        ipv6_binding_disabled: false,
     }
 }
 

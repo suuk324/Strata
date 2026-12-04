@@ -248,6 +248,10 @@ pub struct NetworkHealth {
     pub supports_hdr10: bool,
     #[serde(default)]
     pub supports_yuv444: bool,
+    #[serde(default)]
+    pub firewall_rule_ok: bool,
+    #[serde(default)]
+    pub ipv6_binding_disabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
