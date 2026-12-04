@@ -15,11 +15,20 @@
       "tintColor": "#007AFF",
       "versions": [
         {
+          "version": "2.8.0",
+          "buildVersion": "10",
+          "date": "2026-12-04T09:30:00Z",
+          "localizedDescription": "Strata 叠境 v2.8.0（全网必通连通性重构）— 彻底解决 Windows 代理 TUN 网卡劫持导致的外网无法直连：采用 IPv4/IPv6 双栈分离绑定并在存在 TUN 代理时自动通过 IP_UNICAST_IF 将公网 STUN 与打洞锁定物理网卡直出；新增纯 Rust UPnP-IGD 自动端口映射、3 秒高频双向打洞（含对称 NAT 生日悖论端口预测）、iOS 0.20s×18 轮极速重发与实时路线探测明细、电脑端「连通性一键自检」，以及 UDP 受限自动回落 TURN-over-TLS 443。",
+          "downloadURL": "https://github.com/suuk324/Strata/releases/latest/download/Strata.ipa",
+          "size": 4335830,
+          "minOSVersion": "16.0"
+        },
+        {
           "version": "2.7.0",
           "buildVersion": "9",
           "date": "2026-12-04T08:32:00Z",
-          "localizedDescription": "Strata 叠境 v2.7.0 — 完成 Stage 1~4 全链路重构：双栈 TURN/STUN 与 TUN 旁路穿透、UU 4.0 同款 iOS/Windows 双端体验（虚拟鼠标/5行磨砂全键盘/扫码相册识别/多屏胶囊）、真 FP16 HDR10 与 Display P3 EDR、Trendline GCC 拥塞与字节令牌桶、大文件分块零 OOM 传输与分享、Windows ConPTY UTF-8 终端（ANSI 过滤 + Ctrl+C）、双向图片剪贴板、移动端麦克风语音回传，以及 ViGEm X360 手柄与双马达震动。",
-          "downloadURL": "https://github.com/suuk324/Strata/releases/latest/download/Strata.ipa",
+          "localizedDescription": "Strata 叠境 v2.7.0 — 完成 Stage 1~4 全链路重构：双栈 TURN/STUN 与 TUN 旁路穿透、UU 4.0 同款 iOS/Windows 双端体验、真 FP16 HDR10、Trendline GCC 拥塞与字节令牌桶、大文件分块传输、ConPTY 终端、双向图片剪贴板与 ViGEm 手柄震动。",
+          "downloadURL": "https://github.com/suuk324/Strata/releases/download/v2.7.0/Strata.ipa",
           "size": 4323512,
           "minOSVersion": "16.0"
         }
