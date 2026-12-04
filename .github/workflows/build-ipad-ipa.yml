@@ -57,6 +57,8 @@ jobs:
           unzip -l Strata.ipa | grep -E "Payload/Strata.app/(Strata|default.metallib|Assets.car)"
 
           IPA_SIZE=$(stat -f%z Strata.ipa)
+          APP_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_DIR/Info.plist")
+          APP_BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP_DIR/Info.plist")
           BUILD_DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
           SHORT_SHA="${GITHUB_SHA::7}"
           cat > source.json <<EOF
@@ -64,24 +66,24 @@ jobs:
             "name": "Strata 叠境",
             "identifier": "com.strata.source",
             "subtitle": "零月费超低延迟远程桌面与游戏串流 (iPad + iPhone)",
-            "description": "Strata（叠境）官方 SideStore / AltStore 订阅源 — 4K 120Hz 原画串流、单 UDP 加密协议与全场景游戏键位映射。",
-            "iconURL": "https://raw.githubusercontent.com/suuk324/LumaDesk-Releases/main/icon.png",
+            "description": "Strata（叠境）官方 SideStore / AltStore 订阅源 — 4K 120Hz 原画串流、单 UDP 加密协议、原生 HDR10/4:4:4 与全场景游戏键位映射。",
+            "iconURL": "https://raw.githubusercontent.com/suuk324/Strata/main/icon.png",
             "apps": [
               {
                 "name": "叠境",
                 "bundleIdentifier": "com.strata.app",
                 "developerName": "Strata",
                 "subtitle": "4K 120Hz 原画低延迟远程桌面与游戏串流",
-                "localizedDescription": "Strata（叠境）— 单 UDP 端口复用、Ed25519 防中间人认证、10指自由按键映射、硬件指针分离与抗弱网 FEC/NACK。",
-                "iconURL": "https://raw.githubusercontent.com/suuk324/LumaDesk-Releases/main/icon.png",
+                "localizedDescription": "Strata（叠境）— 单 UDP 端口复用、Ed25519 防中间人认证、原生输入法直输、UU 手感触控与 10 指自由按键映射、真 10-bit HDR10 / 4:4:4 与抗弱网 FEC/NACK。",
+                "iconURL": "https://raw.githubusercontent.com/suuk324/Strata/main/icon.png",
                 "tintColor": "#007AFF",
                 "versions": [
                   {
-                    "version": "2.2.0",
-                    "buildVersion": "${GITHUB_RUN_NUMBER}",
+                    "version": "${APP_VER}",
+                    "buildVersion": "${APP_BUILD}",
                     "date": "${BUILD_DATE}",
-                    "localizedDescription": "Strata 叠境 v2.2.0 (${SHORT_SHA}) — 路线 3A (BYOR 免费 1TB/月 Cloudflare TURN / 自建 coturn 端到端加密中继)、原生 NVENC 真 10-bit P010 HDR10 + Metal EDR、真 YUV 4:4:4 文本锐利模式与 RFI 抗丢包。",
-                    "downloadURL": "https://github.com/suuk324/LumaDesk-Releases/releases/latest/download/Strata.ipa",
+                    "localizedDescription": "Strata 叠境 v${APP_VER} (${SHORT_SHA}) — 自动构建验证版本。",
+                    "downloadURL": "https://github.com/suuk324/Strata/releases/latest/download/Strata.ipa",
                     "size": ${IPA_SIZE},
                     "minOSVersion": "16.0"
                   }
@@ -90,7 +92,8 @@ jobs:
                   "entitlements": [],
                   "privacy": {
                     "NSLocalNetworkUsageDescription": "叠境 (Strata) 需要访问本地网络以发现并高速直连你的 Windows 电脑。",
-                    "NSCameraUsageDescription": "叠境 (Strata) 需要使用相机扫描电脑端二维码以一键安全配对。"
+                    "NSCameraUsageDescription": "叠境 (Strata) 需要使用相机扫描电脑端二维码以一键安全配对。",
+                    "NSPhotoLibraryAddUsageDescription": "叠境 (Strata) 需要将远端无损桌面截图保存到你的相册。"
                   }
                 }
               }

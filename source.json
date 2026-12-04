@@ -1,0 +1,38 @@
+{
+  "name": "Strata 叠境",
+  "identifier": "com.strata.source",
+  "subtitle": "零月费超低延迟远程桌面与游戏串流 (iPad + iPhone)",
+  "description": "Strata（叠境）官方 SideStore / AltStore 订阅源 — 4K 120Hz 原画串流、单 UDP 加密协议、原生 HDR10/4:4:4 与全场景游戏键位映射。",
+  "iconURL": "https://raw.githubusercontent.com/suuk324/Strata/main/icon.png",
+  "apps": [
+    {
+      "name": "叠境",
+      "bundleIdentifier": "com.strata.app",
+      "developerName": "Strata",
+      "subtitle": "4K 120Hz 原画低延迟远程桌面与游戏串流",
+      "localizedDescription": "Strata（叠境）— 单 UDP 端口复用、Ed25519 防中间人认证、原生输入法直输、UU 手感触控与 10 指自由按键映射、真 10-bit HDR10 / 4:4:4 与抗弱网 FEC/NACK。",
+      "iconURL": "https://raw.githubusercontent.com/suuk324/Strata/main/icon.png",
+      "tintColor": "#007AFF",
+      "versions": [
+        {
+          "version": "2.3.0",
+          "buildVersion": "5",
+          "date": "2026-12-04T02:46:33Z",
+          "localizedDescription": "Strata 叠境 v2.3.0 — 深度对标 UU 远程 4.0：无视系统竖屏锁自动横屏/翻转180°/方向锁、UU 同款紧凑毛玻璃快捷浮窗、真机画中画小窗修复、零中转原生输入法直输+磨砂PC全键盘、非线性加速触控状态机与长按圆环右键、光标放大、一键无损截屏与 Windows 一键网络初始化。",
+          "downloadURL": "https://github.com/suuk324/Strata/releases/latest/download/Strata.ipa",
+          "size": 4143158,
+          "minOSVersion": "16.0"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "NSLocalNetworkUsageDescription": "叠境 (Strata) 需要访问本地网络以发现并高速直连你的 Windows 电脑。",
+          "NSCameraUsageDescription": "叠境 (Strata) 需要使用相机扫描电脑端二维码以一键安全配对。",
+          "NSPhotoLibraryAddUsageDescription": "叠境 (Strata) 需要将远端无损桌面截图保存到你的相册。"
+        }
+      }
+    }
+  ],
+  "news": []
+}
