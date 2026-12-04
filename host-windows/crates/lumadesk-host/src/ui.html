@@ -560,7 +560,7 @@
         <div class="device-grid">
           <div class="device-card">
             <div class="thumb-stage">
-              <img id="desktopThumb" src="/api/thumbnail.jpg" alt="桌面实时预览" />
+              <img id="desktopThumb" src="/api/thumbnail.jpg" alt="" style="opacity:0;transition:opacity 0.25s" onload="this.style.opacity=1" onerror="this.style.opacity=0" />
               <div class="thumb-scrim"></div>
               <div class="thumb-top">
                 <span class="glass-pill"><span class="glass-dot"></span> Windows · 本机</span>

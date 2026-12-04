@@ -888,9 +888,10 @@ fn run_app(headless: bool) -> Result<()> {
         std::thread::Builder::new()
             .name("lumadesk-ui-cache".into())
             .spawn(move || {
+                shared_bg.refresh_thumbnail_now();
+                shared_bg.refresh_snapshot_now();
                 shared_bg.refresh_system_net_checks();
                 shared_bg.refresh_snapshot_now();
-                shared_bg.refresh_thumbnail_now();
                 let mut tick: u64 = 0;
                 loop {
                     std::thread::sleep(Duration::from_millis(1200));

@@ -828,7 +828,7 @@ struct StreamView: View {
 
     // MARK: - Lossless Screenshot Capture to Photos (B9)
     private func saveLosslessScreenshot() {
-        guard let img = surfaceBridge.captureCurrentFrameImage() else {
+        guard let img = surfaceBridge.captureScreenshot() else {
             showToast("当前暂无可截取的远端画面")
             return
         }
