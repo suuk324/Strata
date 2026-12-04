@@ -131,9 +131,9 @@ fn default_turn_mode() -> String { "off".to_string() }
 fn default_stun_servers() -> Vec<String> {
     vec![
         "stun.chat.bilibili.com:3478".into(),
-        "stun.yy.com:3478".into(),
         "stun.miwifi.com:3478".into(),
-        "stun.cdnbye.com:3478".into(),
+        "stun.yy.com:3478".into(),
+        "stun.cloudflare.com:3478".into(),
         "stun.syncthing.net:3478".into(),
     ]
 }
@@ -255,6 +255,10 @@ pub struct NetworkHealth {
     pub firewall_rule_ok: bool,
     #[serde(default)]
     pub ipv6_binding_disabled: bool,
+    #[serde(default)]
+    pub upnp_public_addr: Option<String>,
+    #[serde(default)]
+    pub tun_bypass_active: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

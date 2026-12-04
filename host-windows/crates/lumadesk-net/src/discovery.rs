@@ -232,6 +232,8 @@ pub fn evaluate_network_health(
         supports_yuv444: false,
         firewall_rule_ok: true,
         ipv6_binding_disabled: false,
+        upnp_public_addr: None,
+        tun_bypass_active: false,
     }
 }
 

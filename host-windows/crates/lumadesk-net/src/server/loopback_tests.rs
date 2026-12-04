@@ -3,6 +3,7 @@ use super::*;
 use lumadesk_proto::control::FileListResp;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
+use tokio::net::UdpSocket;
 use uuid::Uuid;
 
 struct TestDirectory(PathBuf);
@@ -81,7 +82,7 @@ async fn read_completion(client: &mut TestUdpClient, id: &str) -> FileCompleteMs
 async fn disconnect_confirmation_from_live_idle_host() {
     let directory = TestDirectory::new();
     let server = Arc::new(HostServer::new(HostStateStore::load_or_create(directory.0.join("host.json"))));
-    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let socket = crate::stun::DualUdpSocket::from_v4(Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()));
     let (stun_tx, _stun_rx) = mpsc::channel(1);
     let (turn_tx, _turn_rx) = mpsc::channel(1);
     let task = tokio::spawn({
@@ -148,8 +149,9 @@ async fn paired_file_roundtrip_on_loopback() {
     let pin = store.state().pin;
 
     let server = HostServer::new(store.clone());
-    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-    let host_addr = socket.local_addr().unwrap();
+    let v4 = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let host_addr = v4.local_addr().unwrap();
+    let socket = crate::stun::DualUdpSocket::from_v4(v4);
     let (stun_tx, _stun_rx) = mpsc::channel(1);
     let (turn_tx, _turn_rx) = mpsc::channel(1);
     let task = tokio::spawn(async move {

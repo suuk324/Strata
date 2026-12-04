@@ -21,6 +21,7 @@ struct SignalEndpointBeacon: Codable {
     let mediaPort: UInt16
     let ipv6Addrs: [String]
     let stunPublicAddr: String?
+    let upnpPublicAddr: String?
     let lanIpv4s: [String]
     let meshIpv4s: [String]?
     let macAddr: String?
@@ -34,6 +35,7 @@ struct SignalEndpointBeacon: Codable {
         case mediaPort = "media_port"
         case ipv6Addrs = "ipv6_addrs"
         case stunPublicAddr = "stun_public_addr"
+        case upnpPublicAddr = "upnp_public_addr"
         case lanIpv4s = "lan_ipv4s"
         case meshIpv4s = "mesh_ipv4s"
         case macAddr = "mac_addr"
@@ -46,11 +48,13 @@ struct SignalEndpointBeacon: Codable {
 struct SignalPunchOffer: Codable {
     let clientId: String
     let clientCandidates: [String]
+    let clientSymmetric: Bool?
     let timestampUnix: UInt64
 
     enum CodingKeys: String, CodingKey {
         case clientId = "client_id"
         case clientCandidates = "client_candidates"
+        case clientSymmetric = "client_symmetric"
         case timestampUnix = "timestamp_unix"
     }
 }
@@ -81,6 +85,7 @@ final class WanSignalingClient {
         ("stun.chat.bilibili.com", 3478),
         ("stun.miwifi.com", 3478),
         ("stun.yy.com", 3478),
+        ("stun.cloudflare.com", 3478),
     ]
 
     static func deriveHiddenTopic(hostEd25519Pub: Data, deviceCode: String) -> String {
@@ -207,9 +212,9 @@ final class WanSignalingClient {
                 _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK)
             }
 
-            // Send parallel RFC 5389 Binding Requests to 3 independent STUN servers on the SAME localPort
+            // Send parallel RFC 5389 Binding Requests to up to 4 independent STUN servers on the SAME localPort
             var txIds: [Data] = []
-            for (host, port) in defaultStunHosts.prefix(3) {
+            for (host, port) in defaultStunHosts.prefix(4) {
                 var hints = addrinfo(
                     ai_flags: 0,
                     ai_family: AF_INET,
@@ -237,7 +242,7 @@ final class WanSignalingClient {
             var mapped: [String] = []
             let deadline = CFAbsoluteTimeGetCurrent() + 0.85
             var recvBuf = [UInt8](repeating: 0, count: 512)
-            while mapped.count < 3 {
+            while mapped.count < 4 {
                 let remMs = Int32((deadline - CFAbsoluteTimeGetCurrent()) * 1000.0)
                 if remMs <= 0 { break }
                 var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
@@ -249,8 +254,9 @@ final class WanSignalingClient {
                     let pkt = Data(recvBuf[0..<n])
                     guard pkt.count >= 28 else { continue }
                     let rxTx = pkt.subdata(in: 8..<20)
-                    guard txIds.contains(rxTx) else { continue }
-                    if let addr = Self.parseStunXorMappedIpv4(pkt), !mapped.contains(addr) {
+                    guard let txIdx = txIds.firstIndex(of: rxTx) else { continue }
+                    txIds.remove(at: txIdx)
+                    if let addr = Self.parseStunXorMappedIpv4(pkt) {
                         mapped.append(addr)
                     }
                 }
@@ -310,6 +316,7 @@ final class WanSignalingClient {
         deviceCode: String,
         clientId: String,
         clientCandidates: [String],
+        clientSymmetric: Bool = false,
         brokerUrl: String = defaultEmqxUrl,
         completion: @escaping (SignalEndpointBeacon?) -> Void
     ) {
@@ -353,6 +360,7 @@ final class WanSignalingClient {
                     let offer = SignalPunchOffer(
                         clientId: clientId,
                         clientCandidates: clientCandidates,
+                        clientSymmetric: clientSymmetric,
                         timestampUnix: UInt64(Date().timeIntervalSince1970)
                     )
                     if let env = Self.sealClientPunchOffer(

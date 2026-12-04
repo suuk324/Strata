@@ -10,10 +10,12 @@ pub mod state;
 pub mod stun;
 pub mod terminal;
 pub mod turn;
+pub mod upnp;
 pub mod wol;
 
-pub use server::{disable_udp_connreset, DisconnectError, HostServer};
+pub use server::{DisconnectError, HostServer};
 pub use state::{
     AuditEvent, HostRuntimeSnapshot, HostSettings, HostStateStore, NetworkHealth, PairedDevice,
     StreamTelemetry,
 };
+pub use stun::{disable_udp_connreset, DualUdpSocket};

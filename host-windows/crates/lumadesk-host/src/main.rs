@@ -86,6 +86,11 @@ impl UiShared {
         snap.settings = self.server.store.settings();
         snap.has_fixed_pin = snap.settings.fixed_pin_hash.is_some();
         snap.telemetry = self.server.store.telemetry();
+        snap.network_health.stun_public_addr = self.server.live_stun_public_addr();
+        snap.network_health.nat_type = self.server.live_nat_type();
+        snap.network_health.upnp_public_addr = self.server.live_upnp_public_addr();
+        snap.network_health.tun_bypass_active = self.server.is_tun_bypass_active();
+        snap.network_health.signaling_online = self.server.signaling_online.load(Ordering::Relaxed);
         serde_json::to_vec(&snap).unwrap_or_else(|_| b"{}".to_vec())
     }
 
@@ -178,6 +183,8 @@ fn build_snapshot(shared: &UiShared) -> HostRuntimeSnapshot {
     network_health.supports_yuv444 = nv_caps.supports_yuv444();
     network_health.firewall_rule_ok = shared.firewall_rule_ok.load(Ordering::Relaxed);
     network_health.ipv6_binding_disabled = shared.ipv6_binding_disabled.load(Ordering::Relaxed);
+    network_health.upnp_public_addr = server.live_upnp_public_addr();
+    network_health.tun_bypass_active = server.is_tun_bypass_active();
     if network_health.turn_relay_active {
         if let Some(ref addr) = network_health.turn_relay_addr {
             network_health.ipv6_diagnostic = format!(
@@ -214,7 +221,12 @@ fn respond_custom_protocol(
     request: wry::http::Request<Vec<u8>>,
     responder: wry::RequestAsyncResponder,
 ) {
-    if request.method() == wry::http::Method::POST && request.uri().path() == "/api/disconnect" {
+    let is_async_post = request.method() == wry::http::Method::POST
+        && matches!(
+            request.uri().path(),
+            "/api/disconnect" | "/api/net-self-test" | "/api/turn-test"
+        );
+    if is_async_post {
         let shared = shared.clone();
         std::thread::spawn(move || responder.respond(handle_custom_protocol(&shared, request)));
     } else {
@@ -685,6 +697,33 @@ fn handle_custom_protocol(
             });
 
             let body = serde_json::to_vec(&res).unwrap_or_else(|_| b"{\"ok\":false}".to_vec());
+            build_resp(200, "application/json; charset=utf-8", body)
+        }
+        ("POST", "/api/net-self-test") => {
+            let srv = server.clone();
+            let s_bg = shared.clone();
+            let snap = std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build();
+                match rt {
+                    Ok(r) => r.block_on(srv.connectivity_self_test_snapshot()),
+                    Err(e) => serde_json::json!({
+                        "ok": false,
+                        "error": format!("创建异步运行时失败: {e}")
+                    }),
+                }
+            })
+            .join()
+            .unwrap_or_else(|_| serde_json::json!({ "ok": false, "error": "网络自检线程异常" }));
+            s_bg.refresh_snapshot_now();
+            let mut obj = match snap {
+                serde_json::Value::Object(m) => m,
+                _ => serde_json::Map::new(),
+            };
+            obj.entry("ok").or_insert(serde_json::Value::Bool(true));
+            let body = serde_json::to_vec(&serde_json::Value::Object(obj))
+                .unwrap_or_else(|_| b"{\"ok\":false}".to_vec());
             build_resp(200, "application/json; charset=utf-8", body)
         }
         _ => build_resp(404, "text/plain", b"Not Found".to_vec()),

@@ -3,7 +3,7 @@
   <h1>Strata（叠境）</h1>
   <p><strong>零月费、4K 120Hz 原画、单 UDP 端到端加密的 Windows ↔ iPad / iPhone 远程桌面与游戏串流套件</strong></p>
   <p>
-    <a href="https://github.com/suuk324/Strata/releases/latest"><img src="https://img.shields.io/badge/Release-v2.7.0-007AFF?style=flat-square" alt="Release v2.7.0" /></a>
+    <a href="https://github.com/suuk324/Strata/releases/latest"><img src="https://img.shields.io/badge/Release-v2.8.0-007AFF?style=flat-square" alt="Release v2.8.0" /></a>
     <img src="https://img.shields.io/badge/Platforms-Windows%2010%2F11%20%7C%20iOS%20%2F%20iPadOS%2016%2B-10B981?style=flat-square" alt="Platforms" />
     <img src="https://img.shields.io/badge/Protocol-Single%20UDP%2047990%20E2EE-6366F1?style=flat-square" alt="Protocol" />
     <img src="https://img.shields.io/badge/Sideload-Free%20SideStore%20Ready-F59E0B?style=flat-square" alt="Free SideStore" />
@@ -36,7 +36,12 @@
     - **真 YUV 4:4:4 文本锐利模式**：零色度抽样 + Reference Frame Invalidation（RFI）抗丢包帧恢复，实测约 `4.32 ms/帧`
     - 内置 **12 次连续建流/断流压测门禁**，彻底根除重连泄漏风险。
 
-- **深度对标 UU 远程 4.0 · 移动端全方位交互 & 全功能套件（v2.7.0 完善）**
+- **「全网必通」零成本高成功率穿透架构（v2.8.0 升级）**
+  - **双栈独立物理网卡 TUN 旁路**：IPv4 与 IPv6 套接字彻底分离并在存在 Clash/Mihomo/Xxyun 等 `198.18.x.x` 代理虚拟网卡时，直接通过 `IP_UNICAST_IF` 将公网 STUN、打洞与流媒体流量绑定物理直出网卡（同时保留局域网与本地回环零干扰），确保公网映射端口 1:1 可达。
+  - **3 秒高频双向打洞 + UPnP 自动端口映射**：电脑端启动纯 Rust SSDP/UPnP 路由器自动映射并公布直连端口，结合 3.0 秒高频双向 `PunchProbe` 与对称 NAT 生日悖论预测打洞；iPad/iPhone 端支持 0.20s×18 轮极速重发、打洞回包秒级触发握手、以及桌面端与移动端实时「连通性一键自检」。
+  - **TURN-over-TLS 443 抗封锁兜底**：当校园网/企业网关屏蔽 UDP 3478 时，iOS 客户端与电脑端测速均自动平滑回落 RFC 5766 §11.5 TCP/TLS 443 端口通道。
+
+- **深度对标 UU 远程 4.0 · 移动端全方位交互 & 全功能套件（v2.8.0）**
   - **无视系统竖屏锁的方向引擎**：iPhone 进入远控默认自动横屏（可在设置改为竖屏/跟随重力），悬浮菜单 1 键 **横/竖屏切换**、**翻转 180°**（躺床充电顺手）、**方向锁定**，退出自动回竖屏。
   - **紧凑毛玻璃快捷浮窗 & 修复版真机画中画（PiP）**：点悬浮球弹出高频快捷栏（键盘 / 触控 / 横竖屏 / 画质 / 小窗 / 截图）与 6 大消费者分类菜单；真机 `AVSampleBufferDisplayLayer` 稳定拉起 iOS 系统小窗挂机。
   - **双模虚拟键盘 & 虚拟鼠标**：① **系统输入法零中转直输**（拉起 iPhone 原生中文拼音/语音键盘 + `44pt` 扩展功能条 + 画面智能抬升）；② **多指半透明磨砂 65% PC 键盘**；③ 可拖放浮动 **「左/滑轮/右/拖拽锁」虚拟鼠标小窗**。

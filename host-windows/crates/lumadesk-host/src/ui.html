@@ -480,7 +480,7 @@
       </div>
       <div>
         <div class="brand-name">Strata</div>
-        <div class="brand-sub">叠境 · 2.7</div>
+        <div class="brand-sub">叠境 · 2.8</div>
       </div>
     </div>
 
@@ -863,11 +863,13 @@
                   <div class="row-desc" id="netDiagDesc">检测中...</div>
                 </div>
                 <div style="display:flex; gap:6px; flex-wrap:wrap; justify-content:flex-end;">
+                  <button class="btn btn-primary" id="btnNetSelfTest" onclick="runNetSelfTest()">连通性一键自检</button>
                   <button class="btn" onclick="enableIpv6()">一键开 IPv6</button>
                   <button class="btn" onclick="setupFirewall()">放行防火墙</button>
-                  <button class="btn btn-primary" onclick="exportDiagnostics()">导出诊断包</button>
+                  <button class="btn" onclick="exportDiagnostics()">导出诊断包</button>
                 </div>
               </div>
+              <div class="health-box" id="netSelfTestBox" style="display:none; margin:4px 0 12px 0; line-height:1.75; font-size:12.5px;"></div>
               <div class="row">
                 <div><div class="row-title">网卡 MAC 地址（局域网 WOL 远程开机）</div><div class="row-desc" id="macAddrDesc" style="font-family:Consolas,monospace">检测中...</div></div>
                 <span class="tag tag-blue">自动同步给 iPad</span>
@@ -1382,6 +1384,54 @@ async function testTurnConnectivity() {
   }
 }
 
+async function runNetSelfTest() {
+  const btn = document.getElementById('btnNetSelfTest');
+  const box = document.getElementById('netSelfTestBox');
+  btn.disabled = true;
+  btn.textContent = '正在实时体检...';
+  box.style.display = 'block';
+  box.style.borderColor = 'var(--border)';
+  box.style.background = 'var(--surface-2)';
+  box.textContent = '正在检测物理网卡直出、代理旁路、STUN 公网端口、UPnP 映射与信令在线状态...';
+  try {
+    const res = await fetch('/api/net-self-test', { method: 'POST' });
+    const d = await res.json();
+    const stunOk = !!d.stun_public_addr && (d.stun_reply_count || 0) >= 2;
+    const natLabel = String(d.nat_type || '').includes('Cone')
+      ? '全锥型 NAT（外网直连极佳）'
+      : (String(d.nat_type || '').includes('Symmetric') ? '对称型 NAT（建议配免费 Cloudflare 中继）' : '待确认（' + (d.nat_type || 'Unknown') + '）');
+    const tunLine = d.tun_proxy_detected
+      ? (d.tun_bypass_active
+        ? '已检测到代理虚拟网卡（TUN），实时端口 :' + d.media_port + ' 已强制走物理网卡直出（if=' + d.pinned_if_index + '）'
+        : '检测到代理虚拟网卡（TUN），暂未绑定物理直出接口')
+      : '未检测到 TUN 代理冲突，直连物理网卡畅通';
+    const upnpLine = d.upnp_public_addr
+      ? '已自动映射公网直连端口：' + d.upnp_public_addr
+      : '路由器暂未开启 UPnP 或处于多层运营商 NAT 后';
+    const turnLine = d.turn_active && d.turn_relayed_addr
+      ? '中继在线：' + d.turn_relayed_addr
+      : (d.turn_mode === 'off' ? '未启用（可按需 1 分钟配置免费 1TB Cloudflare TURN）' : '已配置（' + d.turn_mode + '，待分配/按需触发）');
+    const lines = [
+      '• 物理局域网网卡：' + ((d.lan_ipv4s || []).join(', ') || '未检测到'),
+      '• 代理旁路状态：' + tunLine,
+      '• STUN 公网映射：' + (d.stun_public_addr || '未获取到') + '（有效回包 ' + (d.stun_reply_count || 0) + ' 个 · ' + natLabel + '）',
+      '• UPnP 自动映射：' + upnpLine,
+      '• 端到端加密信令：' + (d.signaling_online ? '在线（EMQX WSS 已连接）' : '离线 / 重连中'),
+      '• 外网中继兜底：' + turnLine
+    ];
+    box.style.borderColor = stunOk || d.upnp_public_addr || d.turn_active ? 'rgba(16,185,129,0.4)' : 'rgba(245,158,11,0.45)';
+    box.style.background = stunOk || d.upnp_public_addr || d.turn_active ? 'var(--green-soft)' : 'rgba(245,158,11,0.08)';
+    box.innerHTML = lines.map(l => '<div>' + escapeHtml(l) + '</div>').join('');
+    refreshAll(false);
+  } catch (e) {
+    box.style.borderColor = 'rgba(239,68,68,0.4)';
+    box.textContent = '自检请求异常: ' + String(e);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '连通性一键自检';
+  }
+}
+
 function renderPairedDevices() {
   if (!snapshot) return;
   const q = (document.getElementById('deviceSearch').value || '').trim().toLowerCase();
@@ -1551,9 +1601,13 @@ async function refreshAll(forceThumb) {
     if (nh.turn_relay_addr) {
       addrHtml += `<div class="addr-chip"><span>${nh.turn_relay_addr}</span><span class="tag tag-green">自定义中继</span></div>`;
     }
+    if (nh.upnp_public_addr) {
+      addrHtml += `<div class="addr-chip"><span>${nh.upnp_public_addr}</span><span class="tag tag-green">UPnP 直连</span></div>`;
+    }
     if (nh.stun_public_addr) {
       const natTag = (nh.nat_type || '').includes('Symmetric') ? '对称 NAT' : 'STUN 映射';
-      addrHtml += `<div class="addr-chip"><span>${nh.stun_public_addr}</span><span class="tag tag-blue">${natTag}</span></div>`;
+      const bypassBadge = nh.tun_bypass_active ? ' · TUN 旁路' : '';
+      addrHtml += `<div class="addr-chip"><span>${nh.stun_public_addr}</span><span class="tag tag-blue">${natTag}${bypassBadge}</span></div>`;
     }
     document.getElementById('assistAddrList').innerHTML = addrHtml;
     document.getElementById('assistHealthBox').textContent = nh.ipv6_diagnostic || '';

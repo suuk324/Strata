@@ -926,6 +926,22 @@ struct StreamView: View {
                 .padding(14)
                 .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
 
+                if !session.routeProbeLog.isEmpty {
+                    VStack(alignment: .leading, spacing: 3) {
+                        ForEach(Array(session.routeProbeLog.suffix(3)), id: \.self) { line in
+                            Text(line)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(.white.opacity(0.66))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+
                 Button("取消连接") {
                     disconnectAndExit()
                 }

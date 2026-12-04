@@ -19,6 +19,8 @@ mdns-sd.workspace = true
 if-addrs.workspace = true
 socket2.workspace = true
 tokio-tungstenite.workspace = true
+native-tls = "0.2.18"
+tokio-native-tls = "0.3.1"
 futures-util.workspace = true
 reqwest.workspace = true
 windows = { version = "0.58", features = [

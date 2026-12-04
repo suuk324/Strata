@@ -19,7 +19,6 @@ use lumadesk_proto::crypto::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::net::UdpSocket;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -27,7 +26,7 @@ use tracing::{debug, info, warn};
 
 use crate::discovery::collect_host_ip_inventory;
 use crate::state::HostStateStore;
-use crate::stun::send_udp_hole_punch_with_prediction;
+use crate::stun::{send_udp_hole_punch_with_prediction, DualUdpSocket};
 use crate::turn::{send_normalized, TurnIceCredentials, TurnRelayManager};
 
 pub const DEFAULT_EMQX_WSS_URL: &str = "wss://broker-cn.emqx.io:8084/mqtt";
@@ -48,6 +47,8 @@ pub struct SignalEndpointBeacon {
     pub turn_relay_addr: Option<String>,
     #[serde(default)]
     pub turn_ice: Option<TurnIceCredentials>,
+    #[serde(default)]
+    pub upnp_public_addr: Option<String>,
     pub timestamp_unix: u64,
 }
 
@@ -56,6 +57,8 @@ pub struct SignalPunchOffer {
     pub client_id: String,
     pub client_candidates: Vec<String>,
     pub timestamp_unix: u64,
+    #[serde(default)]
+    pub client_symmetric: bool,
 }
 
 /// Encrypted zero-knowledge signaling envelope carried across untrusted relays (EMQX / CF / Gist).
@@ -276,8 +279,9 @@ pub mod mqtt311 {
 /// - Automatically reconnects on transient network drops and updates `signaling_online`
 pub fn spawn_emqx_signaling_daemon(
     store: HostStateStore,
-    udp_socket: Arc<UdpSocket>,
+    udp_socket: Arc<DualUdpSocket>,
     stun_public_addr: Arc<Mutex<Option<String>>>,
+    upnp_public_addr: Arc<Mutex<Option<String>>>,
     nat_type: Arc<Mutex<String>>,
     signaling_online: Arc<AtomicBool>,
     turn_mgr: TurnRelayManager,
@@ -304,6 +308,7 @@ pub fn spawn_emqx_signaling_daemon(
                 &store,
                 &udp_socket,
                 &stun_public_addr,
+                &upnp_public_addr,
                 &nat_type,
                 &signaling_online,
                 &turn_mgr,
@@ -327,8 +332,9 @@ pub fn spawn_emqx_signaling_daemon(
 async fn run_emqx_session(
     url: &str,
     store: &HostStateStore,
-    udp_socket: &Arc<UdpSocket>,
+    udp_socket: &Arc<DualUdpSocket>,
     stun_public_addr: &Arc<Mutex<Option<String>>>,
+    upnp_public_addr: &Arc<Mutex<Option<String>>>,
     nat_type: &Arc<Mutex<String>>,
     signaling_online: &Arc<AtomicBool>,
     turn_mgr: &TurnRelayManager,
@@ -379,7 +385,12 @@ async fn run_emqx_session(
     let build_beacon_pkt = || -> Result<Vec<u8>> {
         let cur_st = store.state();
         let inv = collect_host_ip_inventory();
-        let stun_addr = stun_public_addr.lock().unwrap().clone();
+        let upnp_addr = upnp_public_addr.lock().unwrap().clone();
+        let stun_addr = stun_public_addr
+            .lock()
+            .unwrap()
+            .clone()
+            .or_else(|| upnp_addr.clone());
         let beacon = SignalEndpointBeacon {
             device_code: cur_st.device_code.clone(),
             host_name: cur_st.host_name.clone(),
@@ -391,6 +402,7 @@ async fn run_emqx_session(
             mac_addr: inv.primary_mac,
             turn_relay_addr: turn_mgr.active_relayed_addr(),
             turn_ice: turn_mgr.active_ice_credentials(),
+            upnp_public_addr: upnp_addr,
             timestamp_unix: now_unix(),
         };
         let env = seal_signal_envelope(&identity, &cur_st.device_code, &beacon)?;
@@ -432,18 +444,29 @@ async fn run_emqx_session(
                                     if let Ok(offer) = open_client_punch_offer(&identity.public_bytes(), &cur_code, &env) {
                                         let candidates = parse_candidate_addrs(&offer.client_candidates);
                                         if !candidates.is_empty() {
-                                            let is_sym = nat_type.lock().unwrap().contains("Symmetric");
-                                            info!("Received E2EE punch offer from client {} ({} candidates, sym={})", offer.client_id, candidates.len(), is_sym);
+                                            let host_nat = nat_type.lock().unwrap().clone();
+                                            let predict = offer.client_symmetric
+                                                || host_nat.contains("Symmetric")
+                                                || host_nat.contains("未知")
+                                                || host_nat.contains("受限");
+                                            info!(
+                                                "Received E2EE punch offer from client {} (targets={:?}, client_sym={}, predict={})",
+                                                offer.client_id, candidates, offer.client_symmetric, predict
+                                            );
+                                            // Instant PunchAck: refresh live beacon immediately so client gets fresh endpoints
+                                            if let Ok(ack_pkt) = build_beacon_pkt() {
+                                                let _ = ws_tx.send(WsMessage::Binary(ack_pkt)).await;
+                                            }
                                             // Stage 4 (Route 3A): Also authorize client public IPs on our active BYOR TURN relay!
                                             for cand in &candidates {
                                                 if let Some((turn_srv, perm_pkt)) = turn_mgr.build_permission_packet(cand.ip()) {
-                                                    let _ = send_normalized(&udp_socket, turn_srv, &perm_pkt).await;
+                                                    let _ = send_normalized(udp_socket, turn_srv, &perm_pkt).await;
                                                     info!("Issued TURN CreatePermission for client IP {}", cand.ip());
                                                 }
                                             }
                                             let sock = udp_socket.clone();
                                             tokio::spawn(async move {
-                                                send_udp_hole_punch_with_prediction(&sock, &candidates, is_sym).await;
+                                                send_udp_hole_punch_with_prediction(&sock, &candidates, predict).await;
                                             });
                                         }
                                     }
@@ -504,6 +527,7 @@ mod tests {
             mac_addr: Some("AA:BB:CC:DD:EE:FF".to_string()),
             turn_relay_addr: Some("162.159.192.1:54321".to_string()),
             turn_ice: None,
+            upnp_public_addr: None,
             timestamp_unix: now_unix(),
         };
 
@@ -520,6 +544,7 @@ mod tests {
             client_id: "ipad-pro-1".to_string(),
             client_candidates: vec!["203.0.113.99:54321".to_string()],
             timestamp_unix: now_unix(),
+            client_symmetric: false,
         };
         let sealed_offer = seal_client_punch_offer(&id.public_bytes(), code, &offer).unwrap();
         let opened_offer = open_client_punch_offer(&id.public_bytes(), code, &sealed_offer).unwrap();
@@ -569,6 +594,7 @@ mod tests {
             media_port: 47990,
             ipv6_addrs: vec![],
             stun_public_addr: Some("1.2.3.4:47990".to_string()),
+            upnp_public_addr: None,
             lan_ipv4s: vec!["192.168.1.10".to_string()],
             mesh_ipv4s: vec![],
             mac_addr: None,

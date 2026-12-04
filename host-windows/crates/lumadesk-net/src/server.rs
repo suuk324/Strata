@@ -1,6 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::os::windows::io::AsRawSocket;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -43,10 +42,8 @@ use lumadesk_proto::media::{
 use lumadesk_proto::ratelimit::AuthRateLimiter;
 use lumadesk_proto::{MIN_SUPPORTED_VERSION, PROTOCOL_VERSION};
 use rand::Rng;
-use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use tracing::{debug, error, info, warn};
-use windows::Win32::Networking::WinSock::{WSAIoctl, SIO_UDP_CONNRESET, SOCKET};
 use windows::Win32::System::Power::{
     SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
 };
@@ -60,38 +57,14 @@ use crate::privacy::{apply_privacy_mode, disable_privacy_curtain};
 use crate::signaling::spawn_emqx_signaling_daemon;
 use crate::state::HostStateStore;
 use crate::stun::{
-    classify_nat, is_stun_packet, parse_stun_binding_response, probe_stun_bypassing_tun,
-    send_stun_probes_on_socket,
+    classify_nat, is_stun_packet, parse_stun_binding_response, send_stun_probes_on_socket,
+    DualUdpSocket,
 };
 use crate::terminal::RemoteTerminalSession;
 use crate::turn::{
     canonical_socket_addr, is_turn_control_or_indication, parse_channel_data, parse_turn_message,
     send_normalized, spawn_turn_relay_daemon, try_send_normalized, TurnMessage, TurnRelayManager,
 };
-
-/// Disables Windows `WSAECONNRESET (10054)` on a shared UDP socket so an ICMP Port Unreachable
-/// from one peer never crashes `recv_from` for active peers or STUN probes.
-pub fn disable_udp_connreset(sock: &std::net::UdpSocket) {
-    unsafe {
-        let raw = SOCKET(sock.as_raw_socket() as usize);
-        let mut new_behavior: u32 = 0; // FALSE
-        let mut bytes_returned: u32 = 0;
-        let rc = WSAIoctl(
-            raw,
-            SIO_UDP_CONNRESET,
-            Some((&mut new_behavior as *mut u32).cast()),
-            std::mem::size_of::<u32>() as u32,
-            None,
-            0,
-            &mut bytes_returned,
-            None,
-            None,
-        );
-        if rc != 0 {
-            debug!("WSAIoctl(SIO_UDP_CONNRESET, FALSE) returned {rc}");
-        }
-    }
-}
 
 /// Independent monotonic sequence counters per outbound UDP channel so every channel
 /// enjoys the full 256-packet RFC 6479 anti-replay reordering budget independently.
@@ -286,10 +259,14 @@ pub struct HostServer {
     pub bonjour_active: Arc<AtomicBool>,
     pub signaling_online: Arc<AtomicBool>,
     pub stun_public_addr: Arc<Mutex<Option<String>>>,
+    pub upnp_public_addr: Arc<Mutex<Option<String>>>,
     pub nat_type: Arc<Mutex<String>>,
+    pub stun_reply_count: Arc<AtomicU32>,
+    stun_gen: Arc<AtomicU64>,
+    stun_wake: Arc<Notify>,
     pub turn_mgr: TurnRelayManager,
     force_disconnect_tx: Arc<Mutex<Option<mpsc::Sender<DisconnectRequest>>>>,
-    udp_socket_ref: Arc<Mutex<Option<Arc<UdpSocket>>>>,
+    udp_socket_ref: Arc<Mutex<Option<Arc<DualUdpSocket>>>>,
 }
 
 struct DisconnectRequest {
@@ -311,7 +288,11 @@ impl HostServer {
             bonjour_active: Arc::new(AtomicBool::new(false)),
             signaling_online: Arc::new(AtomicBool::new(false)),
             stun_public_addr: Arc::new(Mutex::new(None)),
+            upnp_public_addr: Arc::new(Mutex::new(None)),
             nat_type: Arc::new(Mutex::new("检测中".to_string())),
+            stun_reply_count: Arc::new(AtomicU32::new(0)),
+            stun_gen: Arc::new(AtomicU64::new(0)),
+            stun_wake: Arc::new(Notify::new()),
             turn_mgr: TurnRelayManager::new(),
             force_disconnect_tx: Arc::new(Mutex::new(None)),
             udp_socket_ref: Arc::new(Mutex::new(None)),
@@ -332,6 +313,52 @@ impl HostServer {
 
     pub fn live_nat_type(&self) -> String {
         self.nat_type.lock().unwrap().clone()
+    }
+
+    pub fn live_upnp_public_addr(&self) -> Option<String> {
+        self.upnp_public_addr.lock().unwrap().clone()
+    }
+
+    pub fn is_tun_bypass_active(&self) -> bool {
+        self.shared_udp_socket()
+            .is_some_and(|s| s.pinned_if_index().is_some())
+    }
+
+    /// Triggers an immediate live `:47990` TUN-bypass + STUN probe and returns a structured
+    /// diagnostics snapshot for `POST /api/net-self-test`.
+    pub async fn connectivity_self_test_snapshot(&self) -> serde_json::Value {
+        if let Some(sock) = self.shared_udp_socket() {
+            sock.apply_tun_bypass_if_needed();
+        }
+        let prev_gen = self.stun_gen.load(Ordering::Acquire);
+        self.stun_wake.notify_one();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(2000);
+        while self.stun_gen.load(Ordering::Acquire) == prev_gen
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        let inv = collect_host_ip_inventory();
+        let settings = self.store.state().settings;
+        let sock = self.shared_udp_socket();
+        let media_port = sock.as_ref().map(|s| s.local_port()).unwrap_or(settings.media_port);
+        let pinned_if = sock.as_ref().and_then(|s| s.pinned_if_index());
+        serde_json::json!({
+            "lan_ipv4s": inv.lan_ipv4s,
+            "tun_proxy_detected": inv.tun_proxy_detected,
+            "tun_bypass_active": pinned_if.is_some(),
+            "pinned_if_index": pinned_if,
+            "media_port": media_port,
+            "stun_public_addr": self.live_stun_public_addr(),
+            "stun_reply_count": self.stun_reply_count.load(Ordering::Relaxed),
+            "nat_type": self.live_nat_type(),
+            "upnp_public_addr": self.live_upnp_public_addr(),
+            "signaling_online": self.signaling_online.load(Ordering::Relaxed),
+            "turn_mode": settings.turn_mode,
+            "turn_server": settings.turn_server_url,
+            "turn_relayed_addr": self.live_turn_relay_addr(),
+            "turn_active": self.is_turn_relay_active(),
+        })
     }
 
     pub fn disconnect_active_client(&self) {
@@ -359,6 +386,7 @@ impl HostServer {
 
     pub fn graceful_shutdown(&self) {
         self.disconnect_active_client();
+        crate::upnp::cleanup_upnp_mapping();
         disable_privacy_curtain();
         lumadesk_audio::mute::restore_original_audio_endpoint();
         unsafe {
@@ -367,7 +395,7 @@ impl HostServer {
     }
 
     /// Exposes the bound shared single-UDP socket (47990) for STUN & WAN hole punching (M5).
-    pub fn shared_udp_socket(&self) -> Option<Arc<UdpSocket>> {
+    pub fn shared_udp_socket(&self) -> Option<Arc<DualUdpSocket>> {
         self.udp_socket_ref.lock().unwrap().clone()
     }
 
@@ -381,13 +409,14 @@ impl HostServer {
         );
         spawn_lan_discovery(self.store.clone(), self.gpu_name.clone());
 
-        let udp_socket = Arc::new(
-            bind_dual_stack_udp(settings.media_port)
-                .with_context(|| format!("Failed to bind single UDP port {}", settings.media_port))?,
-        );
+        let udp_socket = DualUdpSocket::bind(settings.media_port)
+            .with_context(|| format!("Failed to bind single UDP port {}", settings.media_port))?;
         *self.udp_socket_ref.lock().unwrap() = Some(udp_socket.clone());
 
-        // Stage 1: Shared-socket STUN NAT classifier + TUN-bypassed physical NIC cross-check
+        // Phase 2: Background UPnP-IGD port mapper over physical LAN IPv4
+        crate::upnp::spawn_upnp_mapper(self.store.clone(), self.upnp_public_addr.clone());
+
+        // Phase 1: Live :47990 STUN NAT classifier with direct IP_UNICAST_IF physical-NIC TUN bypass
         let (stun_resp_tx, mut stun_resp_rx) = mpsc::channel::<SocketAddr>(32);
         let active_stun_txs: Arc<Mutex<Vec<[u8; 12]>>> = Arc::new(Mutex::new(Vec::new()));
         {
@@ -395,59 +424,49 @@ impl HostServer {
             let stun_store = self.store.clone();
             let stun_addr_out = self.stun_public_addr.clone();
             let nat_type_out = self.nat_type.clone();
+            let stun_replies_out = self.stun_reply_count.clone();
+            let stun_gen_out = self.stun_gen.clone();
+            let stun_wake = self.stun_wake.clone();
             let stun_txs_ref = active_stun_txs.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 let mut ticker = tokio::time::interval(Duration::from_secs(60));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
-                    ticker.tick().await;
+                    tokio::select! {
+                        _ = ticker.tick() => {}
+                        _ = stun_wake.notified() => {}
+                    }
+                    let (tun_active, pinned_if) = stun_sock.apply_tun_bypass_if_needed();
                     let servers = stun_store.state().settings.stun_servers;
                     while stun_resp_rx.try_recv().is_ok() {}
-                    let tx_ids = send_stun_probes_on_socket(&stun_sock, &servers).await;
-                    *stun_txs_ref.lock().unwrap() = tx_ids;
+                    send_stun_probes_on_socket(&stun_sock, &servers, &stun_txs_ref).await;
                     let mut mapped: Vec<SocketAddr> = Vec::new();
                     let deadline = tokio::time::Instant::now() + Duration::from_millis(1600);
-                    while tokio::time::Instant::now() < deadline && mapped.len() < 3 {
+                    while tokio::time::Instant::now() < deadline && mapped.len() < 4 {
                         let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
                         match tokio::time::timeout(rem, stun_resp_rx.recv()).await {
                             Ok(Some(addr)) => {
-                                if !mapped.contains(&addr) {
-                                    mapped.push(addr);
-                                }
+                                mapped.push(addr);
                             }
                             _ => break,
                         }
                     }
-                    let inv = collect_host_ip_inventory();
-                    let mut nat = classify_nat(&mapped);
-                    let mut pub_addr = mapped.first().map(|a| a.to_string());
-                    if inv.tun_proxy_detected || mapped.len() < 2 {
-                        if let Some(lan_v4) = inv
-                            .lan_ipv4s
-                            .first()
-                            .and_then(|s| s.parse::<Ipv4Addr>().ok())
-                        {
-                            let phys = probe_stun_bypassing_tun(&servers, lan_v4).await;
-                            if !phys.mapped_addrs.is_empty() {
-                                if pub_addr.is_none() || inv.tun_proxy_detected {
-                                    pub_addr = phys.mapped_addrs.first().map(|a| a.to_string());
-                                }
-                                if phys.mapped_addrs.len() >= 2 {
-                                    nat = phys.nat_type;
-                                }
-                            }
-                        }
-                    }
+                    let nat = classify_nat(&mapped);
+                    let pub_addr = mapped.first().map(|a| a.to_string());
                     info!(
-                        "STUN NAT probe result: public={:?}, nat={:?} (shared_replies={}, tun={})",
+                        "Live :{} STUN probe: public={:?}, nat={:?} (replies={}, tun={}, bypass_if={:?})",
+                        stun_sock.local_port(),
                         pub_addr,
                         nat,
                         mapped.len(),
-                        inv.tun_proxy_detected
+                        tun_active,
+                        pinned_if
                     );
                     *stun_addr_out.lock().unwrap() = pub_addr;
                     *nat_type_out.lock().unwrap() = nat.label().to_string();
+                    stun_replies_out.store(mapped.len() as u32, Ordering::Relaxed);
+                    stun_gen_out.fetch_add(1, Ordering::Release);
                 }
             });
         }
@@ -465,6 +484,7 @@ impl HostServer {
             self.store.clone(),
             udp_socket.clone(),
             self.stun_public_addr.clone(),
+            self.upnp_public_addr.clone(),
             self.nat_type.clone(),
             self.signaling_online.clone(),
             self.turn_mgr.clone(),
@@ -482,7 +502,7 @@ impl HostServer {
 
     async fn run_udp_loop(
         &self,
-        udp_socket: Arc<UdpSocket>,
+        udp_socket: Arc<DualUdpSocket>,
         stun_resp_tx: mpsc::Sender<SocketAddr>,
         active_stun_txs: Arc<Mutex<Vec<[u8; 12]>>>,
         turn_ctrl_tx: mpsc::Sender<(SocketAddr, TurnMessage)>,
@@ -496,7 +516,8 @@ impl HostServer {
         let mut active_session: Option<Arc<ActiveSession>> = None;
         let mut rate_limiter = AuthRateLimiter::new();
 
-        let mut buf = vec![0u8; 65536];
+        let mut buf4 = vec![0u8; 65536];
+        let mut buf6 = vec![0u8; 65536];
         let mut arq_tick = tokio::time::interval(Duration::from_millis(20));
         arq_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -581,10 +602,11 @@ impl HostServer {
                         }
                     }
                 }
-                recv_res = udp_socket.recv_from(&mut buf) => {
-                    let Ok((raw_len, raw_peer)) = recv_res else {
+                recv_res = recv_dual_udp(&udp_socket, &mut buf4, &mut buf6) => {
+                    let Ok((raw_len, raw_peer, from_v6)) = recv_res else {
                         continue;
                     };
+                    let buf: &[u8] = if from_v6 { &buf6 } else { &buf4 };
                     // Stage 4 (Route 3A): Demux RFC 5766 TURN ChannelData / Control / DataIndication ONLY
                     // when the datagram originates from our configured TURN server (note: V5 UDP_MAGIC "LD"
                     // is 0x4C44 which overlaps 0x4000..=0x7FFF ChannelData, so source-addr check is mandatory!).
@@ -627,9 +649,12 @@ impl HostServer {
                         continue;
                     } else if is_stun_packet(&buf[..raw_len]) {
                         // Intercept RFC 5389 STUN Binding Responses sharing UDP 47990 with strict tx_id verification
-                        let txs = active_stun_txs.lock().unwrap();
-                        let matched = txs.iter().find_map(|tx| {
-                            parse_stun_binding_response(&buf[..raw_len], Some(tx)).ok()
+                        let mut txs = active_stun_txs.lock().unwrap();
+                        let matched = txs.iter().position(|tx| {
+                            parse_stun_binding_response(&buf[..raw_len], Some(tx)).is_ok()
+                        }).and_then(|idx| {
+                            let tx = txs.swap_remove(idx);
+                            parse_stun_binding_response(&buf[..raw_len], Some(&tx)).ok()
                         });
                         drop(txs);
                         if let Some(mapped) = matched {
@@ -712,7 +737,7 @@ impl HostServer {
         &self,
         payload: &[u8],
         peer: SocketAddr,
-        udp_socket: &UdpSocket,
+        udp_socket: &DualUdpSocket,
         pending_sessions: &mut HashMap<u32, PendingSession>,
     ) {
         let Ok((msg_type, body)) = decode_control_payload(payload) else {
@@ -870,7 +895,7 @@ impl HostServer {
         session_id: u32,
         datagram: &[u8],
         peer: SocketAddr,
-        udp_socket: &Arc<UdpSocket>,
+        udp_socket: &Arc<DualUdpSocket>,
         pending_sessions: &mut HashMap<u32, PendingSession>,
         rate_limiter: &mut AuthRateLimiter,
         clip_tx: mpsc::Sender<(u32, OutboundClipboard)>,
@@ -1234,7 +1259,7 @@ impl HostServer {
         sess: &Arc<ActiveSession>,
         datagram: &[u8],
         peer: SocketAddr,
-        udp_socket: &Arc<UdpSocket>,
+        udp_socket: &Arc<DualUdpSocket>,
     ) -> bool {
         let Ok((hdr, pt)) = open_udp_packet(&sess.cipher, DIRECTION_C2S, datagram) else {
             return false;
@@ -1357,7 +1382,7 @@ impl HostServer {
         &self,
         sess: &Arc<ActiveSession>,
         raw: &[u8],
-        udp_socket: &Arc<UdpSocket>,
+        udp_socket: &Arc<DualUdpSocket>,
     ) -> bool {
         let Ok((mtype, mbody)) = decode_control_payload(raw) else {
             return false;
@@ -1733,7 +1758,7 @@ impl HostServer {
     async fn teardown_session(
         &self,
         sess: Arc<ActiveSession>,
-        udp_socket: &UdpSocket,
+        udp_socket: &DualUdpSocket,
         notify_client: bool,
     ) {
         if notify_client {
@@ -1785,8 +1810,24 @@ impl HostServer {
     }
 }
 
+async fn recv_dual_udp(
+    sock: &DualUdpSocket,
+    buf4: &mut [u8],
+    buf6: &mut [u8],
+) -> std::io::Result<(usize, SocketAddr, bool)> {
+    match sock.v6 {
+        Some(ref v6) => {
+            tokio::select! {
+                r4 = sock.v4.recv_from(buf4) => r4.map(|(n, a)| (n, a, false)),
+                r6 = v6.recv_from(buf6) => r6.map(|(n, a)| (n, a, true)),
+            }
+        }
+        None => sock.v4.recv_from(buf4).await.map(|(n, a)| (n, a, false)),
+    }
+}
+
 async fn send_udp_or_turn(
-    udp_socket: &UdpSocket,
+    udp_socket: &DualUdpSocket,
     turn_mgr: &TurnRelayManager,
     peer: SocketAddr,
     payload: &[u8],
@@ -1800,7 +1841,7 @@ async fn send_udp_or_turn(
 
 async fn flush_pending_arq(
     pend: &mut PendingSession,
-    udp_socket: &UdpSocket,
+    udp_socket: &DualUdpSocket,
     turn_mgr: &TurnRelayManager,
 ) {
     let pkts = pend.arq_control.poll_transmit(Instant::now());
@@ -1857,7 +1898,7 @@ fn queue_download_message(sess: &ActiveSession) {
 
 async fn flush_active_arq(
     sess: &ActiveSession,
-    udp_socket: &UdpSocket,
+    udp_socket: &DualUdpSocket,
     turn_mgr: &TurnRelayManager,
 ) {
     let now = Instant::now();
@@ -1966,7 +2007,7 @@ fn start_stream_pipeline(
     req: StartStreamRequest,
     store: HostStateStore,
     sess: Arc<ActiveSession>,
-    udp_socket: Arc<UdpSocket>,
+    udp_socket: Arc<DualUdpSocket>,
     turn_mgr: TurnRelayManager,
 ) -> Result<(StreamStartedResponse, StreamPipelineHandle, lumadesk_capture::RECT)> {
     let st_settings = store.state().settings;
@@ -2668,30 +2709,6 @@ where
     }
 
     Ok(())
-}
-
-fn bind_dual_stack_udp(port: u16) -> Result<UdpSocket> {
-    if let Ok(sock) = socket2::Socket::new(
-        socket2::Domain::IPV6,
-        socket2::Type::DGRAM,
-        Some(socket2::Protocol::UDP),
-    ) {
-        let _ = sock.set_only_v6(false);
-        let _ = sock.set_reuse_address(true);
-        let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
-        let _ = sock.set_recv_buffer_size(2 * 1024 * 1024);
-        let _ = sock.set_nonblocking(true);
-        let addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
-        if sock.bind(&addr.into()).is_ok() {
-            let std_udp: std::net::UdpSocket = sock.into();
-            disable_udp_connreset(&std_udp);
-            return Ok(UdpSocket::from_std(std_udp)?);
-        }
-    }
-    let std_udp = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port))?;
-    disable_udp_connreset(&std_udp);
-    std_udp.set_nonblocking(true)?;
-    Ok(UdpSocket::from_std(std_udp)?)
 }
 
 fn send_sas_via_service_pipe() -> bool {

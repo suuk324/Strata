@@ -38,14 +38,20 @@ enum TurnWire {
         return Data(HMAC<Insecure.SHA1>.authenticationCode(for: data, using: sym))
     }
 
-    static func wrapChannelData(channel: UInt16, payload: Data) -> Data {
-        var out = Data(capacity: 4 + payload.count)
+    static func wrapChannelData(channel: UInt16, payload: Data, padTo4: Bool = false) -> Data {
+        var out = Data(capacity: 4 + payload.count + 3)
         out.append(UInt8((channel >> 8) & 0xFF))
         out.append(UInt8(channel & 0xFF))
         let len = UInt16(payload.count)
         out.append(UInt8((len >> 8) & 0xFF))
         out.append(UInt8(len & 0xFF))
         out.append(payload)
+        if padTo4 {
+            let rem = out.count & 3
+            if rem != 0 {
+                out.append(contentsOf: [UInt8](repeating: 0, count: 4 - rem))
+            }
+        }
         return out
     }
 
@@ -288,26 +294,78 @@ enum TurnWire {
         ])
     }
 
-    static func parseTurnHostPort(_ url: String) -> (String, UInt16)? {
-        var s = url.trimmingCharacters(in: .whitespacesAndNewlines)
-        if s.hasPrefix("turns:") { s = String(s.dropFirst(6)) }
-        else if s.hasPrefix("turn:") { s = String(s.dropFirst(5)) }
-        if let qIdx = s.firstIndex(of: "?") { s = String(s[..<qIdx]) }
-        guard !s.isEmpty else { return nil }
-        if let colon = s.lastIndex(of: ":"), let port = UInt16(s[s.index(after: colon)...]) {
-            return (String(s[..<colon]), port)
+    enum TurnTransport {
+        case udp
+        case tcp
+        case tls
+    }
+
+    static func parseTurnEndpoint(_ url: String) -> (host: String, port: UInt16, transport: TurnTransport)? {
+        let raw = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        var s = raw
+        let isTlsScheme = s.lowercased().hasPrefix("turns:")
+        if isTlsScheme { s = String(s.dropFirst(6)) }
+        else if s.lowercased().hasPrefix("turn:") { s = String(s.dropFirst(5)) }
+
+        var query = ""
+        if let qIdx = s.firstIndex(of: "?") {
+            query = String(s[qIdx...]).lowercased()
+            s = String(s[..<qIdx])
         }
-        return (s, 3478)
+        guard !s.isEmpty else { return nil }
+        let transport: TurnTransport = isTlsScheme ? .tls : (query.contains("transport=tcp") ? .tcp : .udp)
+        let defaultPort: UInt16 = isTlsScheme ? 5349 : 3478
+        if let colon = s.lastIndex(of: ":"), let port = UInt16(s[s.index(after: colon)...]) {
+            return (String(s[..<colon]), port, transport)
+        }
+        return (s, defaultPort, transport)
+    }
+
+    static func parseTurnHostPort(_ url: String) -> (String, UInt16)? {
+        guard let ep = parseTurnEndpoint(url) else { return nil }
+        return (ep.host, ep.port)
+    }
+
+    /// Extracts one RFC 5766 §11.5 framed STUN message or 4-byte-padded ChannelData packet from a TCP/TLS stream buffer.
+    static func extractNextTcpFrame(from buf: inout Data) -> Data? {
+        while buf.count >= 4 {
+            let s = buf.startIndex
+            let b0 = buf[s]
+            let chOrType = (UInt16(b0) << 8) | UInt16(buf[s + 1])
+            let len = Int((UInt16(buf[s + 2]) << 8) | UInt16(buf[s + 3]))
+            if (b0 & 0xC0) == 0x00 {
+                let total = 20 + len
+                guard total >= 20, buf.count >= total else { return nil }
+                let frame = Data(buf[s..<(s + total)])
+                buf.removeFirst(total)
+                return frame
+            } else if chOrType >= 0x4000 && chOrType <= 0x7FFF {
+                let unpadded = 4 + len
+                let padded = 4 + ((len + 3) & ~3)
+                guard buf.count >= padded else { return nil }
+                let frame = Data(buf[s..<(s + unpadded)])
+                buf.removeFirst(padded)
+                return frame
+            } else {
+                buf.removeFirst(1)
+            }
+        }
+        return nil
     }
 }
 
-/// Active RFC 5766 TURN-over-UDP relay session for iOS/iPadOS double-symmetric-NAT traversal.
+/// Active RFC 5766 TURN relay session for iOS/iPadOS double-symmetric-NAT traversal.
+/// Supports UDP (`turn:3478`), TCP (`?transport=tcp`), and automatic fallback to TLS 443 (`turns:...:443`).
 final class TurnRelayConnection {
     private let credentials: TurnIceCredentials
+    private let turnHost: String
     private let peerIp: String
     private let peerPort: UInt16
     private let queue: DispatchQueue
-    private let conn: NWConnection
+    private var transport: TurnWire.TurnTransport
+    private var conn: NWConnection
+    private var streamRecvBuf = Data()
+    private var didFallbackToTls = false
     private let channelNum: UInt16 = 0x4000
 
     private var realm: String?
@@ -316,67 +374,142 @@ final class TurnRelayConnection {
     private var channelBound = false
     private var cancelled = false
     private var refreshTimer: DispatchSourceTimer?
+    private var udpFallbackTimer: DispatchSourceTimer?
 
     var onReady: ((String) -> Void)?
     var onInboundPayload: ((Data) -> Void)?
     var onFailed: (() -> Void)?
 
     init?(credentials: TurnIceCredentials, peerAddrRaw: String, queue: DispatchQueue) {
-        guard let (turnHost, turnPort) = TurnWire.parseTurnHostPort(credentials.turnUrl) else { return nil }
+        guard let ep = TurnWire.parseTurnEndpoint(credentials.turnUrl) else { return nil }
         let parts = peerAddrRaw.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":")
         guard parts.count == 2, let pPort = UInt16(parts[1]) else { return nil }
         self.credentials = credentials
+        self.turnHost = ep.host
+        self.transport = ep.transport
         self.peerIp = String(parts[0])
         self.peerPort = pPort
         self.queue = queue
+        self.conn = Self.buildConnection(host: ep.host, port: ep.port, transport: ep.transport)
+    }
+
+    private static func buildConnection(host: String, port: UInt16, transport: TurnWire.TurnTransport) -> NWConnection {
         let ep = NWEndpoint.hostPort(
-            host: NWEndpoint.Host(turnHost),
-            port: NWEndpoint.Port(rawValue: turnPort) ?? 3478
+            host: NWEndpoint.Host(host),
+            port: NWEndpoint.Port(rawValue: port) ?? 3478
         )
-        self.conn = NWConnection(to: ep, using: .udp)
+        let params: NWParameters
+        switch transport {
+        case .udp: params = .udp
+        case .tcp: params = .tcp
+        case .tls: params = .tls
+        }
+        return NWConnection(to: ep, using: params)
     }
 
     func start() {
-        conn.stateUpdateHandler = { [weak self] st in
-            guard let self = self, !self.cancelled else { return }
+        wireAndStart(connection: conn)
+        if transport == .udp && !didFallbackToTls {
+            let t = DispatchSource.makeTimerSource(queue: queue)
+            t.schedule(deadline: .now() + 1.35)
+            t.setEventHandler { [weak self] in
+                guard let self = self, !self.cancelled, !self.channelBound else { return }
+                self.attemptTls443Fallback()
+            }
+            t.resume()
+            udpFallbackTimer = t
+        }
+    }
+
+    private func attemptTls443Fallback() {
+        guard !didFallbackToTls, !cancelled, !channelBound, transport == .udp else { return }
+        didFallbackToTls = true
+        udpFallbackTimer?.cancel()
+        udpFallbackTimer = nil
+        conn.cancel()
+        realm = nil
+        nonce = nil
+        ha1Key = nil
+        streamRecvBuf.removeAll(keepingCapacity: false)
+        transport = .tls
+        let tlsConn = Self.buildConnection(host: turnHost, port: 443, transport: .tls)
+        conn = tlsConn
+        wireAndStart(connection: tlsConn)
+    }
+
+    private func wireAndStart(connection activeConn: NWConnection) {
+        activeConn.stateUpdateHandler = { [weak self, weak activeConn] st in
+            guard let self = self, let activeConn = activeConn,
+                  activeConn === self.conn, !self.cancelled else { return }
             switch st {
             case .ready:
                 let tx = Self.randomTxId()
                 let req = TurnWire.buildAllocateRequest(txId: tx, lifetime: 600)
-                self.conn.send(content: req, completion: .idempotent)
+                activeConn.send(content: req, completion: .idempotent)
             case .failed:
-                self.cancel()
-                self.onFailed?()
+                if self.transport == .udp && !self.didFallbackToTls && !self.channelBound {
+                    self.attemptTls443Fallback()
+                } else {
+                    self.cancel()
+                    self.onFailed?()
+                }
             default:
                 break
             }
         }
-        conn.start(queue: queue)
-        receiveLoop()
+        activeConn.start(queue: queue)
+        receiveLoop(for: activeConn)
     }
 
     func send(payload: Data) {
         guard !cancelled, channelBound else { return }
-        let wrapped = TurnWire.wrapChannelData(channel: channelNum, payload: payload)
+        let wrapped = TurnWire.wrapChannelData(
+            channel: channelNum,
+            payload: payload,
+            padTo4: transport != .udp
+        )
         conn.send(content: wrapped, completion: .idempotent)
     }
 
     func cancel() {
         guard !cancelled else { return }
         cancelled = true
+        udpFallbackTimer?.cancel()
+        udpFallbackTimer = nil
         refreshTimer?.cancel()
         refreshTimer = nil
         conn.cancel()
     }
 
-    private func receiveLoop() {
-        conn.receiveMessage { [weak self] content, _, _, error in
-            guard let self = self, !self.cancelled else { return }
-            if let data = content, !data.isEmpty {
-                self.handleDatagram(data)
+    private func receiveLoop(for activeConn: NWConnection) {
+        guard activeConn === self.conn, !cancelled else { return }
+        if transport == .udp {
+            activeConn.receiveMessage { [weak self, weak activeConn] content, _, _, error in
+                guard let self = self, let activeConn = activeConn,
+                      activeConn === self.conn, !self.cancelled else { return }
+                if let data = content, !data.isEmpty {
+                    self.handleDatagram(data)
+                }
+                if error == nil && !self.cancelled && activeConn === self.conn {
+                    self.receiveLoop(for: activeConn)
+                }
             }
-            if error == nil && !self.cancelled {
-                self.receiveLoop()
+        } else {
+            activeConn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self, weak activeConn] content, _, isComplete, error in
+                guard let self = self, let activeConn = activeConn,
+                      activeConn === self.conn, !self.cancelled else { return }
+                if let chunk = content, !chunk.isEmpty {
+                    self.streamRecvBuf.append(chunk)
+                    while let frame = TurnWire.extractNextTcpFrame(from: &self.streamRecvBuf) {
+                        self.handleDatagram(frame)
+                    }
+                }
+                if !isComplete && error == nil && !self.cancelled && activeConn === self.conn {
+                    self.receiveLoop(for: activeConn)
+                } else if (isComplete || error != nil) && !self.channelBound && activeConn === self.conn && !self.cancelled {
+                    self.cancel()
+                    self.onFailed?()
+                }
             }
         }
     }
@@ -408,6 +541,8 @@ final class TurnRelayConnection {
                 conn.send(content: req, completion: .idempotent)
             }
         case TurnWire.msgAllocateOk:
+            self.udpFallbackTimer?.cancel()
+            self.udpFallbackTimer = nil
             let relayed = resp.relayedIpv4 ?? "\(peerIp):\(peerPort)"
             guard let r = realm, let n = nonce, let key = ha1Key else { return }
             if let perm = TurnWire.buildCreatePermissionRequest(

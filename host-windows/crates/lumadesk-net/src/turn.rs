@@ -19,6 +19,9 @@ use sha2::{Digest, Sha256};
 use tokio::net::UdpSocket;
 use tracing::{debug, info, warn};
 
+use crate::discovery::collect_host_ip_inventory;
+use crate::stun::{pin_std_udp_to_physical_ipv4, DualUdpSocket};
+
 /// Converts an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) back into canonical `SocketAddr::V4`
 /// so HashMap keys and peer comparisons work uniformly regardless of dual-stack socket representation.
 #[inline]
@@ -51,16 +54,61 @@ pub fn normalize_addr_for_socket(addr: SocketAddr, local_is_v6: bool) -> SocketA
     }
 }
 
-/// Sends a datagram over a Tokio UDP socket, automatically adapting `SocketAddr::V4` -> `::ffff:` on dual-stack `[::]`.
-pub async fn send_normalized(sock: &UdpSocket, raw_target: SocketAddr, data: &[u8]) -> std::io::Result<usize> {
-    let local_is_v6 = sock.local_addr().map(|a| a.is_ipv6()).unwrap_or(false);
-    sock.send_to(data, normalize_addr_for_socket(raw_target, local_is_v6)).await
+/// Sends a datagram through `DualUdpSocket` dispatching cleanly to IPv4 or IPv6 socket.
+pub async fn send_normalized(
+    sock: &DualUdpSocket,
+    raw_target: SocketAddr,
+    data: &[u8],
+) -> std::io::Result<usize> {
+    sock.send_to(data, raw_target).await
 }
 
-/// Non-blocking `try_send_to` equivalent normalizing `SocketAddr::V4` -> `::ffff:` on dual-stack `[::]`.
-pub fn try_send_normalized(sock: &UdpSocket, raw_target: SocketAddr, data: &[u8]) -> std::io::Result<usize> {
-    let local_is_v6 = sock.local_addr().map(|a| a.is_ipv6()).unwrap_or(false);
-    sock.try_send_to(data, normalize_addr_for_socket(raw_target, local_is_v6))
+/// Non-blocking `try_send_to` equivalent dispatching cleanly through `DualUdpSocket`.
+pub fn try_send_normalized(
+    sock: &DualUdpSocket,
+    raw_target: SocketAddr,
+    data: &[u8],
+) -> std::io::Result<usize> {
+    sock.try_send_to(data, raw_target)
+}
+
+/// Encodes one RFC 5766 §11.5 TURN-over-TCP/TLS stream frame (padded to 4-byte boundary for ChannelData).
+pub fn encode_turn_tcp_frame(payload: &[u8]) -> Vec<u8> {
+    let pad = if parse_channel_data(payload).is_some() {
+        (4 - (payload.len() % 4)) % 4
+    } else {
+        0
+    };
+    let mut out = Vec::with_capacity(payload.len() + pad);
+    out.extend_from_slice(payload);
+    out.resize(payload.len() + pad, 0);
+    out
+}
+
+/// Extracts one complete RFC 5766 §11.5 STUN control message or ChannelData packet from a TCP/TLS stream buffer.
+pub fn extract_turn_tcp_frame(buf: &[u8]) -> Option<(Vec<u8>, usize)> {
+    if buf.len() < 4 {
+        return None;
+    }
+    let first2 = u16::from_be_bytes([buf[0], buf[1]]);
+    if (0x4000..=0x7FFF).contains(&first2) {
+        let len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+        let pad = (4 - (len % 4)) % 4;
+        let total = 4 + len + pad;
+        if buf.len() < total {
+            return None;
+        }
+        return Some((buf[..4 + len].to_vec(), total));
+    }
+    if buf.len() >= 20 && buf[4..8] == STUN_MAGIC_BYTES {
+        let msg_len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+        let total = 20 + msg_len;
+        if buf.len() < total {
+            return None;
+        }
+        return Some((buf[..total].to_vec(), total));
+    }
+    None
 }
 
 pub const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
@@ -831,22 +879,54 @@ pub async fn test_turn_connectivity(spec: TurnProviderSpec) -> TurnTestResult {
         }
     };
 
-    let bind_addr = if server_addr.is_ipv6() {
-        "[::]:0"
+    let sock = if server_addr.is_ipv4() {
+        let inv = collect_host_ip_inventory();
+        match std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
+            Ok(s) => {
+                if inv.tun_proxy_detected {
+                    if let Some(ip) = inv.lan_ipv4s.first().and_then(|x| x.parse::<Ipv4Addr>().ok()) {
+                        let _ = pin_std_udp_to_physical_ipv4(&s, ip);
+                    }
+                }
+                let _ = s.set_nonblocking(true);
+                match UdpSocket::from_std(s) {
+                    Ok(ts) => ts,
+                    Err(e) => {
+                        return TurnTestResult {
+                            ok: false,
+                            mode: mode_label,
+                            server_addr: Some(server_addr.to_string()),
+                            relayed_addr: None,
+                            rtt_ms: None,
+                            message: format!("创建本地测试套接字失败: {e}"),
+                        };
+                    }
+                }
+            }
+            Err(e) => {
+                return TurnTestResult {
+                    ok: false,
+                    mode: mode_label,
+                    server_addr: Some(server_addr.to_string()),
+                    relayed_addr: None,
+                    rtt_ms: None,
+                    message: format!("创建本地测试套接字失败: {e}"),
+                };
+            }
+        }
     } else {
-        "0.0.0.0:0"
-    };
-    let sock = match UdpSocket::bind(bind_addr).await {
-        Ok(s) => s,
-        Err(e) => {
-            return TurnTestResult {
-                ok: false,
-                mode: mode_label,
-                server_addr: Some(server_addr.to_string()),
-                relayed_addr: None,
-                rtt_ms: None,
-                message: format!("创建本地测试套接字失败: {e}"),
-            };
+        match UdpSocket::bind("[::]:0").await {
+            Ok(s) => s,
+            Err(e) => {
+                return TurnTestResult {
+                    ok: false,
+                    mode: mode_label,
+                    server_addr: Some(server_addr.to_string()),
+                    relayed_addr: None,
+                    rtt_ms: None,
+                    message: format!("创建本地测试套接字失败: {e}"),
+                };
+            }
         }
     };
 
@@ -860,13 +940,16 @@ pub async fn test_turn_connectivity(spec: TurnProviderSpec) -> TurnTestResult {
     let resp1 = match tokio::time::timeout(Duration::from_secs(3), sock.recv_from(&mut buf)).await {
         Ok(Ok((n, _))) => parse_turn_message(&buf[..n]),
         _ => {
+            if let Some(tls_res) = probe_turn_over_tls_443(&ice, &mode_label).await {
+                return tls_res;
+            }
             return TurnTestResult {
                 ok: false,
                 mode: mode_label,
                 server_addr: Some(server_addr.to_string()),
                 relayed_addr: None,
                 rtt_ms: None,
-                message: format!("连接 {server_addr} 超时（UDP 3478 可能被防火墙拦截）"),
+                message: format!("连接 {server_addr} 超时（UDP 3478 及 TLS 443 回落均不可达）"),
             };
         }
     };
@@ -965,6 +1048,109 @@ pub async fn test_turn_connectivity(spec: TurnProviderSpec) -> TurnTestResult {
             rtt_ms: Some(auth_rtt),
             message: "TURN 认证握手超时".to_string(),
         },
+    }
+}
+
+/// Phase 3: RFC 5766 §11.5 TURN-over-TLS (`443`) fallback probe used when UDP 3478 is blocked.
+async fn probe_turn_over_tls_443(ice: &TurnIceCredentials, mode_label: &str) -> Option<TurnTestResult> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (host, _) = parse_turn_udp_host_port(&ice.turn_url).ok()?;
+    let connector = tokio_native_tls::TlsConnector::from(native_tls::TlsConnector::new().ok()?);
+    let tcp = tokio::time::timeout(Duration::from_secs(4), tokio::net::TcpStream::connect((host.as_str(), 443)))
+        .await
+        .ok()?
+        .ok()?;
+    let mut tls = tokio::time::timeout(Duration::from_secs(4), connector.connect(&host, tcp))
+        .await
+        .ok()?
+        .ok()?;
+
+    let tx1 = new_tx_id();
+    let req1 = encode_turn_tcp_frame(&build_allocate_request(&tx1, 600, None));
+    tls.write_all(&req1).await.ok()?;
+
+    let mut acc = Vec::with_capacity(2048);
+    let mut tmp = [0u8; 2048];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let msg1 = loop {
+        if let Some((frame, _is_stun)) = extract_turn_tcp_frame(&mut acc) {
+            if let Some(m) = parse_turn_message(&frame) {
+                break Some(m);
+            }
+        }
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            break None;
+        }
+        match tokio::time::timeout(rem, tls.read(&mut tmp)).await {
+            Ok(Ok(n)) if n > 0 => acc.extend_from_slice(&tmp[..n]),
+            _ => break None,
+        }
+    }?;
+
+    let (realm, nonce) = match msg1 {
+        TurnMessage::AllocateSuccess { relayed_addr, .. } => {
+            return Some(TurnTestResult {
+                ok: true,
+                mode: mode_label.to_string(),
+                server_addr: Some(format!("{host}:443 (TLS)")),
+                relayed_addr: Some(relayed_addr.to_string()),
+                rtt_ms: Some(1),
+                message: format!("UDP 3478 受限，已自动切换 TURN-over-TLS 443 连通成功！公网中继地址 {relayed_addr}"),
+            });
+        }
+        TurnMessage::ErrorResponse { code: 401, realm: Some(r), nonce: Some(n), .. } => (r, n),
+        _ => return None,
+    };
+
+    let ha1 = compute_turn_ha1(&ice.username, &realm, &ice.credential);
+    let auth = TurnAuthContext {
+        username: &ice.username,
+        realm: &realm,
+        nonce: &nonce,
+        ha1_key: &ha1,
+    };
+    let t1 = Instant::now();
+    let tx2 = new_tx_id();
+    let req2 = encode_turn_tcp_frame(&build_allocate_request(&tx2, 600, Some(&auth)));
+    tls.write_all(&req2).await.ok()?;
+
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(3);
+    let msg2 = loop {
+        if let Some((frame, _)) = extract_turn_tcp_frame(&mut acc) {
+            if let Some(m) = parse_turn_message(&frame) {
+                break Some(m);
+            }
+        }
+        let rem = deadline2.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            break None;
+        }
+        match tokio::time::timeout(rem, tls.read(&mut tmp)).await {
+            Ok(Ok(n)) if n > 0 => acc.extend_from_slice(&tmp[..n]),
+            _ => break None,
+        }
+    }?;
+
+    let auth_rtt = (t1.elapsed().as_millis() as u64).max(1);
+    match msg2 {
+        TurnMessage::AllocateSuccess { relayed_addr, .. } => {
+            let tx_rel = new_tx_id();
+            let rel = encode_turn_tcp_frame(&build_refresh_request(&tx_rel, 0, &auth));
+            let _ = tls.write_all(&rel).await;
+            Some(TurnTestResult {
+                ok: true,
+                mode: mode_label.to_string(),
+                server_addr: Some(format!("{host}:443 (TLS)")),
+                relayed_addr: Some(relayed_addr.to_string()),
+                rtt_ms: Some(auth_rtt),
+                message: format!(
+                    "UDP 3478 受限，已自动回落 TURN-over-TLS 443 连通成功！公网中继地址 {relayed_addr}（延迟 {auth_rtt}ms）"
+                ),
+            })
+        }
+        _ => None,
     }
 }
 
@@ -1221,7 +1407,7 @@ impl TurnRelayManager {
 /// performs RFC 5766 `Allocate` on the shared `:47990` UDP socket, and keeps the relay alive via `Refresh`.
 pub fn spawn_turn_relay_daemon(
     store: crate::state::HostStateStore,
-    udp_socket: Arc<UdpSocket>,
+    udp_socket: Arc<DualUdpSocket>,
     turn_mgr: TurnRelayManager,
     mut turn_ctrl_rx: tokio::sync::mpsc::Receiver<(SocketAddr, TurnMessage)>,
 ) {
@@ -1528,5 +1714,21 @@ mod tests {
         assert_eq!(u16::from_be_bytes([pkt[mi_offset + 2], pkt[mi_offset + 3]]), 20);
         let expected_mac = hmac_sha1(&ha1, &pkt[..mi_offset]);
         assert_eq!(&pkt[mi_offset + 4..], &expected_mac);
+    }
+
+    #[test]
+    fn turn_tcp_tls_stream_framing_roundtrips_stun_and_channel_data() {
+        let ch_pkt = wrap_channel_data(0x4002, b"12345");
+        let framed = encode_turn_tcp_frame(&ch_pkt);
+        assert_eq!(framed.len() % 4, 0);
+        let mut combined = framed.clone();
+        let req = build_allocate_request(&[9u8; 12], 600, None);
+        combined.extend_from_slice(&req);
+
+        let (p1, c1) = extract_turn_tcp_frame(&combined).unwrap();
+        assert_eq!(p1, ch_pkt);
+        let (p2, c2) = extract_turn_tcp_frame(&combined[c1..]).unwrap();
+        assert_eq!(p2, req);
+        assert_eq!(c1 + c2, combined.len());
     }
 }

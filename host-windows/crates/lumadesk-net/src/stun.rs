@@ -2,11 +2,17 @@
 //! Shares the exact same `47990` UDP socket with media/control so NAT mappings match 1:1.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use rand::RngCore;
 use tokio::net::UdpSocket;
+use tracing::{debug, info};
+
+use crate::discovery::collect_host_ip_inventory;
+use crate::turn::canonical_socket_addr;
 
 const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
 const STUN_BINDING_REQUEST: u16 = 0x0001;
@@ -130,29 +136,294 @@ pub fn classify_nat(mapped: &[SocketAddr]) -> NatType {
     }
 }
 
+/// Disables Windows `WSAECONNRESET (10054)` on a shared UDP socket so an ICMP Port Unreachable
+/// from one peer never crashes `recv_from` for active peers or STUN probes.
+pub fn disable_udp_connreset(sock: &std::net::UdpSocket) {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use std::os::windows::io::AsRawSocket;
+        use windows::Win32::Networking::WinSock::{WSAIoctl, SIO_UDP_CONNRESET, SOCKET};
+        let raw = SOCKET(sock.as_raw_socket() as usize);
+        let mut new_behavior: u32 = 0; // FALSE
+        let mut bytes_returned: u32 = 0;
+        let rc = WSAIoctl(
+            raw,
+            SIO_UDP_CONNRESET,
+            Some((&mut new_behavior as *mut u32).cast()),
+            std::mem::size_of::<u32>() as u32,
+            None,
+            0,
+            &mut bytes_returned,
+            None,
+            None,
+        );
+        if rc != 0 {
+            debug!("WSAIoctl(SIO_UDP_CONNRESET=FALSE) returned {rc}");
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = sock;
+}
+
+/// Returns `true` only for globally routable public IPv4 destinations so LAN/loopback
+/// datagrams (`127.0.0.1`, RFC1918, CGNAT/tailnet) stay on the OS loopback/LAN adapter
+/// rather than being forced out the physical WAN NIC via `IP_UNICAST_IF`.
+pub fn is_public_wan_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0xC0) == 64;
+    !(ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || ip.is_unspecified()
+        || is_cgnat)
+}
+
+/// Resolves the Windows physical interface index for `local_ipv4` via `GetBestInterface`.
+pub fn resolve_ipv4_if_index(local_ipv4: Ipv4Addr) -> Option<u32> {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows::Win32::NetworkManagement::IpHelper::GetBestInterface;
+        let dest_ip = u32::from_ne_bytes(local_ipv4.octets());
+        let mut if_idx = 0u32;
+        if GetBestInterface(dest_ip, &mut if_idx) == 0 && if_idx != 0 {
+            return Some(if_idx);
+        }
+        None
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = local_ipv4;
+        None
+    }
+}
+
+/// Sets `IP_UNICAST_IF` (in network byte order, `0` clears) directly on a Windows IPv4 UDP socket.
+pub fn set_raw_udp_unicast_if_index(raw_socket: usize, if_idx: u32) -> bool {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows::Win32::Networking::WinSock::{setsockopt, IPPROTO_IP, SOCKET};
+        const IP_UNICAST_IF: i32 = 31;
+        let sock = SOCKET(raw_socket);
+        let be_idx = if_idx.to_be_bytes();
+        setsockopt(sock, IPPROTO_IP.0, IP_UNICAST_IF, Some(&be_idx)) == 0
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (raw_socket, if_idx);
+        false
+    }
+}
+
+/// Applies or clears `IP_UNICAST_IF` (in network byte order) on a Windows IPv4 UDP socket
+/// so outbound packets bypass active TUN/VPN default routes (`198.18.x.x` / `Wintun`).
+pub fn pin_raw_udp_to_if(raw_socket: usize, local_ipv4: Option<Ipv4Addr>) -> Option<u32> {
+    let Some(ip) = local_ipv4 else {
+        set_raw_udp_unicast_if_index(raw_socket, 0);
+        return None;
+    };
+    let idx = resolve_ipv4_if_index(ip)?;
+    if set_raw_udp_unicast_if_index(raw_socket, idx) {
+        Some(idx)
+    } else {
+        None
+    }
+}
+
 /// Resolves the Windows physical interface index for `local_ipv4` via `GetBestInterface`
 /// and applies `IP_UNICAST_IF` so outbound packets bypass active VPN/Clash TUN default routes!
 pub fn pin_std_udp_to_physical_ipv4(sock: &std::net::UdpSocket, local_ipv4: Ipv4Addr) -> bool {
     #[cfg(target_os = "windows")]
-    unsafe {
+    {
         use std::os::windows::io::AsRawSocket;
-        use windows::Win32::NetworkManagement::IpHelper::GetBestInterface;
-        use windows::Win32::Networking::WinSock::{setsockopt, IPPROTO_IP, SOCKET};
-
-        const IP_UNICAST_IF: i32 = 31;
-        let dest_ip = u32::from_ne_bytes(local_ipv4.octets());
-        let mut if_idx = 0u32;
-        if GetBestInterface(dest_ip, &mut if_idx) == 0 && if_idx != 0 {
-            let be_idx = if_idx.to_be_bytes();
-            let raw = SOCKET(sock.as_raw_socket() as usize);
-            return setsockopt(raw, IPPROTO_IP.0, IP_UNICAST_IF, Some(&be_idx)) == 0;
-        }
-        false
+        pin_raw_udp_to_if(sock.as_raw_socket() as usize, Some(local_ipv4)).is_some()
     }
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (sock, local_ipv4);
         false
+    }
+}
+
+/// Tailscale-inspired Dual Independent UDP Socket (`v4: 0.0.0.0:port`, `v6: [::]:port` with `IPV6_V6ONLY = true`).
+/// Splitting IPv4 and IPv6 allows `IP_UNICAST_IF` physical-NIC TUN bypass directly on the live `:47990`
+/// IPv4 socket so STUN, punching, handshake, TURN, and video share the exact same live NAT mapping.
+pub struct DualUdpSocket {
+    pub v4: Arc<UdpSocket>,
+    pub v6: Option<Arc<UdpSocket>>,
+    bypass_v4_if: AtomicU32,
+    applied_v4_if: Mutex<u32>,
+}
+
+impl DualUdpSocket {
+    pub fn bind(port: u16) -> Result<Arc<Self>> {
+        let mk_std = |domain: socket2::Domain, addr: SocketAddr, only_v6: bool| -> Result<UdpSocket> {
+            let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+            if only_v6 {
+                let _ = sock.set_only_v6(true);
+            }
+            let _ = sock.set_reuse_address(true);
+            let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
+            let _ = sock.set_recv_buffer_size(2 * 1024 * 1024);
+            sock.bind(&addr.into())?;
+            let std_udp: std::net::UdpSocket = sock.into();
+            disable_udp_connreset(&std_udp);
+            std_udp.set_nonblocking(true)?;
+            Ok(UdpSocket::from_std(std_udp)?)
+        };
+
+        let v4 = Arc::new(mk_std(
+            socket2::Domain::IPV4,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port),
+            false,
+        )?);
+        let bound_port = v4.local_addr().map(|a| a.port()).unwrap_or(port);
+        let v6 = mk_std(
+            socket2::Domain::IPV6,
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), bound_port),
+            true,
+        )
+        .ok()
+        .map(Arc::new);
+
+        let dual = Arc::new(Self {
+            v4,
+            v6,
+            bypass_v4_if: AtomicU32::new(0),
+            applied_v4_if: Mutex::new(0),
+        });
+        dual.apply_tun_bypass_if_needed();
+        Ok(dual)
+    }
+
+    pub fn from_v4(v4: Arc<UdpSocket>) -> Arc<Self> {
+        Arc::new(Self {
+            v4,
+            v6: None,
+            bypass_v4_if: AtomicU32::new(0),
+            applied_v4_if: Mutex::new(0),
+        })
+    }
+
+    pub fn local_port(&self) -> u16 {
+        self.v4.local_addr().map(|a| a.port()).unwrap_or(0)
+    }
+
+    pub fn pinned_if_index(&self) -> Option<u32> {
+        let v = self.bypass_v4_if.load(Ordering::Relaxed);
+        if v == 0 {
+            None
+        } else {
+            Some(v)
+        }
+    }
+
+    /// Inspects current NIC & TUN state and tracks the physical `if_index` used selectively for
+    /// public WAN IPv4 destinations so LAN/loopback traffic never leaves the loopback/LAN stack.
+    pub fn apply_tun_bypass_if_needed(&self) -> (bool, Option<u32>) {
+        let inv = collect_host_ip_inventory();
+        let target_ip = if inv.tun_proxy_detected {
+            inv.lan_ipv4s.first().and_then(|s| s.parse::<Ipv4Addr>().ok())
+        } else {
+            None
+        };
+        let next_if = target_ip.and_then(resolve_ipv4_if_index);
+        let next_val = next_if.unwrap_or(0);
+        let prev_val = self.bypass_v4_if.swap(next_val, Ordering::Relaxed);
+
+        if next_if.is_none() {
+            let mut cur = self.applied_v4_if.lock().unwrap();
+            if *cur != 0 {
+                #[cfg(target_os = "windows")]
+                {
+                    use std::os::windows::io::AsRawSocket;
+                    set_raw_udp_unicast_if_index(self.v4.as_raw_socket() as usize, 0);
+                }
+                *cur = 0;
+            }
+        }
+
+        if prev_val != next_val {
+            match next_if {
+                Some(idx) => info!(
+                    "TUN proxy active -> pinned live UDP :{} IPv4 socket to physical NIC (if_index={idx}, lan={:?})",
+                    self.local_port(),
+                    target_ip
+                ),
+                None if prev_val != 0 => info!(
+                    "TUN proxy cleared -> restored default IPv4 routing on UDP :{}",
+                    self.local_port()
+                ),
+                None => {}
+            }
+        }
+        (inv.tun_proxy_detected, next_if)
+    }
+
+    fn try_send_v4_routed(&self, data: &[u8], dst: SocketAddr, dst_ip: Ipv4Addr) -> std::io::Result<usize> {
+        let bypass = self.bypass_v4_if.load(Ordering::Relaxed);
+        if bypass == 0 {
+            return self.v4.try_send_to(data, dst);
+        }
+        let want = if is_public_wan_ipv4(dst_ip) { bypass } else { 0 };
+        let mut cur = self.applied_v4_if.lock().unwrap();
+        if *cur != want {
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::io::AsRawSocket;
+                set_raw_udp_unicast_if_index(self.v4.as_raw_socket() as usize, want);
+            }
+            *cur = want;
+        }
+        self.v4.try_send_to(data, dst)
+    }
+
+    pub async fn send_to(&self, data: &[u8], raw_target: SocketAddr) -> std::io::Result<usize> {
+        let target = canonical_socket_addr(raw_target);
+        match target {
+            SocketAddr::V4(v4_dst) => {
+                if self.bypass_v4_if.load(Ordering::Relaxed) == 0 {
+                    return self.v4.send_to(data, target).await;
+                }
+                let dst_ip = *v4_dst.ip();
+                loop {
+                    match self.try_send_v4_routed(data, target, dst_ip) {
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            self.v4.writable().await?;
+                        }
+                        other => return other,
+                    }
+                }
+            }
+            SocketAddr::V6(_) => {
+                if let Some(ref v6) = self.v6 {
+                    v6.send_to(data, target).await
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::AddrNotAvailable,
+                        "IPv6 UDP socket unavailable",
+                    ))
+                }
+            }
+        }
+    }
+
+    pub fn try_send_to(&self, data: &[u8], raw_target: SocketAddr) -> std::io::Result<usize> {
+        let target = canonical_socket_addr(raw_target);
+        match target {
+            SocketAddr::V4(v4_dst) => self.try_send_v4_routed(data, target, *v4_dst.ip()),
+            SocketAddr::V6(_) => {
+                if let Some(ref v6) = self.v6 {
+                    v6.try_send_to(data, target)
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::AddrNotAvailable,
+                        "IPv6 UDP socket unavailable",
+                    ))
+                }
+            }
+        }
     }
 }
 
@@ -266,72 +537,75 @@ pub async fn probe_stun_servers(servers: &[String]) -> StunProbeResult {
     }
 }
 
-/// Sends RFC 5389 STUN Binding Requests directly on the host's shared `47990` UDP socket
-/// so the discovered public IP:Port matches the live NAT mapping 1:1.
-/// Returns the generated 12-byte Transaction IDs so callers can strictly validate incoming responses.
-pub async fn send_stun_probes_on_socket(sock: &UdpSocket, servers: &[String]) -> Vec<[u8; 12]> {
-    let local_is_v6 = sock.local_addr().map(|a| a.is_ipv6()).unwrap_or(false);
-    let mut tx_ids = Vec::new();
-    for srv in servers.iter().take(5) {
-        let srv_clone = srv.clone();
-        if let Ok(Ok(addrs)) =
-            tokio::task::spawn_blocking(move || srv_clone.to_socket_addrs().map(|it| it.collect::<Vec<_>>())).await
-        {
-            if let Some(addr) = addrs.into_iter().find(|a| a.is_ipv4()) {
-                let target = if local_is_v6 {
-                    match addr {
-                        SocketAddr::V4(v4) => {
-                            SocketAddr::new(IpAddr::V6(v4.ip().to_ipv6_mapped()), v4.port())
-                        }
-                        other => other,
-                    }
-                } else {
-                    addr
-                };
-                let (req, tx_id) = build_stun_binding_request();
-                tx_ids.push(tx_id);
-                let _ = sock.send_to(&req, target).await;
-            }
+/// Sends RFC 5389 STUN Binding Requests concurrently on the host's live `47990` IPv4 socket
+/// (with `active_txs` armed BEFORE each `send_to` so fast ~20ms replies are never missed).
+pub async fn send_stun_probes_on_socket(
+    sock: &DualUdpSocket,
+    servers: &[String],
+    active_txs: &Arc<Mutex<Vec<[u8; 12]>>>,
+) {
+    active_txs.lock().unwrap().clear();
+    let mut set = tokio::task::JoinSet::new();
+    for srv in servers.iter().take(6).cloned() {
+        set.spawn_blocking(move || {
+            srv.to_socket_addrs()
+                .ok()
+                .and_then(|mut it| it.find(|a| a.is_ipv4()))
+        });
+    }
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some(addr)) = res {
+            let (req, tx_id) = build_stun_binding_request();
+            active_txs.lock().unwrap().push(tx_id);
+            let _ = sock.send_to(&req, addr).await;
         }
     }
-    tx_ids
 }
 
 /// Fires simultaneous Single-UDP `PunchProbe (0x18)` bursts toward candidate peer endpoints
-/// (plus ±1..±6 neighborhood ports when `predict_neighborhood` is true for Symmetric NAT)
-/// to open stateful IPv6 firewalls and IPv4 NAT mappings in <150ms.
-pub async fn send_udp_hole_punch_burst(sock: &UdpSocket, candidates: &[SocketAddr]) {
+/// for 3.0 seconds (15 fast rounds @ 50ms + 15 sustained rounds @ 150ms), expanding ±1..±16
+/// neighborhood ports plus 48 Tailscale-style Birthday-Paradox random ports when either side
+/// sits behind Symmetric/Unknown NAT.
+pub async fn send_udp_hole_punch_burst(sock: &DualUdpSocket, candidates: &[SocketAddr]) {
     send_udp_hole_punch_with_prediction(sock, candidates, false).await;
 }
 
 pub async fn send_udp_hole_punch_with_prediction(
-    sock: &UdpSocket,
+    sock: &DualUdpSocket,
     candidates: &[SocketAddr],
     predict_neighborhood: bool,
 ) {
-    let local_is_v6 = sock.local_addr().map(|a| a.is_ipv6()).unwrap_or(false);
-    let mut expanded: Vec<SocketAddr> = Vec::with_capacity(candidates.len() * 8);
+    let mut expanded: Vec<SocketAddr> = Vec::with_capacity(candidates.len() * 24 + 48);
+    let mut seen = std::collections::HashSet::new();
+    let mut push_unique = |addr: SocketAddr| {
+        if seen.insert(addr) {
+            expanded.push(addr);
+        }
+    };
+
     for &c in candidates {
-        expanded.push(c);
+        push_unique(c);
         if predict_neighborhood && c.is_ipv4() && c.port() > 1024 {
-            for delta in [-4i32, -3, -2, -1, 1, 2, 3, 4, 5, 6] {
-                let p = (c.port() as i32 + delta).clamp(1025, 65534) as u16;
-                expanded.push(SocketAddr::new(c.ip(), p));
+            for delta in 1..=16i32 {
+                push_unique(SocketAddr::new(c.ip(), (c.port() as i32 + delta).clamp(1025, 65534) as u16));
+                push_unique(SocketAddr::new(c.ip(), (c.port() as i32 - delta).clamp(1025, 65534) as u16));
             }
         }
     }
-    for round in 0..5u64 {
-        for &raw_target in &expanded {
-            let target = if local_is_v6 {
-                match raw_target {
-                    SocketAddr::V4(v4) => {
-                        SocketAddr::new(IpAddr::V6(v4.ip().to_ipv6_mapped()), v4.port())
-                    }
-                    other => other,
-                }
-            } else {
-                raw_target
-            };
+
+    if predict_neighborhood {
+        if let Some(v4_cand) = candidates.iter().find(|c| c.is_ipv4()) {
+            let mut rng_buf = [0u8; 96];
+            rand::rngs::OsRng.fill_bytes(&mut rng_buf);
+            for pair in rng_buf.chunks_exact(2) {
+                let p = 1025u16 + (u16::from_le_bytes([pair[0], pair[1]]) % 64000);
+                push_unique(SocketAddr::new(v4_cand.ip(), p));
+            }
+        }
+    }
+
+    for round in 0..30u64 {
+        for &target in &expanded {
             let pkt = lumadesk_proto::media::build_plain_udp_packet(
                 0,
                 lumadesk_proto::media::UdpChannel::PunchProbe,
@@ -340,7 +614,8 @@ pub async fn send_udp_hole_punch_with_prediction(
             );
             let _ = sock.send_to(&pkt, target).await;
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        let sleep_ms = if round < 15 { 50 } else { 150 };
+        tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
     }
 }
 
@@ -386,5 +661,16 @@ mod tests {
             ]),
             NatType::Symmetric
         );
+    }
+
+    #[test]
+    fn public_wan_ipv4_filter_excludes_loopback_lan_and_cgnat() {
+        assert!(!is_public_wan_ipv4(Ipv4Addr::new(127, 0, 0, 1)));
+        assert!(!is_public_wan_ipv4(Ipv4Addr::new(10, 100, 221, 43)));
+        assert!(!is_public_wan_ipv4(Ipv4Addr::new(192, 168, 1, 1)));
+        assert!(!is_public_wan_ipv4(Ipv4Addr::new(100, 64, 1, 1)));
+        assert!(!is_public_wan_ipv4(Ipv4Addr::new(169, 254, 1, 1)));
+        assert!(is_public_wan_ipv4(Ipv4Addr::new(117, 147, 88, 37)));
+        assert!(is_public_wan_ipv4(Ipv4Addr::new(1, 1, 1, 1)));
     }
 }

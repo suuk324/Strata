@@ -395,21 +395,38 @@ final class LumaStreamSession: ObservableObject {
 
             var fetchedBeacon: SignalEndpointBeacon?
             var fetchedStun: WanSignalingClient.StunProbeResult?
+            var wanDirectLaunched = false
             var punchOfferPublished = false
 
-            let tryLaunchWanAndPublishPunch: () -> Void = { [weak self] in
+            let tryLaunchWanAndPublishPunch: (Bool) -> Void = { [weak self] allowUnpinnedFallback in
                 guard let self = self, !self.handshakeCompleted, !self.userRequestedDisconnect,
                       let beacon = fetchedBeacon else { return }
+
                 let localPinPort = fetchedStun?.localPort
-                if let stunAddr = beacon.stunPublicAddr {
-                    let p = Self.parseCandidate(stunAddr, defaultPort: beacon.mediaPort)
-                    self.launchRacerCandidate(
-                        host: p.host,
-                        port: p.port,
-                        routeLabel: "外网穿透",
-                        sendPunchFirst: true,
-                        pinnedLocalPort: localPinPort
-                    )
+                if !wanDirectLaunched && (localPinPort != nil || allowUnpinnedFallback) {
+                    wanDirectLaunched = true
+                    if let upnpAddr = beacon.upnpPublicAddr, !upnpAddr.isEmpty {
+                        let u = Self.parseCandidate(upnpAddr, defaultPort: beacon.mediaPort)
+                        self.appendProbeLog("尝试 UPnP 公网端口直连：\(u.host):\(u.port)")
+                        self.launchRacerCandidate(
+                            host: u.host,
+                            port: u.port,
+                            routeLabel: "UPnP直连",
+                            sendPunchFirst: true,
+                            pinnedLocalPort: localPinPort
+                        )
+                    }
+                    if let stunAddr = beacon.stunPublicAddr {
+                        let p = Self.parseCandidate(stunAddr, defaultPort: beacon.mediaPort)
+                        self.appendProbeLog("发起 UDP 打洞竞速：\(p.host):\(p.port)\(localPinPort.map { " (端口 \($0))" } ?? "")")
+                        self.launchRacerCandidate(
+                            host: p.host,
+                            port: p.port,
+                            routeLabel: "外网穿透",
+                            sendPunchFirst: true,
+                            pinnedLocalPort: localPinPort
+                        )
+                    }
                 }
                 if let ice = beacon.turnIce, let hostRelay = beacon.turnRelayAddr, !hostRelay.isEmpty {
                     // Arm double-symmetric-NAT TURN client relay after a brief 1.1s direct-race head start
@@ -421,11 +438,13 @@ final class LumaStreamSession: ObservableObject {
                 }
                 if !punchOfferPublished, let stun = fetchedStun, !stun.mappedAddrs.isEmpty {
                     punchOfferPublished = true
+                    self.appendProbeLog("发送打洞坐标：\(stun.mappedAddrs.first ?? "") (\(stun.isSymmetricNat ? "对称型NAT" : "锥型NAT"))")
                     sigClient.fetchHostBeaconAndSendPunch(
                         hostEd25519Pub: hostPub,
                         deviceCode: code,
                         clientId: self.clientId,
-                        clientCandidates: stun.mappedAddrs
+                        clientCandidates: stun.mappedAddrs,
+                        clientSymmetric: stun.isSymmetricNat
                     ) { _ in }
                 }
             }
@@ -434,7 +453,7 @@ final class LumaStreamSession: ObservableObject {
                 guard let self = self, !self.handshakeCompleted, !self.userRequestedDisconnect else { return }
                 fetchedStun = stunRes
                 self.appendProbeLog("STUN 探测完成：replies=\(stunRes.mappedAddrs.count), port=\(stunRes.localPort.map(String.init) ?? "none"), sym=\(stunRes.isSymmetricNat)")
-                tryLaunchWanAndPublishPunch()
+                tryLaunchWanAndPublishPunch(true)
             }
 
             sigClient.fetchHostBeaconViaEmqx(
@@ -445,16 +464,17 @@ final class LumaStreamSession: ObservableObject {
                 self.netQueue.async {
                     guard !self.handshakeCompleted, !self.userRequestedDisconnect else { return }
                     fetchedBeacon = beacon
-                    self.appendProbeLog("信令信标就绪：v6=\(beacon.ipv6Addrs.count), lan=\(beacon.lanIpv4s.count), stun=\(beacon.stunPublicAddr ?? "无"), relay=\(beacon.turnRelayAddr ?? "无")")
+                    self.appendProbeLog("信令信标就绪：v6=\(beacon.ipv6Addrs.count), lan=\(beacon.lanIpv4s.count), upnp=\(beacon.upnpPublicAddr ?? "无"), stun=\(beacon.stunPublicAddr ?? "无"), relay=\(beacon.turnRelayAddr ?? "无")")
 
                     var discovered: [(String, UInt16, String, Bool)] = []
                     let hasPublicV6 = !beacon.ipv6Addrs.isEmpty
+                    let hasUpnp = (beacon.upnpPublicAddr != nil && !(beacon.upnpPublicAddr?.isEmpty ?? true))
                     let hasRelay = (beacon.turnRelayAddr != nil && !(beacon.turnRelayAddr?.isEmpty ?? true))
                     let hint: String?
-                    if !hasPublicV6 && !hasRelay {
-                        hint = "电脑已在线但尚未检测到公网 IPv6 且未配置自定义中继；若出门使用 5G 处于严格 NAT 环境可能直连受阻，建议回到电脑端完成「一键网络初始化」或 1 分钟配置免费 Cloudflare 中继。"
-                    } else if hasPublicV6 && !hasRelay {
-                        hint = "电脑已发布公网 IPv6 地址；若当前手机网络不支持 IPv6 且直连受阻，可在电脑端配置免费 Cloudflare 中继兜底。"
+                    if !hasPublicV6 && !hasUpnp && !hasRelay {
+                        hint = "电脑已在线，但当前未检测到公网 IPv6、UPnP 或自定义中继；若出门 5G 处于严格对称 NAT 可能直连受阻，可在电脑端点击「连通性一键自检」或 1 分钟配置免费 Cloudflare 中继兜底。"
+                    } else if !hasRelay {
+                        hint = "电脑已发布直连地址；若当前网络屏蔽 UDP 打洞，可在电脑端配置免费 Cloudflare 中继兜底。"
                     } else {
                         hint = nil
                     }
@@ -468,10 +488,6 @@ final class LumaStreamSession: ObservableObject {
                     for mesh in beacon.meshIpv4s ?? [] {
                         discovered.append((mesh, beacon.mediaPort, "虚拟组网", false))
                     }
-                    if let stun = beacon.stunPublicAddr {
-                        let p = Self.parseCandidate(stun, defaultPort: beacon.mediaPort)
-                        discovered.append((p.host, p.port, "外网穿透", true))
-                    }
                     if let relay = beacon.turnRelayAddr {
                         let p = Self.parseCandidate(relay, defaultPort: beacon.mediaPort)
                         discovered.append((p.host, p.port, "自定义中继", true))
@@ -484,7 +500,12 @@ final class LumaStreamSession: ObservableObject {
                             sendPunchFirst: item.3
                         )
                     }
-                    tryLaunchWanAndPublishPunch()
+                    tryLaunchWanAndPublishPunch(false)
+                    if !wanDirectLaunched {
+                        self.netQueue.asyncAfter(deadline: .now() + 0.45) {
+                            tryLaunchWanAndPublishPunch(true)
+                        }
+                    }
                 }
             }
         }
@@ -591,9 +612,16 @@ final class LumaStreamSession: ObservableObject {
         entry.conn.receiveMessage { [weak self] content, _, _, error in
             guard let self = self else { return }
             if let data = content, !data.isEmpty, !self.handshakeCompleted, self.udpConn == nil {
-                if let hdr = UdpEnvelopeHeader.parse(data), hdr.channel == .handshakePlain {
-                    self.promoteWinningRacer(entry, initialDatagram: data)
-                    return
+                if let hdr = UdpEnvelopeHeader.parse(data) {
+                    if hdr.channel == .handshakePlain {
+                        self.promoteWinningRacer(entry, initialDatagram: data)
+                        return
+                    } else if hdr.channel == .punchProbe {
+                        self.appendProbeLog("收到主机打洞回包（\(entry.routeLabel)），立即握手")
+                        if let helloPkt = self.cachedHelloPacket {
+                            entry.conn.send(content: helloPkt, completion: .idempotent)
+                        }
+                    }
                 }
             }
             if error == nil && !self.handshakeCompleted && self.udpConn == nil {
@@ -682,9 +710,9 @@ final class LumaStreamSession: ObservableObject {
         let now = CFAbsoluteTimeGetCurrent()
 
         if !handshakeCompleted {
-            if let pkt = cachedHelloPacket, now - lastHelloSentTime >= 0.35 {
+            if let pkt = cachedHelloPacket, now - lastHelloSentTime >= 0.20 {
                 handshakeRetryCount += 1
-                if handshakeRetryCount > 11 {
+                if handshakeRetryCount > 18 {
                     scheduleReconnectOrFail(reason: "连接超时：请确认电脑端「叠境」已运行、未开启代理冲突且已授权本地网络权限")
                     return
                 }
@@ -694,7 +722,14 @@ final class LumaStreamSession: ObservableObject {
                 } else if let udp = udpConn {
                     udp.send(content: pkt, completion: .idempotent)
                 } else {
+                    let punch = buildPlainUdpPacket(
+                        sessionId: 0,
+                        channel: .punchProbe,
+                        seq: UInt64(handshakeRetryCount + 1),
+                        payload: Data("LD-PUNCH".utf8)
+                    )
                     for entry in racerConns {
+                        entry.conn.send(content: punch, completion: .idempotent)
                         entry.conn.send(content: pkt, completion: .idempotent)
                     }
                     racerTurnConn?.send(payload: pkt)
