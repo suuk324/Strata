@@ -53,13 +53,14 @@ struct VirtualGamepadOverlayView: View {
                             ),
                             in: 0.2...1.0
                         )
-                        .frame(width: 80)
+                        .frame(width: 84, height: 36)
                         .tint(LumaTheme.brandCyan)
 
                         Button("添加控件") { showAddKeySheet = true }
                             .buttonStyle(.borderedProminent)
                             .tint(LumaTheme.brandBlue)
                             .font(.caption.bold())
+                            .frame(minHeight: 36)
 
                         Button("导入/导出") {
                             jsonDraft = store.exportCurrentProfileJSON()
@@ -69,6 +70,7 @@ struct VirtualGamepadOverlayView: View {
                         .buttonStyle(.bordered)
                         .tint(.white)
                         .font(.caption.bold())
+                        .frame(minHeight: 36)
 
                         Button("完成") {
                             store.save()
@@ -78,6 +80,7 @@ struct VirtualGamepadOverlayView: View {
                         .buttonStyle(.borderedProminent)
                         .tint(LumaTheme.onlineGreen)
                         .font(.caption.bold())
+                        .frame(minHeight: 36)
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)

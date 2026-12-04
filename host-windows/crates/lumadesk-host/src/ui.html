@@ -138,11 +138,11 @@
     background: var(--bg);
   }
 
-  /* Frameless Top Bar */
+  /* Frameless Top Bar (aligned 56px with brand-drag) */
   .topbar {
-    height: 54px; flex-shrink: 0;
+    height: 56px; flex-shrink: 0;
     display: flex; align-items: center; justify-content: space-between; gap: 12px;
-    padding: 0 12px 0 22px;
+    padding: 0 14px 0 24px;
     border-bottom: 1px solid var(--border);
     background: var(--surface);
   }
@@ -236,10 +236,32 @@
   .section-title { font-size: 14px; font-weight: 700; color: var(--text); display: flex; align-items: center; gap: 8px; }
   .section-sub { font-size: 12px; color: var(--text-3); font-weight: 400; }
 
-  /* ===== UU 4.0 Device Cards with Live Desktop Thumbnail ===== */
+  /* ===== UU 4.0 Horizontal Host Hero Card + Paired Device Cards ===== */
+  .hero-host-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    overflow: hidden;
+    box-shadow: var(--shadow-sm);
+    display: grid;
+    grid-template-columns: 356px 1fr;
+    margin-bottom: 24px;
+    transition: box-shadow 0.16s ease, border-color 0.16s ease;
+  }
+  .hero-host-card:hover {
+    box-shadow: var(--shadow-md);
+    border-color: rgba(0, 122, 255, 0.32);
+  }
+  .hero-host-card .thumb-stage {
+    height: 100%; min-height: 200px; aspect-ratio: 16 / 9;
+  }
+  .hero-host-card .card-body {
+    padding: 18px 22px;
+    display: flex; flex-direction: column; justify-content: space-between;
+  }
   .device-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
     gap: 16px;
     margin-bottom: 24px;
   }
@@ -458,7 +480,7 @@
       </div>
       <div>
         <div class="brand-name">Strata</div>
-        <div class="brand-sub">叠境 · 2.4</div>
+        <div class="brand-sub">叠境 · 2.5</div>
       </div>
     </div>
 
@@ -471,10 +493,6 @@
       <button class="nav-item" data-page="assist" onclick="switchPage('assist', this)">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
         <span>远程协助</span>
-      </button>
-      <button class="nav-item" data-page="files" onclick="switchPage('files', this)">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-        <span>文件传输</span>
       </button>
       <button class="nav-item" data-page="settings" onclick="switchPage('settings', this)">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
@@ -557,37 +575,38 @@
           <button class="btn" onclick="runOneClickNetworkInit()">一键网络初始化</button>
         </div>
 
-        <div class="device-grid">
-          <div class="device-card">
-            <div class="thumb-stage">
-              <img id="desktopThumb" src="/api/thumbnail.jpg" alt="" style="opacity:0;transition:opacity 0.25s" onload="this.style.opacity=1" onerror="this.style.opacity=0" />
-              <div class="thumb-scrim"></div>
-              <div class="thumb-top">
-                <span class="glass-pill"><span class="glass-dot"></span> Windows · 本机</span>
-                <span class="glass-pill" id="heroResPill">检测分辨率中</span>
-              </div>
-              <div class="thumb-bottom">
-                <span id="heroGpuText">显卡检测中...</span>
-                <span id="heroEncPill">硬编待命</span>
-              </div>
+        <div class="hero-host-card">
+          <div class="thumb-stage" style="cursor:pointer" onclick="openQrModal()" title="点击查看扫码连接二维码">
+            <img id="desktopThumb" src="/api/thumbnail.jpg" alt="" style="opacity:0;transition:opacity 0.25s" onload="this.style.opacity=1" onerror="this.style.opacity=0" />
+            <div class="thumb-scrim"></div>
+            <div class="thumb-top">
+              <span class="glass-pill"><span class="glass-dot"></span> Windows · 本机</span>
+              <span class="glass-pill" id="heroResPill">检测分辨率中</span>
             </div>
-            <div class="card-body">
+            <div class="thumb-bottom">
+              <span id="heroGpuText">显卡检测中...</span>
+              <span id="heroEncPill">硬件编码待命</span>
+            </div>
+          </div>
+          <div class="card-body">
+            <div>
               <div class="card-row-head">
-                <div class="host-title" id="heroHostName">我的 Windows 电脑</div>
+                <div class="host-title" id="heroHostName" style="font-size:18px;">我的 Windows 电脑</div>
                 <span class="tag tag-green" id="heroConnBadge">就绪</span>
               </div>
-              <div class="host-code">设备码：<span id="heroDeviceCode">--- --- ---</span></div>
+              <div class="host-code" style="font-size:14px; margin-top:8px;">本机设备码：<b id="heroDeviceCode" style="color:var(--brand); font-size:17px; letter-spacing:1.5px;">--- --- ---</b></div>
+              <div style="font-size:12px; color:var(--text-3); margin-top:6px;">支持 4K 120Hz 超清直连、原画全彩输出与跨端文件传输</div>
 
-              <div class="live-strip" id="heroLiveStrip">
+              <div class="live-strip" id="heroLiveStrip" style="margin-top:12px;">
                 <span id="heroLiveClient">已连接</span>
                 <span id="heroLiveMetrics" style="font-family:Consolas,monospace">-- FPS · --ms</span>
               </div>
+            </div>
 
-              <div class="card-actions">
-                <button class="btn btn-primary" onclick="openQrModal()">iPad / 手机扫码连接</button>
-                <button class="btn" onclick="copyText(formatCode(snapshot?.device_code), '已复制 9 位设备码')">复制设备码</button>
-                <button class="btn btn-danger-soft" id="heroDiscBtn" style="display:none" onclick="disconnectClient()">断开</button>
-              </div>
+            <div class="card-actions">
+              <button class="btn btn-primary" onclick="openQrModal()">iPad / 手机扫码连接</button>
+              <button class="btn" onclick="copyText(formatCode(snapshot?.device_code), '已复制 9 位设备码')">复制设备码</button>
+              <button class="btn btn-danger-soft" id="heroDiscBtn" style="display:none" onclick="disconnectClient()">断开</button>
             </div>
           </div>
         </div>
@@ -664,28 +683,7 @@
         </div>
       </section>
 
-      <!-- ===== PAGE 3: 文件传输 ===== -->
-      <section class="page" id="page-files">
-        <div class="panel">
-          <div class="panel-title">
-            <span>跨端高速文件传输</span>
-            <button class="btn" onclick="openSaveDir()">打开接收文件夹</button>
-          </div>
-          <div class="row">
-            <div>
-              <div class="row-title">默认文件接收目录</div>
-              <div class="row-desc" id="fileSaveDirText">--</div>
-            </div>
-            <span class="tag tag-blue">不限速 · 不限大小</span>
-          </div>
-          <div style="padding:46px 16px; text-align:center; color:var(--text-3); font-size:13px;">
-            当前没有进行中的传输任务<br/>
-            <span style="font-size:12px; display:inline-block; margin-top:6px;">在 iPad / iPhone 端的设备卡片或悬浮球「工具 → 文件传输」中即可双向高速互传文件</span>
-          </div>
-        </div>
-      </section>
-
-      <!-- ===== PAGE 4: 设置中心 ===== -->
+      <!-- ===== PAGE 3: 设置中心 ===== -->
       <section class="page" id="page-settings">
         <div class="settings-layout">
           <div class="sub-nav">
@@ -702,11 +700,16 @@
             <div class="set-pane active" id="sub-general">
               <div class="panel-title">常规设置</div>
               <div class="row">
-                <div><div class="row-title">外观主题</div><div class="row-desc">自由切换浅色清爽或深空石墨主题</div></div>
+                <div><div class="row-title">外观主题</div><div class="row-desc">支持自动跟随 Windows 深浅色或手动切换</div></div>
                 <select id="sTheme" onchange="applyThemeSetting(this.value)">
-                  <option value="light">浅色清爽（默认）</option>
+                  <option value="system">跟随系统（推荐）</option>
+                  <option value="light">浅色清爽</option>
                   <option value="dark">深空石墨</option>
                 </select>
+              </div>
+              <div class="row">
+                <div><div class="row-title">文件传输默认保存目录</div><div class="row-desc" id="fileSaveDirText">--</div></div>
+                <button class="btn" onclick="openSaveDir()">打开文件夹</button>
               </div>
               <div class="row">
                 <div><div class="row-title">开机自动启动 Strata</div><div class="row-desc">开机自动在后台静默待命，随时可远程连接（无需管理员）</div></div>
@@ -765,25 +768,25 @@
                 </select>
               </div>
               <div class="row">
-                <div><div class="row-title">全色域原画色彩（BT.709 Full-Range）</div><div class="row-desc">暗部通透、文字锐利无发灰，全系显卡真零拷贝支持</div></div>
+                <div><div class="row-title">原画全彩输出</div><div class="row-desc">暗部通透、文字锐利不发灰，推荐办公与游戏全程开启</div></div>
                 <label class="sw"><input type="checkbox" id="sFullRange" onchange="saveSettingPatch({full_range_sdr: this.checked})"><span class="sw-track"></span></label>
               </div>
               <div class="row" id="rowHdr10">
                 <div>
-                  <div class="row-title">10-bit HDR10 广色域串流 <span class="tag tag-green" id="tagHdrCap">检测显卡中</span></div>
-                  <div class="row-desc">原生 NVENC P010 10-bit 硬件零拷贝 + BT.2020 PQ，配合 iPad Pro / iPhone OLED 屏幕呈现高动态光影</div>
+                  <div class="row-title">HDR 高动态光影串流 <span class="tag tag-green" id="tagHdrCap">检测显卡中</span></div>
+                  <div class="row-desc">配合 iPad Pro / iPhone 屏幕呈现更真实的明暗对比光影</div>
                 </div>
                 <label class="sw"><input type="checkbox" id="sHdr10" onchange="toggleHdr10(this.checked)"><span class="sw-track"></span></label>
               </div>
               <div class="row" id="rowYuv444">
                 <div>
-                  <div class="row-title">4:4:4 文本锐利模式（无色度抽样） <span class="tag tag-blue" id="tag444Cap">检测显卡中</span></div>
-                  <div class="row-desc">原生 NVENC 4:4:4 零拷贝编码，代码、表格与小红字边缘像素级锐利（与 HDR10 互斥）</div>
+                  <div class="row-title">文字超清锐利模式（设计/编程） <span class="tag tag-blue" id="tag444Cap">检测显卡中</span></div>
+                  <div class="row-desc">代码、表格与红字边缘清晰无色边（与 HDR 互斥）</div>
                 </div>
                 <label class="sw"><input type="checkbox" id="sYuv444" onchange="toggleYuv444(this.checked)"><span class="sw-track"></span></label>
               </div>
               <div class="health-box" style="border-color: rgba(16,185,129,0.3); background: var(--green-soft); color: var(--text);">
-                <b>显示安全红线已启用：</b>采用三层无侵入硬件采屏（DXGI → WGC → GDI），绝不修改物理显示器拓扑，开机绝不黑屏。
+                <b>显示安全守护已启用：</b>全程零侵入硬件抓屏，绝不改动电脑显示器配置，重启永不黑屏。
               </div>
             </div>
 
@@ -811,7 +814,7 @@
             <!-- 隐私与防窥 -->
             <div class="set-pane" id="sub-privacy">
               <div class="panel-title">隐私与防窥模式</div>
-              <div class="row-desc">基于 Windows 11 原生透明穿透防窥层（WDA_EXCLUDEFROMCAPTURE），旁人看不到真实桌面，崩溃或重启绝不导致黑屏。电脑前按 <b>Ctrl + Alt + Home</b> 可随时解除。</div>
+              <div class="row-desc">基于系统原生隐私防窥层，旁人看不到电脑真实桌面，断开或重启自动恢复。在电脑前按 <b>Ctrl + Alt + Home</b> 可随时解除。</div>
               <div class="choice-row">
                 <div class="choice-card" id="pm-off" onclick="setPrivacyMode('off')"><b>不启用</b><span>电脑屏幕正常显示</span></div>
                 <div class="choice-card" id="pm-black" onclick="setPrivacyMode('black')"><b>纯黑防窥</b><span>电脑屏幕显示纯黑防护</span></div>
@@ -847,12 +850,12 @@
             <div class="set-pane" id="sub-network">
               <div class="panel-title">网络与无服务器同步</div>
               <div class="row">
-                <div><div class="row-title">前向纠错抗丢包（Reed-Solomon FEC）</div><div class="row-desc">Wi-Fi 或 5G 抖动丢包时自动瞬时恢复不花屏</div></div>
+                <div><div class="row-title">弱网抗丢包优化</div><div class="row-desc">Wi-Fi 或 5G 波动时自动瞬时恢复画面不花屏</div></div>
                 <label class="sw"><input type="checkbox" id="sFec" onchange="saveSettingPatch({fec_enabled: this.checked})"><span class="sw-track"></span></label>
               </div>
               <div class="row">
-                <div><div class="row-title">本机 Ed25519 公钥身份指纹（防中间人）</div><div class="row-desc" id="idFpDesc" style="font-family:Consolas,monospace">加载中...</div></div>
-                <span class="tag tag-green">DPAPI 硬件加密</span>
+                <div><div class="row-title">本机安全身份指纹（防伪装连接）</div><div class="row-desc" id="idFpDesc" style="font-family:Consolas,monospace">加载中...</div></div>
+                <span class="tag tag-green">硬件加密保护</span>
               </div>
               <div class="row">
                 <div>
@@ -928,7 +931,7 @@
                 <details style="margin-top:10px; font-size:12px; color:var(--text-2); background:var(--surface-2); border:1px solid var(--border); border-radius:10px; padding:9px 12px;">
                   <summary style="cursor:pointer; font-weight:600; color:var(--brand);">1 分钟免费领取 1TB/月 Cloudflare TURN 图文向导（0 元/月，永久防盗刷）</summary>
                   <ol style="margin:8px 0 2px 18px; line-height:1.7;">
-                    <li>免费登录 <b>dash.cloudflare.com</b>，左侧进入 <b>Realtime → TURN Keys</b>；</li>
+                    <li>免费登录 <a href="#" style="color:var(--brand); font-weight:700; text-decoration:underline;" onclick="openExternalUrl('https://dash.cloudflare.com'); return false;">dash.cloudflare.com ↗</a>，左侧进入 <b>Realtime → TURN Keys</b>；</li>
                     <li>点击 <b>Create TURN Key</b>，输入名称（如 <code>Strata</code>）后确认创建；</li>
                     <li>复制页面显示的 <b>TURN Token ID (Key ID)</b> 与 <b>API Token</b>，粘贴到上方输入框并点击「保存中继配置」；</li>
                     <li>点击「一键测试连通性」看到绿色延迟提示后即就绪！之后电脑会自动通过端到端加密信令将中继同步给你的 iPad / iPhone，每月独享 1,000 GB 免费高速流量。</li>
@@ -1014,8 +1017,9 @@ function switchPage(pageId, btn) {
   document.querySelectorAll('.nav-item').forEach(b => b.classList.remove('active'));
   if (btn) btn.classList.add('active');
   document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
-  document.getElementById('page-' + pageId).classList.add('active');
-  const titles = { devices: '我的设备', assist: '远程协助', files: '文件传输', settings: '设置中心' };
+  const targetPage = document.getElementById('page-' + pageId);
+  if (targetPage) targetPage.classList.add('active');
+  const titles = { devices: '我的设备', assist: '远程协助', settings: '设置中心' };
   document.getElementById('topPageTitle').textContent = titles[pageId] || 'Strata 叠境';
   document.getElementById('searchBox').style.display = pageId === 'devices' ? 'block' : 'none';
 }
@@ -1027,8 +1031,20 @@ function switchSubTab(id, btn) {
   document.getElementById('sub-' + id).classList.add('active');
 }
 
+const sysDarkMedia = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+if (sysDarkMedia) {
+  sysDarkMedia.addEventListener('change', () => {
+    if (snapshot && snapshot.settings && snapshot.settings.theme === 'system') {
+      setThemeDom('system');
+    }
+  });
+}
+
 function setThemeDom(theme) {
-  document.documentElement.setAttribute('data-theme', theme === 'dark' ? 'dark' : 'light');
+  const effective = theme === 'system'
+    ? (sysDarkMedia && sysDarkMedia.matches ? 'dark' : 'light')
+    : (theme === 'dark' ? 'dark' : 'light');
+  document.documentElement.setAttribute('data-theme', effective);
 }
 
 function toggleTheme() {
@@ -1199,6 +1215,14 @@ async function serviceAction(action) {
 
 async function openSaveDir() {
   await fetch('/api/open-save-dir', { method: 'POST' });
+}
+
+async function openExternalUrl(url) {
+  await fetch('/api/open-url', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url })
+  });
 }
 
 function toggleHdr10(checked) {
@@ -1548,12 +1572,12 @@ async function refreshAll(forceThumb) {
     }
     syncTextInput('sCfKeyId', s.cf_turn_key_id || '');
     document.getElementById('sCfApiToken').placeholder = s.cf_turn_api_token_dpapi_b64
-      ? '已 DPAPI 加密保存（留空保持不变）'
+      ? '已硬件加密保存（留空保持不变）'
       : '输入拥有 TURN 管理权限的 API Token';
     syncTextInput('sTurnUrl', s.turn_server_url || '');
     syncTextInput('sTurnUser', s.turn_username || '');
     document.getElementById('sTurnPass').placeholder = s.turn_credential_dpapi_b64
-      ? '已 DPAPI 加密保存（留空保持不变）'
+      ? '已硬件加密保存（留空保持不变）'
       : '输入 TURN Password';
     document.getElementById('sAllowInput').checked = s.allow_input_control;
     document.getElementById('sAllowClip').checked = s.allow_clipboard;

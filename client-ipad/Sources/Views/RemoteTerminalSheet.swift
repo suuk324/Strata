@@ -57,7 +57,7 @@ struct RemoteTerminalSheet: View {
                 .padding(10)
                 .background(Color(red: 0.12, green: 0.13, blue: 0.17))
             }
-            .navigationTitle("远程终端 (PowerShell)")
+            .navigationTitle("远程命令行")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -83,9 +83,9 @@ struct RemoteTerminalSheet: View {
         Button(cmd) {
             session.sendTerminalInput(termId: termId, text: cmd + "\r\n")
         }
-        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-        .padding(.horizontal, 9)
-        .padding(.vertical, 5)
+        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+        .padding(.horizontal, 11)
+        .frame(minHeight: 34)
         .background(Color.white.opacity(0.12), in: Capsule())
         .foregroundStyle(.white)
     }

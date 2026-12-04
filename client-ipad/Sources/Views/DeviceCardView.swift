@@ -121,8 +121,10 @@ struct DeviceCardView: View {
                         Image(systemName: "ellipsis")
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(.secondary)
-                            .frame(width: 32, height: 32)
+                            .frame(width: 34, height: 34)
                             .background(LumaTheme.surfaceSecondary(scheme), in: Circle())
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
                 }
 
@@ -135,7 +137,7 @@ struct DeviceCardView: View {
                             Label("立即远控", systemImage: "play.fill")
                                 .font(.system(size: 13.5, weight: .semibold))
                                 .frame(maxWidth: .infinity)
-                                .padding(.vertical, 9.5)
+                                .frame(minHeight: 42)
                                 .background(LumaTheme.brandBlue, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                                 .foregroundStyle(.white)
                         }
@@ -146,7 +148,7 @@ struct DeviceCardView: View {
                         } label: {
                             Image(systemName: "folder.fill")
                                 .font(.system(size: 14))
-                                .frame(width: 42, height: 37)
+                                .frame(width: 44, height: 42)
                                 .background(LumaTheme.surfaceSecondary(scheme), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                                 .foregroundStyle(.primary)
                         }

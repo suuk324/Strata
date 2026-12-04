@@ -334,8 +334,8 @@ struct HomeView: View {
                             showToast("正在刷新附近设备...")
                         } label: {
                             Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 14, weight: .semibold))
-                                .frame(width: 38, height: 38)
+                                .font(.system(size: 15, weight: .semibold))
+                                .frame(width: 44, height: 44)
                                 .background(LumaTheme.card(scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                                 .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(LumaTheme.border(scheme)))
                         }
@@ -822,7 +822,7 @@ struct HomeView: View {
                         }
                     }
                 } footer: {
-                    let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.4.0"
+                    let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.5.0"
                     Text("Strata 叠境 v\(ver) · 端到端加密零月费远程桌面")
                 }
             }

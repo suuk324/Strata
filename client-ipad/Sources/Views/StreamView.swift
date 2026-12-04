@@ -38,6 +38,8 @@ struct StreamView: View {
     @State private var editVirtualGamepad = false
     @State private var showPortraitTrackpadDrawer = false
     @State private var virtualDragLocked = false
+    @State private var virtualMousePosition = CGPoint(x: 240, y: 240)
+    @State private var virtualMousePositioned = false
 
     @State private var ballPosition = CGPoint(x: 42, y: 120)
     @State private var ballHasBeenPositioned = false
@@ -124,7 +126,7 @@ struct StreamView: View {
                     .zIndex(15)
                 }
 
-                // Optional Translucent Virtual Mouse Helper Buttons (Pointer Mode, Option A default OFF)
+                // Draggable Frosted Virtual Mouse Silhouette Widget (UU Remote 4.0 Parity)
                 if appState.preferences.showVirtualMouseButtons
                     && controlMode == .trackpad
                     && !viewOnly
@@ -132,8 +134,27 @@ struct StreamView: View {
                     && !showControlCenter
                     && !showPortraitTrackpadDrawer
                     && session.state == .streaming {
-                    virtualMouseHelperOverlay(geo: geo, isPortrait: isIphonePortrait)
-                        .zIndex(12)
+                    VirtualMouseWidget(
+                        dragLocked: $virtualDragLocked,
+                        position: $virtualMousePosition,
+                        bounds: geo.size,
+                        safeInsets: safeInsets,
+                        onMouseEvent: { session.sendInput($0) },
+                        onClose: {
+                            appState.preferences.showVirtualMouseButtons = false
+                            appState.savePreferences()
+                        }
+                    )
+                    .onAppear {
+                        if !virtualMousePositioned {
+                            virtualMousePositioned = true
+                            virtualMousePosition = CGPoint(
+                                x: geo.size.width - max(96, safeInsets.trailing + 90),
+                                y: geo.size.height - max(108, safeInsets.bottom + (isIphonePortrait ? 156 : 104))
+                            )
+                        }
+                    }
+                    .zIndex(12)
                 }
 
                 // Native iPadOS/iOS Edge Gesture Deferral + FPS Pointer Lock bridge
@@ -447,10 +468,12 @@ struct StreamView: View {
                             disconnectAndExit()
                         } label: {
                             Image(systemName: "chevron.left")
-                                .font(.system(size: 13.5, weight: .bold))
+                                .font(.system(size: 14, weight: .bold))
                                 .foregroundStyle(.white)
-                                .frame(width: 30, height: 30)
+                                .frame(width: 34, height: 34)
                                 .background(Color.black.opacity(0.55), in: Circle())
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
                         }
 
                         if showStatsOverlay {
@@ -731,62 +754,6 @@ struct StreamView: View {
             .foregroundStyle(active ? LumaTheme.brandCyan : .white.opacity(0.88))
         }
         .buttonStyle(.plain)
-    }
-
-    // MARK: - Optional Translucent Virtual Mouse Helper Buttons (Left / Drag Lock / Right)
-    private func virtualMouseHelperOverlay(geo: GeometryProxy, isPortrait: Bool) -> some View {
-        let safe = geo.safeAreaInsets
-        return VStack {
-            Spacer()
-            HStack {
-                Spacer()
-                HStack(spacing: 6) {
-                    Button {
-                        StrataHaptics.light()
-                        session.sendInput([.mouseButton(button: 1, down: true), .mouseButton(button: 1, down: false)])
-                    } label: {
-                        Text("左键")
-                            .font(.system(size: 11.5, weight: .bold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 9)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .foregroundStyle(.white)
-                    }
-
-                    Button {
-                        StrataHaptics.medium()
-                        virtualDragLocked.toggle()
-                        session.sendInput([.mouseButton(button: 1, down: virtualDragLocked)])
-                    } label: {
-                        Text(virtualDragLocked ? "拖动中" : "拖拽")
-                            .font(.system(size: 11.5, weight: .bold))
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 9)
-                            .background(
-                                virtualDragLocked ? AnyShapeStyle(LumaTheme.brandBlue) : AnyShapeStyle(.ultraThinMaterial),
-                                in: Capsule()
-                            )
-                            .foregroundStyle(.white)
-                    }
-
-                    Button {
-                        StrataHaptics.light()
-                        session.sendInput([.mouseButton(button: 2, down: true), .mouseButton(button: 2, down: false)])
-                    } label: {
-                        Text("右键")
-                            .font(.system(size: 11.5, weight: .bold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 9)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .foregroundStyle(.white)
-                    }
-                }
-                .environment(\.colorScheme, .dark)
-                .shadow(color: .black.opacity(0.35), radius: 8, y: 3)
-                .padding(.trailing, max(14, safe.trailing + 8))
-                .padding(.bottom, isPortrait ? 66 : max(14, safe.bottom + 8))
-            }
-        }
     }
 
     private func mouseDeckButton(_ title: String, button: UInt8? = nil, wheel: Int16? = nil) -> some View {

@@ -49,19 +49,17 @@ jobs:
 
           mkdir -p build/ipa/Payload
           cp -r "$APP_DIR" build/ipa/Payload/
-          cd build/ipa
-          zip -r -y ../Strata.ipa Payload
-          cd ..
+          (cd build/ipa && zip -r -y ../Strata.ipa Payload)
 
           # Gate 6 ZIP structure verification
-          unzip -l Strata.ipa | grep -E "Payload/Strata.app/(Strata|default.metallib|Assets.car)"
+          unzip -l build/Strata.ipa | grep -E "Payload/Strata.app/(Strata|default.metallib|Assets.car)"
 
-          IPA_SIZE=$(stat -f%z Strata.ipa)
+          IPA_SIZE=$(stat -f%z build/Strata.ipa)
           APP_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_DIR/Info.plist")
           APP_BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP_DIR/Info.plist")
           BUILD_DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
           SHORT_SHA="${GITHUB_SHA::7}"
-          cat > source.json <<EOF
+          cat > build/source.json <<EOF
           {
             "name": "Strata 叠境",
             "identifier": "com.strata.source",
@@ -101,8 +99,8 @@ jobs:
             "news": []
           }
           EOF
-          ls -lh Strata.ipa source.json
-          cat source.json
+          ls -lh build/Strata.ipa build/source.json
+          cat build/source.json
 
       - name: Upload Strata IPA & SideStore source.json
         uses: actions/upload-artifact@v4

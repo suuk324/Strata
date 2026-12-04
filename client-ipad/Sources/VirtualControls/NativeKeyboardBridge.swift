@@ -62,13 +62,14 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
     private var stickyWin = false
     private var stickyButtons: [String: UIButton] = [:]
     private var isFlushing = false
+    private var suppressHideDismissOnce = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .clear
         isUserInteractionEnabled = false
 
-        textView.frame = CGRect(x: -240, y: 0, width: 120, height: 34)
+        textView.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
         textView.alpha = 0.01
         textView.autocorrectionType = .default
         textView.autocapitalizationType = .none
@@ -99,6 +100,7 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
 
     func setNativeKeyboardActive(_ active: Bool) {
         if active {
+            suppressHideDismissOnce = false
             if !textView.isFirstResponder {
                 DispatchQueue.main.async { [weak self] in
                     self?.textView.becomeFirstResponder()
@@ -106,6 +108,7 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
             }
         } else {
             if textView.isFirstResponder {
+                suppressHideDismissOnce = true
                 releaseAllStickyModifiers()
                 DispatchQueue.main.async { [weak self] in
                     self?.textView.resignFirstResponder()
@@ -120,17 +123,25 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
         guard let info = note.userInfo,
               let endFrame = info[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
         let screenH = window?.screen.bounds.height ?? UIScreen.main.bounds.height
-        let visibleH = max(0, screenH - endFrame.origin.y)
+        let screenW = window?.screen.bounds.width ?? UIScreen.main.bounds.width
+        // iPadOS floating keyboard does not dock across the full width -> avoid shifting desktop unnecessarily
+        let isFloatingPad = UIDevice.current.userInterfaceIdiom == .pad && endFrame.width < screenW * 0.72
+        let isDockedVisible = !isFloatingPad && endFrame.origin.y < screenH - 12 && endFrame.height > 40
+        let visibleH = isDockedVisible ? max(0, screenH - endFrame.origin.y) : 0
         DispatchQueue.main.async { [weak self] in
             self?.onKeyboardHeightChanged?(visibleH)
         }
     }
 
     @objc private func handleKeyboardHide(_ note: Notification) {
+        let suppressed = suppressHideDismissOnce
+        suppressHideDismissOnce = false
         releaseAllStickyModifiers()
         DispatchQueue.main.async { [weak self] in
             self?.onKeyboardHeightChanged?(0)
-            self?.onDismissKeyboard?()
+            if !suppressed {
+                self?.onDismissKeyboard?()
+            }
         }
     }
 
@@ -254,7 +265,7 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
     // MARK: - 42pt Frosted Native Accessory Bar Glued to Top of iOS Keyboard
 
     private func buildAccessoryToolbar() -> UIView {
-        let bar = UIInputView(frame: CGRect(x: 0, y: 0, width: UIScreen.main.bounds.width, height: 44), inputViewStyle: .keyboard)
+        let bar = UIInputView(frame: CGRect(x: 0, y: 0, width: UIScreen.main.bounds.width, height: 48), inputViewStyle: .keyboard)
         bar.allowsSelfSizing = true
 
         let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterialDark))
@@ -265,7 +276,7 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
             blur.trailingAnchor.constraint(equalTo: bar.trailingAnchor),
             blur.topAnchor.constraint(equalTo: bar.topAnchor),
             blur.bottomAnchor.constraint(equalTo: bar.bottomAnchor),
-            bar.heightAnchor.constraint(equalToConstant: 44)
+            bar.heightAnchor.constraint(equalToConstant: 48)
         ])
 
         let outer = UIStackView()
@@ -282,8 +293,9 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
         ])
 
         // Pinned Left: Switch to PC Full Keyboard
-        let pcBtn = makeKeyButton(title: "PC键盘", bg: UIColor(red: 0.16, green: 0.50, blue: 1.0, alpha: 0.38)) { [weak self] in
+        let pcBtn = makeKeyButton(title: "PC全键盘", bg: UIColor(red: 0.16, green: 0.50, blue: 1.0, alpha: 0.42)) { [weak self] in
             StrataHaptics.light()
+            self?.suppressHideDismissOnce = true
             self?.releaseAllStickyModifiers()
             self?.textView.resignFirstResponder()
             self?.onSwitchToPcKeyboard?()
@@ -349,11 +361,17 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
         stack.addArrangedSubview(makeKeyButton(title: "全选") { [weak self] in
             self?.sendCombo([(0x1D, false), (0x1E, false)])
         })
+        stack.addArrangedSubview(makeKeyButton(title: "保存") { [weak self] in
+            self?.sendCombo([(0x1D, false), (0x1F, false)])
+        })
         stack.addArrangedSubview(makeKeyButton(title: "Alt+Tab") { [weak self] in
             self?.sendCombo([(0x38, false), (0x0F, false)])
         })
         stack.addArrangedSubview(makeKeyButton(title: "桌面") { [weak self] in
             self?.sendCombo([(0x5B, true), (0x20, false)])
+        })
+        stack.addArrangedSubview(makeKeyButton(title: "任务管理器") { [weak self] in
+            self?.sendCombo([(0x1D, false), (0x2A, false), (0x01, false)])
         })
         stack.addArrangedSubview(makeKeyButton(title: "剪贴板") { [weak self] in
             StrataHaptics.light()
@@ -367,6 +385,7 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
         // Pinned Right: Hide Keyboard
         let hideBtn = makeKeyButton(title: "收起", bg: UIColor.white.withAlphaComponent(0.18)) { [weak self] in
             StrataHaptics.light()
+            self?.suppressHideDismissOnce = false
             self?.releaseAllStickyModifiers()
             self?.textView.resignFirstResponder()
             self?.onDismissKeyboard?()

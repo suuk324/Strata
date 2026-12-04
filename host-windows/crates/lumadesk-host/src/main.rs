@@ -21,6 +21,9 @@ use qrcode::QrCode;
 use tracing::{error, info, warn};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, MessageBoxW, SetForegroundWindow, SetWindowDisplayAffinity, ShowWindow,
@@ -332,8 +335,52 @@ fn handle_custom_protocol(
         }
         ("POST", "/api/disconnect") => {
             server.disconnect_active_client();
-            let s_bg = shared.clone();
-            std::thread::spawn(move || s_bg.refresh_snapshot_now());
+            shared.refresh_snapshot_now();
+            build_resp(
+                200,
+                "application/json; charset=utf-8",
+                b"{\"ok\":true}".to_vec(),
+            )
+        }
+        ("POST", "/api/toggle-privacy") => {
+            let mut st = server.store.state().settings;
+            if st.privacy_mode == "off" {
+                st.privacy_mode = "black".to_string();
+                lumadesk_net::privacy::apply_privacy_mode("black");
+            } else {
+                st.privacy_mode = "off".to_string();
+                lumadesk_net::privacy::disable_privacy_curtain();
+            }
+            let next_mode = st.privacy_mode.clone();
+            server.store.update_settings(st);
+            shared.refresh_snapshot_now();
+            let body = serde_json::json!({ "ok": true, "privacy_mode": next_mode }).to_string();
+            build_resp(200, "application/json; charset=utf-8", body.into_bytes())
+        }
+        ("POST", "/api/toggle-input-pause") => {
+            let mut st = server.store.state().settings;
+            st.allow_input_control = !st.allow_input_control;
+            let allow = st.allow_input_control;
+            server.store.update_settings(st);
+            shared.refresh_snapshot_now();
+            let body = serde_json::json!({ "ok": true, "allow_input_control": allow }).to_string();
+            build_resp(200, "application/json; charset=utf-8", body.into_bytes())
+        }
+        ("POST", "/api/open-url") => {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body_str) {
+                if let Some(url) = v.get("url").and_then(|x| x.as_str()) {
+                    if url.starts_with("https://dash.cloudflare.com")
+                        || url.starts_with("https://github.com/suuk324/Strata")
+                    {
+                        use std::os::windows::process::CommandExt;
+                        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                        let _ = std::process::Command::new("rundll32")
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .args(["url.dll,FileProtocolHandler", url])
+                            .spawn();
+                    }
+                }
+            }
             build_resp(
                 200,
                 "application/json; charset=utf-8",
@@ -791,6 +838,7 @@ fn build_brand_rgba_icon() -> (Vec<u8>, u32, u32) {
 enum AppEvent {
     Ipc(String),
     TrayShow,
+    TrayCopyCode,
     TrayRefreshPin,
     TrayDisconnect,
     TrayQuit,
@@ -956,14 +1004,17 @@ fn run_app(headless: bool) -> Result<()> {
 
     let tray_menu = Menu::new();
     let item_show = MenuItem::new("打开 Strata 叠境", true, None);
+    let item_copy = MenuItem::new("复制本机 9 位设备码", true, None);
     let item_pin = MenuItem::new("刷新安全验证码", true, None);
     let item_disc = MenuItem::new("断开当前远程连接", true, None);
     let item_quit = MenuItem::new("退出 Strata 叠境", true, None);
     let id_show = item_show.id().clone();
+    let id_copy = item_copy.id().clone();
     let id_pin = item_pin.id().clone();
     let id_disc = item_disc.id().clone();
     let id_quit = item_quit.id().clone();
     let _ = tray_menu.append(&item_show);
+    let _ = tray_menu.append(&item_copy);
     let _ = tray_menu.append(&item_pin);
     let _ = tray_menu.append(&item_disc);
     let _ = tray_menu.append(&PredefinedMenuItem::separator());
@@ -987,6 +1038,8 @@ fn run_app(headless: bool) -> Result<()> {
     MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
         if ev.id == id_show {
             let _ = proxy_menu.send_event(AppEvent::TrayShow);
+        } else if ev.id == id_copy {
+            let _ = proxy_menu.send_event(AppEvent::TrayCopyCode);
         } else if ev.id == id_pin {
             let _ = proxy_menu.send_event(AppEvent::TrayRefreshPin);
         } else if ev.id == id_disc {
@@ -1017,6 +1070,17 @@ fn run_app(headless: bool) -> Result<()> {
         .build(&event_loop)
         .context("创建主窗口失败")?;
 
+    unsafe {
+        let hwnd = HWND(main_window.hwnd() as *mut core::ffi::c_void);
+        let pref = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &pref as *const _ as *const core::ffi::c_void,
+            std::mem::size_of_val(&pref) as u32,
+        );
+    }
+
     info!(
         "Main window created: scale_factor={:.2}, physical_inner={:?}",
         main_window.scale_factor(),
@@ -1040,14 +1104,15 @@ fn run_app(headless: bool) -> Result<()> {
         .context("初始化主界面 WebView2 失败")?;
 
     // Bottom floating status pill window — protected by WDA_EXCLUDEFROMCAPTURE so remote viewers never see it!
-    let pill_w = 360.0f64;
-    let pill_h = 40.0f64;
+    let pill_w = 460.0f64;
+    let pill_h = 42.0f64;
     let pill_pos = main_window
         .current_monitor()
         .map(|m| {
             let sf = m.scale_factor();
+            let pos = m.position().to_logical::<f64>(sf);
             let sz = m.size().to_logical::<f64>(sf);
-            LogicalPosition::new((sz.width - pill_w) * 0.5, sz.height - 96.0)
+            LogicalPosition::new(pos.x + (sz.width - pill_w) * 0.5, pos.y + sz.height - 88.0)
         })
         .unwrap_or_else(|| LogicalPosition::new(400.0, 640.0));
 
@@ -1081,6 +1146,13 @@ fn run_app(headless: bool) -> Result<()> {
             Ok(wv) => {
                 unsafe {
                     let hwnd = HWND(pw.hwnd() as *mut core::ffi::c_void);
+                    let pref = DWMWCP_ROUND;
+                    let _ = DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_WINDOW_CORNER_PREFERENCE,
+                        &pref as *const _ as *const core::ffi::c_void,
+                        std::mem::size_of_val(&pref) as u32,
+                    );
                     if let Err(e) = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) {
                         warn!("SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) on status pill failed: {e}");
                     }
@@ -1157,6 +1229,23 @@ fn run_app(headless: bool) -> Result<()> {
                     main_window.set_visible(true);
                     main_window.set_minimized(false);
                     main_window.set_focus();
+                }
+                AppEvent::TrayCopyCode => {
+                    let code = srv_ev.store.state().device_code;
+                    let formatted = if code.len() == 9 {
+                        format!("{} {} {}", &code[0..3], &code[3..6], &code[6..9])
+                    } else {
+                        code
+                    };
+                    std::thread::spawn(move || {
+                        use std::os::windows::process::CommandExt;
+                        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                        let script = format!("Set-Clipboard -Value '{formatted}'");
+                        let _ = std::process::Command::new("powershell")
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .args(["-NoProfile", "-Command", &script])
+                            .status();
+                    });
                 }
                 AppEvent::TrayRefreshPin => {
                     srv_ev.store.refresh_pin();
