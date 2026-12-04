@@ -2,6 +2,7 @@ import CoreHaptics
 import CoreMotion
 import Foundation
 import GameController
+import UIKit
 
 /// Captures physical Magic Keyboard / Bluetooth Keyboard, Bluetooth Mouse (FPS relative delta!),
 /// CoreMotion Gyro Aiming, and Xbox/PlayStation/MFi Gamepads natively via Apple's frameworks.
@@ -14,10 +15,13 @@ final class HardwareInputManager {
     private let sendInput: ([InputEvent]) -> Void
     private var observers: [NSObjectProtocol] = []
     private var gamepadTimer: Timer?
-    private var hapticEngine: CHHapticEngine?
+    private weak var activeController: GCController?
+    private var hapticEngines: [GCHapticsLocality: CHHapticEngine] = [:]
+    private var hapticPlayers: [GCHapticsLocality: CHHapticPatternPlayer] = [:]
     private let motionManager = CMMotionManager()
-    private var heldCmd = false
-    private var heldCtrl = false
+    private var heldKeys: [GCKeyCode: (scancode: UInt16, extended: Bool)] = [:]
+    private var heldMouseButtons = Set<UInt8>()
+    private var running = false
     private var lastComboTriggered = false
 
     var cmdMapsToWin: Bool = true
@@ -35,6 +39,8 @@ final class HardwareInputManager {
     }
 
     func start() {
+        guard !running else { return }
+        running = true
         let nc = NotificationCenter.default
         observers.append(nc.addObserver(forName: .GCKeyboardDidConnect, object: nil, queue: .main) { [weak self] _ in
             self?.attachKeyboard()
@@ -42,25 +48,39 @@ final class HardwareInputManager {
         observers.append(nc.addObserver(forName: .GCMouseDidConnect, object: nil, queue: .main) { [weak self] _ in
             self?.attachMice()
         })
+        observers.append(nc.addObserver(forName: .GCKeyboardDidDisconnect, object: nil, queue: .main) { [weak self] _ in
+            self?.releaseKeyboard()
+        })
+        observers.append(nc.addObserver(forName: .GCMouseDidDisconnect, object: nil, queue: .main) { [weak self] _ in
+            self?.releaseMouse()
+        })
         observers.append(nc.addObserver(forName: .GCControllerDidConnect, object: nil, queue: .main) { [weak self] _ in
-            self?.startGamepadPolling()
+            self?.refreshGamepad()
+        })
+        observers.append(nc.addObserver(forName: .GCControllerDidDisconnect, object: nil, queue: .main) { [weak self] _ in
+            self?.refreshGamepad()
         })
 
         attachKeyboard()
         attachMice()
-        if !GCController.controllers().isEmpty {
-            startGamepadPolling()
-        }
+        refreshGamepad()
+        if gyroAimEnabled { startGyroIfAvailable() }
     }
 
     func stop() {
+        guard running else { return }
+        running = false
         stopGyro()
+        releaseKeyboard()
+        releaseMouse()
         observers.forEach { NotificationCenter.default.removeObserver($0) }
         observers.removeAll()
         gamepadTimer?.invalidate()
         gamepadTimer = nil
-        hapticEngine?.stop()
-        hapticEngine = nil
+        if activeController != nil { sendNeutralGamepad() }
+        activeController = nil
+        lastComboTriggered = false
+        stopRumble()
         GCKeyboard.coalesced?.keyboardInput?.keyChangedHandler = nil
         for m in GCMouse.mice() {
             m.mouseInput?.mouseMovedHandler = nil
@@ -71,16 +91,59 @@ final class HardwareInputManager {
         }
     }
 
+    private func refreshGamepad() {
+        let next = GCController.controllers().first { $0.extendedGamepad != nil }
+        if activeController !== next {
+            if activeController != nil || gamepadTimer != nil { sendNeutralGamepad() }
+            stopRumble()
+            lastComboTriggered = false
+            activeController = next
+        }
+        if next == nil {
+            gamepadTimer?.invalidate()
+            gamepadTimer = nil
+        } else {
+            startGamepadPolling()
+        }
+    }
+
+    private func sendNeutralGamepad() {
+        sendInput([.gamepadState(buttons: 0, lt: 0, rt: 0, lx: 0, ly: 0, rx: 0, ry: 0)])
+    }
+
+    private func currentInterfaceOrientation() -> UIInterfaceOrientation {
+        for scene in UIApplication.shared.connectedScenes {
+            if let ws = scene as? UIWindowScene, ws.activationState == .foregroundActive {
+                return ws.interfaceOrientation
+            }
+        }
+        return .landscapeRight
+    }
+
     private func startGyroIfAvailable() {
-        guard motionManager.isDeviceMotionAvailable, !motionManager.isDeviceMotionActive else { return }
+        guard running, motionManager.isDeviceMotionAvailable, !motionManager.isDeviceMotionActive else { return }
         motionManager.deviceMotionUpdateInterval = 1.0 / 90.0
         motionManager.startDeviceMotionUpdates(to: .main) { [weak self] motion, _ in
             guard let self = self, self.gyroAimEnabled, let m = motion else { return }
             let rate = m.rotationRate
-            // Deadzone suppresses micro-hand tremor while preserving crisp sniper/aim tracking
             let gain = 14.0 * self.gyroSensitivity
-            let rawDx = -rate.z * gain
-            let rawDy = -rate.x * gain
+            // Project device angular velocity cleanly into current UI orientation screen axes
+            let rawDx: Double
+            let rawDy: Double
+            switch self.currentInterfaceOrientation() {
+            case .landscapeRight:
+                rawDx = (-rate.x - rate.z * 0.35) * gain
+                rawDy = rate.y * gain
+            case .landscapeLeft:
+                rawDx = (rate.x - rate.z * 0.35) * gain
+                rawDy = -rate.y * gain
+            case .portraitUpsideDown:
+                rawDx = (rate.y - rate.z * 0.35) * gain
+                rawDy = rate.x * gain
+            default:
+                rawDx = (-rate.y - rate.z * 0.35) * gain
+                rawDy = -rate.x * gain
+            }
             let dx = abs(rawDx) > 0.35 ? Int16(clamping: Int(rawDx.rounded())) : 0
             let dy = abs(rawDy) > 0.35 ? Int16(clamping: Int(rawDy.rounded())) : 0
             if dx != 0 || dy != 0 {
@@ -95,63 +158,100 @@ final class HardwareInputManager {
         }
     }
 
-    /// Plays dual-motor Xbox/PS controller rumble on connected iOS/iPadOS controller (or device Taptic fallback).
+    /// Uses individual actuators when the connected controller exposes both handles.
     func playRumble(leftMotor: UInt8, rightMotor: UInt8) {
-        let intensity = max(Float(leftMotor), Float(rightMotor)) / 255.0
-        guard intensity > 0.02 else { return }
-        guard let controller = GCController.controllers().first,
-              let haptics = controller.haptics else { return }
-        if hapticEngine == nil {
-            hapticEngine = haptics.createEngine(withLocality: .default)
-            try? hapticEngine?.start()
+        guard running, let haptics = activeController?.haptics, !haptics.supportedLocalities.isEmpty else { return }
+        if haptics.supportedLocalities.contains(.leftHandle) && haptics.supportedLocalities.contains(.rightHandle) {
+            playMotor(leftMotor, locality: .leftHandle, haptics: haptics)
+            playMotor(rightMotor, locality: .rightHandle, haptics: haptics)
+        } else {
+            playMotor(max(leftMotor, rightMotor), locality: .default, haptics: haptics)
         }
-        guard let engine = hapticEngine else { return }
-        let sharpness = Float(rightMotor) / 255.0
+    }
+
+    private func playMotor(_ value: UInt8, locality: GCHapticsLocality, haptics: GCDeviceHaptics) {
+        if let previous = hapticPlayers.removeValue(forKey: locality) {
+            try? previous.stop(atTime: CHHapticTimeImmediate)
+        }
+        guard value > 0, let engine = hapticEngines[locality] ?? haptics.createEngine(withLocality: locality) else { return }
         let event = CHHapticEvent(
             eventType: .hapticContinuous,
             parameters: [
-                CHHapticEventParameter(parameterID: .hapticIntensity, value: intensity),
-                CHHapticEventParameter(parameterID: .hapticSharpness, value: max(0.1, sharpness))
+                CHHapticEventParameter(parameterID: .hapticIntensity, value: Float(value) / 255.0)
             ],
             relativeTime: 0,
-            duration: 0.12
+            duration: 0.16
         )
-        if let pattern = try? CHHapticPattern(events: [event], parameters: []),
-           let player = try? engine.makePlayer(with: pattern) {
-            try? player.start(atTime: CHHapticTimeImmediate)
+        do {
+            try engine.start()
+            hapticEngines[locality] = engine
+            let pattern = try CHHapticPattern(events: [event], parameters: [])
+            let player = try engine.makePlayer(with: pattern)
+            try player.start(atTime: CHHapticTimeImmediate)
+            hapticPlayers[locality] = player
+        } catch {
+            hapticEngines.removeValue(forKey: locality)
         }
+    }
+
+    private func stopRumble() {
+        for player in hapticPlayers.values { try? player.stop(atTime: CHHapticTimeImmediate) }
+        hapticPlayers.removeAll()
+        for engine in hapticEngines.values { engine.stop() }
+        hapticEngines.removeAll()
+    }
+
+    private func releaseKeyboard() {
+        let events = heldKeys.values.map { InputEvent.keyEvent(vk: 0, scancode: $0.scancode, down: false, extended: $0.extended) }
+        heldKeys.removeAll()
+        if !events.isEmpty { sendInput(events) }
+    }
+
+    private func releaseMouse() {
+        let events = heldMouseButtons.map { InputEvent.mouseButton(button: $0, down: false) }
+        heldMouseButtons.removeAll()
+        if !events.isEmpty { sendInput(events) }
+    }
+
+    private func mouseButton(_ button: UInt8, pressed: Bool) {
+        guard running else { return }
+        if pressed {
+            heldMouseButtons.insert(button)
+        } else {
+            heldMouseButtons.remove(button)
+        }
+        sendInput([.mouseButton(button: button, down: pressed)])
     }
 
     private func attachKeyboard() {
         guard let kb = GCKeyboard.coalesced?.keyboardInput else { return }
         kb.keyChangedHandler = { [weak self] _, _, keyCode, pressed in
-            guard let self = self else { return }
-
-            if keyCode == .leftGUI || keyCode == .rightGUI { self.heldCmd = pressed }
-            if keyCode == .leftControl || keyCode == .rightControl { self.heldCtrl = pressed }
-
-            // Universal Magic Keyboard Esc fallback: Cmd+. or Ctrl+[ -> Esc (works without iPadOS Modifier Keys!)
-            if self.fnMapsToEsc && ((self.heldCmd && keyCode == .period) || (self.heldCtrl && keyCode == .openBracket)) {
-                self.sendInput([.keyEvent(vk: 0, scancode: 0x01, down: pressed, extended: false)])
+            guard let self = self, self.running else { return }
+            if !pressed {
+                if let mapped = self.heldKeys.removeValue(forKey: keyCode) {
+                    self.sendInput([.keyEvent(vk: 0, scancode: mapped.scancode, down: false, extended: mapped.extended)])
+                }
                 return
             }
 
-            if !self.cmdMapsToWin && (keyCode == .leftGUI || keyCode == .rightGUI) {
-                self.sendInput([
-                    .keyEvent(vk: 0, scancode: 0x1D, down: pressed, extended: keyCode == .rightGUI)
-                ])
+            let cmdDown = self.heldKeys[.leftGUI] != nil || self.heldKeys[.rightGUI] != nil
+            let ctrlDown = self.heldKeys[.leftControl] != nil || self.heldKeys[.rightControl] != nil
+            let mapped: (scancode: UInt16, extended: Bool)
+            if let previous = self.heldKeys[keyCode] {
+                mapped = previous
+            } else if self.fnMapsToEsc && ((cmdDown && keyCode == .period)
+                        || (ctrlDown && keyCode == .openBracket) || keyCode.rawValue == 0x29D) {
+                mapped = (0x01, false)
+            } else if !self.cmdMapsToWin && (keyCode == .leftGUI || keyCode == .rightGUI) {
+                mapped = (0x1D, keyCode == .rightGUI)
+            } else if let scancode = Self.hidToWindowsScancode(keyCode) {
+                mapped = scancode
+            } else {
                 return
             }
-
-            // Magic Keyboard Globe/Fn key (HID usage 0x29D)
-            if self.fnMapsToEsc && keyCode.rawValue == 0x29D {
-                self.sendInput([.keyEvent(vk: 0, scancode: 0x01, down: pressed, extended: false)])
-                return
-            }
-
-            guard let mapped = Self.hidToWindowsScancode(keyCode) else { return }
+            self.heldKeys[keyCode] = mapped
             self.sendInput([
-                .keyEvent(vk: 0, scancode: mapped.scancode, down: pressed, extended: mapped.extended)
+                .keyEvent(vk: 0, scancode: mapped.scancode, down: true, extended: mapped.extended)
             ])
         }
     }
@@ -167,13 +267,13 @@ final class HardwareInputManager {
                 }
             }
             mi.leftButton.pressedChangedHandler = { [weak self] _, _, pressed in
-                self?.sendInput([.mouseButton(button: 1, down: pressed)])
+                self?.mouseButton(1, pressed: pressed)
             }
             mi.rightButton?.pressedChangedHandler = { [weak self] _, _, pressed in
-                self?.sendInput([.mouseButton(button: 2, down: pressed)])
+                self?.mouseButton(2, pressed: pressed)
             }
             mi.middleButton?.pressedChangedHandler = { [weak self] _, _, pressed in
-                self?.sendInput([.mouseButton(button: 3, down: pressed)])
+                self?.mouseButton(3, pressed: pressed)
             }
             mi.scroll.valueChangedHandler = { [weak self] _, xVal, yVal in
                 let dx = Int16(clamping: Int(xVal * 40))
@@ -188,7 +288,7 @@ final class HardwareInputManager {
     private func startGamepadPolling() {
         guard gamepadTimer == nil else { return }
         gamepadTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-            guard let self = self, let gp = GCController.controllers().first?.extendedGamepad else { return }
+            guard let self = self, let gp = self.activeController?.extendedGamepad else { return }
             var buttons: UInt16 = 0
             if gp.dpad.up.isPressed { buttons |= 0x0001 }
             if gp.dpad.down.isPressed { buttons |= 0x0002 }

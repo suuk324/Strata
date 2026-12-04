@@ -3,7 +3,7 @@
   <h1>Strata（叠境）</h1>
   <p><strong>零月费、4K 120Hz 原画、单 UDP 端到端加密的 Windows ↔ iPad / iPhone 远程桌面与游戏串流套件</strong></p>
   <p>
-    <a href="https://github.com/suuk324/Strata/releases/latest"><img src="https://img.shields.io/badge/Release-v2.3.0-007AFF?style=flat-square" alt="Release v2.3.0" /></a>
+    <a href="https://github.com/suuk324/Strata/releases/latest"><img src="https://img.shields.io/badge/Release-v2.7.0-007AFF?style=flat-square" alt="Release v2.7.0" /></a>
     <img src="https://img.shields.io/badge/Platforms-Windows%2010%2F11%20%7C%20iOS%20%2F%20iPadOS%2016%2B-10B981?style=flat-square" alt="Platforms" />
     <img src="https://img.shields.io/badge/Protocol-Single%20UDP%2047990%20E2EE-6366F1?style=flat-square" alt="Protocol" />
     <img src="https://img.shields.io/badge/Sideload-Free%20SideStore%20Ready-F59E0B?style=flat-square" alt="Free SideStore" />
@@ -36,10 +36,12 @@
     - **真 YUV 4:4:4 文本锐利模式**：零色度抽样 + Reference Frame Invalidation（RFI）抗丢包帧恢复，实测约 `4.32 ms/帧`
     - 内置 **12 次连续建流/断流压测门禁**，彻底根除重连泄漏风险。
 
-- **深度对标 UU 远程 4.0 · 移动端全方位交互（v2.3.0 重塑）**
+- **深度对标 UU 远程 4.0 · 移动端全方位交互 & 全功能套件（v2.7.0 完善）**
   - **无视系统竖屏锁的方向引擎**：iPhone 进入远控默认自动横屏（可在设置改为竖屏/跟随重力），悬浮菜单 1 键 **横/竖屏切换**、**翻转 180°**（躺床充电顺手）、**方向锁定**，退出自动回竖屏。
-  - **紧凑毛玻璃快捷浮窗 & 修复版真机画中画（PiP）**：点悬浮球弹出 4×2 高频快捷九宫格（键盘 / 触控 / 横竖屏 / 画质 / 小窗 / 切屏或截屏 / 文件终端 / 更多设置），二级平滑钻取不挡桌面；真机 `AVSampleBufferDisplayLayer` 稳定拉起 iOS 系统小窗挂机。
-  - **双模虚拟键盘**：① **系统输入法零中转直输**（拉起 iPhone 原生中文拼音/语音键盘，实时上屏、退格直删电脑文字、回车直发 Enter + 紧贴键盘顶部的 `44pt` 扩展功能条 + 画面智能抬升防遮挡）；② **多指半透明磨砂 PC 全键盘**（合理键宽、按住 `15Hz` 连发、透明度 `35%–95%` 可调、独立方向十字键与组合键区）。
+  - **紧凑毛玻璃快捷浮窗 & 修复版真机画中画（PiP）**：点悬浮球弹出高频快捷栏（键盘 / 触控 / 横竖屏 / 画质 / 小窗 / 截图）与 6 大消费者分类菜单；真机 `AVSampleBufferDisplayLayer` 稳定拉起 iOS 系统小窗挂机。
+  - **双模虚拟键盘 & 虚拟鼠标**：① **系统输入法零中转直输**（拉起 iPhone 原生中文拼音/语音键盘 + `44pt` 扩展功能条 + 画面智能抬升）；② **多指半透明磨砂 65% PC 键盘**；③ 可拖放浮动 **「左/滑轮/右/拖拽锁」虚拟鼠标小窗**。
+  - **大文件分块流式传输 & 真 ConPTY UTF-8 终端**：零内存暴涨、SHA-256 原子校验落盘、断点/暂停/取消与分享面板；原生 Windows `CreatePseudoConsole` (`ConPTY`) UTF-8 终端支持调整窗口尺寸与 `Ctrl+C` 快速中断。
+  - **双向图片剪贴板、语音麦克风回传与 ViGEm 手柄震动**：支持 4 MB 以内 PNG / DIB 双向图片互传、可选移动端 48kHz 麦克风语音回传，以及动态加载 `ViGEmClient` 驱动 Xbox 360 虚拟手柄与双马达震动回传。
   - **UU 同款手感触控引擎**：双指缩放/滚轮互斥仲裁零打架、MacBook/UU 同款非线性指针加速、屏幕直触 `0.42s` 长按环形进度圈右键、指针模式长按拖拽 + 可选右下角「左/拖/右」虚拟鼠标浮钮、放大后自由平移与光标边缘 Auto-Pan、移动端 **光标清晰度放大（1.0x–2.2x）**、**一键无损纯净桌面截屏存相册**。
   - **10 指游戏键位大师 & 全外设支持**：7 大手势游戏控件（WASD 冲刺摇杆、3D 视角区、点按/切换/连发按钮、MOBA 轮盘取消施法、组合键、宏、准星）与 6 套预设；支持 Apple Pencil 直触、妙控键盘 `fn→Esc`/`Cmd→Win`、FPS 鼠标锁、Xbox/PS 手柄双马达震动。
 

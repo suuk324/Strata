@@ -88,6 +88,8 @@ final class ArqStreamEngine {
         }
     }
 
+    var hasPendingMessages: Bool { !pendingTx.isEmpty }
+
     private func cumulativeAck() -> UInt32 {
         nextRxSeq > 0 ? nextRxSeq - 1 : 0
     }

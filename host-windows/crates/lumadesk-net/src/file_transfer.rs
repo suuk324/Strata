@@ -1,22 +1,28 @@
 //! Single-UDP ARQ Stream 1 Resumable Bidirectional File Transfer Engine (V5 M6).
 //! - Lists Windows drives (`""`) and directory trees cleanly.
-//! - Uploads write atomically to `<name>.part`, verify SHA-256, then atomically rename to final path.
+//! - Uploads write to a private staging file and publish after size and SHA-256 validation.
 //! - Strictly sanitizes filenames to eliminate `..` path traversal risks.
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use base64::Engine as _;
 use lumadesk_proto::control::{
-    FileChunkMsg, FileCompleteMsg, FileDownloadReq, FileEntryInfo, FileListResp, FileUploadInit,
+    encode_control_payload, ControlMsgType, FileChunkMsg, FileCompleteMsg, FileDownloadReq,
+    FileEntryInfo, FileListResp, FileUploadInit,
 };
 use sha2::{Digest, Sha256};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+use windows::core::PCWSTR;
+use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
 
-const DOWNLOAD_CHUNK_SIZE: usize = 64 * 1024;
+const FILE_CHUNK_SIZE: usize = 64 * 1024;
 
 pub fn list_directory(path: &str) -> FileListResp {
     if path.trim().is_empty() {
@@ -86,24 +92,139 @@ pub fn list_directory(path: &str) -> FileListResp {
 
 /// Sanitizes an incoming filename so it can never escape the target save directory.
 pub fn sanitize_filename(name: &str) -> Result<String> {
-    let trimmed = name.trim();
-    if trimmed.is_empty()
-        || trimmed == "."
-        || trimmed == ".."
-        || trimmed.contains("..")
-        || trimmed.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    if name.trim().is_empty()
+        || name.ends_with(['.', ' '])
+        || name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
+        || name.chars().any(char::is_control)
+        || matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        )
+        || stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|n| {
+                matches!(
+                    n,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            })
     {
         return Err(anyhow!("unsafe filename rejected"));
     }
-    Ok(trimmed.to_string())
+    Ok(name.to_owned())
 }
 
 struct ActiveUpload {
     part_path: PathBuf,
     final_path: PathBuf,
-    file: File,
+    file: Option<File>,
     total_size: u64,
     received: u64,
+    hasher: Sha256,
+}
+
+impl Drop for ActiveUpload {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        let _ = std::fs::remove_file(&self.part_path);
+    }
+}
+
+pub fn file_failure(transfer_id: String, error: String) -> FileCompleteMsg {
+    FileCompleteMsg {
+        transfer_id,
+        total_size: 0,
+        sha256_hex: String::new(),
+        ok: false,
+        error: Some(error),
+    }
+}
+
+pub struct ActiveDownload {
+    pub transfer_id: String,
+    messages: mpsc::Receiver<Vec<u8>>,
+}
+
+impl ActiveDownload {
+    pub fn start(req: FileDownloadReq) -> Self {
+        let (tx, messages) = mpsc::channel(2);
+        let transfer_id = req.transfer_id.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = Self::send_file(&req, &tx) {
+                let failure = file_failure(req.transfer_id, format!("下载失败: {e}"));
+                if let Ok(payload) = encode_control_payload(ControlMsgType::FileComplete, &failure)
+                {
+                    let _ = tx.blocking_send(payload);
+                }
+            }
+        });
+        Self {
+            transfer_id,
+            messages,
+        }
+    }
+
+    pub fn next_message(&mut self) -> Result<Option<Vec<u8>>, mpsc::error::TryRecvError> {
+        match self.messages.try_recv() {
+            Ok(message) => Ok(Some(message)),
+            Err(mpsc::error::TryRecvError::Empty) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn send_file(req: &FileDownloadReq, tx: &mpsc::Sender<Vec<u8>>) -> Result<()> {
+        let mut file = File::open(&req.remote_path)?;
+        let metadata = file.metadata()?;
+        let total_size = metadata.len();
+        if !metadata.is_file() || req.offset > total_size {
+            return Err(anyhow!("文件不可下载或续传偏移超出文件大小"));
+        }
+        let mut offset = 0u64;
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0u8; FILE_CHUNK_SIZE];
+        while offset < total_size && !tx.is_closed() {
+            let boundary = if offset < req.offset {
+                req.offset
+            } else {
+                total_size
+            };
+            let count = (boundary - offset).min(FILE_CHUNK_SIZE as u64) as usize;
+            let bytes = &mut buffer[..count];
+            file.read_exact(bytes)?;
+            hasher.update(&*bytes);
+            if offset >= req.offset {
+                let chunk = FileChunkMsg {
+                    transfer_id: req.transfer_id.clone(),
+                    offset,
+                    data_b64: base64::engine::general_purpose::STANDARD.encode(&*bytes),
+                };
+                tx.blocking_send(encode_control_payload(ControlMsgType::FileChunk, &chunk)?)?;
+            }
+            offset += count as u64;
+        }
+        if !tx.is_closed() {
+            let current = file.metadata()?;
+            if current.len() != total_size || current.modified()? != metadata.modified()? {
+                return Err(anyhow!("源文件在下载过程中发生变化"));
+            }
+            let done = FileCompleteMsg {
+                transfer_id: req.transfer_id.clone(),
+                total_size,
+                sha256_hex: hex::encode(hasher.finalize()),
+                ok: true,
+                error: None,
+            };
+            tx.blocking_send(encode_control_payload(ControlMsgType::FileComplete, &done)?)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -116,72 +237,44 @@ impl FileTransferManager {
         Self::default()
     }
 
-    /// Reads a file from `req.offset` into chunk messages + final SHA-256 completion message.
-    pub fn prepare_download(req: &FileDownloadReq) -> Result<(Vec<FileChunkMsg>, FileCompleteMsg)> {
-        let mut f = File::open(&req.remote_path)?;
-        let total_size = f.metadata()?.len();
-        let mut hasher = Sha256::new();
-        {
-            let mut full_buf = vec![0u8; DOWNLOAD_CHUNK_SIZE];
-            loop {
-                let n = f.read(&mut full_buf)?;
-                if n == 0 {
-                    break;
-                }
-                hasher.update(&full_buf[..n]);
-            }
-        }
-        let sha256_hex = hex::encode(hasher.finalize());
-
-        f.seek(SeekFrom::Start(req.offset.min(total_size)))?;
-        let mut chunks = Vec::new();
-        let mut offset = req.offset.min(total_size);
-        let mut buf = vec![0u8; DOWNLOAD_CHUNK_SIZE];
-        loop {
-            let n = f.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            chunks.push(FileChunkMsg {
-                transfer_id: req.transfer_id.clone(),
-                offset,
-                data_b64: base64::engine::general_purpose::STANDARD.encode(&buf[..n]),
-            });
-            offset += n as u64;
-        }
-
-        let done = FileCompleteMsg {
-            transfer_id: req.transfer_id.clone(),
-            total_size,
-            sha256_hex,
-            ok: true,
-            error: None,
-        };
-        Ok((chunks, done))
-    }
-
     pub fn init_upload(&mut self, init: &FileUploadInit, default_dir: &str) -> Result<()> {
         let safe_name = sanitize_filename(&init.file_name)?;
         let dir = PathBuf::from(init.target_dir.as_deref().unwrap_or(default_dir));
-        std::fs::create_dir_all(&dir)?;
-
         let final_path = dir.join(&safe_name);
-        let part_path = dir.join(format!("{safe_name}.part"));
-        let mut file = OpenOptions::new()
-            .create(true)
+        if let Some(current) = self.uploads.get(&init.transfer_id) {
+            if current.final_path == final_path
+                && current.total_size == init.total_size
+                && current.received == init.offset
+            {
+                return Ok(());
+            }
+            return Err(anyhow!("上传会话与续传偏移不匹配"));
+        }
+        if init.offset != 0 {
+            return Err(anyhow!("上传续传会话不存在"));
+        }
+        if !self.uploads.is_empty() {
+            return Err(anyhow!("已有上传任务进行中"));
+        }
+        std::fs::create_dir_all(&dir)?;
+        if final_path.try_exists()? {
+            return Err(anyhow!("目标已有同名文件"));
+        }
+        let part_path = dir.join(format!(".strata-{}.part", Uuid::new_v4()));
+        let file = OpenOptions::new()
+            .create_new(true)
             .write(true)
-            .read(true)
             .open(&part_path)?;
-        file.seek(SeekFrom::Start(init.offset))?;
 
         self.uploads.insert(
             init.transfer_id.clone(),
             ActiveUpload {
                 part_path,
                 final_path,
-                file,
+                file: Some(file),
                 total_size: init.total_size,
-                received: init.offset,
+                received: 0,
+                hasher: Sha256::new(),
             },
         );
         Ok(())
@@ -192,65 +285,70 @@ impl FileTransferManager {
             .uploads
             .get_mut(&chunk.transfer_id)
             .ok_or_else(|| anyhow!("unknown upload transfer_id"))?;
+        if chunk.data_b64.len() > FILE_CHUNK_SIZE.div_ceil(3) * 4 {
+            return Err(anyhow!("文件分块过大"));
+        }
         let bytes = base64::engine::general_purpose::STANDARD.decode(&chunk.data_b64)?;
-        up.file.seek(SeekFrom::Start(chunk.offset))?;
-        up.file.write_all(&bytes)?;
-        up.received = up.received.max(chunk.offset + bytes.len() as u64);
+        if chunk.offset != up.received
+            || bytes.is_empty()
+            || bytes.len() > FILE_CHUNK_SIZE
+            || bytes.len() as u64 > up.total_size - up.received
+        {
+            return Err(anyhow!("文件分块偏移或长度无效"));
+        }
+        up.file
+            .as_mut()
+            .expect("active upload file")
+            .write_all(&bytes)?;
+        up.hasher.update(&bytes);
+        up.received += bytes.len() as u64;
         Ok(())
     }
 
+    pub fn cancel_upload(&mut self, id: &str) {
+        self.uploads.remove(id);
+    }
+
+    pub fn has_upload(&self, id: &str) -> bool {
+        self.uploads.contains_key(id)
+    }
+
     pub fn finalize_upload(&mut self, msg: &FileCompleteMsg) -> FileCompleteMsg {
-        let Some(mut up) = self.uploads.remove(&msg.transfer_id) else {
-            return FileCompleteMsg {
-                transfer_id: msg.transfer_id.clone(),
-                total_size: 0,
-                sha256_hex: String::new(),
-                ok: false,
-                error: Some("传输会话不存在".to_string()),
-            };
-        };
-        let _ = up.file.flush();
-        let _ = up.file.seek(SeekFrom::Start(0));
-        let mut hasher = Sha256::new();
-        let mut buf = vec![0u8; 65536];
-        loop {
-            match up.file.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => hasher.update(&buf[..n]),
-                Err(_) => break,
+        let mut finish = || -> Result<FileCompleteMsg> {
+            let mut up = self
+                .uploads
+                .remove(&msg.transfer_id)
+                .context("传输会话不存在")?;
+            if !msg.ok || up.received != up.total_size || msg.total_size != up.total_size {
+                return Err(anyhow!("上传已取消或文件大小校验失败"));
             }
-        }
-        let actual_sha = hex::encode(hasher.finalize());
-        drop(up.file);
-
-        if !msg.sha256_hex.is_empty() && !actual_sha.eq_ignore_ascii_case(&msg.sha256_hex) {
-            let _ = std::fs::remove_file(&up.part_path);
-            return FileCompleteMsg {
-                transfer_id: msg.transfer_id.clone(),
-                total_size: up.total_size,
-                sha256_hex: actual_sha,
-                ok: false,
-                error: Some("SHA-256 校验失败，临时文件已丢弃".to_string()),
-            };
-        }
-
-        let _ = std::fs::remove_file(&up.final_path);
-        match std::fs::rename(&up.part_path, &up.final_path) {
-            Ok(()) => FileCompleteMsg {
+            let actual_sha = hex::encode(up.hasher.clone().finalize());
+            if !actual_sha.eq_ignore_ascii_case(&msg.sha256_hex) {
+                return Err(anyhow!("SHA-256 校验失败"));
+            }
+            let file = up.file.take().expect("active upload file");
+            file.sync_all()?;
+            drop(file);
+            // Move on the same volume in one operation, with Windows' no-replace semantics.
+            let src: Vec<u16> = up.part_path.as_os_str().encode_wide().chain([0]).collect();
+            let dst: Vec<u16> = up.final_path.as_os_str().encode_wide().chain([0]).collect();
+            unsafe {
+                MoveFileExW(
+                    PCWSTR(src.as_ptr()),
+                    PCWSTR(dst.as_ptr()),
+                    MOVE_FILE_FLAGS(0),
+                )
+            }
+            .context("发布文件失败，目标可能已有同名文件")?;
+            Ok(FileCompleteMsg {
                 transfer_id: msg.transfer_id.clone(),
                 total_size: up.received,
                 sha256_hex: actual_sha,
                 ok: true,
                 error: None,
-            },
-            Err(e) => FileCompleteMsg {
-                transfer_id: msg.transfer_id.clone(),
-                total_size: up.received,
-                sha256_hex: actual_sha,
-                ok: false,
-                error: Some(format!("原子落盘失败: {e}")),
-            },
-        }
+            })
+        };
+        finish().unwrap_or_else(|err| file_failure(msg.transfer_id.clone(), err.to_string()))
     }
 }
 
@@ -263,7 +361,10 @@ mod tests {
         // Traversal must be rejected
         assert!(sanitize_filename("..\\..\\evil.exe").is_err());
         assert!(sanitize_filename("foo/bar.txt").is_err());
-        assert_eq!(sanitize_filename("report_2026.pdf").unwrap(), "report_2026.pdf");
+        assert_eq!(
+            sanitize_filename("report_2026.pdf").unwrap(),
+            "report_2026.pdf"
+        );
 
         // Drive listing works on Windows
         let drives = list_directory("");
@@ -303,5 +404,50 @@ mod tests {
         assert_eq!(res.sha256_hex, expected_sha);
         assert_eq!(std::fs::read(tmp_dir.join("hello.txt")).unwrap(), data);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn rejects_bad_hash_and_preserves_a_destination_created_during_upload() {
+        let directory = std::env::temp_dir().join(format!("strata-upload-{}", Uuid::new_v4()));
+        let mut manager = FileTransferManager::new();
+        let mut init = FileUploadInit {
+            transfer_id: "staged".into(),
+            file_name: "report.txt".into(),
+            target_dir: Some(directory.to_string_lossy().into_owned()),
+            total_size: 1,
+            offset: 0,
+        };
+        let mut chunk = FileChunkMsg {
+            transfer_id: init.transfer_id.clone(),
+            offset: 0,
+            data_b64: base64::engine::general_purpose::STANDARD.encode(b"a"),
+        };
+        manager.init_upload(&init, "").unwrap();
+        manager.write_upload_chunk(&chunk).unwrap();
+        let mut done = FileCompleteMsg {
+            transfer_id: init.transfer_id.clone(),
+            total_size: 1,
+            sha256_hex: String::new(),
+            ok: true,
+            error: None,
+        };
+        assert!(!manager.finalize_upload(&done).ok);
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
+
+        manager.init_upload(&init, "").unwrap();
+        manager.write_upload_chunk(&chunk).unwrap();
+        init.offset = 1;
+        manager.init_upload(&init, "").unwrap();
+        chunk.offset = 1;
+        assert!(manager.write_upload_chunk(&chunk).is_err());
+        done.sha256_hex = hex::encode(Sha256::digest(b"a"));
+        let destination = directory.join(&init.file_name);
+        std::fs::write(&destination, b"existing").unwrap();
+        assert!(!manager.finalize_upload(&done).ok);
+        assert_eq!(std::fs::read(&destination).unwrap(), b"existing");
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+        assert!(sanitize_filename("NUL.txt").is_err());
+        assert!(sanitize_filename("report.txt.").is_err());
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 }

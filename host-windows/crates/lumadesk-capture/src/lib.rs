@@ -24,12 +24,15 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
     D3D11_USAGE_STAGING,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput1, IDXGIOutput5,
-    IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED,
-    DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_WAIT_TIMEOUT,
-    DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
+    CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput, IDXGIOutput1,
+    IDXGIOutput5, IDXGIOutput6, IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST,
+    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_INVALID_CALL,
+    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
 };
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
@@ -406,6 +409,7 @@ pub struct ScreenCapturer {
     pub device: ID3D11Device,
     pub context: ID3D11DeviceContext,
     pub backend_name: &'static str,
+    prefer_fp16: bool,
     backend: CaptureBackend,
     frame_texture: ID3D11Texture2D,
     staging_texture: Option<ID3D11Texture2D>,
@@ -415,8 +419,38 @@ pub struct ScreenCapturer {
     pending_cursor_update: Option<CursorStateUpdate>,
 }
 
+unsafe fn duplicate_output_for(
+    device: &ID3D11Device,
+    output: &IDXGIOutput,
+    prefer_fp16: bool,
+) -> Result<IDXGIOutputDuplication> {
+    let hdr_output = prefer_fp16
+        && output.cast::<IDXGIOutput6>().ok()
+            .and_then(|output| output.GetDesc1().ok())
+            .is_some_and(|desc| desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+    if let Ok(out5) = output.cast::<IDXGIOutput5>() {
+        let dup_res = if hdr_output {
+            let fmts = [DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM];
+            out5.DuplicateOutput1(device, 0, &fmts)
+        } else {
+            let fmts = [DXGI_FORMAT_B8G8R8A8_UNORM];
+            out5.DuplicateOutput1(device, 0, &fmts)
+        };
+        if let Ok(dup) = dup_res {
+            return Ok(dup);
+        }
+    }
+    let out1: IDXGIOutput1 = output.cast()?;
+    out1.DuplicateOutput(device)
+        .context("DXGI DuplicateOutput failed")
+}
+
 impl ScreenCapturer {
     pub fn new(display_index: u32) -> Result<Self> {
+        Self::new_with_hdr(display_index, false)
+    }
+
+    pub fn new_with_hdr(display_index: u32, prefer_fp16: bool) -> Result<Self> {
         ensure_dpi_aware();
         try_attach_input_desktop();
 
@@ -493,18 +527,9 @@ impl ScreenCapturer {
             device.CreateTexture2D(&desc, None, Some(&mut frame_texture))?;
             let frame_texture = frame_texture.unwrap();
 
-            // Tier 1: DXGI DuplicateOutput1 (HDR-safe) / DuplicateOutput
-            let dxgi_try: Result<IDXGIOutputDuplication> = (|| {
-                if let Ok(out5) = output.cast::<IDXGIOutput5>() {
-                    let fmts = [DXGI_FORMAT_B8G8R8A8_UNORM];
-                    if let Ok(dup) = out5.DuplicateOutput1(&device, 0, &fmts) {
-                        return Ok(dup);
-                    }
-                }
-                let out1: IDXGIOutput1 = output.cast()?;
-                out1.DuplicateOutput(&device)
-                    .context("DXGI DuplicateOutput failed")
-            })();
+            // Tier 1: DXGI DuplicateOutput1 (FP16 HDR-safe when prefer_fp16=true) / DuplicateOutput
+            let dxgi_try: Result<IDXGIOutputDuplication> =
+                duplicate_output_for(&device, &output, prefer_fp16);
 
             let (backend, backend_name) = match dxgi_try {
                 Ok(dup) => {
@@ -538,6 +563,7 @@ impl ScreenCapturer {
                 device,
                 context,
                 backend_name,
+                prefer_fp16,
                 backend,
                 frame_texture,
                 staging_texture: None,
@@ -559,8 +585,11 @@ impl ScreenCapturer {
             let new_w = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left).max(1) as u32;
             let new_h = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top).max(1) as u32;
             let resolution_changed = new_w != self.target.info.width || new_h != self.target.info.height;
+            let old = self.target.rect;
+            let current = desc.DesktopCoordinates;
+            let position_changed = old.left != current.left || old.top != current.top;
+            self.target.rect = current;
             if resolution_changed {
-                self.target.rect = desc.DesktopCoordinates;
                 self.target.info.width = new_w;
                 self.target.info.height = new_h;
                 let tex_desc = D3D11_TEXTURE2D_DESC {
@@ -580,20 +609,54 @@ impl ScreenCapturer {
                 self.frame_texture = new_tex.ok_or_else(|| anyhow!("CreateTexture2D failed on resize"))?;
                 self.has_frame = false;
             }
-            let dup = if let Ok(out5) = output.cast::<IDXGIOutput5>() {
-                let fmts = [DXGI_FORMAT_B8G8R8A8_UNORM];
-                out5.DuplicateOutput1(&self.device, 0, &fmts)
-                    .or_else(|_| {
-                        let out1: IDXGIOutput1 = output.cast()?;
-                        out1.DuplicateOutput(&self.device)
-                    })?
-            } else {
-                let out1: IDXGIOutput1 = output.cast()?;
-                out1.DuplicateOutput(&self.device)?
-            };
+            // DXGI permits only one duplication of an output per process.
+            self.backend = CaptureBackend::Gdi(GdiBackend::new(
+                self.target.rect,
+                self.target.info.width,
+                self.target.info.height,
+            ));
+            self.has_frame = false;
+            let dup = duplicate_output_for(&self.device, &output, self.prefer_fp16)?;
             self.backend = CaptureBackend::Dxgi(dup);
-            Ok(resolution_changed)
+            Ok(resolution_changed || position_changed)
         }
+    }
+
+    unsafe fn ensure_texture_matches(
+        device: &ID3D11Device,
+        frame_texture: &mut ID3D11Texture2D,
+        src_tex: &ID3D11Texture2D,
+    ) -> Result<()> {
+        let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+        src_tex.GetDesc(&mut src_desc);
+        let mut cur_desc = D3D11_TEXTURE2D_DESC::default();
+        frame_texture.GetDesc(&mut cur_desc);
+        if src_desc.Format != cur_desc.Format
+            || src_desc.Width != cur_desc.Width
+            || src_desc.Height != cur_desc.Height
+        {
+            let new_desc = D3D11_TEXTURE2D_DESC {
+                Width: src_desc.Width,
+                Height: src_desc.Height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: src_desc.Format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32
+                    | D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut new_tex = None;
+            device.CreateTexture2D(&new_desc, None, Some(&mut new_tex))?;
+            *frame_texture =
+                new_tex.ok_or_else(|| anyhow!("CreateTexture2D failed on format change"))?;
+        }
+        Ok(())
     }
 
     /// Returns the latest hardware cursor position/shape update if the cursor moved or changed.
@@ -667,12 +730,17 @@ impl ScreenCapturer {
                         }
 
                         let has_desktop_pixels = info.LastPresentTime != 0 || !self.has_frame;
+                        let device = &self.device;
+                        let context = &self.context;
+                        let frame_texture = &mut self.frame_texture;
+                        let has_frame = &mut self.has_frame;
                         let copy_res = (|| -> Result<()> {
                             if has_desktop_pixels {
                                 if let Some(res) = resource {
                                     let src_tex: ID3D11Texture2D = res.cast()?;
-                                    self.context.CopyResource(&self.frame_texture, &src_tex);
-                                    self.has_frame = true;
+                                    Self::ensure_texture_matches(device, frame_texture, &src_tex)?;
+                                    context.CopyResource(&*frame_texture, &src_tex);
+                                    *has_frame = true;
                                 }
                             }
                             Ok(())
@@ -706,7 +774,8 @@ impl ScreenCapturer {
                             }
                             Ok(false) => {}
                             Err(re) => {
-                                debug!("DXGI recreate retry pending: {re}");
+                                debug!("DXGI recreation failed: {re}");
+                                return Ok(CaptureResult::DeviceLost);
                             }
                         }
                         Ok(CaptureResult::Timeout)
@@ -741,6 +810,15 @@ impl ScreenCapturer {
         }
     }
 
+    pub fn has_fp16_frame(&self) -> bool {
+        if !self.has_frame {
+            return false;
+        }
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { self.frame_texture.GetDesc(&mut desc) };
+        desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
+    }
+
     pub fn copy_to_cpu_bgra(
         &mut self,
         tex: &ID3D11Texture2D,
@@ -749,6 +827,12 @@ impl ScreenCapturer {
         unsafe {
             let mut src_desc = D3D11_TEXTURE2D_DESC::default();
             tex.GetDesc(&mut src_desc);
+            if src_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+                return Err(anyhow!(
+                    "CPU BGRA fallback unsupported for surface format {:?}",
+                    src_desc.Format
+                ));
+            }
             let w = src_desc.Width;
             let h = src_desc.Height;
 

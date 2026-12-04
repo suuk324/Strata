@@ -30,7 +30,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_IME_CONTROL,
 };
 
+const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
+pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 
 pub struct InputInjector {
     display_rect: RECT,
@@ -409,5 +411,149 @@ pub fn set_clipboard_text(text: &str) -> Result<()> {
         })();
         let _ = CloseClipboard();
         res
+    }
+}
+
+/// Converts a Windows `CF_DIB` payload into compressed PNG bytes (strictly bounded by `max_bytes`).
+pub fn dib_bytes_to_png(dib: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+    if dib.len() < 40 {
+        return None;
+    }
+    let bi_size = u32::from_le_bytes(dib[0..4].try_into().ok()?);
+    if bi_size < 40 {
+        return None;
+    }
+    let bpp = u16::from_le_bytes(dib[14..16].try_into().ok()?);
+    let comp = u32::from_le_bytes(dib[16..20].try_into().ok()?);
+    let clr_used = u32::from_le_bytes(dib[32..36].try_into().ok()?);
+    let masks = if comp == 3 && bi_size == 40 { 12u32 } else { 0u32 };
+    let palette_entries = if clr_used > 0 {
+        clr_used
+    } else if bpp <= 8 {
+        1u32 << bpp
+    } else {
+        0
+    };
+    let pixel_offset = 14u32
+        .saturating_add(bi_size)
+        .saturating_add(masks)
+        .saturating_add(palette_entries.saturating_mul(4));
+    let total_size = 14usize.saturating_add(dib.len());
+    let mut bmp = Vec::with_capacity(total_size);
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&(total_size as u32).to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&pixel_offset.to_le_bytes());
+    bmp.extend_from_slice(dib);
+
+    let img = image::load_from_memory_with_format(&bmp, image::ImageFormat::Bmp).ok()?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png).ok()?;
+    let png = out.into_inner();
+    if png.is_empty() || png.len() > max_bytes {
+        return None;
+    }
+    Some(png)
+}
+
+/// Converts PNG bytes into a Windows `CF_DIB` payload (32-bit BGRA bottom-up BITMAPINFOHEADER).
+pub fn png_bytes_to_dib(png_bytes: &[u8]) -> Result<Vec<u8>> {
+    if png_bytes.is_empty() || png_bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+        return Err(anyhow!("image clipboard payload exceeds 4 MB cap"));
+    }
+    let rgba = image::load_from_memory_with_format(png_bytes, image::ImageFormat::Png)
+        .map_err(|e| anyhow!("invalid PNG clipboard image: {e}"))?
+        .to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 || w > 8192 || h > 8192 {
+        return Err(anyhow!("unsupported clipboard image dimensions {w}x{h}"));
+    }
+    let pixel_bytes = (w as usize) * (h as usize) * 4;
+    let mut dib = Vec::with_capacity(40 + pixel_bytes);
+    dib.extend_from_slice(&40u32.to_le_bytes()); // biSize
+    dib.extend_from_slice(&(w as i32).to_le_bytes());
+    dib.extend_from_slice(&(h as i32).to_le_bytes()); // positive height = bottom-up DIB
+    dib.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    dib.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    dib.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+    dib.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
+    dib.extend_from_slice(&[0u8; 16]); // XPels, YPels, ClrUsed, ClrImportant
+    for y in (0..h).rev() {
+        for x in 0..w {
+            let p = rgba.get_pixel(x, y);
+            dib.push(p[2]); // B
+            dib.push(p[1]); // G
+            dib.push(p[0]); // R
+            dib.push(p[3]); // A
+        }
+    }
+    Ok(dib)
+}
+
+pub fn get_clipboard_image_png(max_bytes: usize) -> Option<Vec<u8>> {
+    unsafe {
+        if OpenClipboard(HWND::default()).is_err() {
+            return None;
+        }
+        let result = (|| -> Option<Vec<u8>> {
+            let handle = GetClipboardData(CF_DIB).ok()?;
+            let hglobal = HGLOBAL(handle.0);
+            let sz = windows::Win32::System::Memory::GlobalSize(hglobal);
+            if sz < 40 || sz > 64 * 1024 * 1024 {
+                return None;
+            }
+            let ptr = GlobalLock(hglobal) as *const u8;
+            if ptr.is_null() {
+                return None;
+            }
+            let slice = std::slice::from_raw_parts(ptr, sz);
+            let png = dib_bytes_to_png(slice, max_bytes);
+            let _ = GlobalUnlock(hglobal);
+            png
+        })();
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+pub fn set_clipboard_image_png(png_bytes: &[u8]) -> Result<()> {
+    let dib = png_bytes_to_dib(png_bytes)?;
+    unsafe {
+        OpenClipboard(HWND::default()).map_err(|e| anyhow!("OpenClipboard failed: {e}"))?;
+        let res = (|| -> Result<()> {
+            EmptyClipboard()?;
+            let hglobal = GlobalAlloc(GMEM_MOVEABLE, dib.len())?;
+            let ptr = GlobalLock(hglobal) as *mut u8;
+            if ptr.is_null() {
+                return Err(anyhow!("GlobalLock returned null"));
+            }
+            std::ptr::copy_nonoverlapping(dib.as_ptr(), ptr, dib.len());
+            let _ = GlobalUnlock(hglobal);
+            SetClipboardData(CF_DIB, HANDLE(hglobal.0))?;
+            Ok(())
+        })();
+        let _ = CloseClipboard();
+        res
+    }
+}
+
+#[cfg(test)]
+mod clipboard_tests {
+    use super::*;
+
+    #[test]
+    fn png_dib_roundtrip_respects_size_limit() {
+        let img = image::RgbaImage::from_pixel(16, 12, image::Rgba([24, 144, 255, 255]));
+        let mut cur = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut cur, image::ImageFormat::Png)
+            .unwrap();
+        let png = cur.into_inner();
+        let dib = png_bytes_to_dib(&png).unwrap();
+        let back = dib_bytes_to_png(&dib, MAX_CLIPBOARD_IMAGE_BYTES).unwrap();
+        let decoded = image::load_from_memory(&back).unwrap().to_rgba8();
+        assert_eq!(decoded.dimensions(), (16, 12));
+        assert_eq!(decoded.get_pixel(0, 0).0, [24, 144, 255, 255]);
+        assert!(png_bytes_to_dib(&vec![0u8; MAX_CLIPBOARD_IMAGE_BYTES + 1]).is_err());
     }
 }

@@ -480,7 +480,7 @@
       </div>
       <div>
         <div class="brand-name">Strata</div>
-        <div class="brand-sub">叠境 · 2.5</div>
+        <div class="brand-sub">叠境 · 2.7</div>
       </div>
     </div>
 
@@ -554,7 +554,7 @@
       <section class="page active" id="page-devices">
         <div class="init-banner" id="netInitBanner">
           <div class="init-banner-text">
-            <strong>外网直连一键初始化：</strong><span id="netInitDesc">检测到防火墙或本机 IPv6 尚未初始化，点一次永久写入系统（重启电脑同样有效），出门在外随时稳连。</span>
+            <strong>外网连接配置：</strong><span id="netInitDesc">检测到防火墙或本机 IPv6 有待配置。完成后请从外部网络试连。</span>
           </div>
           <button class="btn btn-primary" onclick="runOneClickNetworkInit()">立即一键初始化</button>
         </div>
@@ -563,11 +563,11 @@
           <div class="wan-strip-left">
             <span class="wan-dot" id="wanDot"></span>
             <div>
-              <div class="wan-title" id="wanReadyTitle">出门外网可达性检测中...</div>
-              <div class="wan-desc" id="wanReadyDesc">正在自动检查公网 IPv6、STUN 穿透与自定义中继状态</div>
+              <div class="wan-title" id="wanReadyTitle">外网未验证</div>
+              <div class="wan-desc" id="wanReadyDesc">正在读取宿主发现的外网候选路径</div>
             </div>
           </div>
-          <button class="btn" id="wanActionBtn" style="display:none" onclick="openNetworkTurnSettings()">1 分钟配置免费中继</button>
+          <button class="btn" id="wanActionBtn" style="display:none" onclick="openNetworkTurnSettings()">查看网络设置</button>
         </div>
 
         <div class="section-bar">
@@ -840,7 +840,7 @@
                 </div>
                 <label class="sw"><input type="checkbox" id="sHostMute" onchange="saveSettingPatch({host_mute_enabled: this.checked})"><span class="sw-track"></span></label>
               </div>
-              <div class="row" style="display:none;">
+              <div class="row">
                 <div><div class="row-title">允许手机 / 平板麦克风回传</div><div class="row-desc">支持远控语音开黑与远程会议发言</div></div>
                 <label class="sw"><input type="checkbox" id="sMic" onchange="saveSettingPatch({mic_passthrough: this.checked})"><span class="sw-track"></span></label>
               </div>
@@ -969,6 +969,13 @@ let snapshot = null;
 let hydrated = false;
 let pinMasked = false;
 let lastThumbTick = 0;
+let toastTimer;
+let statusRequestId = 0;
+let appliedStatusId = 0;
+let settingsEpoch = 0;
+let settingsSaving = false;
+let savingPatch = {};
+let queuedSettings = {};
 
 function hostIpc(cmd) {
   if (window.ipc && window.ipc.postMessage) {
@@ -989,7 +996,8 @@ function toast(msg) {
   const el = document.getElementById('toast');
   el.textContent = msg;
   el.classList.add('show');
-  setTimeout(() => el.classList.remove('show'), 2200);
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
 }
 
 function escapeHtml(s) {
@@ -1115,15 +1123,63 @@ function setPrivacyMode(mode) {
 }
 
 async function saveSettingPatch(patch) {
-  if (!snapshot) return;
-  const merged = { ...snapshot.settings, ...patch };
-  snapshot.settings = merged;
-  await fetch('/api/settings', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(merged)
-  });
-  toast('设置已生效');
+  if (!snapshot) {
+    toast('宿主设置尚未读取，请刷新后重试');
+    return;
+  }
+  Object.assign(queuedSettings, patch);
+  settingsEpoch++;
+  if (settingsSaving) return;
+  settingsSaving = true;
+  const unconfirmed = new Map();
+  let readBackAvailable = false;
+  while (Object.keys(queuedSettings).length) {
+    savingPatch = queuedSettings;
+    queuedSettings = {};
+    let accepted = false;
+    try {
+      const response = await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(savingPatch)
+      });
+      accepted = response.ok && (await response.json()).ok === true;
+    } catch {}
+
+    // Read back the live settings even when a save failed or its reply was lost.
+    let actual = null;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 4000);
+    try {
+      const response = await fetch('/api/settings', { signal: controller.signal });
+      if (response.ok) {
+        const data = await response.json();
+        if (data && typeof data.minimize_to_tray === 'boolean') actual = data;
+      }
+    } catch {} finally {
+      clearTimeout(timeout);
+    }
+    settingsEpoch++;
+    if (actual) snapshot.settings = actual;
+    readBackAvailable = !!actual;
+    for (const [key, value] of Object.entries(savingPatch)) {
+      if (accepted && actual && actual[key] === value) unconfirmed.delete(key);
+      else unconfirmed.set(key, value);
+    }
+    savingPatch = {};
+    renderSettings(snapshot, true);
+    renderPin();
+  }
+  settingsSaving = false;
+  if (!unconfirmed.size) {
+    toast('设置已保存');
+  } else if (!readBackAvailable) {
+    toast('无法确认保存结果，暂用上次确认的设置');
+  } else if ([...unconfirmed].some(([key, value]) => snapshot.settings[key] !== value)) {
+    toast('设置未保存，已恢复宿主设置');
+  } else {
+    toast('保存请求未确认，已同步宿主设置');
+  }
   refreshAll(false);
 }
 
@@ -1156,9 +1212,28 @@ async function revokeDevice(id) {
 }
 
 async function disconnectClient() {
-  await fetch('/api/disconnect', { method: 'POST' });
-  toast('已断开当前远程连接');
-  refreshAll(false);
+  const button = document.getElementById('heroDiscBtn');
+  if (button.disabled) return;
+  button.disabled = true;
+  button.textContent = '等待宿主确认…';
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 6000);
+  try {
+    const response = await fetch('/api/disconnect', { method: 'POST', signal: controller.signal });
+    const result = await response.json();
+    if (!response.ok || result.ok !== true || result.disconnected !== true) {
+      throw new Error(result.message || '宿主未确认已断开，请重试');
+    }
+    refreshAll(false);
+    toast('已断开当前远程连接');
+  } catch (error) {
+    toast(controller.signal.aborted ? '等待宿主确认断开超时，请核对连接状态后重试' : (error.message || '断开失败，请重试'));
+    refreshAll(false);
+  } finally {
+    clearTimeout(timeout);
+    button.disabled = false;
+    button.textContent = '断开';
+  }
 }
 
 async function setupFirewall() {
@@ -1340,9 +1415,18 @@ function renderPairedDevices() {
 }
 
 async function refreshAll(forceThumb) {
+  const requestId = ++statusRequestId;
+  const settingsAtRequest = settingsEpoch;
   try {
     const res = await fetch('/api/status');
+    if (!res.ok) return;
     const data = await res.json();
+    if (!data.settings || requestId < appliedStatusId) return;
+    appliedStatusId = requestId;
+    if (snapshot && (settingsSaving || settingsAtRequest !== settingsEpoch)) {
+      data.settings = snapshot.settings;
+      data.has_fixed_pin = snapshot.has_fixed_pin;
+    }
     snapshot = data;
 
     // Refresh live desktop thumbnail every 5 seconds or when forced
@@ -1402,25 +1486,11 @@ async function refreshAll(forceThumb) {
     const nh = data.network_health || {};
     const pV6 = document.getElementById('pillIpv6');
     const hasMesh = (nh.mesh_ips || []).length > 0;
-    if (nh.has_global_ipv6) {
-      pV6.textContent = '公网 IPv6 直连';
-      pV6.className = 'mini-pill ok';
-    } else if (nh.turn_relay_active) {
-      pV6.textContent = '自定义中继就绪';
-      pV6.className = 'mini-pill ok';
-    } else if (hasMesh) {
-      pV6.textContent = '组网直连';
-      pV6.className = 'mini-pill ok';
-    } else if (nh.signaling_online && nh.stun_public_addr) {
-      pV6.textContent = (nh.nat_type || '').includes('Symmetric') ? '外网信令在线' : '外网打洞就绪';
-      pV6.className = 'mini-pill ok';
-    } else if (nh.signaling_online) {
-      pV6.textContent = '信令在线';
-      pV6.className = 'mini-pill ok';
-    } else {
-      pV6.textContent = '仅局域网';
-      pV6.className = 'mini-pill warn';
-    }
+    const verifiedWan = nh.wan_verification === 'verified';
+    const failedWan = nh.wan_verification === 'failed';
+    const wanStatus = verifiedWan ? '外网已验证' : failedWan ? '外网试连失败' : '外网未验证';
+    pV6.textContent = wanStatus;
+    pV6.className = verifiedWan ? 'mini-pill ok' : 'mini-pill warn';
     document.getElementById('pillBonjour').textContent = nh.bonjour_active ? '局域网已就绪' : '局域网广播';
 
     // First-launch / Auto-check Init Banner & Out-of-Home WAN Readiness Card (P5)
@@ -1435,7 +1505,7 @@ async function refreshAll(forceThumb) {
           const missing = [];
           if (needV6) missing.push('开启物理网卡 IPv6');
           if (needFw) missing.push('放行 Strata UDP 防火墙');
-          initDesc.textContent = `检测到尚未完成「${missing.join(' + ')}」，点击一次永久写入系统（重启电脑也永不失效），出门在外不失联。`;
+          initDesc.textContent = `检测到待配置项：${missing.join('、')}。完成配置后请从外部网络试连。`;
         }
       } else {
         initBanner.classList.remove('show');
@@ -1447,38 +1517,24 @@ async function refreshAll(forceThumb) {
     const wanDesc = document.getElementById('wanReadyDesc');
     const wanBtn = document.getElementById('wanActionBtn');
     if (wanDot && wanTitle && wanDesc && wanBtn) {
-      const isSym = (nh.nat_type || '').includes('Symmetric');
-      if (nh.has_global_ipv6) {
-        wanDot.className = 'wan-dot';
-        wanTitle.textContent = '外网已就绪 · 公网 IPv6 满速直连（已永久生效）';
-        wanDesc.textContent = '出门使用 5G 或异地 Wi-Fi 可直接高速连接本机，无需任何额外操作。';
-        wanBtn.style.display = 'none';
-      } else if (nh.turn_relay_active) {
-        wanDot.className = 'wan-dot';
-        wanTitle.textContent = '外网已就绪 · 自定义加密中继在线';
-        wanDesc.textContent = '已打通全球加密中继兜底，即使双对称 NAT 也可 100% 稳定连接。';
-        wanBtn.style.display = 'none';
-      } else if (hasMesh) {
-        wanDot.className = 'wan-dot';
-        wanTitle.textContent = '外网已就绪 · 虚拟组网直连';
-        wanDesc.textContent = '检测到 Tailscale / EasyTier 组网地址，出门可直接高速访问。';
-        wanBtn.style.display = 'none';
-      } else if (nh.tun_proxy_detected) {
-        wanDot.className = 'wan-dot warn';
-        wanTitle.textContent = '检测到代理 TUN 网卡 · 外网穿透可能受阻';
-        wanDesc.textContent = '本机正开启 Clash/Mihomo 等虚拟网卡 (198.18.x.x) 且无公网 IPv6，建议配置自定义中继或关闭代理后直连。';
-        wanBtn.style.display = 'inline-flex';
-      } else if (nh.signaling_online && nh.stun_public_addr && !isSym) {
-        wanDot.className = 'wan-dot';
-        wanTitle.textContent = '外网已就绪 · STUN 双向打洞直连';
-        wanDesc.textContent = '当前为友好型 NAT 且外网信令在线，出门用 5G 可直接穿透连接。';
-        wanBtn.style.display = 'none';
+      wanDot.className = verifiedWan ? 'wan-dot' : 'wan-dot warn';
+      wanTitle.textContent = wanStatus;
+      if (verifiedWan) {
+        wanDesc.textContent = '最近一次外网试连成功。网络变化后请重新验证。';
+      } else if (failedWan) {
+        wanDesc.textContent = '上一次外网试连未成功。可检查网络设置后重试。';
       } else {
-        wanDot.className = 'wan-dot warn';
-        wanTitle.textContent = '外网受限预警 · 建议配置免费中继兜底';
-        wanDesc.textContent = '当前路由器未分配公网 IPv6 且可能为严格 NAT，同 Wi-Fi 正常，但出门用 5G 可能受阻。';
-        wanBtn.style.display = 'inline-flex';
+        const candidates = [];
+        if (nh.has_global_ipv6) candidates.push('公网 IPv6 地址');
+        if (nh.turn_relay_active) candidates.push('在线的自定义中继');
+        if (hasMesh) candidates.push('虚拟组网地址');
+        if (nh.stun_public_addr) candidates.push('STUN 映射地址');
+        if (nh.signaling_online) candidates.push('在线的信令服务');
+        wanDesc.textContent = candidates.length
+          ? `发现${candidates.join('、')}。请从计划使用的外部网络试连。`
+          : '尚未发现外网候选路径。请核对网络设置，再从外部网络试连。';
       }
+      wanBtn.style.display = verifiedWan ? 'none' : 'inline-flex';
     }
 
     let addrHtml = '';
@@ -1496,7 +1552,7 @@ async function refreshAll(forceThumb) {
       addrHtml += `<div class="addr-chip"><span>${nh.turn_relay_addr}</span><span class="tag tag-green">自定义中继</span></div>`;
     }
     if (nh.stun_public_addr) {
-      const natTag = (nh.nat_type || '').includes('Symmetric') ? '对称 NAT' : 'STUN 打洞';
+      const natTag = (nh.nat_type || '').includes('Symmetric') ? '对称 NAT' : 'STUN 映射';
       addrHtml += `<div class="addr-chip"><span>${nh.stun_public_addr}</span><span class="tag tag-blue">${natTag}</span></div>`;
     }
     document.getElementById('assistAddrList').innerHTML = addrHtml;
@@ -1542,7 +1598,15 @@ async function refreshAll(forceThumb) {
       ? `已自动检测到本机虚拟声卡「${nh.virtual_audio_sink}」，可零驱动实现电脑静音、iPad 正常听声！`
       : '未检测到虚拟声卡（如 Steam Streaming Speakers / VB-Cable），建议安装以支持电脑静音不外放。';
 
-    const s = data.settings;
+    renderSettings(data);
+    hydrated = true;
+  } catch (e) {
+    hostIpc('js_err:refreshAll:' + String(e));
+  }
+}
+
+function renderSettings(data, reconcile = false) {
+    const s = { ...data.settings, ...savingPatch, ...queuedSettings };
     const activeId = document.activeElement ? document.activeElement.id : '';
     const syncTextInput = (id, val) => {
       const el = document.getElementById(id);
@@ -1550,7 +1614,7 @@ async function refreshAll(forceThumb) {
     };
     const syncSelect = (id, val) => {
       const el = document.getElementById(id);
-      if (el && activeId !== id) el.value = val;
+      if (el && (reconcile || activeId !== id)) el.value = val;
     };
     setThemeDom(s.theme);
     syncSelect('sTheme', s.theme);
@@ -1596,10 +1660,6 @@ async function refreshAll(forceThumb) {
     ['off','black','wallpaper'].forEach(m => {
       document.getElementById('pm-' + m).classList.toggle('selected', m === s.privacy_mode);
     });
-    hydrated = true;
-  } catch (e) {
-    hostIpc('js_err:refreshAll:' + String(e));
-  }
 }
 
 refreshAll(true);

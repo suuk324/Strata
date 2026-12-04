@@ -5,6 +5,7 @@
 //! - Explicitly programs BT.709 Full-Range (0–255) color space on BOTH D3D11 VideoProcessor
 //!   and H.264/HEVC SPS VUI metadata so text & dark shadows match local Windows 1:1.
 
+mod hdr_conversion;
 pub mod nvenc_native;
 
 use std::collections::VecDeque;
@@ -809,7 +810,21 @@ impl VideoEncoder {
     }
 
     pub fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) {
+        let fps = self.config.fps;
+        self.set_bitrate_and_fps(bitrate_kbps, fps);
+    }
+
+    pub fn validate_hdr_capture(&mut self, texture: &ID3D11Texture2D) -> Result<()> {
+        self.native_nvenc
+            .as_mut()
+            .context("HDR capture requires native NVENC")?
+            .validate_hdr_capture(texture)
+    }
+
+    /// Reconfigures target bitrate and frame rate dynamically without tearing down the encoder session.
+    pub fn set_bitrate_and_fps(&mut self, bitrate_kbps: u32, fps: u32) {
         self.config.bitrate_kbps = bitrate_kbps.clamp(1000, 150_000);
+        self.config.fps = fps.clamp(15, 144);
         if let Some(ref mut nv) = self.native_nvenc {
             nv.set_bitrate_kbps(self.config.bitrate_kbps, self.config.fps);
             return;

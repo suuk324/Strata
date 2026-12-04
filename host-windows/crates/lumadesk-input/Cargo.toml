@@ -5,10 +5,13 @@ edition.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+image.workspace = true
 tracing.workspace = true
 lumadesk-proto = { path = "../lumadesk-proto" }
+vigem-client = { version = "0.1.4", features = ["unstable_xtarget_notification"] }
 windows = { version = "0.58", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
     "Win32_System_Shutdown",

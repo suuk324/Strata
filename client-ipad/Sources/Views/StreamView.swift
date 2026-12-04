@@ -177,7 +177,14 @@ struct StreamView: View {
                         orientation: orientation,
                         isPresented: $showControlCenter,
                         controlMode: $controlMode,
-                        viewOnly: $viewOnly,
+                        viewOnly: Binding(
+                            get: { viewOnly },
+                            set: { enabled in
+                                if enabled { hardwareInput?.stop() }
+                                viewOnly = enabled
+                                if !enabled && scenePhase == .active { hardwareInput?.start() }
+                            }
+                        ),
                         fillScreen: $fillScreen,
                         zoomScale: $zoomScale,
                         showStatsOverlay: $showStatsOverlay,
@@ -307,10 +314,13 @@ struct StreamView: View {
         }
         .onChange(of: scenePhase) { phase in
             if phase == .active {
-                session.handleForegroundResume(localAudioMuted: audioMutedLocal)
+                if !viewOnly { hardwareInput?.start() }
+                session.handleForegroundResume()
                 if session.state == .streaming && appState.preferences.autoClipboardSync {
                     session.sendClipboardFromiPad()
                 }
+            } else {
+                hardwareInput?.stop()
             }
         }
         .onChange(of: session.state) { newState in
@@ -382,6 +392,7 @@ struct StreamView: View {
 
     private func disconnectAndExit() {
         activeKeyboardMode = .hidden
+        hardwareInput?.stop()
         session.disconnect()
         orientation.exitStream()
         onExit()

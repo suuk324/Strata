@@ -13,7 +13,7 @@ use lumadesk_net::discovery::{
     collect_host_ip_inventory, detect_virtual_audio_sink, evaluate_network_health,
 };
 use lumadesk_net::logging::{default_appdata_dir, default_logs_dir, RollingLogWriter};
-use lumadesk_net::{HostRuntimeSnapshot, HostServer, HostSettings, HostStateStore};
+use lumadesk_net::{DisconnectError, HostRuntimeSnapshot, HostServer, HostStateStore};
 use lumadesk_proto::control::PairingQrPayload;
 use lumadesk_proto::PROTOCOL_VERSION;
 use qrcode::render::svg;
@@ -63,7 +63,7 @@ struct UiShared {
     server: Arc<HostServer>,
     virtual_audio_sink: Option<String>,
     thumb_bytes: Mutex<Vec<u8>>,
-    snapshot_json: Mutex<Vec<u8>>,
+    snapshot: Mutex<Option<HostRuntimeSnapshot>>,
     firewall_rule_ok: AtomicBool,
     ipv6_binding_disabled: AtomicBool,
 }
@@ -80,21 +80,18 @@ impl UiShared {
     }
 
     fn get_snapshot_json(&self) -> Vec<u8> {
-        let cached = self.snapshot_json.lock().unwrap().clone();
-        if !cached.is_empty() {
-            return cached;
-        }
-        let snap = build_snapshot(self);
-        let json = serde_json::to_vec(&snap).unwrap_or_else(|_| b"{}".to_vec());
-        *self.snapshot_json.lock().unwrap() = json.clone();
-        json
+        let cached = self.snapshot.lock().unwrap().clone();
+        let mut snap = cached.unwrap_or_else(|| build_snapshot(self));
+        // Background discovery is cached. Session state and committed settings are read live.
+        snap.settings = self.server.store.settings();
+        snap.has_fixed_pin = snap.settings.fixed_pin_hash.is_some();
+        snap.telemetry = self.server.store.telemetry();
+        serde_json::to_vec(&snap).unwrap_or_else(|_| b"{}".to_vec())
     }
 
     fn refresh_snapshot_now(&self) {
         let snap = build_snapshot(self);
-        if let Ok(json) = serde_json::to_vec(&snap) {
-            *self.snapshot_json.lock().unwrap() = json;
-        }
+        *self.snapshot.lock().unwrap() = Some(snap);
     }
 
     fn refresh_thumbnail_now(&self) {
@@ -184,7 +181,7 @@ fn build_snapshot(shared: &UiShared) -> HostRuntimeSnapshot {
     if network_health.turn_relay_active {
         if let Some(ref addr) = network_health.turn_relay_addr {
             network_health.ipv6_diagnostic = format!(
-                "自定义 BYOR 中继已就绪（{addr}），即使双对称 NAT 也可 100% 端到端加密穿透！"
+                "自定义中继在线（{addr}）。请从外部网络试连确认中继路径可达。"
             );
         }
     }
@@ -209,6 +206,19 @@ fn build_snapshot(shared: &UiShared) -> HostRuntimeSnapshot {
         audit_recent: server.store.recent_audit(20),
         qr_payload_json,
         qr_svg,
+    }
+}
+
+fn respond_custom_protocol(
+    shared: &Arc<UiShared>,
+    request: wry::http::Request<Vec<u8>>,
+    responder: wry::RequestAsyncResponder,
+) {
+    if request.method() == wry::http::Method::POST && request.uri().path() == "/api/disconnect" {
+        let shared = shared.clone();
+        std::thread::spawn(move || responder.respond(handle_custom_protocol(&shared, request)));
+    } else {
+        responder.respond(handle_custom_protocol(shared, request));
     }
 }
 
@@ -249,6 +259,10 @@ fn handle_custom_protocol(
             let json = shared.get_snapshot_json();
             build_resp(200, "application/json; charset=utf-8", json)
         }
+        ("GET", "/api/settings") => {
+            let settings = serde_json::to_vec(&server.store.settings()).unwrap_or_else(|_| b"null".to_vec());
+            build_resp(200, "application/json; charset=utf-8", settings)
+        }
         ("POST", "/api/refresh-pin") => {
             let pin = server.store.refresh_pin();
             let s_bg = shared.clone();
@@ -278,8 +292,11 @@ fn handle_custom_protocol(
             )
         }
         ("POST", "/api/settings") => {
-            if let Ok(settings) = serde_json::from_str::<HostSettings>(&body_str) {
-                let prev = server.store.state().settings;
+            let Ok(patch) = serde_json::from_str(&body_str) else {
+                return build_resp(400, "application/json; charset=utf-8", b"{\"ok\":false}".to_vec());
+            };
+            match server.store.save_settings_patch(patch) {
+              Ok((prev, settings)) => {
                 if prev.privacy_mode != settings.privacy_mode {
                     if settings.privacy_mode == "off" {
                         lumadesk_net::privacy::disable_privacy_curtain();
@@ -296,14 +313,15 @@ fn handle_custom_protocol(
                         lumadesk_audio::mute::restore_original_audio_endpoint();
                     }
                 }
-                server.store.update_settings(settings);
-                shared.refresh_snapshot_now();
+                let s_bg = shared.clone();
+                std::thread::spawn(move || s_bg.refresh_snapshot_now());
+                build_resp(200, "application/json; charset=utf-8", b"{\"ok\":true}".to_vec())
+              }
+              Err(err) => {
+                warn!("Host settings save failed: {err:#}");
+                build_resp(500, "application/json; charset=utf-8", b"{\"ok\":false}".to_vec())
+              }
             }
-            build_resp(
-                200,
-                "application/json; charset=utf-8",
-                b"{\"ok\":true}".to_vec(),
-            )
         }
         ("POST", "/api/hostname") => {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body_str) {
@@ -334,13 +352,18 @@ fn handle_custom_protocol(
             )
         }
         ("POST", "/api/disconnect") => {
-            server.disconnect_active_client();
-            shared.refresh_snapshot_now();
-            build_resp(
-                200,
-                "application/json; charset=utf-8",
-                b"{\"ok\":true}".to_vec(),
-            )
+            let (status, body) = match server.disconnect_and_confirm(Duration::from_secs(4)) {
+                Ok(()) => {
+                    if server.store.telemetry().connected {
+                        (409, serde_json::json!({"ok": false, "message": "宿主仍报告有远程连接，请核对后重试"}))
+                    } else {
+                        (200, serde_json::json!({"ok": true, "disconnected": true}))
+                    }
+                }
+                Err(DisconnectError::Unavailable) => (503, serde_json::json!({"ok": false, "message": "无法请求宿主断开，请重试"})),
+                Err(DisconnectError::TimedOut) => (504, serde_json::json!({"ok": false, "message": "等待宿主确认断开超时，请核对连接状态后重试"})),
+            };
+            build_resp(status, "application/json; charset=utf-8", body.to_string().into_bytes())
         }
         ("POST", "/api/toggle-privacy") => {
             let mut st = server.store.state().settings;
@@ -932,7 +955,7 @@ fn run_app(headless: bool) -> Result<()> {
         server: server.clone(),
         virtual_audio_sink,
         thumb_bytes: Mutex::new(Vec::new()),
-        snapshot_json: Mutex::new(Vec::new()),
+        snapshot: Mutex::new(None),
         firewall_rule_ok: AtomicBool::new(true),
         ipv6_binding_disabled: AtomicBool::new(false),
     });
@@ -1091,8 +1114,8 @@ fn run_app(headless: bool) -> Result<()> {
     let proxy_ipc = proxy.clone();
     let shared_main = shared.clone();
     let _main_webview = WebViewBuilder::with_web_context(&mut main_web_ctx)
-        .with_custom_protocol("lumadesk".into(), move |_id, req| {
-            handle_custom_protocol(&shared_main, req)
+        .with_asynchronous_custom_protocol("lumadesk".into(), move |_id, req, responder| {
+            respond_custom_protocol(&shared_main, req, responder);
         })
         .with_url("lumadesk://localhost/")
         .with_clipboard(true)
@@ -1133,8 +1156,8 @@ fn run_app(headless: bool) -> Result<()> {
         let proxy_pill_ipc = proxy.clone();
         let shared_pill = shared.clone();
         match WebViewBuilder::with_web_context(&mut pill_web_ctx)
-            .with_custom_protocol("lumadesk".into(), move |_id, req| {
-                handle_custom_protocol(&shared_pill, req)
+            .with_asynchronous_custom_protocol("lumadesk".into(), move |_id, req, responder| {
+                respond_custom_protocol(&shared_pill, req, responder);
             })
             .with_url("lumadesk://localhost/pill")
             .with_transparent(true)

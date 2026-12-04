@@ -55,7 +55,10 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
 
     private let lock = NSLock()
     private var latestPixelBuffer: CVPixelBuffer?
-    private var smoothQueue: [(CVPixelBuffer, Bool, Bool)] = []
+    private var smoothQueue: [(CVPixelBuffer, Bool, Bool, CFTimeInterval)] = []
+    private var expectedFrameInterval: CFTimeInterval = 1.0 / 60.0
+    private var lastEnqueueTime: CFTimeInterval = 0
+    private var lastPresentedTime: CFTimeInterval = 0
     private var videoSize: CGSize = CGSize(width: 1920, height: 1080)
     private var isFullRange: Bool = true
     private var isHdr10: Bool = false
@@ -219,28 +222,30 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
     }
 
     func enqueue(_ pixelBuffer: CVPixelBuffer, isFullRange: Bool = true, isHdr10: Bool = false) {
+        let now = CACurrentMediaTime()
         lock.lock()
-        if smoothPacing {
+        if lastEnqueueTime > 0 {
+            let dt = now - lastEnqueueTime
+            if dt >= (1.0 / 150.0) && dt <= (1.0 / 15.0) {
+                expectedFrameInterval = expectedFrameInterval * 0.85 + dt * 0.15
+            }
+        }
+        lastEnqueueTime = now
+        if smoothPacing && latestPixelBuffer != nil {
             if smoothQueue.count >= 2 {
                 smoothQueue.removeFirst()
             }
-            smoothQueue.append((pixelBuffer, isFullRange, isHdr10))
-            if latestPixelBuffer == nil {
-                latestPixelBuffer = pixelBuffer
-                self.isFullRange = isFullRange
-                self.isHdr10 = isHdr10
-            }
+            smoothQueue.append((pixelBuffer, isFullRange, isHdr10, now))
         } else {
             smoothQueue.removeAll(keepingCapacity: true)
             latestPixelBuffer = pixelBuffer
             self.isFullRange = isFullRange
             self.isHdr10 = isHdr10
         }
-        videoSize = CGSize(
-            width: CVPixelBufferGetWidth(pixelBuffer),
-            height: CVPixelBufferGetHeight(pixelBuffer)
-        )
-        dirty = true
+        if let buffer = latestPixelBuffer {
+            videoSize = CGSize(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer))
+        }
+        if smoothQueue.isEmpty { dirty = true }
         idleLinkTicks = 0
         wakeDisplayLinkIfPaused()
         lock.unlock()
@@ -336,17 +341,24 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
     }
 
     @objc fileprivate func onDisplayLinkTick() {
+        let now = CACurrentMediaTime()
         lock.lock()
-        if smoothPacing && !smoothQueue.isEmpty {
-            let next = smoothQueue.removeFirst()
-            latestPixelBuffer = next.0
-            isFullRange = next.1
-            isHdr10 = next.2
-            dirty = true
+        if smoothPacing, let first = smoothQueue.first {
+            let frameDue = now - lastPresentedTime >= expectedFrameInterval * 0.65
+                || now - first.3 >= expectedFrameInterval
+            if frameDue {
+                let next = smoothQueue.removeFirst()
+                latestPixelBuffer = next.0
+                isFullRange = next.1
+                isHdr10 = next.2
+                videoSize = CGSize(width: CVPixelBufferGetWidth(next.0), height: CVPixelBufferGetHeight(next.0))
+                lastPresentedTime = now
+                dirty = true
+            }
         }
         let shouldDraw = dirty && latestPixelBuffer != nil
         if shouldDraw {
-            dirty = !smoothQueue.isEmpty
+            dirty = false
             idleLinkTicks = 0
         } else {
             idleLinkTicks += 1

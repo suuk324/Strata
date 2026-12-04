@@ -67,6 +67,15 @@ static inline float3 linear_to_srgb(float3 c) {
     return select(hi, lo, c <= float3(0.0031308));
 }
 
+// Signed Extended-sRGB transfer preserves Display P3 out-of-709 coordinates in `.rgba16Float`
+static inline float3 extended_linear_to_srgb(float3 c) {
+    float3 s = select(float3(-1.0), float3(1.0), c >= float3(0.0));
+    float3 a = abs(c);
+    float3 lo = a * 12.92;
+    float3 hi = 1.055 * pow(max(a, float3(0.0)), float3(1.0 / 2.4)) - 0.055;
+    return s * select(hi, lo, a <= float3(0.0031308));
+}
+
 fragment float4 luma_nv12_fragment(
     VertexOut in [[stage_in]],
     texture2d<float, access::sample> yTex [[texture(0)]],
@@ -75,12 +84,15 @@ fragment float4 luma_nv12_fragment(
 ) {
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
     float y = yTex.sample(s, in.texCoord).r;
-    float2 cbcr = cbcrTex.sample(s, in.texCoord).rg - float2(0.5, 0.5);
+    float2 uv = cbcrTex.sample(s, in.texCoord).rg;
 
     if (params.isHdr10 != 0u) {
         // Stage 4 True 10-bit P010 BT.2020 SMPTE ST 2084 (PQ HDR10) -> Linear -> EDR / Tone-mapped sRGB
-        float yVal = (params.fullRange != 0u) ? y : ((y - (16.0 / 255.0)) * (255.0 / 219.0));
-        float2 cVal = (params.fullRange != 0u) ? cbcr : (cbcr * (255.0 / 224.0));
+        // P010 stores the 10-bit code in the upper bits of each R16Unorm component.
+        float yCode = y * (65535.0 / 64.0);
+        float2 cCode = uv * (65535.0 / 64.0) - float2(512.0);
+        float yVal = (params.fullRange != 0u) ? yCode / 1023.0 : (yCode - 64.0) / 876.0;
+        float2 cVal = cCode / ((params.fullRange != 0u) ? 1023.0 : 896.0);
         float3 pqRgb = saturate(float3(
             yVal + 1.4746 * cVal.y,
             yVal - 0.16455 * cVal.x - 0.57135 * cVal.y,
@@ -96,15 +108,23 @@ fragment float4 luma_nv12_fragment(
         );
         float headroom = max(params.edrHeadroom, 1.0);
         if (headroom > 1.08) {
-            // Extended Dynamic Range (ProMotion / XDR OLED, extendedSRGB):
-            // Compress smoothly toward headroom then apply extended sRGB transfer
-            float3 softClipped = (lin709 * (1.0 + lin709 / (headroom * headroom))) / (1.0 + lin709 / headroom);
-            return float4(linear_to_srgb(max(softClipped, float3(0.0))), 1.0);
+            // Extended Dynamic Range (ProMotion / XDR OLED, extendedSRGB + Display P3):
+            // Preserve reference white and compress highlights within the current EDR headroom.
+            float peak = max(max(lin709.r, lin709.g), max(lin709.b, 0.0));
+            float3 compressed = lin709;
+            if (peak > 1.0) {
+                float span = headroom - 1.0;
+                float over = peak - 1.0;
+                float mappedPeak = 1.0 + span * (over / (over + span));
+                compressed = lin709 * (mappedPeak / max(peak, 1e-6));
+            }
+            return float4(extended_linear_to_srgb(max(compressed, float3(-0.35))), 1.0);
         }
         // Graceful ACES Filmic tone-mapping on SDR displays (zero washed-out highlights!)
         return float4(linear_to_srgb(aces_filmic(lin709)), 1.0);
     }
 
+    float2 cbcr = uv - float2(0.5);
     float yVal;
     float2 cVal;
     if (params.fullRange != 0u) {

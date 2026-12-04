@@ -38,7 +38,7 @@ base64 = "0.22"
 bytes = "1.10"
 uuid = { version = "1.16", features = ["v4"] }
 qrcode = "0.14"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "bmp"] }
 mdns-sd = "0.13"
 if-addrs = "0.13"
 socket2 = "0.5"

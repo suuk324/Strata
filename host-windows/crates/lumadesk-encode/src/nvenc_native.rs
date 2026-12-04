@@ -29,12 +29,12 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1};
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
-    DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020,
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
     DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
-    DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC,
 };
 
+use crate::hdr_conversion::HdrConversion;
 use crate::{EncodedFrame, EncoderConfig};
 
 #[repr(C)]
@@ -203,7 +203,21 @@ pub fn probe_native_nvenc_capabilities() -> NativeNvencCapabilities {
     })
 }
 
-/// GPU D3D11 VideoProcessor converter targeting NV12 (8-bit SDR), P010 (10-bit HDR10), or scaled BGRA (4:4:4).
+enum SurfaceConverter {
+    Sdr(GpuSurfaceConverter),
+    Hdr(HdrConversion),
+}
+
+impl SurfaceConverter {
+    fn convert(&mut self, texture: &ID3D11Texture2D) -> Result<ID3D11Texture2D> {
+        match self {
+            Self::Sdr(converter) => converter.convert(texture),
+            Self::Hdr(converter) => converter.convert(texture),
+        }
+    }
+}
+
+/// GPU conversion to NV12 SDR or scaling of BGRA for 4:4:4.
 struct GpuSurfaceConverter {
     video_device: ID3D11VideoDevice,
     video_context: ID3D11VideoContext,
@@ -223,7 +237,6 @@ impl GpuSurfaceConverter {
         out_h: u32,
         target_format: DXGI_FORMAT,
         full_range: bool,
-        hdr10: bool,
     ) -> Result<Self> {
         unsafe {
             let video_device: ID3D11VideoDevice = device
@@ -246,17 +259,7 @@ impl GpuSurfaceConverter {
             let processor = video_device.CreateVideoProcessor(&enumerator, 0)?;
 
             if let Ok(vc1) = context.cast::<ID3D11VideoContext1>() {
-                if hdr10 && target_format == DXGI_FORMAT_P010 {
-                    vc1.VideoProcessorSetStreamColorSpace1(
-                        &processor,
-                        0,
-                        DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
-                    );
-                    vc1.VideoProcessorSetOutputColorSpace1(
-                        &processor,
-                        DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020,
-                    );
-                } else if target_format == DXGI_FORMAT_B8G8R8A8_UNORM {
+                if target_format == DXGI_FORMAT_B8G8R8A8_UNORM {
                     vc1.VideoProcessorSetStreamColorSpace1(
                         &processor,
                         0,
@@ -349,6 +352,7 @@ impl GpuSurfaceConverter {
 
     fn convert(&mut self, src_tex: &ID3D11Texture2D) -> Result<ID3D11Texture2D> {
         unsafe {
+
             let slot = self.cursor;
             self.cursor = (self.cursor + 1) % self.ring.len();
             let (ref out_tex, ref out_view) = self.ring[slot];
@@ -386,13 +390,23 @@ impl GpuSurfaceConverter {
 
 pub struct NativeNvencEncoder {
     handle: *mut NvencShimHandle,
-    converter: Option<GpuSurfaceConverter>,
+    converter: Option<SurfaceConverter>,
     pub encoder_name: String,
     pub is_hdr10: bool,
     pub is_yuv444: bool,
     pub rfi_enabled: bool,
     force_next_idr: AtomicBool,
     last_encoded_ts_us: u64,
+}
+
+impl NativeNvencEncoder {
+    pub(crate) fn validate_hdr_capture(&mut self, texture: &ID3D11Texture2D) -> Result<()> {
+        self.converter
+            .as_mut()
+            .context("HDR capture converter unavailable")?
+            .convert(texture)?;
+        Ok(())
+    }
 }
 
 // SAFETY: NativeNvencEncoder is owned and driven exclusively by the single video encode thread.
@@ -440,23 +454,12 @@ impl NativeNvencEncoder {
             ));
         }
 
-        // Direct ARGB 4:4:4 when src == out needs ZERO VideoProcessor conversion!
-        // Otherwise convert BGRA -> P010 (HDR10), BGRA -> NV12 (8-bit SDR), or scale BGRA -> BGRA (4:4:4).
-        let needs_converter = if use_yuv444 {
-            cfg.src_width != cfg.out_width || cfg.src_height != cfg.out_height
-        } else {
-            true
-        };
-        let target_fmt = if use_yuv444 {
-            DXGI_FORMAT_B8G8R8A8_UNORM
-        } else if use_hdr10 {
-            DXGI_FORMAT_P010
-        } else {
-            DXGI_FORMAT_NV12
-        };
-
-        let converter = if needs_converter {
-            match GpuSurfaceConverter::new(
+        let conversion = if use_hdr10 {
+            HdrConversion::new(device, context, cfg.out_width, cfg.out_height)
+                .map(|c| Some(SurfaceConverter::Hdr(c)))
+        } else if !use_yuv444 || cfg.src_width != cfg.out_width || cfg.src_height != cfg.out_height {
+            let target_fmt = if use_yuv444 { DXGI_FORMAT_B8G8R8A8_UNORM } else { DXGI_FORMAT_NV12 };
+            GpuSurfaceConverter::new(
                 device,
                 context,
                 cfg.src_width,
@@ -465,16 +468,16 @@ impl NativeNvencEncoder {
                 cfg.out_height,
                 target_fmt,
                 cfg.full_range,
-                use_hdr10,
-            ) {
-                Ok(c) => Some(c),
-                Err(e) => {
-                    unsafe { nvenc_shim_destroy(handle) };
-                    return Err(e);
-                }
-            }
+            ).map(|c| Some(SurfaceConverter::Sdr(c)))
         } else {
-            None
+            Ok(None)
+        };
+        let converter = match conversion {
+            Ok(converter) => converter,
+            Err(err) => {
+                unsafe { nvenc_shim_destroy(handle) };
+                return Err(err);
+            }
         };
 
         let rfi_enabled = unsafe { nvenc_shim_is_rfi_enabled(handle) != 0 };
@@ -599,9 +602,17 @@ impl Drop for NativeNvencEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::Graphics::Direct3D11::D3D11_BIND_SHADER_RESOURCE;
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ,
+        D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_STAGING,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_P010, DXGI_FORMAT_R16G16B16A16_FLOAT};
 
-    fn make_test_d3d11_and_bgra(w: u32, h: u32) -> (ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D) {
+    fn make_test_d3d11_texture(
+        w: u32,
+        h: u32,
+        format: DXGI_FORMAT,
+    ) -> (ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D) {
         unsafe {
             let (device, context) = create_nvidia_d3d11_device().expect("NVIDIA D3D11 device");
 
@@ -610,16 +621,49 @@ mod tests {
                 Height: h,
                 MipLevels: 1,
                 ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Format: format,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
                 CPUAccessFlags: 0,
                 MiscFlags: 0,
             };
-            let mut bgra = None;
-            device.CreateTexture2D(&desc, None, Some(&mut bgra)).unwrap();
-            (device, context, bgra.unwrap())
+            let mut texture = None;
+            device.CreateTexture2D(&desc, None, Some(&mut texture)).unwrap();
+            (device, context, texture.unwrap())
+        }
+    }
+
+    fn sample_p010(
+        dev: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        encoder: &mut NativeNvencEncoder,
+        source: &ID3D11Texture2D,
+        white: f32,
+    ) -> (u16, u16, u16) {
+        unsafe {
+            let mut view = None;
+            dev.CreateRenderTargetView(source, None, Some(&mut view)).unwrap();
+            ctx.ClearRenderTargetView(&view.unwrap(), &[white, white, white, 1.0]);
+            let p010 = encoder.converter.as_mut().unwrap().convert(source).unwrap();
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            p010.GetDesc(&mut desc);
+            assert_eq!(desc.Format, DXGI_FORMAT_P010);
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            let mut readback = None;
+            dev.CreateTexture2D(&desc, None, Some(&mut readback)).unwrap();
+            let readback = readback.unwrap();
+            ctx.CopyResource(&readback, &p010);
+            let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+            ctx.Map(&readback, 0, D3D11_MAP_READ, 0, Some(&mut map)).unwrap();
+            let y = map.pData.cast::<u16>().read_unaligned() >> 6;
+            let uv = map.pData.cast::<u8>().add(map.RowPitch as usize * desc.Height as usize).cast::<u16>();
+            let u = uv.read_unaligned() >> 6;
+            let v = uv.add(1).read_unaligned() >> 6;
+            ctx.Unmap(&readback, 0);
+            (y, u, v)
         }
     }
 
@@ -631,7 +675,7 @@ mod tests {
             println!("Skipping native NVENC HDR10 test (GPU lacks 10-bit HEVC NVENC)");
             return;
         }
-        let (dev, ctx, bgra) = make_test_d3d11_and_bgra(2560, 1440);
+        let (dev, ctx, fp16) = make_test_d3d11_texture(2560, 1440, DXGI_FORMAT_R16G16B16A16_FLOAT);
         let cfg = EncoderConfig {
             codec: VideoCodecId::Hevc,
             src_width: 2560,
@@ -646,11 +690,17 @@ mod tests {
         };
         let mut enc = NativeNvencEncoder::try_new(&cfg, &dev, &ctx).expect("HDR10 NVENC init");
         assert!(enc.is_hdr10);
+        let white_80 = sample_p010(&dev, &ctx, &mut enc, &fp16, 1.0);
+        let white_1000 = sample_p010(&dev, &ctx, &mut enc, &fp16, 12.5);
+        println!("scRGB to studio-range P010 (Y, U, V): 80 nits={white_80:?}, 1000 nits={white_1000:?}");
+        assert!(white_80.0.abs_diff(490) <= 4);
+        assert!(white_1000.0.abs_diff(723) <= 4);
+        assert_eq!((white_80.1, white_80.2, white_1000.1, white_1000.2), (512, 512, 512, 512));
         let t0 = std::time::Instant::now();
         let mut total_bytes = 0usize;
         let mut got_idr = false;
         for i in 0..20u64 {
-            let frames = enc.encode_d3d11_texture(&bgra, (i + 1) * 8_333).unwrap();
+            let frames = enc.encode_d3d11_texture(&fp16, (i + 1) * 8_333).unwrap();
             for f in frames {
                 total_bytes += f.data.len();
                 if f.is_keyframe {
@@ -679,7 +729,7 @@ mod tests {
             println!("Skipping native NVENC 4:4:4 test (GPU lacks 4:4:4 NVENC)");
             return;
         }
-        let (dev, ctx, bgra) = make_test_d3d11_and_bgra(2560, 1440);
+        let (dev, ctx, bgra) = make_test_d3d11_texture(2560, 1440, DXGI_FORMAT_B8G8R8A8_UNORM);
         let cfg = EncoderConfig {
             codec: VideoCodecId::Hevc,
             src_width: 2560,
@@ -729,7 +779,7 @@ mod tests {
             println!("Skipping 12-cycle NVENC leak guard (non-NVIDIA GPU)");
             return;
         }
-        let (dev, ctx, bgra) = make_test_d3d11_and_bgra(1920, 1080);
+        let (dev, ctx, bgra) = make_test_d3d11_texture(1920, 1080, DXGI_FORMAT_B8G8R8A8_UNORM);
         let cfg = EncoderConfig {
             codec: VideoCodecId::Hevc,
             src_width: 1920,

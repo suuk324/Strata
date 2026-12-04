@@ -37,6 +37,14 @@ final class LowLatencyAudioPlayer {
         registerAudioSessionObservers()
     }
 
+    private var playbackGeneration = 0
+    private var lastAudioFrameId: UInt32?
+    private var lastPacketSamples: Int = 480
+    private var micUplinkEnabled = false
+    private var micInputInstalled = false
+    private var micConverter: AVAudioConverter?
+    private var onMicAudioChunk: ((Data, UInt16) -> Void)?
+
     deinit {
         NotificationCenter.default.removeObserver(self)
     }
@@ -90,7 +98,7 @@ final class LowLatencyAudioPlayer {
         queue.async { [weak self] in
             guard let self = self else { return }
             self.isStarted = false
-            self.scheduledCount = 0
+            self.resetPlaybackQueue()
             self.setupOpusDecoder()
         }
         ensureRunningIfNeeded()
@@ -101,7 +109,7 @@ final class LowLatencyAudioPlayer {
             guard let self = self, self.shouldBePlaying else { return }
             if !self.engine.isRunning || !self.playerNode.isPlaying || !self.isStarted {
                 self.isStarted = false
-                self.scheduledCount = 0
+                self.resetPlaybackQueue()
                 self.startInternalOnQueue(allowMicPassthrough: self.lastAllowMic)
             }
         }
@@ -145,8 +153,31 @@ final class LowLatencyAudioPlayer {
             guard let self = self else { return }
             self.shouldBePlaying = true
             self.lastAllowMic = allowMicPassthrough
-            guard !self.isStarted || !self.engine.isRunning else { return }
+            if !allowMicPassthrough {
+                self.removeMicTapOnQueue()
+            }
+            guard !self.isStarted || !self.engine.isRunning else {
+                if allowMicPassthrough { self.installMicTapOnQueue() }
+                return
+            }
             self.startInternalOnQueue(allowMicPassthrough: allowMicPassthrough)
+        }
+    }
+
+    /// Opt-in 48kHz stereo Int16 voice mic capture (~5ms MTU-safe 960B chunks) without touching A2DP quality unless enabled.
+    func setMicUplinkEnabled(_ enabled: Bool, onChunk: ((Data, UInt16) -> Void)?) {
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            self.micUplinkEnabled = enabled
+            self.onMicAudioChunk = enabled ? onChunk : nil
+            self.lastAllowMic = enabled
+            if self.shouldBePlaying {
+                self.removeMicTapOnQueue()
+                self.playerNode.stop()
+                self.engine.stop()
+                self.isStarted = false
+                self.startInternalOnQueue(allowMicPassthrough: enabled)
+            }
         }
     }
 
@@ -170,22 +201,95 @@ final class LowLatencyAudioPlayer {
             try self.engine.start()
             self.playerNode.play()
             self.isStarted = true
+            if allowMicPassthrough && self.micUplinkEnabled {
+                self.installMicTapOnQueue()
+            }
         } catch {
             self.isStarted = false
         }
+    }
+
+    private func installMicTapOnQueue() {
+        guard !micInputInstalled else { return }
+        let input = engine.inputNode
+        let hwFormat = input.outputFormat(forBus: 0)
+        guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else { return }
+        guard let targetFmt = AVAudioFormat(
+            commonFormat: .pcmFormatInt16,
+            sampleRate: 48_000,
+            channels: 2,
+            interleaved: true
+        ) else { return }
+        micConverter = AVAudioConverter(from: hwFormat, to: targetFmt)
+        micInputInstalled = true
+        input.installTap(onBus: 0, bufferSize: 960, format: hwFormat) { [weak self] buf, _ in
+            guard let self = self, self.micUplinkEnabled, let conv = self.micConverter else { return }
+            let outFrames = max(AVAudioFrameCount(Double(buf.frameLength) * (48_000.0 / hwFormat.sampleRate)), 240)
+            guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFmt, frameCapacity: outFrames) else { return }
+            var supplied = false
+            var err: NSError?
+            let st = conv.convert(to: outBuf, error: &err) { _, status in
+                if supplied {
+                    status.pointee = .noDataNow
+                    return nil
+                }
+                supplied = true
+                status.pointee = .haveData
+                return buf
+            }
+            guard st != .error, outBuf.frameLength > 0, let ptr = outBuf.int16ChannelData?[0] else { return }
+            let totalFrames = Int(outBuf.frameLength)
+            let chunkFrames = 240 // 240 stereo frames * 4B = 960B (strictly <= 1200B MTU)
+            var offset = 0
+            while offset < totalFrames {
+                let n = min(chunkFrames, totalFrames - offset)
+                let byteCount = n * 4
+                let data = Data(bytes: ptr.advanced(by: offset * 2), count: byteCount)
+                self.onMicAudioChunk?(data, UInt16(n))
+                offset += n
+            }
+        }
+    }
+
+    private func removeMicTapOnQueue() {
+        guard micInputInstalled else { return }
+        engine.inputNode.removeTap(onBus: 0)
+        micInputInstalled = false
+        micConverter = nil
     }
 
     func stop() {
         queue.async { [weak self] in
             guard let self = self else { return }
             self.shouldBePlaying = false
-            guard self.isStarted || self.engine.isRunning else { return }
-            self.playerNode.stop()
+            self.micUplinkEnabled = false
+            self.onMicAudioChunk = nil
+            self.removeMicTapOnQueue()
+            self.resetPlaybackQueue()
             self.engine.stop()
-            self.scheduledCount = 0
-            self.lastTailL = 0
-            self.lastTailR = 0
             self.isStarted = false
+        }
+    }
+
+    private func resetPlaybackQueue() {
+        playbackGeneration &+= 1
+        playerNode.stop()
+        scheduledCount = 0
+        lastTailL = 0
+        lastTailR = 0
+        lastAudioFrameId = nil
+        lastPacketSamples = 480
+        opusConverter?.reset()
+    }
+
+    private func schedule(_ buffer: AVAudioPCMBuffer) {
+        let generation = playbackGeneration
+        scheduledCount += 1
+        playerNode.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+            self?.queue.async { [weak self] in
+                guard let self = self, self.playbackGeneration == generation else { return }
+                self.scheduledCount -= 1
+            }
         }
     }
 
@@ -194,9 +298,12 @@ final class LowLatencyAudioPlayer {
             guard let self = self, self.isStarted else { return }
 
             // Adaptive jitter ceiling: drop smoothly without latency drift
-            if self.scheduledCount > self.targetMaxQueuedPackets {
+            if self.scheduledCount >= self.targetMaxQueuedPackets {
                 return
             }
+
+            let frameDistance = self.lastAudioFrameId.map { packet.frameId &- $0 } ?? 1
+            guard frameDistance > 0 && frameDistance < 0x8000_0000 else { return }
 
             let buffer: AVAudioPCMBuffer?
             switch packet.codec {
@@ -211,10 +318,34 @@ final class LowLatencyAudioPlayer {
 
             guard let pcmBuf = buffer, pcmBuf.frameLength > 0 else { return }
 
-            // Save tail sample for click-free underrun PLC & smooth boundary transitions
             let len = Int(pcmBuf.frameLength)
+            let needsFade = self.scheduledCount == 0
+            if frameDistance > 1 && frameDistance <= 8 && needsFade
+                    && (abs(self.lastTailL) > 0.002 || abs(self.lastTailR) > 0.002) {
+                    let gapFrames = min(480, self.lastPacketSamples * Int(frameDistance - 1))
+                    if let plcBuf = AVAudioPCMBuffer(
+                        pcmFormat: self.pcmFormat,
+                        frameCapacity: AVAudioFrameCount(gapFrames)
+                    ),
+                       let p0 = plcBuf.floatChannelData?[0],
+                       let p1 = plcBuf.floatChannelData?[1] {
+                        plcBuf.frameLength = AVAudioFrameCount(gapFrames)
+                        for i in 0..<gapFrames {
+                            let decay = exp(-4.5 * Float(i) / Float(gapFrames))
+                            p0[i] = self.lastTailL * decay
+                            p1[i] = self.lastTailR * decay
+                        }
+                        self.lastTailL *= exp(-4.5)
+                        self.lastTailR *= exp(-4.5)
+                        self.schedule(plcBuf)
+                    }
+            }
+            self.lastAudioFrameId = packet.frameId
+            self.lastPacketSamples = len
+
+            // Save tail sample for click-free underrun PLC & smooth boundary transitions
             if let ch0 = pcmBuf.floatChannelData?[0], let ch1 = pcmBuf.floatChannelData?[1] {
-                if self.scheduledCount == 0 {
+                if needsFade {
                     // Brief 2ms (96-sample) fade-in after silence gap to prevent pop
                     let fadeN = min(96, len)
                     for i in 0..<fadeN {
@@ -227,12 +358,7 @@ final class LowLatencyAudioPlayer {
                 self.lastTailR = ch1[len - 1]
             }
 
-            self.scheduledCount += 1
-            self.playerNode.scheduleBuffer(pcmBuf) { [weak self] in
-                self?.queue.async {
-                    self?.scheduledCount = max(0, (self?.scheduledCount ?? 1) - 1)
-                }
-            }
+            self.schedule(pcmBuf)
         }
     }
 

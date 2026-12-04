@@ -12,7 +12,7 @@ pub mod terminal;
 pub mod turn;
 pub mod wol;
 
-pub use server::{disable_udp_connreset, HostServer};
+pub use server::{disable_udp_connreset, DisconnectError, HostServer};
 pub use state::{
     AuditEvent, HostRuntimeSnapshot, HostSettings, HostStateStore, NetworkHealth, PairedDevice,
     StreamTelemetry,

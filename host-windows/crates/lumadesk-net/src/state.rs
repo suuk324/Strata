@@ -1,8 +1,9 @@
 use std::collections::VecDeque;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use base64::Engine as _;
 use lumadesk_proto::crypto::{hash_password, verify_password, HostIdentity};
 use lumadesk_proto::DEFAULT_MEDIA_PORT;
@@ -228,6 +229,8 @@ pub struct StreamTelemetry {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NetworkHealth {
     pub has_global_ipv6: bool,
+    #[serde(default)]
+    pub wan_verification: WanVerification,
     pub bonjour_active: bool,
     pub tun_proxy_detected: bool,
     pub virtual_audio_sink: Option<String>,
@@ -252,6 +255,15 @@ pub struct NetworkHealth {
     pub firewall_rule_ok: bool,
     #[serde(default)]
     pub ipv6_binding_disabled: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WanVerification {
+    #[default]
+    Unverified,
+    Verified,
+    Failed,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -366,16 +378,28 @@ impl HostStateStore {
 
     pub fn save(&self) -> Result<()> {
         let guard = self.inner.read().unwrap();
-        let json = serde_json::to_string_pretty(&*guard)?;
-        // Atomic write via temp + rename to prevent config corruption on sudden power loss
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, json)?;
-        let _ = std::fs::rename(&tmp, &self.path);
-        Ok(())
+        self.write_state(&guard)
+    }
+
+    fn write_state(&self, state: &PersistedHostState) -> Result<()> {
+        let json = serde_json::to_vec_pretty(state)?;
+        let tmp = self.path.with_extension(format!("json.{}.tmp", Uuid::new_v4()));
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let result = file.write_all(&json).and_then(|()| file.sync_all());
+        drop(file);
+        let result = result.and_then(|()| std::fs::rename(&tmp, &self.path));
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result.map_err(Into::into)
     }
 
     pub fn state(&self) -> PersistedHostState {
         self.inner.read().unwrap().clone()
+    }
+
+    pub fn settings(&self) -> HostSettings {
+        self.inner.read().unwrap().settings.clone()
     }
 
     pub fn telemetry(&self) -> StreamTelemetry {
@@ -441,6 +465,31 @@ impl HostStateStore {
             g.settings = settings;
         }
         let _ = self.save();
+    }
+
+    /// Applies and persists a UI patch before publishing it to running sessions.
+    pub fn save_settings_patch(
+        &self,
+        patch: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<(HostSettings, HostSettings)> {
+        let mut guard = self.inner.write().unwrap();
+        let previous = guard.settings.clone();
+        let mut fields = serde_json::to_value(&previous)?;
+        let fields_map = fields.as_object_mut().ok_or_else(|| anyhow!("invalid host settings"))?;
+        for (key, value) in patch {
+            if matches!(key.as_str(), "fixed_pin_hash" | "cf_turn_api_token_dpapi_b64" | "turn_credential_dpapi_b64")
+                || !fields_map.contains_key(&key)
+            {
+                return Err(anyhow!("field cannot be saved by the settings patch: {key}"));
+            }
+            fields_map.insert(key, value);
+        }
+        let settings: HostSettings = serde_json::from_value(fields)?;
+        let mut persisted = guard.clone();
+        persisted.settings = settings.clone();
+        self.write_state(&persisted)?;
+        guard.settings = settings.clone();
+        Ok((previous, settings))
     }
 
     /// Encrypts and persists BYOR TURN secrets using Windows DPAPI (never stored in plaintext).

@@ -1,4 +1,5 @@
-import CryptoKit
+import CoreTransferable
+import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -11,6 +12,7 @@ struct FileTransferSheet: View {
 
     @State private var pathStack: [String] = [""]
     @State private var showFileImporter = false
+    @State private var selectedPhoto: PhotosPickerItem?
     @State private var statusBanner: String?
 
     private var currentPath: String {
@@ -38,6 +40,10 @@ struct FileTransferSheet: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer()
+                    PhotosPicker(selection: $selectedPhoto, matching: .any(of: [.images, .videos]), preferredItemEncoding: .current) {
+                        Image(systemName: "photo.on.rectangle")
+                            .accessibilityLabel("从相册上传")
+                    }
                     Button {
                         showFileImporter = true
                     } label: {
@@ -59,6 +65,16 @@ struct FileTransferSheet: View {
                             .foregroundStyle(LumaTheme.brandBlue)
                         Text(banner).font(.caption).lineLimit(2)
                         Spacer()
+                        if session.canPauseFileTransfer {
+                            Button(session.fileTransferPaused ? "继续" : "暂停") {
+                                session.toggleFileTransferPause()
+                            }
+                            .font(.caption)
+                            Button("取消", role: .cancel) {
+                                session.cancelFileTransfer()
+                            }
+                            .font(.caption)
+                        }
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
@@ -82,7 +98,6 @@ struct FileTransferSheet: View {
                                     pathStack.append(entry.path)
                                     session.requestFileList(path: entry.path)
                                 } else {
-                                    statusBanner = "正在高速下载「\(entry.name)」..."
                                     session.downloadRemoteFile(entry: entry)
                                 }
                             } label: {
@@ -96,7 +111,7 @@ struct FileTransferSheet: View {
                                             .foregroundStyle(.primary)
                                             .lineLimit(1)
                                         if !entry.isDir {
-                                            Text(ByteCountFormatter.string(fromByteCount: Int64(entry.size), countStyle: .file))
+                                            Text(ByteCountFormatter.string(fromByteCount: Int64(clamping: entry.size), countStyle: .file))
                                                 .font(.caption2)
                                                 .foregroundStyle(.secondary)
                                         }
@@ -134,16 +149,55 @@ struct FileTransferSheet: View {
                 }
             }
             .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.item]) { result in
-                if case .success(let url) = result {
-                    let accessed = url.startAccessingSecurityScopedResource()
-                    defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-                    if let data = try? Data(contentsOf: url) {
-                        let targetDir = currentPath.isEmpty ? nil : currentPath
-                        statusBanner = "正在上传「\(url.lastPathComponent)」(\(ByteCountFormatter.string(fromByteCount: Int64(data.count), countStyle: .file)))..."
-                        session.uploadLocalFile(fileName: url.lastPathComponent, data: data, targetDir: targetDir)
-                    }
+                switch result {
+                case .success(let url):
+                    statusBanner = nil
+                    session.uploadLocalFile(url: url, targetDir: currentPath.isEmpty ? nil : currentPath)
+                case .failure(let error):
+                    statusBanner = "无法打开文件：\(error.localizedDescription)"
                 }
             }
+            .onChange(of: selectedPhoto) { item in
+                guard let item = item else { return }
+                let target = currentPath.isEmpty ? nil : currentPath
+                statusBanner = "正在从相册读取文件…"
+                Task { @MainActor in
+                    do {
+                        guard let photo = try await item.loadTransferable(type: ImportedPhoto.self) else {
+                            throw TransferIOError.unreadableSource
+                        }
+                        statusBanner = nil
+                        session.uploadLocalFile(url: photo.url, targetDir: target, temporaryDirectory: photo.directory)
+                    } catch {
+                        statusBanner = "无法读取相册文件：\(error.localizedDescription)"
+                    }
+                    if selectedPhoto == item { selectedPhoto = nil }
+                }
+            }
+        }
+    }
+}
+
+private struct ImportedPhoto: Transferable {
+    let url: URL
+    let directory: URL
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(importedContentType: .image) { try importFile($0.file) }
+        FileRepresentation(importedContentType: .movie) { try importFile($0.file) }
+    }
+
+    private static func importFile(_ source: URL) throws -> Self {
+        let fs = FileManager.default
+        let directory = fs.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fs.createDirectory(at: directory, withIntermediateDirectories: false)
+        let url = directory.appendingPathComponent(source.lastPathComponent, isDirectory: false)
+        do {
+            try fs.copyItem(at: source, to: url)
+            return Self(url: url, directory: directory)
+        } catch {
+            try? fs.removeItem(at: directory)
+            throw error
         }
     }
 }

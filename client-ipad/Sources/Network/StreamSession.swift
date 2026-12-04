@@ -141,17 +141,25 @@ final class LumaStreamSession: ObservableObject {
     @Published var remoteFileEntries: [FileEntryInfo] = []
     @Published var isLoadingFileList: Bool = false
     @Published var fileTransferStatus: String?
+    @Published private(set) var canPauseFileTransfer = false
+    @Published private(set) var fileTransferPaused = false
     @Published var terminalOutput: String = ""
+    @Published private(set) var micUplinkEnabled = false
 
     let videoDecoder = HardwareVideoDecoder()
-    let audioPlayer = LowLatencyAudioPlayer()
+    private let audioPlayer = LowLatencyAudioPlayer()
+    private var hostSendsAudio = false
+    private var localAudioMuted = false
+    private var micFrameId: UInt32 = 1
 
     /// Callbacks wired by `StreamSurfaceView` & `HardwareInputManager`
     var onCursorShape: ((UInt32, Int, Int, Int, Int, Data) -> Void)?
     var onCursorPos: ((UInt32, UInt16, UInt16) -> Void)?
     var onGamepadHaptics: ((UInt8, UInt8) -> Void)?
 
-    private var activeDownloadBuffers: [String: (name: String, data: Data)] = [:]
+    private var incomingFile: IncomingFileTransfer?
+    private var outgoingFile: OutgoingFileTransfer?
+    private var requestedFileListPath: String?
 
     private var udpConn: NWConnection?
     private var turnConn: TurnRelayConnection?
@@ -305,6 +313,7 @@ final class LumaStreamSession: ObservableObject {
         arqTimer = nil
         telemetryTimer?.cancel()
         telemetryTimer = nil
+        hostSendsAudio = false
         audioPlayer.stop()
         videoDecoder.invalidate()
 
@@ -324,6 +333,13 @@ final class LumaStreamSession: ObservableObject {
         arqControl = ArqStreamEngine(streamId: ArqStreamId.control)
         arqFile = ArqStreamEngine(streamId: ArqStreamId.file)
         arqTerminal = ArqStreamEngine(streamId: ArqStreamId.terminal)
+        if incomingFile != nil || outgoingFile != nil {
+            incomingFile = nil
+            outgoingFile = nil
+            updateFileTransfer("连接已断开，文件传输已结束")
+        }
+        requestedFileListPath = nil
+        DispatchQueue.main.async { self.isLoadingFileList = false }
         buckets.removeAll()
         lastDeliveredFrameId = 0
     }
@@ -933,7 +949,9 @@ final class LumaStreamSession: ObservableObject {
 
         case .streamStarted:
             if let resp = try? JSONDecoder().decode(StreamStartedResponse.self, from: body) {
-                if resp.audioCodec != "none" {
+                hostSendsAudio = resp.audioCodec != "none"
+                audioPlayer.stop()
+                if hostSendsAudio && !localAudioMuted {
                     audioPlayer.start()
                 }
                 DispatchQueue.main.async {
@@ -960,6 +978,16 @@ final class LumaStreamSession: ObservableObject {
                 }
             }
 
+        case .imageClipboardSync:
+            if let ic = try? JSONDecoder().decode(ImageClipboardSyncMsg.self, from: body),
+               let raw = Data(base64Encoded: ic.pngB64),
+               raw.count <= 4 * 1024 * 1024,
+               let img = UIImage(data: raw) {
+                DispatchQueue.main.async {
+                    UIPasteboard.general.image = img
+                }
+            }
+
         case .cursorShape:
             if let cs = try? JSONDecoder().decode(CursorShapeMsg.self, from: body),
                let compressed = Data(base64Encoded: cs.rgbaDeflateB64),
@@ -968,7 +996,8 @@ final class LumaStreamSession: ObservableObject {
             }
 
         case .fileListResp:
-            if let resp = try? JSONDecoder().decode(FileListRespMsg.self, from: body) {
+            if let resp = try? JSONDecoder().decode(FileListRespMsg.self, from: body),
+               resp.path == requestedFileListPath {
                 DispatchQueue.main.async {
                     self.isLoadingFileList = false
                     self.remoteFileEntries = resp.entries
@@ -978,44 +1007,39 @@ final class LumaStreamSession: ObservableObject {
 
         case .fileChunk:
             if let ch = try? JSONDecoder().decode(FileChunkMsg.self, from: body),
-               let bytes = Data(base64Encoded: ch.dataB64),
-               var entry = activeDownloadBuffers[ch.transferId] {
-                entry.data.append(bytes)
-                activeDownloadBuffers[ch.transferId] = entry
-                let gotStr = ByteCountFormatter.string(fromByteCount: Int64(entry.data.count), countStyle: .file)
-                DispatchQueue.main.async {
-                    self.fileTransferStatus = "正在接收「\(entry.name)」已下载 \(gotStr)..."
+               let file = incomingFile, file.id == ch.transferId {
+                do {
+                    try file.append(ch)
+                    let size = ByteCountFormatter.string(fromByteCount: Int64(clamping: file.byteCount), countStyle: .file)
+                    updateFileTransfer("正在接收「\(file.entry.name)」 · \(size)")
+                } catch {
+                    cancelFileOnHost(ch.transferId)
+                    incomingFile = nil
+                    updateFileTransfer("下载失败：\(error.localizedDescription)")
                 }
             }
 
         case .fileComplete:
             if let done = try? JSONDecoder().decode(FileCompleteMsg.self, from: body) {
-                if let entry = activeDownloadBuffers.removeValue(forKey: done.transferId) {
+                if let file = incomingFile, file.id == done.transferId {
+                    incomingFile = nil
                     if done.ok {
-                        let actualSha = Data(SHA256.hash(data: entry.data)).hexString
-                        if done.sha256Hex.isEmpty || actualSha.caseInsensitiveCompare(done.sha256Hex) == .orderedSame {
-                            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
-                            if let dst = docs?.appendingPathComponent(entry.name) {
-                                try? entry.data.write(to: dst, options: .atomic)
-                                DispatchQueue.main.async {
-                                    self.fileTransferStatus = "已保存「\(entry.name)」到“文件” App（SHA-256 校验通过）"
-                                }
-                            }
-                        } else {
-                            DispatchQueue.main.async {
-                                self.fileTransferStatus = "「\(entry.name)」SHA-256 校验不一致，请重试"
-                            }
+                        do {
+                            try file.publish(done)
+                            updateFileTransfer("已校验并保存「\(file.entry.name)」到“文件” App")
+                        } catch {
+                            updateFileTransfer("下载失败：\(error.localizedDescription)")
                         }
                     } else {
-                        DispatchQueue.main.async {
-                            self.fileTransferStatus = done.error ?? "文件下载失败"
-                        }
+                        updateFileTransfer(done.error ?? "文件下载失败")
                     }
-                } else {
-                    DispatchQueue.main.async {
-                        self.fileTransferStatus = done.ok
-                            ? "文件上传成功（SHA-256 校验通过）"
-                            : (done.error ?? "文件上传失败")
+                } else if let file = outgoingFile, file.id == done.transferId {
+                    outgoingFile = nil
+                    if done.ok, let expected = file.expectedHash, done.totalSize == file.totalSize,
+                       expected.caseInsensitiveCompare(done.sha256Hex) == .orderedSame {
+                        updateFileTransfer("已校验并上传「\(file.name)」")
+                    } else {
+                        updateFileTransfer(done.error ?? "上传大小或 SHA-256 校验失败")
                     }
                 }
             }
@@ -1024,11 +1048,12 @@ final class LumaStreamSession: ObservableObject {
             if let td = try? JSONDecoder().decode(TerminalDataMsg.self, from: body),
                let raw = Data(base64Encoded: td.dataB64),
                let str = String(data: raw, encoding: .utf8) ?? String(data: raw, encoding: .ascii) {
+                let clean = Self.stripAnsiSequences(str)
                 DispatchQueue.main.async {
                     if self.terminalOutput.count > 48_000 {
                         self.terminalOutput = String(self.terminalOutput.suffix(32_000))
                     }
-                    self.terminalOutput.append(str)
+                    self.terminalOutput.append(clean)
                 }
             }
 
@@ -1174,7 +1199,7 @@ final class LumaStreamSession: ObservableObject {
             rttMs: Float(curRtt),
             lossPct: Float(lossPct),
             jitterMs: Float(curJitter),
-            delayGradientMs: Float(max(0.0, smoothDelayGradMs)),
+            delayGradientMs: Float(smoothDelayGradMs),
             decodeMs: Float(avgDec),
             renderFps: Float(fps)
         )
@@ -1261,12 +1286,24 @@ final class LumaStreamSession: ObservableObject {
         }
     }
 
-    func handleForegroundResume(localAudioMuted: Bool) {
-        if !localAudioMuted {
-            audioPlayer.ensureRunningIfNeeded()
+    func setLocalAudioMuted(_ muted: Bool) {
+        netQueue.async { [weak self] in
+            guard let self = self, self.localAudioMuted != muted else { return }
+            self.localAudioMuted = muted
+            if self.hostSendsAudio && !muted {
+                self.audioPlayer.start()
+            } else {
+                self.audioPlayer.stop()
+            }
         }
+    }
+
+    func handleForegroundResume() {
         netQueue.async { [weak self] in
             guard let self = self, !self.userRequestedDisconnect, self.authenticated, (self.udpConn != nil || self.turnConn != nil) else { return }
+            if self.hostSendsAudio && !self.localAudioMuted {
+                self.audioPlayer.ensureRunningIfNeeded()
+            }
             let resumeTs = CFAbsoluteTimeGetCurrent()
             self.sendUdpPing()
             self.sendEncryptedUdp(channel: .keyframeReq, plaintext: Data([1]))
@@ -1305,12 +1342,54 @@ final class LumaStreamSession: ObservableObject {
     }
 
     func sendClipboardFromiPad() {
-        guard let text = UIPasteboard.general.string, !text.isEmpty else { return }
+        let text = UIPasteboard.general.string
+        let imgPng: Data? = {
+            guard let img = UIPasteboard.general.image, let png = img.pngData(),
+                  png.count <= 4 * 1024 * 1024 else { return nil }
+            return png
+        }()
+        guard (text != nil && !text!.isEmpty) || imgPng != nil else { return }
         netQueue.async { [weak self] in
             guard let self = self, self.authenticated else { return }
-            self.lastSentClip = text
-            self.sendControlMessage(.clipboardSync, body: ClipboardSyncMsg(text: text))
+            if let text = text, !text.isEmpty {
+                self.lastSentClip = text
+                self.sendControlMessage(.clipboardSync, body: ClipboardSyncMsg(text: text))
+            }
+            if let png = imgPng {
+                self.sendControlMessage(
+                    .imageClipboardSync,
+                    body: ImageClipboardSyncMsg(pngB64: png.base64EncodedString())
+                )
+            }
             self.flushArqOnNetQueue()
+        }
+    }
+
+    func setMicUplinkEnabled(_ enabled: Bool) {
+        DispatchQueue.main.async {
+            self.micUplinkEnabled = enabled
+        }
+        if enabled {
+            audioPlayer.setMicUplinkEnabled(true) { [weak self] pcmChunk, sampleCount in
+                guard let self = self else { return }
+                self.netQueue.async { [weak self] in
+                    guard let self = self, self.authenticated else { return }
+                    let fid = self.micFrameId
+                    self.micFrameId &+= 1
+                    let pkt = AudioPacket(
+                        frameId: fid,
+                        timestampUs: Self.nowUs(),
+                        codec: .pcmS16Le,
+                        channels: 2,
+                        sampleRate: 48_000,
+                        sampleCount: sampleCount,
+                        data: pcmChunk
+                    )
+                    self.sendEncryptedUdp(channel: .audio, plaintext: pkt.encode())
+                }
+            }
+        } else {
+            audioPlayer.setMicUplinkEnabled(false, onChunk: nil)
         }
     }
 
@@ -1361,59 +1440,155 @@ final class LumaStreamSession: ObservableObject {
     // MARK: - V1.1 Single-UDP ARQ File Transfer & ConPTY Terminal APIs
 
     func requestFileList(path: String) {
-        DispatchQueue.main.async { self.isLoadingFileList = true }
         netQueue.async { [weak self] in
-            guard let self = self, self.authenticated,
-                  let payload = try? encodeControlPayload(.fileListReq, body: FileListReqMsg(path: path)) else { return }
+            guard let self = self else { return }
+            guard self.authenticated,
+                  let payload = try? encodeControlPayload(.fileListReq, body: FileListReqMsg(path: path)) else {
+                self.updateFileTransfer("连接电脑后才能读取目录")
+                return
+            }
+            self.requestedFileListPath = path
+            DispatchQueue.main.async {
+                self.isLoadingFileList = true
+                self.remoteFileEntries = []
+            }
             self.arqFile.queueMessage(payload)
             self.flushArqOnNetQueue()
         }
     }
 
     func downloadRemoteFile(entry: FileEntryInfo) {
-        let tid = UUID().uuidString
         netQueue.async { [weak self] in
-            guard let self = self, self.authenticated else { return }
-            self.activeDownloadBuffers[tid] = (name: entry.name, data: Data())
-            let req = FileDownloadReqMsg(transferId: tid, remotePath: entry.path, offset: 0)
-            if let payload = try? encodeControlPayload(.fileDownloadReq, body: req) {
-                self.arqFile.queueMessage(payload)
-                self.flushArqOnNetQueue()
+            guard let self = self, self.canStartFileTransfer() else { return }
+            do {
+                let file = try IncomingFileTransfer(entry: entry)
+                try self.queueDownload(file)
+                self.incomingFile = file
+                self.updateFileTransfer("正在下载「\(entry.name)」")
+            } catch {
+                self.updateFileTransfer("无法开始下载：\(error.localizedDescription)")
             }
+            self.flushArqOnNetQueue()
         }
     }
 
-    func uploadLocalFile(fileName: String, data: Data, targetDir: String?) {
-        let tid = UUID().uuidString
-        let sha = Data(SHA256.hash(data: data)).hexString
+    func uploadLocalFile(url: URL, targetDir: String?, temporaryDirectory: URL? = nil) {
         netQueue.async { [weak self] in
-            guard let self = self, self.authenticated else { return }
-            let initMsg = FileUploadInitMsg(
-                transferId: tid,
-                fileName: fileName,
-                targetDir: targetDir,
-                totalSize: UInt64(data.count),
-                offset: 0
-            )
-            if let p = try? encodeControlPayload(.fileUploadInit, body: initMsg) {
-                self.arqFile.queueMessage(p)
+            guard let self = self, self.canStartFileTransfer() else {
+                if let directory = temporaryDirectory { try? FileManager.default.removeItem(at: directory) }
+                return
             }
-            let chunkSize = 48 * 1024
-            var offset = 0
-            while offset < data.count {
-                let end = min(offset + chunkSize, data.count)
-                let slice = data.subdata(in: offset..<end)
-                let ch = FileChunkMsg(transferId: tid, offset: UInt64(offset), dataB64: slice.base64EncodedString())
-                if let p = try? encodeControlPayload(.fileChunk, body: ch) {
-                    self.arqFile.queueMessage(p)
-                }
-                offset = end
-            }
-            let done = FileCompleteMsg(transferId: tid, totalSize: UInt64(data.count), sha256Hex: sha, ok: true, error: nil)
-            if let p = try? encodeControlPayload(.fileComplete, body: done) {
-                self.arqFile.queueMessage(p)
+            do {
+                let file = try OutgoingFileTransfer(url: url, temporaryDirectory: temporaryDirectory)
+                let initMsg = FileUploadInitMsg(
+                    transferId: file.id, fileName: file.name, targetDir: targetDir,
+                    totalSize: file.totalSize, offset: 0
+                )
+                self.arqFile.queueMessage(try encodeControlPayload(.fileUploadInit, body: initMsg))
+                self.outgoingFile = file
+                self.updateFileTransfer("正在上传「\(file.name)」")
+            } catch {
+                if let directory = temporaryDirectory { try? FileManager.default.removeItem(at: directory) }
+                self.updateFileTransfer("无法开始上传：\(error.localizedDescription)")
             }
             self.flushArqOnNetQueue()
+        }
+    }
+
+    func toggleFileTransferPause() {
+        netQueue.async { [weak self] in
+            guard let self = self, self.authenticated else { return }
+            if let file = self.incomingFile {
+                if let id = file.id {
+                    self.cancelFileOnHost(id)
+                    file.id = nil
+                    self.updateFileTransfer("已暂停「\(file.entry.name)」")
+                } else {
+                    do {
+                        try self.queueDownload(file)
+                        self.updateFileTransfer("继续下载「\(file.entry.name)」")
+                    } catch {
+                        self.updateFileTransfer("无法继续下载：\(error.localizedDescription)")
+                    }
+                }
+            } else if let file = self.outgoingFile, file.expectedHash == nil {
+                file.paused.toggle()
+                self.updateFileTransfer(file.paused ? "已暂停「\(file.name)」" : "继续上传「\(file.name)」")
+            }
+            self.flushArqOnNetQueue()
+        }
+    }
+
+    func cancelFileTransfer() {
+        netQueue.async { [weak self] in
+            guard let self = self else { return }
+            if let file = self.incomingFile {
+                if let id = file.id { self.cancelFileOnHost(id) }
+                self.incomingFile = nil
+            } else if let file = self.outgoingFile, file.expectedHash == nil {
+                self.cancelFileOnHost(file.id)
+                self.outgoingFile = nil
+            } else {
+                return
+            }
+            self.updateFileTransfer("已取消文件传输")
+            self.flushArqOnNetQueue()
+        }
+    }
+
+    private func canStartFileTransfer() -> Bool {
+        guard authenticated else {
+            updateFileTransfer("连接电脑后才能传输文件")
+            return false
+        }
+        guard incomingFile == nil, outgoingFile == nil else {
+            updateFileTransfer("已有文件正在传输")
+            return false
+        }
+        return true
+    }
+
+    private func queueDownload(_ file: IncomingFileTransfer) throws {
+        let id = UUID().uuidString
+        let req = FileDownloadReqMsg(transferId: id, remotePath: file.entry.path, offset: file.byteCount)
+        arqFile.queueMessage(try encodeControlPayload(.fileDownloadReq, body: req))
+        file.id = id
+    }
+
+    private func cancelFileOnHost(_ id: String) {
+        let cancel = FileCompleteMsg(transferId: id, totalSize: 0, sha256Hex: "", ok: false, error: nil)
+        if let payload = try? encodeControlPayload(.fileComplete, body: cancel) {
+            arqFile.queueMessage(payload)
+        }
+    }
+
+    private func updateFileTransfer(_ message: String) {
+        let canPause = incomingFile != nil || (outgoingFile != nil && outgoingFile?.expectedHash == nil)
+        let paused = (incomingFile != nil && incomingFile?.id == nil) || (outgoingFile?.paused ?? false)
+        DispatchQueue.main.async {
+            self.canPauseFileTransfer = canPause
+            self.fileTransferPaused = paused
+            self.fileTransferStatus = message
+        }
+    }
+
+    private func pumpUpload() {
+        guard !arqFile.hasPendingMessages, let file = outgoingFile,
+              !file.paused, file.expectedHash == nil else { return }
+        do {
+            if let chunk = try file.nextChunk() {
+                arqFile.queueMessage(try encodeControlPayload(.fileChunk, body: chunk))
+                let size = ByteCountFormatter.string(fromByteCount: Int64(clamping: file.byteCount), countStyle: .file)
+                updateFileTransfer("正在发送「\(file.name)」 · \(size)")
+            } else {
+                let done = try file.completion()
+                arqFile.queueMessage(try encodeControlPayload(.fileComplete, body: done))
+                updateFileTransfer("正在等待电脑校验「\(file.name)」")
+            }
+        } catch {
+            cancelFileOnHost(file.id)
+            outgoingFile = nil
+            updateFileTransfer("上传失败：\(error.localizedDescription)")
         }
     }
 
@@ -1447,6 +1622,29 @@ final class LumaStreamSession: ObservableObject {
                 self.flushArqOnNetQueue()
             }
         }
+    }
+
+    func resizeRemoteTerminal(termId: UInt32 = 1, cols: UInt16, rows: UInt16) {
+        netQueue.async { [weak self] in
+            guard let self = self, self.authenticated else { return }
+            let msg = TerminalResizeMsg(termId: termId, cols: cols, rows: rows)
+            if let p = try? encodeControlPayload(.terminalResize, body: msg) {
+                self.arqTerminal.queueMessage(p)
+                self.flushArqOnNetQueue()
+            }
+        }
+    }
+
+    private static func stripAnsiSequences(_ text: String) -> String {
+        // Strip ConPTY CSI (`ESC[...X`) and OSC (`ESC]...BEL/ST`) control sequences for clean plain display
+        var s = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        if let oscRegex = try? NSRegularExpression(pattern: "\\u{001B}\\][^\\u{0007}\\u{001B}]*(?:\\u{0007}|\\u{001B}\\\\)") {
+            s = oscRegex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "")
+        }
+        if let csiRegex = try? NSRegularExpression(pattern: "\\u{001B}\\[[0-9;?]*[ -/]*[@-~]") {
+            s = csiRegex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "")
+        }
+        return s.replacingOccurrences(of: "\u{001B}", with: "")
     }
 
     func requestDesktopThumbnail() {
@@ -1484,14 +1682,15 @@ final class LumaStreamSession: ObservableObject {
 
     private func flushArqOnNetQueue() {
         guard cipher != nil, (udpConn != nil || turnConn != nil) else { return }
+        pumpUpload()
         let now = CFAbsoluteTimeGetCurrent()
         for pkt in arqControl.pollTransmit(now: now) {
             sendEncryptedUdp(channel: .reliableControl, plaintext: pkt.encode())
         }
-        for pkt in arqFile.pollTransmit(now: now) {
+        for pkt in arqTerminal.pollTransmit(now: now) {
             sendEncryptedUdp(channel: .reliableControl, plaintext: pkt.encode())
         }
-        for pkt in arqTerminal.pollTransmit(now: now) {
+        for pkt in arqFile.pollTransmit(now: now) {
             sendEncryptedUdp(channel: .reliableControl, plaintext: pkt.encode())
         }
     }

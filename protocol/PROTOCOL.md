@@ -2,6 +2,23 @@
 
 All multi-byte integers are **little-endian**.
 
+## Current single-UDP file and gamepad channels
+
+The v2.7 file flow runs after pairing on single-UDP `ReliableControl` (`0x01`), logical ARQ stream `1`. Each assembled message has a one-byte type followed by UTF-8 JSON.
+
+| Type | Message | Fields |
+| --- | --- | --- |
+| `0x20` | FileListReq | `path` (empty for drive list) |
+| `0x21` | FileListResp | `path`, `entries`, `error` |
+| `0x22` | FileDownloadReq | `transfer_id`, `remote_path`, `offset` |
+| `0x23` | FileUploadInit | `transfer_id`, `file_name`, optional `target_dir`, `total_size`, `offset` |
+| `0x24` | FileChunk | `transfer_id`, `offset`, `data_b64` |
+| `0x25` | FileComplete | `transfer_id`, `total_size`, `sha256_hex`, `ok`, `error` |
+
+- Offsets are zero-based byte counts. Chunks are contiguous and contain at most 64 KiB of decoded data. Success includes the exact total size and the SHA-256 digest of the whole file, including any prefix skipped by a resumed download.
+- The client can send `FileComplete` with `ok: false` and a matching transfer ID to cancel an active upload or download. A resumed download uses a new ID and the bytes already saved as the offset. Upload pause preserves the in-session receiver and resumes from the current position. The app cleans up staged content on normal disconnect.
+- Gamepad vibration travels on encrypted UDP channel `0x19` with two bytes in order, `left_motor` and `right_motor`. Zero turns off that motor.
+
 ## Ports & Discovery
 - **Control Channel**: TCP port `47989` (default, configurable)
 - **Media & Input Channel**: UDP port `47990` (default, configurable)

@@ -588,6 +588,18 @@ struct AudioPacket: Equatable {
     let sampleCount: UInt16
     let data: Data
 
+    func encode() -> Data {
+        var d = Data(capacity: 20 + data.count)
+        d.appendLE(frameId)
+        d.appendLE(timestampUs)
+        d.append(codec.rawValue)
+        d.append(channels)
+        d.appendLE(sampleRate)
+        d.appendLE(sampleCount)
+        d.append(data)
+        return d
+    }
+
     static func decode(_ bytes: Data) -> AudioPacket? {
         guard bytes.count >= 20,
               let codec = AudioCodecId(rawValue: bytes[bytes.startIndex + 12]) else {

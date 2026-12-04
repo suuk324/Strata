@@ -38,7 +38,7 @@ use windows::Win32::System::Pipes::{
     PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows::Win32::System::RemoteDesktop::{
-    ProcessIdToSessionId, WTSGetActiveConsoleSessionId,
+    ProcessIdToSessionId, WTSGetActiveConsoleSessionId, WTSQueryUserToken,
 };
 use windows::Win32::System::Services::{
     CloseServiceHandle, ControlService, CreateServiceW, DeleteService, OpenSCManagerW,
@@ -309,17 +309,16 @@ pub fn trigger_ctrl_alt_del() {
     }
 }
 
-/// Locates `winlogon.exe` in `target_session`, duplicates its SYSTEM primary token, and launches
-/// sibling `lumadesk-host.exe` on `winsta0\default` (only when running under Session 0 SYSTEM).
+/// Locates `winlogon.exe` / interactive user token in `target_session` and launches
+/// sibling `lumadesk-host.exe` (or `Strata.exe`) without ever corrupting user DPAPI configs.
 fn ensure_host_running_in_session(target_session: u32) -> Result<()> {
     let exe = std::env::current_exe()?;
-    let host_exe = exe
-        .parent()
-        .ok_or_else(|| anyhow!("missing parent dir"))?
-        .join("lumadesk-host.exe");
-    if !host_exe.exists() {
-        return Err(anyhow!("lumadesk-host.exe not beside lumadesk-svc.exe"));
-    }
+    let parent = exe.parent().ok_or_else(|| anyhow!("missing parent dir"))?;
+    let host_exe = ["lumadesk-host.exe", "Strata.exe"]
+        .into_iter()
+        .map(|name| parent.join(name))
+        .find(|p| p.exists())
+        .ok_or_else(|| anyhow!("lumadesk-host.exe / Strata.exe not beside lumadesk-svc.exe"))?;
 
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)?;
@@ -342,7 +341,7 @@ fn ensure_host_running_in_session(target_session: u32) -> Result<()> {
                 if ProcessIdToSessionId(entry.th32ProcessID, &mut sid).is_ok() && sid == target_session {
                     if name == "winlogon.exe" {
                         winlogon_pid = Some(entry.th32ProcessID);
-                    } else if name == "lumadesk-host.exe" {
+                    } else if name == "lumadesk-host.exe" || name == "strata.exe" {
                         host_already_in_session = true;
                     }
                 }
@@ -356,12 +355,22 @@ fn ensure_host_running_in_session(target_session: u32) -> Result<()> {
         if host_already_in_session {
             return Ok(());
         }
-        let pid = winlogon_pid.ok_or_else(|| anyhow!("winlogon.exe not found in session {target_session}"))?;
-        let proc_h = OpenProcess(PROCESS_QUERY_INFORMATION, false, pid)?;
-        let mut token = HANDLE::default();
-        let tok_res = OpenProcessToken(proc_h, TOKEN_DUPLICATE | TOKEN_QUERY, &mut token);
-        let _ = CloseHandle(proc_h);
-        tok_res?;
+
+        // Prefer the active console user's own token (preserves user's %APPDATA%\Strata DPAPI keys);
+        // only fall back to SYSTEM winlogon token on Pre-Login Lock Screen where SYSTEM uses isolated systemprofile.
+        let mut raw_token = HANDLE::default();
+        let token = if WTSQueryUserToken(target_session, &mut raw_token).is_ok() {
+            raw_token
+        } else {
+            let pid = winlogon_pid
+                .ok_or_else(|| anyhow!("winlogon.exe not found in session {target_session}"))?;
+            let proc_h = OpenProcess(PROCESS_QUERY_INFORMATION, false, pid)?;
+            let mut wl_token = HANDLE::default();
+            let tok_res = OpenProcessToken(proc_h, TOKEN_DUPLICATE | TOKEN_QUERY, &mut wl_token);
+            let _ = CloseHandle(proc_h);
+            tok_res?;
+            wl_token
+        };
 
         let mut dup_token = HANDLE::default();
         let dup_res = DuplicateTokenEx(

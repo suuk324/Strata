@@ -196,25 +196,27 @@ pub fn evaluate_network_health(
     let has_global_ipv6 = !inv.stable_ipv6s.is_empty();
     let has_mesh = !inv.mesh_ipv4s.is_empty();
     let mut diag = if has_global_ipv6 {
-        "已检测到稳定公网 IPv6，支持全球满速直连（无视对称 NAT）。".to_string()
+        "已检测到公网 IPv6。请从计划使用的外部网络试连确认。".to_string()
     } else if has_mesh {
-        "已检测到虚拟组网 IP（Tailscale/EasyTier），支持跨网高速直连。".to_string()
+        "已检测到虚拟组网地址。组网对端是否可达仍需试连。".to_string()
     } else if inv.tun_proxy_detected {
         "检测到本机开启了代理 TUN 虚拟网卡 (198.18.x.x)，且暂无公网 IPv6：外网打洞流量易被代理接管，建议启用自定义 TURN 中继或将 Strata 加入代理直连规则。".to_string()
     } else if signaling_online && stun_public_addr.is_some() {
         if nat_type.contains("Symmetric") {
-            "外网加密信令已在线（当前为对称型 NAT：建议在设置中一键开启本机 IPv6 或启用 TURN 中继以获得外网稳定直连）。".to_string()
+            "加密信令在线，检测到对称型 NAT，可能限制直连。外网连接尚未验证。".to_string()
         } else {
-            "外网加密信令与 STUN 双向打洞已就绪，支持跨网直连。".to_string()
+            "加密信令在线，已获得 STUN 映射地址。外网连接尚未验证。".to_string()
         }
     } else {
-        "当前物理网卡暂未分到公网 IPv6（局域网可正常高速直连；外网建议开启本机/路由器 IPv6 或保持加密信令在线）。".to_string()
+        "当前未检测到公网 IPv6 或可用的外网候选路径。可以先在同一局域网内试连。".to_string()
     };
     if inv.tun_proxy_detected && (has_global_ipv6 || has_mesh) {
         diag.push_str(" 已自动过滤代理 TUN 虚拟网卡 (198.18.x.x)。");
     }
     NetworkHealth {
         has_global_ipv6,
+        // Address and relay discovery never provide endpoint-to-endpoint verification.
+        wan_verification: Default::default(),
         bonjour_active,
         tun_proxy_detected: inv.tun_proxy_detected,
         virtual_audio_sink,
@@ -230,6 +232,30 @@ pub fn evaluate_network_health(
         supports_yuv444: false,
         firewall_rule_ok: true,
         ipv6_binding_disabled: false,
+    }
+}
+
+#[cfg(test)]
+mod network_health_tests {
+    use super::*;
+    use crate::state::WanVerification;
+
+    #[test]
+    fn route_discovery_does_not_verify_external_reachability() {
+        let inventory = HostIpInventory {
+            lan_ipv4s: Vec::new(),
+            stable_ipv6s: vec!["2001:db8::1".into()],
+            mesh_ipv4s: vec!["100.64.0.2".into()],
+            tun_proxy_detected: false,
+            primary_mac: None,
+        };
+        let health = evaluate_network_health(
+            &inventory, true, None, Some("192.0.2.1:47990".into()), "unknown".into(), true,
+        );
+        assert!(health.has_global_ipv6);
+        assert!(health.signaling_online);
+        assert_eq!(health.wan_verification, WanVerification::Unverified);
+        assert_eq!(serde_json::to_value(health).unwrap()["wan_verification"], "unverified");
     }
 }
 

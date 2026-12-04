@@ -14,9 +14,10 @@ use lumadesk_capture::{
     ScreenCapturer,
 };
 use lumadesk_encode::{bgra_to_nv12_cpu, EncoderConfig, VideoEncoder};
+use lumadesk_input::gamepad::{VirtualGamepadBridge, XUsbReport};
 use lumadesk_input::{
-    get_clipboard_text, lock_workstation, set_clipboard_text, switch_foreground_ime_english,
-    InputInjector,
+    get_clipboard_image_png, get_clipboard_text, lock_workstation, set_clipboard_image_png,
+    set_clipboard_text, switch_foreground_ime_english, InputInjector, MAX_CLIPBOARD_IMAGE_BYTES,
 };
 use lumadesk_proto::arq::{
     ArqPacket, ArqStreamEngine, STREAM_CONTROL, STREAM_FILE, STREAM_TERMINAL,
@@ -25,9 +26,10 @@ use lumadesk_proto::audio_codec::encode_stereo_packet;
 use lumadesk_proto::control::{
     decode_control_payload, encode_control_payload, AudioControlMsg, AuthRequest, AuthResponse,
     ClientHello, ClipboardSync, ControlMsgType, CursorShapeMsg, FileChunkMsg, FileCompleteMsg,
-    FileDownloadReq, FileListReq, FileUploadInit, HostCapabilities, PingPong, PowerActionMsg,
-    PrivacyModeMsg, ServerHello, StartStreamRequest, StatsReport, StreamStartedResponse,
-    TerminalDataMsg, TerminalOpenMsg, ThumbnailResponse, UpdateStreamConfig,
+    FileDownloadReq, FileListReq, FileUploadInit, HostCapabilities, ImageClipboardSync, PingPong,
+    PowerActionMsg, PrivacyModeMsg, ServerHello, StartStreamRequest, StatsReport,
+    StreamStartedResponse, TerminalDataMsg, TerminalOpenMsg, TerminalResizeMsg, ThumbnailResponse,
+    UpdateStreamConfig,
 };
 use lumadesk_proto::crypto::{
     random_bytes, EphemeralKeyPair, ReplayWindow, SessionCipher, DIRECTION_C2S, DIRECTION_S2C,
@@ -52,7 +54,7 @@ use windows::Win32::System::Power::{
 use crate::discovery::{
     collect_host_ip_inventory, spawn_bonjour_hot_reloader, spawn_lan_discovery,
 };
-use crate::file_transfer::{list_directory, FileTransferManager};
+use crate::file_transfer::{file_failure, list_directory, ActiveDownload, FileTransferManager};
 use crate::pacer::{compress_raw_deflate, GccRateController, HighResFrameTimer};
 use crate::privacy::{apply_privacy_mode, disable_privacy_curtain};
 use crate::signaling::spawn_emqx_signaling_daemon;
@@ -130,27 +132,37 @@ impl ChannelSeqCounters {
     }
 }
 
-/// Recent encoded video shards ring buffer (12 frames) for LAN NACK selective retransmission.
+/// Recent encoded video shards ring buffer (12 frames) + 64-frame timestamp ring
+/// for LAN NACK selective retransmission and exact NVENC RFI timestamp invalidation.
 struct RecentShardsCache {
-    frames: VecDeque<(u32, Vec<VideoShard>)>,
+    frames: VecDeque<(u32, u64, Vec<VideoShard>)>,
+    evicted_ts: VecDeque<(u32, u64)>,
 }
 
 impl RecentShardsCache {
     fn new() -> Self {
         Self {
             frames: VecDeque::with_capacity(16),
+            evicted_ts: VecDeque::with_capacity(64),
         }
     }
 
-    fn insert(&mut self, frame_id: u32, shards: Vec<VideoShard>) {
-        if self.frames.len() >= 12 {
-            self.frames.pop_front();
+    fn insert(&mut self, frame_id: u32, timestamp_us: u64, shards: Vec<VideoShard>) {
+        if let Some((ev_fid, ev_ts, _)) = (self.frames.len() >= 12)
+            .then(|| self.frames.pop_front())
+            .flatten()
+        {
+            if self.evicted_ts.len() >= 64 {
+                self.evicted_ts.pop_front();
+            }
+            self.evicted_ts.push_back((ev_fid, ev_ts));
         }
-        self.frames.push_back((frame_id, shards));
+        self.frames.push_back((frame_id, timestamp_us, shards));
     }
 
     fn find_missing(&self, nack: &NackBitmapPacket) -> Vec<VideoShard> {
-        let Some((_, shards)) = self.frames.iter().find(|(fid, _)| *fid == nack.frame_id) else {
+        let Some((_, _, shards)) = self.frames.iter().find(|(fid, _, _)| *fid == nack.frame_id)
+        else {
             return Vec::new();
         };
         let mut out = Vec::new();
@@ -163,6 +175,36 @@ impl RecentShardsCache {
             }
         }
         out
+    }
+
+    fn evicted_timestamp_for(&self, frame_id: u32) -> Option<u64> {
+        self.evicted_ts
+            .iter()
+            .find(|(fid, _)| *fid == frame_id)
+            .map(|(_, ts)| *ts)
+    }
+
+    fn clear(&mut self) {
+        self.frames.clear();
+        self.evicted_ts.clear();
+    }
+}
+
+#[derive(Default)]
+enum FrameRecovery {
+    #[default]
+    None,
+    Invalidate(u64),
+    Keyframe,
+}
+
+impl FrameRecovery {
+    fn record(&mut self, timestamp: u64) {
+        match *self {
+            Self::None => *self = Self::Invalidate(timestamp),
+            Self::Invalidate(previous) if previous == timestamp => {}
+            _ => *self = Self::Keyframe,
+        }
     }
 }
 
@@ -181,6 +223,18 @@ struct PendingSession {
     created_at: Instant,
 }
 
+enum OutboundClipboard {
+    Text(String),
+    ImagePng(Vec<u8>),
+}
+
+fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finalize().into()
+}
+
 struct ActiveSession {
     session_id: u32,
     client_id: String,
@@ -193,21 +247,32 @@ struct ActiveSession {
     arq_file: Mutex<ArqStreamEngine>,
     arq_terminal: Mutex<ArqStreamEngine>,
     keyframe_requested: AtomicBool,
-    rfi_invalidate_ts: AtomicU64,
+    recovery: Mutex<FrameRecovery>,
+    next_video_frame_id: AtomicU32,
+    next_audio_frame_id: AtomicU32,
     last_stream_req: Mutex<Option<StartStreamRequest>>,
-    loss_pct_x100: AtomicU32,
-    delay_grad_x100: AtomicU32,
+    network_feedback: Mutex<Option<NetworkFeedback>>,
     cursor_seq: AtomicU32,
     last_rx_unix_ms: AtomicU64,
+    last_mic_uplink_ms: AtomicU64,
     input_idle_released: AtomicBool,
     input_tx: mpsc::Sender<InputTaskCmd>,
     recent_shards: Mutex<RecentShardsCache>,
     active_display_rect: Arc<Mutex<lumadesk_capture::RECT>>,
     stream_worker: Mutex<Option<StreamPipelineHandle>>,
     file_manager: Mutex<FileTransferManager>,
+    file_download: Mutex<Option<ActiveDownload>>,
     terminals: Mutex<HashMap<u32, RemoteTerminalSession>>,
     clip_stop: Arc<AtomicBool>,
     last_remote_clip: Arc<Mutex<String>>,
+    last_remote_img_hash: Arc<Mutex<[u8; 32]>>,
+}
+
+#[derive(Clone, Copy)]
+struct NetworkFeedback {
+    received_at: Instant,
+    loss_pct: f32,
+    delay_gradient_ms: f32,
 }
 
 enum InputTaskCmd {
@@ -223,8 +288,18 @@ pub struct HostServer {
     pub stun_public_addr: Arc<Mutex<Option<String>>>,
     pub nat_type: Arc<Mutex<String>>,
     pub turn_mgr: TurnRelayManager,
-    force_disconnect_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
+    force_disconnect_tx: Arc<Mutex<Option<mpsc::Sender<DisconnectRequest>>>>,
     udp_socket_ref: Arc<Mutex<Option<Arc<UdpSocket>>>>,
+}
+
+struct DisconnectRequest {
+    confirmation: Option<(Instant, std::sync::mpsc::Sender<()>)>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DisconnectError {
+    Unavailable,
+    TimedOut,
 }
 
 impl HostServer {
@@ -260,9 +335,26 @@ impl HostServer {
     }
 
     pub fn disconnect_active_client(&self) {
-        if let Some(tx) = self.force_disconnect_tx.lock().unwrap().as_ref() {
-            let _ = tx.try_send(());
-        }
+        let _ = self.queue_disconnect(DisconnectRequest { confirmation: None });
+    }
+
+    pub fn disconnect_and_confirm(&self, timeout: Duration) -> std::result::Result<(), DisconnectError> {
+        let deadline = Instant::now() + timeout;
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        self.queue_disconnect(DisconnectRequest { confirmation: Some((deadline, reply_tx)) })?;
+        reply_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).map_err(|err| match err {
+            std::sync::mpsc::RecvTimeoutError::Timeout => DisconnectError::TimedOut,
+            std::sync::mpsc::RecvTimeoutError::Disconnected => {
+                if Instant::now() >= deadline { DisconnectError::TimedOut } else { DisconnectError::Unavailable }
+            }
+        })
+    }
+
+    fn queue_disconnect(&self, request: DisconnectRequest) -> std::result::Result<(), DisconnectError> {
+        self.force_disconnect_tx.lock().unwrap().as_ref()
+            .ok_or(DisconnectError::Unavailable)?
+            .try_send(request)
+            .map_err(|_| DisconnectError::Unavailable)
     }
 
     pub fn graceful_shutdown(&self) {
@@ -385,10 +477,20 @@ impl HostServer {
             self.store.identity().fingerprint()
         );
 
-        let (force_disc_tx, mut force_disc_rx) = mpsc::channel::<()>(4);
+        self.run_udp_loop(udp_socket, stun_resp_tx, active_stun_txs, turn_ctrl_tx).await
+    }
+
+    async fn run_udp_loop(
+        &self,
+        udp_socket: Arc<UdpSocket>,
+        stun_resp_tx: mpsc::Sender<SocketAddr>,
+        active_stun_txs: Arc<Mutex<Vec<[u8; 12]>>>,
+        turn_ctrl_tx: mpsc::Sender<(SocketAddr, TurnMessage)>,
+    ) -> Result<()> {
+        let (force_disc_tx, mut force_disc_rx) = mpsc::channel::<DisconnectRequest>(4);
         *self.force_disconnect_tx.lock().unwrap() = Some(force_disc_tx);
 
-        let (clip_tx, mut clip_rx) = mpsc::channel::<(u32, String)>(16);
+        let (clip_tx, mut clip_rx) = mpsc::channel::<(u32, OutboundClipboard)>(16);
 
         let mut pending_sessions: HashMap<u32, PendingSession> = HashMap::new();
         let mut active_session: Option<Arc<ActiveSession>> = None;
@@ -400,17 +502,34 @@ impl HostServer {
 
         loop {
             tokio::select! {
-                _ = force_disc_rx.recv() => {
+                Some(request) = force_disc_rx.recv() => {
+                    if request.confirmation.as_ref().is_some_and(|(deadline, _)| Instant::now() >= *deadline) {
+                        continue;
+                    }
                     if let Some(sess) = active_session.take() {
                         info!("Force-disconnecting active session {}", sess.session_id);
                         self.teardown_session(sess, &udp_socket, true).await;
                     }
+                    if let Some((_, reply)) = request.confirmation {
+                        let _ = reply.send(());
+                    }
                 }
-                Some((sid, clip_text)) = clip_rx.recv() => {
+                Some((sid, clip_item)) = clip_rx.recv() => {
                     if let Some(ref sess) = active_session {
                         if sess.session_id == sid && self.store.state().settings.allow_clipboard {
-                            let msg = ClipboardSync { text: clip_text };
-                            if let Ok(payload) = encode_control_payload(ControlMsgType::ClipboardSync, &msg) {
+                            let encoded = match clip_item {
+                                OutboundClipboard::Text(clip_text) => encode_control_payload(
+                                    ControlMsgType::ClipboardSync,
+                                    &ClipboardSync { text: clip_text },
+                                ),
+                                OutboundClipboard::ImagePng(png) => encode_control_payload(
+                                    ControlMsgType::ImageClipboardSync,
+                                    &ImageClipboardSync {
+                                        png_b64: base64::engine::general_purpose::STANDARD.encode(png),
+                                    },
+                                ),
+                            };
+                            if let Ok(payload) = encoded {
                                 sess.arq_control.lock().unwrap().queue_message(&payload);
                                 flush_active_arq(sess, &udp_socket, &self.turn_mgr).await;
                             }
@@ -428,6 +547,23 @@ impl HostServer {
                     // Flush active session ARQ streams + check watchdogs
                     let mut should_drop = false;
                     if let Some(ref sess) = active_session {
+                        if self.store.state().settings.allow_file_transfer {
+                            queue_download_message(sess);
+                        } else {
+                            cancel_download(sess);
+                        }
+                        let stopped = {
+                            let mut worker = sess.stream_worker.lock().unwrap();
+                            if worker.as_ref().is_some_and(|w| w.stop_flag.load(Ordering::Relaxed)) {
+                                worker.take()
+                            } else {
+                                None
+                            }
+                        };
+                        if stopped.is_some() {
+                            drop(stopped);
+                            queue_stream_error(sess, "视频串流已停止，请重新开始串流");
+                        }
                         flush_active_arq(sess, &udp_socket, &self.turn_mgr).await;
                         let idle_ms = now_ms().saturating_sub(sess.last_rx_unix_ms.load(Ordering::Relaxed));
                         if idle_ms > 3_000 && !sess.input_idle_released.swap(true, Ordering::Relaxed) {
@@ -734,10 +870,10 @@ impl HostServer {
         session_id: u32,
         datagram: &[u8],
         peer: SocketAddr,
-        udp_socket: &UdpSocket,
+        udp_socket: &Arc<UdpSocket>,
         pending_sessions: &mut HashMap<u32, PendingSession>,
         rate_limiter: &mut AuthRateLimiter,
-        clip_tx: mpsc::Sender<(u32, String)>,
+        clip_tx: mpsc::Sender<(u32, OutboundClipboard)>,
     ) -> Option<Arc<ActiveSession>> {
         let pend = pending_sessions.get_mut(&session_id)?;
         let Ok((hdr, pt)) = open_udp_packet(&pend.cipher, DIRECTION_C2S, datagram) else {
@@ -912,48 +1048,53 @@ impl HostServer {
             displays.first().map(|d| d.rect).unwrap_or_default(),
         ));
         let (input_tx, mut input_rx) = mpsc::channel::<InputTaskCmd>(512);
-        {
-            let rect_ref = active_display_rect.clone();
-            tokio::spawn(async move {
-                let mut injector = InputInjector::new(*rect_ref.lock().unwrap());
-                while let Some(cmd) = input_rx.recv().await {
-                    match cmd {
-                        InputTaskCmd::Events(events) => {
-                            let rect = *rect_ref.lock().unwrap();
-                            injector.set_display_rect(rect);
-                            injector.apply_events(&events);
-                        }
-                        InputTaskCmd::ReleaseAll => {
-                            injector.release_all();
-                        }
-                    }
-                }
-                injector.release_all();
-            });
-        }
 
         let clip_stop = Arc::new(AtomicBool::new(false));
         let last_remote_clip = Arc::new(Mutex::new(String::new()));
+        let last_remote_img_hash = Arc::new(Mutex::new([0u8; 32]));
         {
             let stop_c = clip_stop.clone();
             let last_rc = last_remote_clip.clone();
+            let last_img_rc = last_remote_img_hash.clone();
+            let clip_store = self.store.clone();
             tokio::spawn(async move {
-                let mut last_local = get_clipboard_text().unwrap_or_default();
+                let mut last_local = if clip_store.state().settings.allow_clipboard {
+                    get_clipboard_text()
+                } else {
+                    None
+                };
+                let mut last_local_img_hash: Option<[u8; 32]> =
+                    if clip_store.state().settings.allow_clipboard {
+                        get_clipboard_image_png(MAX_CLIPBOARD_IMAGE_BYTES).map(|b| sha256_bytes(&b))
+                    } else {
+                        None
+                    };
                 while !stop_c.load(Ordering::Relaxed) {
                     tokio::time::sleep(Duration::from_millis(600)).await;
+                    if !clip_store.state().settings.allow_clipboard {
+                        last_local = None;
+                        last_local_img_hash = None;
+                        continue;
+                    }
                     if let Some(cur) = get_clipboard_text() {
-                        if !cur.is_empty() && cur != last_local {
-                            last_local = cur.clone();
-                            if *last_rc.lock().unwrap() != cur {
-                                let _ = clip_tx.try_send((session_id, cur));
-                            }
+                        let changed = last_local.as_ref().is_some_and(|last| last != &cur);
+                        if changed && !cur.is_empty() && *last_rc.lock().unwrap() != cur {
+                            let _ = clip_tx.try_send((session_id, OutboundClipboard::Text(cur.clone())));
                         }
+                        last_local = Some(cur);
+                    } else if let Some(png) = get_clipboard_image_png(MAX_CLIPBOARD_IMAGE_BYTES) {
+                        let h = sha256_bytes(&png);
+                        let changed = last_local_img_hash.is_some_and(|prev| prev != h);
+                        if changed && *last_img_rc.lock().unwrap() != h {
+                            let _ = clip_tx.try_send((session_id, OutboundClipboard::ImagePng(png)));
+                        }
+                        last_local_img_hash = Some(h);
                     }
                 }
             });
         }
 
-        Some(Arc::new(ActiveSession {
+        let session = Arc::new(ActiveSession {
             session_id,
             client_id: pend.client_id,
             client_name: pend.client_name,
@@ -965,22 +1106,125 @@ impl HostServer {
             arq_file: Mutex::new(ArqStreamEngine::new(STREAM_FILE)),
             arq_terminal: Mutex::new(ArqStreamEngine::new(STREAM_TERMINAL)),
             keyframe_requested: AtomicBool::new(false),
-            rfi_invalidate_ts: AtomicU64::new(0),
+            recovery: Mutex::new(FrameRecovery::default()),
+            next_video_frame_id: AtomicU32::new(1),
+            next_audio_frame_id: AtomicU32::new(1),
             last_stream_req: Mutex::new(None),
-            loss_pct_x100: AtomicU32::new(0),
-            delay_grad_x100: AtomicU32::new(0),
+            network_feedback: Mutex::new(None),
             cursor_seq: AtomicU32::new(1),
             last_rx_unix_ms: AtomicU64::new(now_ms()),
+            last_mic_uplink_ms: AtomicU64::new(0),
             input_idle_released: AtomicBool::new(false),
             input_tx,
             recent_shards: Mutex::new(RecentShardsCache::new()),
             active_display_rect,
             stream_worker: Mutex::new(None),
             file_manager: Mutex::new(FileTransferManager::new()),
+            file_download: Mutex::new(None),
             terminals: Mutex::new(HashMap::new()),
             clip_stop,
             last_remote_clip,
-        }))
+            last_remote_img_hash,
+        });
+        let session_ref = Arc::downgrade(&session);
+        let rect_ref = session.active_display_rect.clone();
+        let socket = udp_socket.clone();
+        let relay = self.turn_mgr.clone();
+        let store = self.store.clone();
+        tokio::spawn(async move {
+            let mut injector = InputInjector::new(*rect_ref.lock().unwrap());
+            let mut gamepad: Option<VirtualGamepadBridge> = None;
+            let mut last_attempt = None::<Instant>;
+            let mut last_pad_input = Instant::now();
+            let mut last_rumble = Instant::now();
+            let mut haptics = (0, 0);
+            let mut tick = tokio::time::interval(Duration::from_millis(20));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    cmd = input_rx.recv() => match cmd {
+                        Some(InputTaskCmd::Events(events)) if store.state().settings.allow_input_control => {
+                            let Some(sess) = session_ref.upgrade() else { break };
+                            injector.set_display_rect(*sess.active_display_rect.lock().unwrap());
+                            for event in events {
+                                let InputEvent::GamepadState { buttons, lt, rt, lx, ly, rx, ry } = event else {
+                                    injector.apply_event(&event);
+                                    continue;
+                                };
+                                let report = XUsbReport {
+                                    buttons, left_trigger: lt, right_trigger: rt,
+                                    thumb_lx: lx, thumb_ly: ly, thumb_rx: rx, thumb_ry: ry,
+                                };
+                                last_pad_input = Instant::now();
+                                if gamepad.is_none() && report != XUsbReport::default()
+                                    && last_attempt.is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
+                                {
+                                    last_attempt = Some(Instant::now());
+                                    match tokio::task::spawn_blocking(VirtualGamepadBridge::connect).await {
+                                        Ok(Ok(bridge)) => gamepad = Some(bridge),
+                                        result => {
+                                            let detail = match result {
+                                                Ok(Err(err)) => format!("{err:?}"),
+                                                Err(err) => err.to_string(),
+                                                Ok(Ok(_)) => unreachable!(),
+                                            };
+                                            warn!("Virtual gamepad unavailable: {detail}");
+                                            let notice = lumadesk_proto::control::HostNoticeMsg {
+                                                code: "ERR_GAMEPAD_UNAVAILABLE".into(),
+                                                message: "电脑端虚拟手柄无法连接，请确认已安装的 ViGEmBus 可用".into(),
+                                            };
+                                            if let Ok(payload) = encode_control_payload(ControlMsgType::HostNotice, &notice) {
+                                                sess.arq_control.lock().unwrap().queue_message(&payload);
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(pad) = gamepad.as_mut() {
+                                    if let Err(err) = pad.submit_state(report) {
+                                        warn!("Virtual gamepad report failed: {err:?}");
+                                        gamepad = None;
+                                    }
+                                }
+                            }
+                        }
+                        Some(_) => {
+                            injector.release_all();
+                            gamepad = None;
+                        }
+                        None => break,
+                    },
+                    _ = tick.tick() => {
+                        if gamepad.is_none() && haptics == (0, 0) {
+                            continue;
+                        }
+                        if last_pad_input.elapsed() > Duration::from_millis(750) || !store.state().settings.allow_input_control {
+                            gamepad = None;
+                        }
+                        let next = match gamepad.as_mut() {
+                            Some(pad) => pad.poll_haptics().map_or(haptics, |r| (r.left_motor, r.right_motor)),
+                            None => (0, 0),
+                        };
+                        if next != haptics || (next != (0, 0) && last_rumble.elapsed() >= Duration::from_millis(100)) {
+                            let Some(sess) = session_ref.upgrade() else { break };
+                            let channel = UdpChannel::GamepadHaptics;
+                            let feedback = lumadesk_proto::media::GamepadHapticsPacket {
+                                left_motor: next.0,
+                                right_motor: next.1,
+                            };
+                            if let Ok(packet) = seal_udp_packet(&sess.cipher, DIRECTION_S2C, sess.session_id,
+                                channel, sess.tx_seq.next(channel), &feedback.encode()) {
+                                let peer = *sess.client_addr.lock().unwrap();
+                                send_udp_or_turn(&socket, &relay, peer, &packet).await;
+                            }
+                            haptics = next;
+                            last_rumble = Instant::now();
+                        }
+                    }
+                }
+            }
+            injector.release_all();
+        });
+        Some(session)
     }
 
     /// Processes an encrypted UDP datagram belonging to the active session.
@@ -1050,12 +1294,14 @@ impl HostServer {
             }
             UdpChannel::NackBitmap => {
                 if let Ok(nack) = NackBitmapPacket::decode(&pt) {
-                    let missing = sess.recent_shards.lock().unwrap().find_missing(&nack);
-                    if missing.is_empty() {
-                        // Frame already evicted from 12-frame cache -> trigger NVENC RFI if supported
-                        let fallback_ts = now_us().saturating_sub(35_000);
-                        sess.rfi_invalidate_ts.store(fallback_ts, Ordering::Relaxed);
-                    } else {
+                    let (missing, lost_timestamp) = {
+                        let cache = sess.recent_shards.lock().unwrap();
+                        (cache.find_missing(&nack), cache.evicted_timestamp_for(nack.frame_id))
+                    };
+                    if let Some(timestamp) = lost_timestamp {
+                        sess.recovery.lock().unwrap().record(timestamp);
+                    }
+                    {
                         for shard in missing {
                             let seq = sess.tx_seq.next(UdpChannel::Video);
                             if let Ok(sealed) = seal_udp_packet(
@@ -1074,6 +1320,19 @@ impl HostServer {
             }
             UdpChannel::KeyframeReq => {
                 sess.keyframe_requested.store(true, Ordering::Relaxed);
+            }
+            UdpChannel::Audio => {
+                if self.store.state().settings.mic_passthrough && pt.len() <= 1400 {
+                    if let Ok(apkt) = AudioPacket::decode(&pt) {
+                        let prev = sess.last_mic_uplink_ms.swap(now_ms(), Ordering::Relaxed);
+                        if prev == 0 {
+                            info!(
+                                "Mic audio uplink active from '{}' ({:?}, {}Hz, {}ch)",
+                                sess.client_name, apkt.codec, apkt.sample_rate, apkt.channels
+                            );
+                        }
+                    }
+                }
             }
             UdpChannel::UdpPing => {
                 let seq = sess.tx_seq.next(UdpChannel::UdpPong);
@@ -1128,6 +1387,7 @@ impl HostServer {
                         }
                         Err(e) => {
                             error!("start_stream_pipeline failed: {e:#}");
+                            queue_stream_error(sess, "无法开始视频串流，请检查电脑显示和编码设置");
                         }
                     }
                 }
@@ -1173,7 +1433,10 @@ impl HostServer {
                                         sess.arq_control.lock().unwrap().queue_message(&p);
                                     }
                                 }
-                                Err(e) => error!("stream reconfigure restart failed: {e:#}"),
+                                Err(e) => {
+                                    error!("stream reconfigure restart failed: {e:#}");
+                                    queue_stream_error(sess, "无法应用新的串流设置，请调整画质后重试");
+                                }
                             }
                         }
                     } else if let Some(ref worker) = *sess.stream_worker.lock().unwrap() {
@@ -1183,7 +1446,15 @@ impl HostServer {
                         if let Some(fps) = upd.fps {
                             worker
                                 .target_fps
-                                .store(fps.clamp(15, 144), Ordering::Relaxed);
+                                .store(fps.clamp(15, self.store.state().settings.max_fps.clamp(30, 144)), Ordering::Relaxed);
+                        }
+                        if let Some(req) = sess.last_stream_req.lock().unwrap().as_mut() {
+                            if let Some(br) = upd.bitrate_kbps {
+                                req.bitrate_kbps = br;
+                            }
+                            if let Some(fps) = upd.fps {
+                                req.fps = fps;
+                            }
                         }
                     }
                 }
@@ -1199,14 +1470,25 @@ impl HostServer {
                     }
                 }
             }
+            ControlMsgType::ImageClipboardSync => {
+                if self.store.state().settings.allow_clipboard {
+                    if let Ok(ic) = serde_json::from_slice::<ImageClipboardSync>(mbody) {
+                        if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&ic.png_b64) {
+                            if raw.len() <= MAX_CLIPBOARD_IMAGE_BYTES {
+                                *sess.last_remote_img_hash.lock().unwrap() = sha256_bytes(&raw);
+                                let _ = set_clipboard_image_png(&raw);
+                            }
+                        }
+                    }
+                }
+            }
             ControlMsgType::StatsReport => {
                 if let Ok(st) = serde_json::from_slice::<StatsReport>(mbody) {
-                    sess.loss_pct_x100
-                        .store((st.loss_pct.max(0.0) * 100.0) as u32, Ordering::Relaxed);
-                    sess.delay_grad_x100.store(
-                        (st.delay_gradient_ms.max(0.0) * 100.0) as u32,
-                        Ordering::Relaxed,
-                    );
+                    *sess.network_feedback.lock().unwrap() = Some(NetworkFeedback {
+                        received_at: Instant::now(),
+                        loss_pct: st.loss_pct.clamp(0.0, 100.0),
+                        delay_gradient_ms: st.delay_gradient_ms.clamp(-200.0, 400.0),
+                    });
                     self.store.update_telemetry(|t| {
                         t.rtt_ms = st.rtt_ms;
                         t.loss_pct = st.loss_pct;
@@ -1311,68 +1593,76 @@ impl HostServer {
                 }
             }
             ControlMsgType::FileListReq => {
-                if self.store.state().settings.allow_file_transfer {
-                    if let Ok(req) = serde_json::from_slice::<FileListReq>(mbody) {
-                        let resp = list_directory(&req.path);
-                        if let Ok(p) = encode_control_payload(ControlMsgType::FileListResp, &resp) {
-                            sess.arq_file.lock().unwrap().queue_message(&p);
+                if let Ok(req) = serde_json::from_slice::<FileListReq>(mbody) {
+                    let resp = if self.store.state().settings.allow_file_transfer {
+                        list_directory(&req.path)
+                    } else {
+                        lumadesk_proto::control::FileListResp {
+                            path: req.path,
+                            entries: Vec::new(),
+                            error: Some("电脑端未开启文件传输".into()),
                         }
+                    };
+                    if let Ok(p) = encode_control_payload(ControlMsgType::FileListResp, &resp) {
+                        sess.arq_file.lock().unwrap().queue_message(&p);
                     }
                 }
             }
             ControlMsgType::FileDownloadReq => {
-                if self.store.state().settings.allow_file_transfer {
-                    if let Ok(req) = serde_json::from_slice::<FileDownloadReq>(mbody) {
-                        match FileTransferManager::prepare_download(&req) {
-                            Ok((chunks, done)) => {
-                                let mut arq = sess.arq_file.lock().unwrap();
-                                for ch in chunks {
-                                    if let Ok(p) = encode_control_payload(ControlMsgType::FileChunk, &ch) {
-                                        arq.queue_message(&p);
-                                    }
-                                }
-                                if let Ok(p) = encode_control_payload(ControlMsgType::FileComplete, &done) {
-                                    arq.queue_message(&p);
-                                }
-                            }
-                            Err(e) => {
-                                let fail = FileCompleteMsg {
-                                    transfer_id: req.transfer_id,
-                                    total_size: 0,
-                                    sha256_hex: String::new(),
-                                    ok: false,
-                                    error: Some(format!("下载失败: {e}")),
-                                };
-                                if let Ok(p) = encode_control_payload(ControlMsgType::FileComplete, &fail) {
-                                    sess.arq_file.lock().unwrap().queue_message(&p);
-                                }
-                            }
-                        }
+                if let Ok(req) = serde_json::from_slice::<FileDownloadReq>(mbody) {
+                    let mut download = sess.file_download.lock().unwrap();
+                    if !self.store.state().settings.allow_file_transfer {
+                        queue_file_complete(sess, file_failure(req.transfer_id, "电脑端未开启文件传输".into()));
+                    } else if download.is_some() {
+                        queue_file_complete(sess, file_failure(req.transfer_id, "已有下载任务进行中".into()));
+                    } else {
+                        *download = Some(ActiveDownload::start(req));
                     }
                 }
             }
             ControlMsgType::FileUploadInit => {
-                if self.store.state().settings.allow_file_transfer {
-                    if let Ok(init) = serde_json::from_slice::<FileUploadInit>(mbody) {
-                        let def_dir = self.store.state().settings.file_save_dir;
-                        let _ = sess.file_manager.lock().unwrap().init_upload(&init, &def_dir);
+                if let Ok(init) = serde_json::from_slice::<FileUploadInit>(mbody) {
+                    let settings = self.store.state().settings;
+                    if !settings.allow_file_transfer {
+                        queue_file_complete(sess, file_failure(init.transfer_id, "电脑端未开启文件传输".into()));
+                    } else if let Err(e) = sess.file_manager.lock().unwrap().init_upload(&init, &settings.file_save_dir) {
+                        queue_file_complete(sess, file_failure(init.transfer_id, format!("无法开始上传: {e}")));
                     }
                 }
             }
             ControlMsgType::FileChunk => {
-                if self.store.state().settings.allow_file_transfer {
-                    if let Ok(chunk) = serde_json::from_slice::<FileChunkMsg>(mbody) {
-                        let _ = sess.file_manager.lock().unwrap().write_upload_chunk(&chunk);
+                if let Ok(chunk) = serde_json::from_slice::<FileChunkMsg>(mbody) {
+                    let mut manager = sess.file_manager.lock().unwrap();
+                    if manager.has_upload(&chunk.transfer_id) {
+                        let result = if self.store.state().settings.allow_file_transfer {
+                            manager.write_upload_chunk(&chunk)
+                        } else {
+                            Err(anyhow!("电脑端已关闭文件传输"))
+                        };
+                        if let Err(e) = result {
+                            manager.cancel_upload(&chunk.transfer_id);
+                            queue_file_complete(sess, file_failure(chunk.transfer_id, format!("上传中断: {e}")));
+                        }
                     }
                 }
             }
             ControlMsgType::FileComplete => {
-                if self.store.state().settings.allow_file_transfer {
-                    if let Ok(done) = serde_json::from_slice::<FileCompleteMsg>(mbody) {
-                        let res = sess.file_manager.lock().unwrap().finalize_upload(&done);
-                        if let Ok(p) = encode_control_payload(ControlMsgType::FileComplete, &res) {
-                            sess.arq_file.lock().unwrap().queue_message(&p);
+                if let Ok(done) = serde_json::from_slice::<FileCompleteMsg>(mbody) {
+                    if !done.ok {
+                        let mut download = sess.file_download.lock().unwrap();
+                        if download.as_ref().is_some_and(|job| job.transfer_id == done.transfer_id) {
+                            *download = None;
                         }
+                    }
+                    let mut manager = sess.file_manager.lock().unwrap();
+                    if manager.has_upload(&done.transfer_id) {
+                        let res = if self.store.state().settings.allow_file_transfer {
+                            manager.finalize_upload(&done)
+                        } else {
+                            manager.cancel_upload(&done.transfer_id);
+                            file_failure(done.transfer_id, "电脑端已关闭文件传输".into())
+                        };
+                        queue_file_complete(sess, res);
                     }
                 }
             }
@@ -1382,6 +1672,8 @@ impl HostServer {
                         let sess_weak = Arc::downgrade(sess);
                         if let Ok(term) = RemoteTerminalSession::spawn(
                             req.term_id,
+                            req.cols,
+                            req.rows,
                             req.shell.as_deref(),
                             move |tid, bytes| {
                                 if let Some(s) = sess_weak.upgrade() {
@@ -1396,6 +1688,15 @@ impl HostServer {
                             },
                         ) {
                             sess.terminals.lock().unwrap().insert(req.term_id, term);
+                        }
+                    }
+                }
+            }
+            ControlMsgType::TerminalResize => {
+                if self.store.state().settings.allow_terminal {
+                    if let Ok(rz) = serde_json::from_slice::<TerminalResizeMsg>(mbody) {
+                        if let Some(term) = sess.terminals.lock().unwrap().get(&rz.term_id) {
+                            let _ = term.resize(rz.cols, rz.rows);
                         }
                     }
                 }
@@ -1451,7 +1752,7 @@ impl HostServer {
         if let Some(mut worker) = sess.stream_worker.lock().unwrap().take() {
             worker.stop();
         }
-        // Always clear privacy curtain & restore physical audio + allow display sleep on disconnect
+        // Always clear privacy curtain, restore physical audio, and allow display sleep on disconnect
         disable_privacy_curtain();
         lumadesk_audio::mute::restore_original_audio_endpoint();
         unsafe {
@@ -1518,6 +1819,42 @@ async fn flush_pending_arq(
     }
 }
 
+fn queue_file_complete(sess: &ActiveSession, done: FileCompleteMsg) {
+    if let Ok(payload) = encode_control_payload(ControlMsgType::FileComplete, &done) {
+        sess.arq_file.lock().unwrap().queue_message(&payload);
+    }
+}
+
+fn queue_stream_error(sess: &ActiveSession, message: &str) {
+    let notice = lumadesk_proto::control::HostNoticeMsg {
+        code: "ERR_STREAM".into(),
+        message: message.into(),
+    };
+    if let Ok(payload) = encode_control_payload(ControlMsgType::HostNotice, &notice) {
+        sess.arq_control.lock().unwrap().queue_message(&payload);
+    }
+}
+
+fn cancel_download(sess: &ActiveSession) {
+    if let Some(job) = sess.file_download.lock().unwrap().take() {
+        queue_file_complete(sess, file_failure(job.transfer_id, "电脑端已关闭文件传输".into()));
+    }
+}
+
+fn queue_download_message(sess: &ActiveSession) {
+    let mut download = sess.file_download.lock().unwrap();
+    if let Some(job) = download.as_mut() {
+        let mut arq = sess.arq_file.lock().unwrap();
+        if arq.pending_count() == 0 {
+            match job.next_message() {
+                Ok(Some(payload)) => arq.queue_message(&payload),
+                Ok(None) => {}
+                Err(_) => *download = None,
+            }
+        }
+    }
+}
+
 async fn flush_active_arq(
     sess: &ActiveSession,
     udp_socket: &UdpSocket,
@@ -1527,8 +1864,8 @@ async fn flush_active_arq(
     let peer = *sess.client_addr.lock().unwrap();
     let mut to_send = Vec::new();
     to_send.extend(sess.arq_control.lock().unwrap().poll_transmit(now));
-    to_send.extend(sess.arq_file.lock().unwrap().poll_transmit(now));
     to_send.extend(sess.arq_terminal.lock().unwrap().poll_transmit(now));
+    to_send.extend(sess.arq_file.lock().unwrap().poll_transmit(now));
 
     for pkt in to_send {
         let seq = sess.tx_seq.next(UdpChannel::ReliableControl);
@@ -1550,7 +1887,9 @@ struct StreamPipelineHandle {
     target_bitrate_kbps: Arc<AtomicU32>,
     target_fps: Arc<AtomicU32>,
     video_thread: Option<std::thread::JoinHandle<()>>,
+    pacer_thread: Option<std::thread::JoinHandle<()>>,
     audio_capturer: Option<AudioCapturer>,
+    applied_stream_settings: bool,
 }
 
 impl StreamPipelineHandle {
@@ -1562,6 +1901,13 @@ impl StreamPipelineHandle {
         if let Some(h) = self.video_thread.take() {
             let _ = h.join();
         }
+        if let Some(h) = self.pacer_thread.take() {
+            let _ = h.join();
+        }
+        if std::mem::take(&mut self.applied_stream_settings) {
+            disable_privacy_curtain();
+            lumadesk_audio::mute::restore_original_audio_endpoint();
+        }
     }
 }
 
@@ -1572,11 +1918,48 @@ impl Drop for StreamPipelineHandle {
 }
 
 struct VideoInitMeta {
+    width: u32,
+    height: u32,
+    rect: lumadesk_capture::RECT,
     encoder_name: String,
     codec: String,
     hdr10: bool,
     yuv444: bool,
     full_range: bool,
+}
+
+/// Fit the full desktop inside the stream bounds without changing the monitor or input mapping.
+fn fit_stream_resolution(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> Result<(u32, u32)> {
+    let w = if max_w == 0 { src_w } else { max_w.min(src_w) };
+    let h = if max_h == 0 { src_h } else { max_h.min(src_h) };
+    if w == 0 || h == 0 {
+        return Err(anyhow!("display has no usable resolution"));
+    }
+
+    let (w, h) = if u64::from(w) * u64::from(src_h) <= u64::from(h) * u64::from(src_w) {
+        (w, (u64::from(w) * u64::from(src_h) / u64::from(src_w)) as u32)
+    } else {
+        ((u64::from(h) * u64::from(src_w) / u64::from(src_h)) as u32, h)
+    };
+    let (w, h) = (w & !1, h & !1);
+    if w < 320 || h < 240 {
+        return Err(anyhow!("stream resolution {w}x{h} is below the encoder minimum"));
+    }
+    Ok((w, h))
+}
+
+fn scale_bgra(src: &[u8], src_size: (usize, usize), dst: &mut Vec<u8>, dst_size: (usize, usize)) {
+    let (src_w, src_h) = src_size;
+    let (dst_w, dst_h) = dst_size;
+    dst.resize(dst_w * dst_h * 4, 0);
+    for y in 0..dst_h {
+        let row = (y * src_h / dst_h) * src_w;
+        for x in 0..dst_w {
+            let from = (row + x * src_w / dst_w) * 4;
+            let to = (y * dst_w + x) * 4;
+            dst[to..to + 4].copy_from_slice(&src[from..from + 4]);
+        }
+    }
 }
 
 fn start_stream_pipeline(
@@ -1586,17 +1969,7 @@ fn start_stream_pipeline(
     udp_socket: Arc<UdpSocket>,
     turn_mgr: TurnRelayManager,
 ) -> Result<(StreamStartedResponse, StreamPipelineHandle, lumadesk_capture::RECT)> {
-    // Keep display awake while remote streaming is active (prevents idle black screen)
-    unsafe {
-        SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
-    }
     let st_settings = store.state().settings;
-    if st_settings.privacy_mode != "off" {
-        apply_privacy_mode(&st_settings.privacy_mode);
-    }
-    if st_settings.host_mute_enabled {
-        let _ = lumadesk_audio::mute::enable_host_mute();
-    }
     let displays = enumerate_displays()?;
     let target = displays
         .iter()
@@ -1605,19 +1978,8 @@ fn start_stream_pipeline(
         .ok_or_else(|| anyhow!("no display available"))?
         .clone();
 
-    let src_w = target.info.width;
-    let src_h = target.info.height;
-    let out_w = if req.width == 0 {
-        src_w
-    } else {
-        req.width.min(src_w)
-    } & !1;
-    let out_h = if req.height == 0 {
-        src_h
-    } else {
-        req.height.min(src_h)
-    } & !1;
-    let fps = req.fps.clamp(15, store.state().settings.max_fps.max(30));
+    fit_stream_resolution(target.info.width, target.info.height, req.width, req.height)?;
+    let fps = req.fps.clamp(15, st_settings.max_fps.clamp(30, 144));
     let bitrate_kbps = req.bitrate_kbps.clamp(1500, 120_000);
     let codec_pref = if req.codec.is_empty() || req.codec.eq_ignore_ascii_case("auto") {
         st_settings.default_codec.as_str()
@@ -1638,23 +2000,25 @@ fn start_stream_pipeline(
     }) | (if req.hdr10 { VIDEO_FLAG_HDR10 } else { 0 })
         | (if req.yuv444 { VIDEO_FLAG_YUV444 } else { 0 });
 
+    *sess.recovery.lock().unwrap() = FrameRecovery::None;
+    *sess.network_feedback.lock().unwrap() = None;
     let stop_flag = Arc::new(AtomicBool::new(false));
     let target_bitrate = Arc::new(AtomicU32::new(bitrate_kbps));
     let target_fps = Arc::new(AtomicU32::new(fps));
-
-    enum OutboundUdpJob {
-        Single(Vec<u8>),
-        PacedBatch(Vec<Vec<u8>>),
-    }
+    let effective_bitrate = Arc::new(AtomicU32::new(bitrate_kbps));
 
     // Stage 1 (B4 Fix): Dedicated high-resolution OS sender thread replacing `tokio::time::sleep(160us)`.
     // Eliminates Windows 1..15.6ms async timer jitter on large IDR keyframes.
-    let (pkt_tx, pkt_rx) = std::sync::mpsc::sync_channel::<OutboundUdpJob>(512);
-    {
+    let (single_tx, single_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(16);
+    let (video_tx, video_rx) = std::sync::mpsc::sync_channel::<Vec<Vec<u8>>>(1);
+    let queued_video = Arc::new(AtomicBool::new(false));
+    let pacer_thread = {
         let sock = udp_socket.clone();
         let s_ref = sess.clone();
         let pacer_stop = stop_flag.clone();
         let pacer_turn = turn_mgr.clone();
+        let pacer_br = effective_bitrate.clone();
+        let queued = queued_video.clone();
         std::thread::Builder::new()
             .name("strata-udp-pacer".to_string())
             .spawn(move || {
@@ -1683,36 +2047,60 @@ fn start_stream_pipeline(
                     }
                 };
 
+                let burst_cap: f64 = 12_288.0;
+                let mut bucket_bytes: f64 = burst_cap;
+                let mut last_refill = Instant::now();
+
                 while !pacer_stop.load(Ordering::Relaxed) {
-                    let Ok(job) = pkt_rx.recv_timeout(Duration::from_millis(50)) else {
-                        continue;
-                    };
                     let peer = *s_ref.client_addr.lock().unwrap();
-                    match job {
-                        OutboundUdpJob::Single(pkt) => send_now(&pkt, peer),
-                        OutboundUdpJob::PacedBatch(batch) => {
-                            let total = batch.len();
-                            let chunk_sz = if total > 24 { 4 } else { total.max(1) };
-                            // Spread large IDR bursts cleanly across ~2ms with <0.05ms precision
-                            let pace_us = if total > 64 {
-                                120u64
-                            } else if total > 24 {
-                                70u64
-                            } else {
-                                0u64
-                            };
-                            for (idx, pkt) in batch.into_iter().enumerate() {
-                                send_now(&pkt, peer);
-                                if pace_us > 0 && (idx + 1) % chunk_sz == 0 && idx + 1 < total {
-                                    spin_wait_us(pace_us);
-                                }
-                            }
+                    if let Ok(pkt) = single_rx.try_recv() {
+                        send_now(&pkt, peer);
+                    }
+                    let batch = match video_rx.recv_timeout(Duration::from_millis(2)) {
+                        Ok(batch) => batch,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+                    queued.store(false, Ordering::Release);
+                    let kbps = pacer_br.load(Ordering::Relaxed).clamp(1500, 120_000) as f64;
+                    let rate_bps = (kbps * 1000.0 / 8.0) * 1.35;
+                    for pkt in batch {
+                        if pacer_stop.load(Ordering::Relaxed) {
+                            break;
                         }
+                        if let Ok(priority) = single_rx.try_recv() {
+                            send_now(&priority, peer);
+                        }
+                        let need = pkt.len() as f64;
+                        loop {
+                            let now = Instant::now();
+                            let elapsed = now.duration_since(last_refill).as_secs_f64();
+                            last_refill = now;
+                            bucket_bytes = (bucket_bytes + elapsed * rate_bps).min(burst_cap);
+                            if bucket_bytes >= need || pacer_stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let wait_us = ((need - bucket_bytes) / rate_bps * 1_000_000.0).ceil();
+                            spin_wait_us((wait_us as u64).min(500));
+                        }
+                        if pacer_stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        bucket_bytes -= need;
+                        send_now(&pkt, peer);
                     }
                 }
-            })
-            .ok();
-    }
+            })?
+    };
+    let mut handle = StreamPipelineHandle {
+        stop_flag: stop_flag.clone(),
+        target_bitrate_kbps: target_bitrate.clone(),
+        target_fps: target_fps.clone(),
+        video_thread: None,
+        pacer_thread: Some(pacer_thread),
+        audio_capturer: None,
+        applied_stream_settings: false,
+    };
 
     // Stage 1 (B3 Fix): Default to pure-Rust 10ms Opus (~150B/pkt << 1200B MTU).
     // Even optional lossless PCM is split into two 5ms packets (960B + 52B = 1012B <= 1200B MTU)!
@@ -1736,20 +2124,20 @@ fn start_stream_pipeline(
         "pcm".to_string()
     };
 
-    let audio_capturer = if audio_codec_str != "none" {
-        let a_tx = pkt_tx.clone();
+    let audio_tx = single_tx.clone();
+    let audio_stop = stop_flag.clone();
+    let start_audio_capture = || if audio_codec_str != "none" {
+        let a_tx = audio_tx;
         let a_sess = sess.clone();
         let a_store = store.clone();
         let mode = audio_codec_str.clone();
-        let mut audio_frame_id = 0u32;
         match AudioCapturer::start(move |pcm_samples| {
-            if !a_store.state().settings.audio_enabled {
+            if audio_stop.load(Ordering::Relaxed) || !a_store.state().settings.audio_enabled {
                 return;
             }
-            let mut emit_audio = |codec: AudioCodecId, sample_count: u16, data: Vec<u8>| {
-                audio_frame_id = audio_frame_id.wrapping_add(1);
+            let emit_audio = |codec: AudioCodecId, sample_count: u16, data: Vec<u8>| {
                 let pkt = AudioPacket {
-                    frame_id: audio_frame_id,
+                    frame_id: a_sess.next_audio_frame_id.fetch_add(1, Ordering::Relaxed),
                     timestamp_us: now_us(),
                     codec,
                     channels: TARGET_CHANNELS,
@@ -1766,7 +2154,7 @@ fn start_stream_pipeline(
                     seq,
                     &pkt.encode(),
                 ) {
-                    let _ = a_tx.try_send(OutboundUdpJob::Single(sealed));
+                    let _ = a_tx.try_send(sealed);
                 }
             };
 
@@ -1814,7 +2202,6 @@ fn start_stream_pipeline(
     let v_fps = target_fps.clone();
     let v_store = store.clone();
     let v_sess = sess.clone();
-    let v_tx = pkt_tx;
     let disp_idx = target.info.index;
     let full_range = req.full_range_sdr;
     let nv_caps = lumadesk_encode::nvenc_native::probe_native_nvenc_capabilities();
@@ -1827,20 +2214,28 @@ fn start_stream_pipeline(
 
     let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<VideoInitMeta, String>>(1);
 
-    let video_thread = std::thread::Builder::new()
+    handle.video_thread = Some(std::thread::Builder::new()
         .name("lumadesk-video".to_string())
         .spawn(move || {
             let send_single = |pkt: Vec<u8>| {
-                let _ = v_tx.try_send(OutboundUdpJob::Single(pkt));
+                let _ = single_tx.try_send(pkt);
             };
             let send_batch = |batch: Vec<Vec<u8>>| {
-                let _ = v_tx.try_send(OutboundUdpJob::PacedBatch(batch));
+                if queued_video.swap(true, Ordering::AcqRel) {
+                    return false;
+                }
+                if video_tx.try_send(batch).is_err() {
+                    queued_video.store(false, Ordering::Release);
+                    return false;
+                }
+                true
             };
+            unsafe {
+                SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+            }
             if let Err(e) = run_video_pipeline(
                 disp_idx,
                 codec_id,
-                out_w,
-                out_h,
                 req.width,
                 req.height,
                 fec_enabled,
@@ -1849,9 +2244,11 @@ fn start_stream_pipeline(
                 req_yuv444,
                 hw_cursor,
                 extra_flags,
-                v_stop,
+                v_stop.clone(),
                 v_br,
                 v_fps,
+                effective_bitrate,
+                &queued_video,
                 v_store,
                 v_sess,
                 &send_single,
@@ -1859,17 +2256,35 @@ fn start_stream_pipeline(
                 Some(init_tx),
             ) {
                 error!("Video pipeline stopped with error: {e:#}");
+                v_stop.store(true, Ordering::Relaxed);
             }
-        })?;
+            unsafe {
+                SetThreadExecutionState(ES_CONTINUOUS);
+            }
+        })?);
 
     let meta = init_rx
         .recv_timeout(Duration::from_secs(6))
         .map_err(|_| anyhow!("video pipeline init timeout"))?
         .map_err(|msg| anyhow!(msg))?;
 
+    handle.applied_stream_settings = true;
+    if st_settings.privacy_mode != "off" {
+        apply_privacy_mode(&st_settings.privacy_mode);
+    }
+    if st_settings.host_mute_enabled {
+        let _ = lumadesk_audio::mute::enable_host_mute();
+    }
+    handle.audio_capturer = start_audio_capture();
+    let audio_codec_str = if handle.audio_capturer.is_some() {
+        audio_codec_str
+    } else {
+        "none".to_string()
+    };
+
     let started = StreamStartedResponse {
-        width: out_w,
-        height: out_h,
+        width: meta.width,
+        height: meta.height,
         fps,
         codec: meta.codec,
         audio_codec: audio_codec_str,
@@ -1881,23 +2296,13 @@ fn start_stream_pipeline(
         yuv444: meta.yuv444,
     };
 
-    let handle = StreamPipelineHandle {
-        stop_flag,
-        target_bitrate_kbps: target_bitrate,
-        target_fps,
-        video_thread: Some(video_thread),
-        audio_capturer,
-    };
-
-    Ok((started, handle, target.rect))
+    Ok((started, handle, meta.rect))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_video_pipeline<F1, F2>(
     display_index: u32,
-    mut codec_id: VideoCodecId,
-    mut out_w: u32,
-    mut out_h: u32,
+    requested_codec: VideoCodecId,
     req_w: u32,
     req_h: u32,
     fec_enabled: bool,
@@ -1909,6 +2314,8 @@ fn run_video_pipeline<F1, F2>(
     stop_flag: Arc<AtomicBool>,
     target_bitrate: Arc<AtomicU32>,
     target_fps: Arc<AtomicU32>,
+    effective_bitrate: Arc<AtomicU32>,
+    queued_video: &AtomicBool,
     store: HostStateStore,
     sess: Arc<ActiveSession>,
     send_single: &F1,
@@ -1917,52 +2324,66 @@ fn run_video_pipeline<F1, F2>(
 ) -> Result<()>
 where
     F1: Fn(Vec<u8>),
-    F2: Fn(Vec<Vec<u8>>),
+    F2: Fn(Vec<Vec<u8>>) -> bool,
 {
-    let mut capturer = match ScreenCapturer::new(display_index) {
-        Ok(c) => c,
-        Err(e) => {
-            if let Some(tx) = init_tx {
-                let _ = tx.send(Err(format!("{e:#}")));
-            }
-            return Err(e);
-        }
-    };
     let init_fps = target_fps.load(Ordering::Relaxed);
     let init_br = target_bitrate.load(Ordering::Relaxed);
 
-    let build_encoder = |cap: &ScreenCapturer,
-                         cid: &mut VideoCodecId,
-                         ow: u32,
-                         oh: u32,
-                         br: u32,
-                         fps: u32|
-     -> Result<VideoEncoder> {
-        let make_cfg = |codec: VideoCodecId| EncoderConfig {
-            codec,
-            src_width: cap.target.info.width,
-            src_height: cap.target.info.height,
-            out_width: ow,
-            out_height: oh,
-            fps,
-            bitrate_kbps: br,
-            full_range,
-            hdr10,
-            yuv444,
+    let build_path = |try_hdr, br, fps| -> Result<_> {
+        let mut cap = ScreenCapturer::new_with_hdr(display_index, try_hdr)?;
+        let build = |cap: &ScreenCapturer, codec, hdr| -> Result<_> {
+            let src_width = cap.target.info.width;
+            let src_height = cap.target.info.height;
+            let (ow, oh) = fit_stream_resolution(src_width, src_height, req_w, req_h)?;
+            let config = EncoderConfig {
+                codec,
+                src_width,
+                src_height,
+                out_width: ow,
+                out_height: oh,
+                fps,
+                bitrate_kbps: br,
+                full_range,
+                hdr10: hdr,
+                yuv444,
+            };
+            let encoder = VideoEncoder::new(config, Some(&cap.device), Some(&cap.context))?;
+            Ok((encoder, ow, oh))
         };
-        match VideoEncoder::new(make_cfg(*cid), Some(&cap.device), Some(&cap.context)) {
-            Ok(enc) => Ok(enc),
-            Err(e) if *cid == VideoCodecId::Hevc => {
-                warn!("HEVC encoder init failed ({e}), automatically falling back to H.264");
-                *cid = VideoCodecId::H264;
-                VideoEncoder::new(make_cfg(*cid), Some(&cap.device), Some(&cap.context))
+
+        if try_hdr {
+            let hdr_path = (|| -> Result<_> {
+                if !matches!(cap.capture_frame(300)?, CaptureResult::Frame(_)) || !cap.has_fp16_frame() {
+                    return Err(anyhow!("desktop capture did not provide an FP16 surface"));
+                }
+                let (mut encoder, w, h) = build(&cap, requested_codec, true)?;
+                if !encoder.is_hdr10 {
+                    return Err(anyhow!("native HDR10 encoder unavailable"));
+                }
+                encoder.validate_hdr_capture(&cap.last_frame().context("missing FP16 frame")?)?;
+                Ok((encoder, w, h))
+            })();
+            match hdr_path {
+                Ok((encoder, w, h)) => return Ok((cap, encoder, requested_codec, w, h)),
+                Err(e) => warn!("HDR capture path unavailable ({e:#}), using SDR"),
             }
-            Err(e) => Err(e),
+            drop(cap);
+            cap = ScreenCapturer::new(display_index)?;
         }
+        let (encoder, codec, w, h) = match build(&cap, requested_codec, false) {
+            Ok((encoder, w, h)) => (encoder, requested_codec, w, h),
+            Err(e) if requested_codec == VideoCodecId::Hevc => {
+                warn!("HEVC encoder init failed ({e}), automatically falling back to H.264");
+                let (encoder, w, h) = build(&cap, VideoCodecId::H264, false)?;
+                (encoder, VideoCodecId::H264, w, h)
+            }
+            Err(e) => return Err(e),
+        };
+        Ok((cap, encoder, codec, w, h))
     };
 
-    let mut encoder = match build_encoder(&capturer, &mut codec_id, out_w, out_h, init_br, init_fps) {
-        Ok(enc) => enc,
+    let (mut capturer, mut encoder, mut codec_id, mut out_w, mut out_h) = match build_path(hdr10, init_br, init_fps) {
+        Ok(path) => path,
         Err(e) => {
             if let Some(tx) = init_tx {
                 let _ = tx.send(Err(format!("{e:#}")));
@@ -1994,6 +2415,9 @@ where
     });
     if let Some(tx) = init_tx {
         let _ = tx.send(Ok(VideoInitMeta {
+            width: out_w,
+            height: out_h,
+            rect: capturer.target.rect,
             encoder_name: encoder.encoder_name.clone(),
             codec: codec_str,
             hdr10: encoder.is_hdr10,
@@ -2002,15 +2426,18 @@ where
         }));
     }
 
-    let mut frame_id = 0u32;
+    sess.recent_shards.lock().unwrap().clear();
     let mut last_applied_br = init_br;
+    let mut last_applied_fps = init_fps;
     let mut gcc = GccRateController::new(init_br);
+    let mut last_feedback_at = None;
     let mut frame_timer = HighResFrameTimer::new();
     let mut stat_window_start = Instant::now();
     let mut stat_frames = 0u32;
     let mut stat_bytes = 0usize;
     let mut stat_encode_ms_sum = 0.0f64;
     let mut cpu_bgra_fallback = Vec::new();
+    let mut scaled_bgra_fallback = Vec::new();
     let mut cpu_nv12_fallback = Vec::new();
     let mut last_frame_sent = Instant::now();
 
@@ -2021,30 +2448,53 @@ where
         let frame_interval = Duration::from_micros(1_000_000 / cur_fps as u64);
 
         let requested_br = target_bitrate.load(Ordering::Relaxed);
-        let loss_pct = sess.loss_pct_x100.load(Ordering::Relaxed) as f32 / 100.0;
-        let delay_grad = sess.delay_grad_x100.load(Ordering::Relaxed) as f32 / 100.0;
-        let effective_br = gcc.update(requested_br, loss_pct, delay_grad);
+        let feedback = (*sess.network_feedback.lock().unwrap())
+            .filter(|sample| sample.received_at.elapsed() < Duration::from_secs(3));
+        let loss_pct = feedback.map_or(0.0, |sample| sample.loss_pct);
+        let effective_br = match feedback {
+            Some(sample) if Some(sample.received_at) != last_feedback_at => {
+                last_feedback_at = Some(sample.received_at);
+                gcc.update(requested_br, sample.loss_pct, sample.delay_gradient_ms)
+            }
+            _ => gcc.limit_to(requested_br),
+        };
+        effective_bitrate.store(effective_br, Ordering::Relaxed);
 
-        if effective_br.abs_diff(last_applied_br) >= 500 {
-            encoder.set_bitrate_kbps(effective_br);
+        if effective_br < last_applied_br || effective_br - last_applied_br >= 500 || cur_fps != last_applied_fps {
+            encoder.set_bitrate_and_fps(effective_br, cur_fps);
             last_applied_br = effective_br;
+            last_applied_fps = cur_fps;
         }
 
-        let need_keyframe = sess.keyframe_requested.swap(false, Ordering::Relaxed);
-        if need_keyframe {
-            encoder.force_keyframe();
+        let encode_ready = !queued_video.load(Ordering::Acquire);
+        let (recovery, need_keyframe) = if encode_ready {
+            (
+                std::mem::take(&mut *sess.recovery.lock().unwrap()),
+                sess.keyframe_requested.swap(false, Ordering::Relaxed),
+            )
         } else {
-            let rfi_ts = sess.rfi_invalidate_ts.swap(0, Ordering::Relaxed);
-            if rfi_ts != 0 && !encoder.invalidate_ref_frame(rfi_ts) {
-                encoder.force_keyframe();
+            (FrameRecovery::None, false)
+        };
+        let refresh_frame = need_keyframe || !matches!(recovery, FrameRecovery::None);
+        if need_keyframe
+            || match recovery {
+                FrameRecovery::None => false,
+                FrameRecovery::Invalidate(timestamp) => !encoder.invalidate_ref_frame(timestamp),
+                FrameRecovery::Keyframe => true,
             }
+        {
+            encoder.force_keyframe();
         }
 
         let timeout_ms = (frame_interval.as_millis() as u32).clamp(3, 16);
-        let tex_opt = match capturer.capture_frame(timeout_ms)? {
+        let mut captured = capturer.capture_frame(timeout_ms)?;
+        if matches!(captured, CaptureResult::Frame(_)) && encoder.is_hdr10 != capturer.has_fp16_frame() {
+            captured = CaptureResult::DeviceLost;
+        }
+        let tex_opt = match captured {
             CaptureResult::Frame(t) => Some(t),
             CaptureResult::Timeout => {
-                if need_keyframe || last_frame_sent.elapsed() > Duration::from_millis(180) {
+                if refresh_frame || last_frame_sent.elapsed() > Duration::from_millis(180) {
                     capturer.last_frame()
                 } else {
                     None
@@ -2052,19 +2502,21 @@ where
             }
             CaptureResult::DeviceLost => {
                 warn!("GPU DeviceLost/resolution change detected, rebuilding ScreenCapturer + VideoEncoder cleanly...");
+                drop(encoder);
+                drop(capturer);
                 std::thread::sleep(Duration::from_millis(250));
-                if let Ok(new_cap) = ScreenCapturer::new(display_index) {
-                    let nw = new_cap.target.info.width;
-                    let nh = new_cap.target.info.height;
-                    let next_w = if req_w == 0 { nw } else { req_w.min(nw) } & !1;
-                    let next_h = if req_h == 0 { nh } else { req_h.min(nh) } & !1;
-                    if let Ok(new_enc) =
-                        build_encoder(&new_cap, &mut codec_id, next_w, next_h, last_applied_br, cur_fps)
-                    {
+                match build_path(hdr10, last_applied_br, cur_fps)
+                    .or_else(|_| {
+                        std::thread::sleep(Duration::from_millis(250));
+                        build_path(false, last_applied_br, cur_fps)
+                    }) {
+                    Ok((new_cap, new_enc, new_codec, next_w, next_h)) => {
                         out_w = next_w;
                         out_h = next_h;
+                        codec_id = new_codec;
                         capturer = new_cap;
                         encoder = new_enc;
+                        *sess.active_display_rect.lock().unwrap() = capturer.target.rect;
                         extra_flags = (if full_range && !encoder.is_hdr10 {
                             VIDEO_FLAG_FULL_RANGE
                         } else {
@@ -2073,12 +2525,16 @@ where
                             | (if encoder.is_yuv444 { VIDEO_FLAG_YUV444 } else { 0 });
                         store.update_telemetry(|t| {
                             t.encoder_name = encoder.encoder_name.clone();
+                            t.codec = if codec_id == VideoCodecId::Hevc { "HEVC" } else { "H.264" }.to_owned();
                             t.width = out_w;
                             t.height = out_h;
                         });
+                        sess.recent_shards.lock().unwrap().clear();
+                        *sess.recovery.lock().unwrap() = FrameRecovery::None;
                         encoder.force_keyframe();
                         frame_timer.reset();
                     }
+                    Err(e) => return Err(e.context("video pipeline rebuild failed")),
                 }
                 None
             }
@@ -2122,31 +2578,33 @@ where
             }
         }
 
-        if let Some(tex) = tex_opt {
+        if let Some(tex) = tex_opt.filter(|_| encode_ready) {
             let t_enc = Instant::now();
             let ts_us = now_us();
             let encoded_frames = match encoder.encode_d3d11_texture(&capturer.context, &tex, ts_us)
             {
                 Ok(v) => v,
-                Err(_) => {
+                Err(e) if !encoder.is_hdr10 && !encoder.is_yuv444 => {
                     let (w, h) = capturer.copy_to_cpu_bgra(&tex, &mut cpu_bgra_fallback)?;
-                    if w == out_w && h == out_h {
-                        bgra_to_nv12_cpu(
-                            &cpu_bgra_fallback,
-                            w as usize,
-                            h as usize,
-                            &mut cpu_nv12_fallback,
-                        );
-                        encoder.encode_nv12(&cpu_nv12_fallback, ts_us)?
+                    let bgra = if w == out_w && h == out_h {
+                        &cpu_bgra_fallback
                     } else {
-                        Vec::new()
-                    }
+                        scale_bgra(
+                            &cpu_bgra_fallback, (w as usize, h as usize),
+                            &mut scaled_bgra_fallback, (out_w as usize, out_h as usize),
+                        );
+                        &scaled_bgra_fallback
+                    };
+                    bgra_to_nv12_cpu(bgra, out_w as usize, out_h as usize, &mut cpu_nv12_fallback);
+                    encoder.encode_nv12(&cpu_nv12_fallback, ts_us)
+                        .with_context(|| format!("GPU encoding failed ({e:#}) and CPU fallback failed"))?
                 }
+                Err(e) => return Err(e.context("advanced video encoding failed")),
             };
             let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
 
             for ef in encoded_frames {
-                frame_id = frame_id.wrapping_add(1);
+                let frame_id = sess.next_video_frame_id.fetch_add(1, Ordering::Relaxed);
                 stat_frames += 1;
                 stat_bytes += ef.data.len();
                 stat_encode_ms_sum += enc_ms;
@@ -2165,7 +2623,7 @@ where
                 sess.recent_shards
                     .lock()
                     .unwrap()
-                    .insert(frame_id, shards.clone());
+                    .insert(frame_id, ef.timestamp_us, shards.clone());
 
                 let mut batch = Vec::with_capacity(shards.len());
                 for shard in shards {
@@ -2180,7 +2638,9 @@ where
                     )?;
                     batch.push(sealed);
                 }
-                send_batch(batch);
+                if !send_batch(batch) {
+                    sess.keyframe_requested.store(true, Ordering::Relaxed);
+                }
             }
         }
 
@@ -2258,6 +2718,45 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod stream_pipeline_tests {
+    use super::*;
+
+    #[test]
+    fn stream_size_preserves_desktop_aspect_and_even_encoder_bounds() {
+        assert_eq!(fit_stream_resolution(3840, 2160, 1920, 1200).unwrap(), (1920, 1080));
+        assert_eq!(fit_stream_resolution(1080, 1920, 1280, 720).unwrap(), (404, 720));
+        assert_eq!(fit_stream_resolution(1921, 1081, 0, 0).unwrap(), (1920, 1080));
+        assert_eq!(fit_stream_resolution(3440, 1440, 0, 720).unwrap(), (1720, 720));
+        assert!(fit_stream_resolution(1920, 1080, 300, 240).is_err());
+        assert!(fit_stream_resolution(0, 1080, 0, 0).is_err());
+
+        let mut scaled = Vec::new();
+        scale_bgra(&[1, 2, 3, 4, 5, 6, 7, 8], (2, 1), &mut scaled, (1, 1));
+        assert_eq!(scaled, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn recovery_tracks_exact_timestamps_and_resets_across_video_paths() {
+        let mut cache = RecentShardsCache::new();
+        for id in 1..=90 {
+            cache.insert(id, u64::from(id) * 7_231, Vec::new());
+        }
+        assert_eq!(cache.evicted_timestamp_for(78), Some(78 * 7_231));
+        assert_eq!(cache.evicted_timestamp_for(79), None);
+        assert_eq!(cache.evicted_timestamp_for(14), None);
+        let mut recovery = FrameRecovery::None;
+        let lost = cache.evicted_timestamp_for(78).unwrap();
+        recovery.record(lost);
+        recovery.record(lost);
+        assert!(matches!(recovery, FrameRecovery::Invalidate(timestamp) if timestamp == lost));
+        recovery.record(cache.evicted_timestamp_for(77).unwrap());
+        assert!(matches!(recovery, FrameRecovery::Keyframe));
+        cache.clear();
+        assert_eq!(cache.evicted_timestamp_for(78), None);
+    }
 }
 
 #[cfg(test)]
@@ -2386,3 +2885,8 @@ mod gate3_mtu_tests {
         );
     }
 }
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod test_udp_client;
+#[cfg(test)]
+mod loopback_tests;

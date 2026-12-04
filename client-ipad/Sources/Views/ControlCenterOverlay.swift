@@ -319,7 +319,7 @@ struct ControlCenterOverlay: View {
                 ) {
                     StrataHaptics.light()
                     audioMutedLocal.toggle()
-                    if audioMutedLocal { session.audioPlayer.stop() } else { session.audioPlayer.start() }
+                    session.setLocalAudioMuted(audioMutedLocal)
                 }
 
                 if zoomScale > 1.05 {
@@ -813,12 +813,19 @@ struct ControlCenterOverlay: View {
             sectionLabel("声音开关")
             toggleRow("手机/平板端静音", isOn: $audioMutedLocal)
                 .onChange(of: audioMutedLocal) { muted in
-                    if muted { session.audioPlayer.stop() } else { session.audioPlayer.start() }
+                    session.setLocalAudioMuted(muted)
                 }
             toggleRow("远控时电脑自动静音不外放", isOn: $hostMuteEnabled)
                 .onChange(of: hostMuteEnabled) { mute in
                     session.setHostMute(mute)
                 }
+            toggleRow("开启麦克风语音发言（实时回传电脑）", isOn: Binding(
+                get: { session.micUplinkEnabled },
+                set: { enabled in
+                    session.setMicUplinkEnabled(enabled)
+                    onNotice(enabled ? "已开启麦克风语音回传" : "已关闭麦克风语音回传")
+                }
+            ))
 
             sectionLabel("电脑屏幕防窥保护（零黑屏安全）")
             HStack(spacing: 8) {
@@ -887,7 +894,7 @@ struct ControlCenterOverlay: View {
                 isPresented = false
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { onCaptureScreenshot() }
             }
-            toolActionRow(icon: "doc.on.clipboard", tint: .orange, title: "立即同步剪贴板", subtitle: "将本机复制的文字传到电脑") {
+            toolActionRow(icon: "doc.on.clipboard", tint: .orange, title: "立即同步剪贴板", subtitle: "将本机复制的文字与图片传到电脑") {
                 session.sendClipboardFromiPad()
                 onNotice("已将本机剪贴板同步到电脑")
             }

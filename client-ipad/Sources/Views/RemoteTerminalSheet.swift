@@ -30,6 +30,15 @@ struct RemoteTerminalSheet: View {
                 // Quick command chips
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
+                        Button("Ctrl+C") {
+                            session.sendTerminalInput(termId: termId, text: "\u{03}")
+                        }
+                        .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 11)
+                        .frame(minHeight: 34)
+                        .background(LumaTheme.dangerRed.opacity(0.35), in: Capsule())
+                        .foregroundStyle(.white)
+
                         quickCmd("ipconfig")
                         quickCmd("nvidia-smi")
                         quickCmd("dir")
