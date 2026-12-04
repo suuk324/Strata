@@ -30,6 +30,10 @@ enum StrataHaptics {
         let gen = UINotificationFeedbackGenerator()
         gen.notificationOccurred(.success)
     }
+    static func warning() {
+        let gen = UINotificationFeedbackGenerator()
+        gen.notificationOccurred(.warning)
+    }
 }
 
 struct PerHostPreference: Codable, Equatable {
