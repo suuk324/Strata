@@ -15,12 +15,12 @@
       "tintColor": "#007AFF",
       "versions": [
         {
-          "version": "2.3.0",
-          "buildVersion": "5",
-          "date": "2026-12-04T02:46:33Z",
-          "localizedDescription": "Strata 叠境 v2.3.0 — 深度对标 UU 远程 4.0：无视系统竖屏锁自动横屏/翻转180°/方向锁、UU 同款紧凑毛玻璃快捷浮窗、真机画中画小窗修复、零中转原生输入法直输+磨砂PC全键盘、非线性加速触控状态机与长按圆环右键、光标放大、一键无损截屏与 Windows 一键网络初始化。",
+          "version": "2.7.0",
+          "buildVersion": "9",
+          "date": "2026-12-04T08:32:00Z",
+          "localizedDescription": "Strata 叠境 v2.7.0 — 完成 Stage 1~4 全链路重构：双栈 TURN/STUN 与 TUN 旁路穿透、UU 4.0 同款 iOS/Windows 双端体验（虚拟鼠标/5行磨砂全键盘/扫码相册识别/多屏胶囊）、真 FP16 HDR10 与 Display P3 EDR、Trendline GCC 拥塞与字节令牌桶、大文件分块零 OOM 传输与分享、Windows ConPTY UTF-8 终端（ANSI 过滤 + Ctrl+C）、双向图片剪贴板、移动端麦克风语音回传，以及 ViGEm X360 手柄与双马达震动。",
           "downloadURL": "https://github.com/suuk324/Strata/releases/latest/download/Strata.ipa",
-          "size": 4143158,
+          "size": 4323512,
           "minOSVersion": "16.0"
         }
       ],
@@ -29,6 +29,7 @@
         "privacy": {
           "NSLocalNetworkUsageDescription": "叠境 (Strata) 需要访问本地网络以发现并高速直连你的 Windows 电脑。",
           "NSCameraUsageDescription": "叠境 (Strata) 需要使用相机扫描电脑端二维码以一键安全配对。",
+          "NSMicrophoneUsageDescription": "叠境 (Strata) 仅在你主动开启语音麦克风回传时使用麦克风向电脑发送语音。",
           "NSPhotoLibraryAddUsageDescription": "叠境 (Strata) 需要将远端无损桌面截图保存到你的相册。"
         }
       }
