@@ -30,10 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, MessageBoxW, SetForegroundWindow, ShowWindow, MB_ICONERROR, MB_OK, SW_RESTORE,
 };
 
-mod session_indicator;
-
 const UI_HTML: &str = include_str!("ui.html");
-const PILL_HTML: &str = include_str!("pill.html");
 const BRAND_ICON_64_PNG: &[u8] = include_bytes!("../assets/strata_64.png");
 const TRAY_ICON_32_RGBA: &[u8] = include_bytes!("../assets/tray_icon_32x32.rgba");
 
@@ -68,6 +65,7 @@ struct UiShared {
     snapshot: Mutex<Option<HostRuntimeSnapshot>>,
     firewall_rule_ok: AtomicBool,
     ipv6_binding_disabled: AtomicBool,
+    window_visible: AtomicBool,
 }
 
 impl UiShared {
@@ -84,8 +82,11 @@ impl UiShared {
     fn get_snapshot_json(&self) -> Vec<u8> {
         let cached = self.snapshot.lock().unwrap().clone();
         let mut snap = cached.unwrap_or_else(|| build_snapshot(self));
-        // Background discovery is cached. Session state and committed settings are read live.
+        // Background discovery is cached. Session state, identity labels, PIN, and committed settings are read live.
         let state = self.server.store.state();
+        snap.pin = state.pin;
+        snap.host_name = state.host_name;
+        snap.device_code = state.device_code;
         snap.settings = state.settings;
         snap.paired_devices = state.paired_devices;
         snap.has_fixed_pin = snap.settings.fixed_pin_hash.is_some();
@@ -98,15 +99,24 @@ impl UiShared {
         } else {
             self.server.live_turn_relay_addr()
         };
-        // A cached discovery snapshot can outlive a TURN setting or allocation change.
-        if snap.network_health.turn_relay_addr != relay_addr {
-            if let Ok(mut payload) = serde_json::from_str::<PairingQrPayload>(&snap.qr_payload_json) {
+        // A cached discovery snapshot can outlive a TURN, PIN, hostname, or port change.
+        if let Ok(mut payload) = serde_json::from_str::<PairingQrPayload>(&snap.qr_payload_json) {
+            let qr_dirty = payload.turn_relay != relay_addr
+                || payload.pin != snap.pin
+                || payload.name != snap.host_name
+                || payload.port != snap.settings.media_port
+                || payload.device_code != snap.device_code;
+            if qr_dirty {
                 payload.turn_relay = relay_addr.clone();
+                payload.pin = snap.pin.clone();
+                payload.name = snap.host_name.clone();
+                payload.port = snap.settings.media_port;
+                payload.device_code = snap.device_code.clone();
                 (snap.qr_payload_json, snap.qr_svg) = render_pairing_qr(&payload);
-            } else {
-                snap.qr_payload_json.clear();
-                snap.qr_svg.clear();
             }
+        } else if snap.network_health.turn_relay_addr != relay_addr {
+            snap.qr_payload_json.clear();
+            snap.qr_svg.clear();
         }
         if let Some(addr) = &relay_addr {
             snap.network_health.ipv6_diagnostic =
@@ -252,12 +262,23 @@ fn respond_custom_protocol(
     request: wry::http::Request<Vec<u8>>,
     responder: wry::RequestAsyncResponder,
 ) {
-    let is_async_post = request.method() == wry::http::Method::POST
-        && matches!(
-            request.uri().path(),
-            "/api/disconnect" | "/api/net-self-test" | "/api/turn-test" | "/api/revoke"
-        );
-    if is_async_post {
+    // Offload all blocking, PowerShell, COM/WASAPI, or network IPC calls off the WebView2 STA thread.
+    let is_async_req = (request.method() == wry::http::Method::GET
+        && matches!(request.uri().path(), "/api/mic-status"))
+        || (request.method() == wry::http::Method::POST
+            && matches!(
+                request.uri().path(),
+                "/api/disconnect"
+                    | "/api/net-self-test"
+                    | "/api/turn-test"
+                    | "/api/revoke"
+                    | "/api/autostart"
+                    | "/api/create-shortcut"
+                    | "/api/export-diagnostics"
+                    | "/api/toggle-privacy"
+                    | "/api/toggle-input-pause"
+            ));
+    if is_async_req {
         let shared = shared.clone();
         std::thread::spawn(move || responder.respond(handle_custom_protocol(&shared, request)));
     } else {
@@ -295,9 +316,6 @@ fn handle_custom_protocol(
         ("GET", "/") | ("GET", "") => {
             build_resp(200, "text/html; charset=utf-8", UI_HTML.as_bytes().to_vec())
         }
-        ("GET", "/pill") => {
-            build_resp(200, "text/html; charset=utf-8", PILL_HTML.as_bytes().to_vec())
-        }
         ("GET", "/api/status") => {
             let json = shared.get_snapshot_json();
             build_resp(200, "application/json; charset=utf-8", json)
@@ -305,6 +323,13 @@ fn handle_custom_protocol(
         ("GET", "/api/settings") => {
             let settings = serde_json::to_vec(&server.store.settings()).unwrap_or_else(|_| b"null".to_vec());
             build_resp(200, "application/json; charset=utf-8", settings)
+        }
+        ("GET", "/api/mic-status") => {
+            let preferred = server.store.state().settings.mic_target_device_id;
+            let pref_opt = (!preferred.trim().is_empty()).then_some(preferred.as_str());
+            let status = lumadesk_audio::mic_render::probe_virtual_mic_status(pref_opt);
+            let body = serde_json::to_vec(&status).unwrap_or_else(|_| b"{}".to_vec());
+            build_resp(200, "application/json; charset=utf-8", body)
         }
         ("POST", "/api/refresh-pin") => {
             let pin = server.store.refresh_pin();
@@ -355,6 +380,19 @@ fn handle_custom_protocol(
                     } else {
                         lumadesk_audio::mute::restore_original_audio_endpoint();
                     }
+                }
+                if prev.upnp_enabled != settings.upnp_enabled {
+                    if !settings.upnp_enabled {
+                        *server.upnp_public_addr.lock().unwrap() = None;
+                    }
+                    lumadesk_net::upnp::notify_upnp_setting_changed();
+                }
+                if (prev.mic_passthrough && !settings.mic_passthrough)
+                    || (prev.mic_auto_default && !settings.mic_auto_default)
+                {
+                    std::thread::spawn(|| {
+                        lumadesk_audio::mute::restore_original_mic_endpoint();
+                    });
                 }
                 let s_bg = shared.clone();
                 std::thread::spawn(move || s_bg.refresh_snapshot_now());
@@ -448,6 +486,7 @@ fn handle_custom_protocol(
                 if let Some(url) = v.get("url").and_then(|x| x.as_str()) {
                     if url.starts_with("https://dash.cloudflare.com")
                         || url.starts_with("https://github.com/suuk324/Strata")
+                        || url.starts_with("https://vb-audio.com/Cable")
                     {
                         use std::os::windows::process::CommandExt;
                         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -961,12 +1000,14 @@ fn init_logging_and_panic_hook() {
         error!("PANIC HOOK triggered (emergency safe cleanup): {info}");
         lumadesk_net::privacy::disable_privacy_curtain();
         lumadesk_audio::mute::restore_original_audio_endpoint();
+        lumadesk_audio::mute::restore_original_mic_endpoint();
         prev(info);
     }));
-    // On startup, recover original physical audio device on a background thread
+    // On startup, recover original physical audio & mic devices on a background thread
     // so main thread COM apartment remains strictly STA for tao/WebView2.
     std::thread::spawn(|| {
         lumadesk_audio::mute::restore_original_audio_endpoint();
+        lumadesk_audio::mute::restore_original_mic_endpoint();
     });
 }
 
@@ -1034,10 +1075,12 @@ fn run_app(headless: bool) -> Result<()> {
         snapshot: Mutex::new(None),
         firewall_rule_ok: AtomicBool::new(true),
         ipv6_binding_disabled: AtomicBool::new(false),
+        window_visible: AtomicBool::new(!headless),
     });
 
     // Dedicated background thread for snapshot & desktop thumbnail refresh.
     // NEVER run DXGI/WGC/SetThreadDesktop on the GUI STA thread!
+    // Automatically pauses when the main window is hidden in the system tray (0 idle CPU/GPU).
     {
         let shared_bg = shared.clone();
         std::thread::Builder::new()
@@ -1050,6 +1093,9 @@ fn run_app(headless: bool) -> Result<()> {
                 let mut tick: u64 = 0;
                 loop {
                     std::thread::sleep(Duration::from_millis(1200));
+                    if !shared_bg.window_visible.load(Ordering::Relaxed) {
+                        continue;
+                    }
                     shared_bg.refresh_snapshot_now();
                     tick = tick.wrapping_add(1);
                     if tick % 4 == 0 {
@@ -1190,7 +1236,7 @@ fn run_app(headless: bool) -> Result<()> {
     let mut main_web_ctx = WebContext::new(Some(webview_data_dir("main")));
     let proxy_ipc = proxy.clone();
     let shared_main = shared.clone();
-    let _main_webview = WebViewBuilder::with_web_context(&mut main_web_ctx)
+    let main_webview = WebViewBuilder::with_web_context(&mut main_web_ctx)
         .with_asynchronous_custom_protocol("lumadesk".into(), move |_id, req, responder| {
             respond_custom_protocol(&shared_main, req, responder);
         })
@@ -1227,11 +1273,35 @@ fn run_app(headless: bool) -> Result<()> {
 
     let main_id = main_window.id();
     let srv_ev = server.clone();
+    let shared_ev = shared.clone();
     let mut tray_disconnect_pending = false;
 
     event_loop.run(move |event, _, control_flow| {
-        let _ = (&tray_icon, &_main_webview, &_instance_guard);
+        let _ = (&tray_icon, &main_webview, &_instance_guard);
         *control_flow = ControlFlow::Wait;
+        let set_host_visible = |visible: bool| {
+            let was_visible = shared_ev.window_visible.swap(visible, Ordering::Relaxed);
+            if visible {
+                main_window.set_visible(true);
+                main_window.set_minimized(false);
+                main_window.set_focus();
+                if !was_visible {
+                    let s_bg = shared_ev.clone();
+                    std::thread::spawn(move || {
+                        s_bg.refresh_thumbnail_now();
+                        s_bg.refresh_snapshot_now();
+                    });
+                }
+                let _ = main_webview.evaluate_script(
+                    "window.__strataSetVisible && window.__strataSetVisible(true);",
+                );
+            } else {
+                main_window.set_visible(false);
+                let _ = main_webview.evaluate_script(
+                    "window.__strataSetVisible && window.__strataSetVisible(false);",
+                );
+            }
+        };
         let update_tray = |connected, pending, failed| {
             let (tip, label) = tray_session_text(connected, pending, failed);
             item_disc.set_text(label);
@@ -1251,13 +1321,11 @@ fn run_app(headless: bool) -> Result<()> {
                     "minimize" => main_window.set_minimized(true),
                     "maximize" => main_window.set_maximized(!main_window.is_maximized()),
                     "show_main" => {
-                        main_window.set_visible(true);
-                        main_window.set_minimized(false);
-                        main_window.set_focus();
+                        set_host_visible(true);
                     }
                     "close" => {
                         if has_tray && srv_ev.store.state().settings.minimize_to_tray {
-                            main_window.set_visible(false);
+                            set_host_visible(false);
                         } else {
                             srv_ev.graceful_shutdown();
                             *control_flow = ControlFlow::Exit;
@@ -1269,9 +1337,7 @@ fn run_app(headless: bool) -> Result<()> {
                     _ => {}
                 },
                 AppEvent::TrayShow => {
-                    main_window.set_visible(true);
-                    main_window.set_minimized(false);
-                    main_window.set_focus();
+                    set_host_visible(true);
                 }
                 AppEvent::TrayCopyCode => {
                     let code = srv_ev.store.state().device_code;
@@ -1292,6 +1358,8 @@ fn run_app(headless: bool) -> Result<()> {
                 }
                 AppEvent::TrayRefreshPin => {
                     srv_ev.store.refresh_pin();
+                    let s_bg = shared_ev.clone();
+                    std::thread::spawn(move || s_bg.refresh_snapshot_now());
                 }
                 AppEvent::TrayDisconnect => {
                     if !tray_disconnect_pending && srv_ev.store.telemetry().connected {
@@ -1329,7 +1397,7 @@ fn run_app(headless: bool) -> Result<()> {
                 ..
             } if window_id == main_id => {
                 if has_tray && srv_ev.store.state().settings.minimize_to_tray {
-                    main_window.set_visible(false);
+                    set_host_visible(false);
                 } else {
                     srv_ev.graceful_shutdown();
                     *control_flow = ControlFlow::Exit;
@@ -1404,6 +1472,7 @@ mod turn_status_tests {
             snapshot: Mutex::new(None),
             firewall_rule_ok: AtomicBool::new(false),
             ipv6_binding_disabled: AtomicBool::new(false),
+            window_visible: AtomicBool::new(true),
         });
         shared.refresh_snapshot_now();
         let cached = shared.snapshot.lock().unwrap().clone().unwrap();
@@ -1491,6 +1560,19 @@ mod turn_status_tests {
         assert_eq!(pairing.host_id, old_pairing.host_id);
         assert_eq!(pairing.ips, old_pairing.ips);
         assert_eq!(pairing.pin, old_pairing.pin);
+
+        // Verify PIN and hostname mutations immediately re-render QR without waiting for background snapshot refresh
+        let new_pin = shared.server.store.refresh_pin();
+        shared.server.store.set_host_name("Strata-V3-Host".into());
+        let live_after_pin = status();
+        assert_eq!(live_after_pin.pin, new_pin);
+        assert_eq!(live_after_pin.host_name, "Strata-V3-Host");
+        let qr_after_pin: PairingQrPayload =
+            serde_json::from_str(&live_after_pin.qr_payload_json).unwrap();
+        assert_eq!(qr_after_pin.pin, new_pin);
+        assert_eq!(qr_after_pin.name, "Strata-V3-Host");
+        assert_ne!(live_after_pin.qr_svg, after.qr_svg);
+
         fs::remove_file(config).unwrap();
         fs::remove_dir(directory).unwrap();
     }

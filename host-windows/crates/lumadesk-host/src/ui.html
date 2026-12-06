@@ -387,22 +387,54 @@
     font-size: 12px; color: var(--text-2); line-height: 1.55;
   }
 
-  /* ===== Settings Center (Left Sub-Nav + Clean Right Form) ===== */
+  /* ===== Settings Center (Win11 Top Horizontal Pill Tabs + Full-Width Form · Figma W02) ===== */
   .settings-layout {
-    display: grid; grid-template-columns: 168px 1fr; gap: 18px; align-items: start;
+    display: flex; flex-direction: column; gap: 14px;
   }
   .sub-nav {
     background: var(--surface); border: 1px solid var(--border);
-    border-radius: 14px; padding: 8px; display: flex; flex-direction: column; gap: 3px;
+    border-radius: 13px; padding: 6px;
+    display: flex; flex-direction: row; flex-wrap: wrap; gap: 5px;
+    box-shadow: var(--shadow-sm);
   }
   .sub-tab {
-    padding: 9px 12px; border-radius: 9px; border: none; background: transparent;
-    color: var(--text-2); font-size: 13px; font-weight: 500; text-align: left; cursor: pointer;
+    padding: 8px 14px; border-radius: 9px; border: none; background: transparent;
+    color: var(--text-2); font-size: 13px; font-weight: 500; text-align: center;
+    cursor: pointer; transition: all 0.14s ease; white-space: nowrap;
   }
   .sub-tab:hover { background: var(--surface-hover); color: var(--text); }
-  .sub-tab.active { background: var(--brand-soft); color: var(--brand); font-weight: 600; }
+  .sub-tab.active {
+    background: var(--brand); color: #fff; font-weight: 600;
+    box-shadow: 0 2px 8px rgba(0, 122, 255, 0.22);
+  }
   .set-pane { display: none; }
   .set-pane.active { display: block; }
+
+  .mic-card {
+    margin-top: 10px; padding: 14px 16px; border-radius: 12px;
+    background: var(--surface-2); border: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .mic-card-summary {
+    font-size: 12.5px; color: var(--text-2); line-height: 1.6;
+  }
+  .mic-card-actions {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  }
+
+  /* Responsive breakpoints for 880px minimum window width */
+  @media (max-width: 980px) {
+    .sidebar { width: 184px; padding: 0 9px 12px; }
+    .topbar { padding: 0 10px 0 16px; gap: 8px; }
+    .search-wrap { width: 136px; min-width: 100px; }
+    .content { padding: 16px 16px 24px; }
+    .hero-host-card { grid-template-columns: 1fr; }
+    .hero-host-card .thumb-stage { max-height: 220px; }
+    .assist-grid { grid-template-columns: 1fr; }
+    .card-actions { flex-wrap: wrap; }
+    .choice-row { grid-template-columns: 1fr; }
+    #turnCfFields > div, #turnCustomFields > div { grid-template-columns: 1fr !important; }
+  }
 
   .row {
     display: flex; align-items: center; justify-content: space-between; gap: 16px;
@@ -481,7 +513,7 @@
       </div>
       <div>
         <div class="brand-name">Strata</div>
-        <div class="brand-sub">叠境 · 2.11</div>
+        <div class="brand-sub">叠境 · 3.0.0</div>
       </div>
     </div>
 
@@ -842,8 +874,34 @@
                 <label class="sw"><input type="checkbox" id="sHostMute" onchange="saveSettingPatch({host_mute_enabled: this.checked})"><span class="sw-track"></span></label>
               </div>
               <div class="row">
-                <div><div class="row-title">允许手机 / 平板麦克风回传</div><div class="row-desc">支持远控语音开黑与远程会议发言</div></div>
+                <div>
+                  <div class="row-title">允许手机 / 平板麦克风回传 <span class="tag tag-amber" id="micStatusTag">检测声卡中</span></div>
+                  <div class="row-desc">将 iPad / iPhone 麦克风实时注入本机虚拟声卡，支持微信语音、腾讯会议与游戏开黑（内置进程级回声消除）</div>
+                </div>
                 <label class="sw"><input type="checkbox" id="sMic" onchange="saveSettingPatch({mic_passthrough: this.checked})"><span class="sw-track"></span></label>
+              </div>
+              <div class="mic-card" id="micConfigCard">
+                <div class="mic-card-summary" id="micDriverSummary">正在检测本机免费虚拟声卡驱动（VB-Cable / VoiceMeeter）…</div>
+                <div class="mic-card-actions">
+                  <button class="btn btn-primary" id="btnInstallVbCable" onclick="openExternalUrl('https://vb-audio.com/Cable/')">获取免费官方驱动 (VB-Cable) ↗</button>
+                  <button class="btn" id="btnRefreshMic" onclick="refreshMicStatus(true)">重新检测声卡</button>
+                </div>
+                <div class="row" style="padding: 8px 0 6px; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border);">
+                  <div>
+                    <div class="row-title" style="font-size: 13px;">虚拟麦克风注入目标设备</div>
+                    <div class="row-desc">默认自动匹配 VB-Cable（CABLE Input）或 VoiceMeeter，也可手动指定任意输出端点</div>
+                  </div>
+                  <select id="sMicTargetDevice" style="max-width: 240px;" onchange="saveSettingPatch({mic_target_device_id: this.value})">
+                    <option value="">自动识别虚拟声卡（推荐）</option>
+                  </select>
+                </div>
+                <div class="row" style="padding: 6px 0 0; border-bottom: none;">
+                  <div>
+                    <div class="row-title" style="font-size: 13px;">开麦时自动设为默认通信麦克风</div>
+                    <div class="row-desc">远控开启麦克风时自动切换系统默认通信麦克风至虚拟声卡录音端，关麦或断开后自动还原</div>
+                  </div>
+                  <label class="sw"><input type="checkbox" id="sMicAutoDefault" onchange="saveSettingPatch({mic_auto_default: this.checked})"><span class="sw-track"></span></label>
+                </div>
               </div>
             </div>
 
@@ -1055,6 +1113,78 @@ function switchSubTab(id, btn) {
   if (btn) btn.classList.add('active');
   document.querySelectorAll('.set-pane').forEach(p => p.classList.remove('active'));
   document.getElementById('sub-' + id).classList.add('active');
+  if (id === 'audio') refreshMicStatus(false);
+}
+
+let cachedMicOutputs = [];
+
+async function refreshMicStatus(userTriggered) {
+  const tag = document.getElementById('micStatusTag');
+  const summary = document.getElementById('micDriverSummary');
+  const select = document.getElementById('sMicTargetDevice');
+  const installBtn = document.getElementById('btnInstallVbCable');
+  const refreshBtn = document.getElementById('btnRefreshMic');
+  if (!tag || !summary) return;
+  if (userTriggered && refreshBtn) {
+    refreshBtn.disabled = true;
+    refreshBtn.textContent = '正在检测…';
+  }
+  try {
+    const res = await fetch('/api/mic-status');
+    if (!res.ok) return;
+    const info = await res.json();
+    cachedMicOutputs = Array.isArray(info.available_outputs) ? info.available_outputs : [];
+
+    if (select) {
+      const currentVal = (snapshot && snapshot.settings && snapshot.settings.mic_target_device_id) || select.value || '';
+      const opts = ['<option value="">自动识别虚拟声卡（推荐 VB-Cable）</option>'];
+      cachedMicOutputs.forEach(ep => {
+        const suffix = ep.is_virtual_cable ? '（推荐 · 虚拟声卡）' : '';
+        opts.push(`<option value="${escapeHtml(ep.id)}">${escapeHtml(ep.name + suffix)}</option>`);
+      });
+      select.innerHTML = opts.join('');
+      select.value = currentVal;
+    }
+
+    if (info.ready && info.using_virtual_cable) {
+      tag.textContent = '虚拟声卡已就绪';
+      tag.className = 'tag tag-green';
+      const capText = info.capture_device_name
+        ? `，会议/游戏选择麦克风「${info.capture_device_name}」即可发言`
+        : '';
+      summary.textContent = `已自动就绪：写入「${info.render_device_name || 'CABLE Input'}」${capText}。Win10/11 进程级回声隔离已开启，防啸叫零回音。`;
+      if (installBtn) {
+        installBtn.className = 'btn';
+        installBtn.textContent = 'VB-Cable 官网 ↗';
+      }
+      if (userTriggered) toast('虚拟麦克风已就绪：' + (info.capture_device_name || info.render_device_name || '虚拟声卡'));
+    } else if (info.ready && info.render_device_name) {
+      tag.textContent = '已选自定义输出';
+      tag.className = 'tag tag-blue';
+      summary.textContent = `当前指向「${info.render_device_name}」。如需被微信/会议识别为系统麦克风，建议安装免费的 WHQL 签名驱动 VB-Cable。`;
+      if (installBtn) {
+        installBtn.className = 'btn btn-primary';
+        installBtn.textContent = '获取免费官方驱动 (VB-Cable) ↗';
+      }
+      if (userTriggered) toast('已刷新音频设备列表');
+    } else {
+      tag.textContent = '需安装虚拟声卡';
+      tag.className = 'tag tag-amber';
+      summary.textContent = '未检测到虚拟声卡驱动。点击下方按钮免费下载 WHQL 官方签名驱动 VB-Cable（安装仅需 10 秒，免重启），再点「重新检测声卡」即可在远控中真实开麦！';
+      if (installBtn) {
+        installBtn.className = 'btn btn-primary';
+        installBtn.textContent = '获取免费官方驱动 (VB-Cable) ↗';
+      }
+      if (userTriggered) toast('尚未检测到虚拟声卡，安装 VB-Cable 后请再点重新检测');
+    }
+  } catch {
+    // Silently ignore in isolated test fixtures where /api/mic-status is unmocked
+  } finally {
+    if (userTriggered && refreshBtn) {
+      refreshBtn.disabled = false;
+      refreshBtn.textContent = '重新检测声卡';
+    }
+  }
 }
 
 const sysDarkMedia = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
@@ -1697,26 +1827,26 @@ async function refreshAll(forceThumb) {
     }
 
     let addrHtml = '';
-    const uport = data.settings.media_port || 47990;
+    const uport = escapeHtml(String(data.settings.media_port || 47990));
     (data.lan_ips || []).forEach(ip => {
-      addrHtml += `<div class="addr-chip"><span>${ip}:${uport}</span><span class="tag tag-blue">局域网直连</span></div>`;
+      addrHtml += `<div class="addr-chip"><span>${escapeHtml(ip)}:${uport}</span><span class="tag tag-blue">局域网直连</span></div>`;
     });
     (data.ipv6_addrs || []).forEach(ip => {
-      addrHtml += `<div class="addr-chip"><span>[${ip}]:${uport}</span><span class="tag tag-green">公网 IPv6</span></div>`;
+      addrHtml += `<div class="addr-chip"><span>[${escapeHtml(ip)}]:${uport}</span><span class="tag tag-green">公网 IPv6</span></div>`;
     });
     (nh.mesh_ips || []).forEach(ip => {
-      addrHtml += `<div class="addr-chip"><span>${ip}:${uport}</span><span class="tag tag-green">虚拟组网</span></div>`;
+      addrHtml += `<div class="addr-chip"><span>${escapeHtml(ip)}:${uport}</span><span class="tag tag-green">虚拟组网</span></div>`;
     });
     if (nh.turn_relay_addr) {
-      addrHtml += `<div class="addr-chip"><span>${nh.turn_relay_addr}</span><span class="tag tag-green">自定义中继</span></div>`;
+      addrHtml += `<div class="addr-chip"><span>${escapeHtml(nh.turn_relay_addr)}</span><span class="tag tag-green">自定义中继</span></div>`;
     }
     if (nh.upnp_public_addr) {
-      addrHtml += `<div class="addr-chip"><span>${nh.upnp_public_addr}</span><span class="tag tag-green">UPnP 直连</span></div>`;
+      addrHtml += `<div class="addr-chip"><span>${escapeHtml(nh.upnp_public_addr)}</span><span class="tag tag-green">UPnP 直连</span></div>`;
     }
     if (nh.stun_public_addr) {
       const natTag = (nh.nat_type || '').includes('Symmetric') ? '对称 NAT' : 'STUN 映射';
       const bypassBadge = nh.tun_bypass_active ? ' · TUN 旁路' : '';
-      addrHtml += `<div class="addr-chip"><span>${nh.stun_public_addr}</span><span class="tag tag-blue">${natTag}${bypassBadge}</span></div>`;
+      addrHtml += `<div class="addr-chip"><span>${escapeHtml(nh.stun_public_addr)}</span><span class="tag tag-blue">${escapeHtml(natTag + bypassBadge)}</span></div>`;
     }
     document.getElementById('assistAddrList').innerHTML = addrHtml;
     document.getElementById('assistHealthBox').textContent = nh.ipv6_diagnostic || '';
@@ -1818,6 +1948,9 @@ function renderSettings(data, reconcile = false) {
     document.getElementById('sAudio').checked = s.audio_enabled;
     document.getElementById('sHostMute').checked = s.host_mute_enabled;
     document.getElementById('sMic').checked = s.mic_passthrough;
+    const micAutoEl = document.getElementById('sMicAutoDefault');
+    if (micAutoEl) micAutoEl.checked = s.mic_auto_default !== false;
+    syncSelect('sMicTargetDevice', s.mic_target_device_id || '');
     document.getElementById('sFec').checked = s.fec_enabled;
     const upnpEl = document.getElementById('sUpnp');
     if (upnpEl) upnpEl.checked = s.upnp_enabled !== false;
@@ -1830,8 +1963,49 @@ document.getElementById('pairedGrid').addEventListener('click', event => {
   const button = event.target.closest('button[data-revoke-device]');
   if (button && !button.disabled) revokeDevice(button.dataset.revokeDevice);
 });
+
+let hostWindowVisible = true;
+let pollTimer = null;
+
+function startStatusPolling() {
+  if (pollTimer !== null) return;
+  pollTimer = setInterval(() => {
+    if (hostWindowVisible && document.visibilityState !== 'hidden') {
+      refreshAll(false);
+    }
+  }, 1200);
+}
+
+function stopStatusPolling() {
+  if (pollTimer !== null) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+}
+
+window.__strataSetVisible = (visible) => {
+  hostWindowVisible = !!visible;
+  if (hostWindowVisible) {
+    refreshAll(true);
+    refreshMicStatus(false);
+    startStatusPolling();
+  } else {
+    stopStatusPolling();
+  }
+};
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') {
+    stopStatusPolling();
+  } else if (hostWindowVisible) {
+    refreshAll(true);
+    startStatusPolling();
+  }
+});
+
 refreshAll(true);
-setInterval(() => refreshAll(false), 1200);
+refreshMicStatus(false);
+startStatusPolling();
 </script>
 </body>
 </html>

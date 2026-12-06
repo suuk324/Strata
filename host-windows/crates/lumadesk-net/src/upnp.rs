@@ -22,6 +22,12 @@ struct MappedLease {
 static ACTIVE_UPNP_LEASE: Mutex<Option<MappedLease>> = Mutex::new(None);
 static UPNP_MAPPING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static UPNP_STOP: AtomicBool = AtomicBool::new(false);
+static UPNP_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Immediately wakes the background UPnP mapper loop when the user toggles `upnp_enabled`.
+pub fn notify_upnp_setting_changed() {
+    UPNP_WAKE.notify_waiters();
+}
 
 /// Parses `LOCATION: http://...` from an SSDP `M-SEARCH` HTTP-like response.
 pub fn parse_ssdp_location(resp: &str) -> Option<String> {
@@ -201,7 +207,10 @@ pub fn spawn_upnp_mapper(store: HostStateStore, upnp_addr_out: Arc<Mutex<Option<
             let settings = store.settings();
             if !settings.upnp_enabled {
                 *upnp_addr_out.lock().unwrap() = None;
-                let existing = ACTIVE_UPNP_LEASE.lock().unwrap().take();
+                let existing = {
+                    let _mapping = UPNP_MAPPING.lock().await;
+                    ACTIVE_UPNP_LEASE.lock().unwrap().take()
+                };
                 if let Some(lease) = existing {
                     if let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(2)).build() {
                         let del_body = format!(
@@ -216,9 +225,13 @@ pub fn spawn_upnp_mapper(store: HostStateStore, upnp_addr_out: Arc<Mutex<Option<
                             &del_body,
                         )
                         .await;
+                        info!("UPnP-IGD port mapping revoked immediately on user toggle");
                     }
                 }
-                tokio::time::sleep(Duration::from_secs(3)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                    _ = UPNP_WAKE.notified() => {}
+                }
                 continue;
             }
             let port = settings.media_port;
@@ -228,13 +241,13 @@ pub fn spawn_upnp_mapper(store: HostStateStore, upnp_addr_out: Arc<Mutex<Option<
                 .and_then(|s| s.parse::<Ipv4Addr>().ok());
             if let Some(ip) = lan_ip {
                 match try_map_udp_port(ip, port).await {
-                    Some(mapped) if !UPNP_STOP.load(Ordering::Acquire) => {
+                    Some(mapped) if !UPNP_STOP.load(Ordering::Acquire) && store.settings().upnp_enabled => {
                         let prev = upnp_addr_out.lock().unwrap().replace(mapped.clone());
                         if prev.as_deref() != Some(&mapped) {
                             info!("UPnP-IGD mapped external UDP endpoint {mapped} -> {ip}:{port}");
                         }
                     }
-                    Some(_) => return,
+                    Some(_) => continue,
                     None => {
                         debug!("UPnP-IGD unavailable on router (expected on enterprise/campus NAT)");
                     }
@@ -244,7 +257,13 @@ pub fn spawn_upnp_mapper(store: HostStateStore, upnp_addr_out: Arc<Mutex<Option<
                 if UPNP_STOP.load(Ordering::Relaxed) {
                     return;
                 }
-                tokio::time::sleep(Duration::from_secs(10)).await;
+                if !store.settings().upnp_enabled {
+                    break;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+                    _ = UPNP_WAKE.notified() => break,
+                }
             }
         }
     });

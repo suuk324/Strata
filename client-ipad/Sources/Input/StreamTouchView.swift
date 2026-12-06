@@ -9,14 +9,28 @@ enum TouchControlMode: String, CaseIterable, Identifiable {
     case gameMouse = "游戏视角"
 
     var id: String { rawValue }
+
+    /// UU Mode Rule: `屏幕触控` hides remote Windows pointer; `鼠标指针` shows remote Windows pointer.
+    var showsRemoteDesktopCursor: Bool {
+        switch self {
+        case .trackpad, .gameMouse: return true
+        case .directTouch, .tabletTouch: return false
+        }
+    }
+
+    var isScreenTouchFamily: Bool {
+        self == .directTouch || self == .tabletTouch
+    }
+
     var displayName: String {
         switch self {
         case .trackpad: return "鼠标指针"
         case .directTouch: return "屏幕触控"
-        case .tabletTouch: return "平板多点"
-        case .gameMouse: return rawValue
+        case .tabletTouch: return "平板触控"
+        case .gameMouse: return "游戏视角"
         }
     }
+
     var icon: String {
         switch self {
         case .trackpad: return "cursorarrow.motionlines"
@@ -29,7 +43,7 @@ enum TouchControlMode: String, CaseIterable, Identifiable {
     var shortLabel: String {
         switch self {
         case .trackpad: return "指针"
-        case .directTouch: return "直触"
+        case .directTouch: return "触控"
         case .tabletTouch: return "多点"
         case .gameMouse: return "视角"
         }
@@ -37,7 +51,6 @@ enum TouchControlMode: String, CaseIterable, Identifiable {
 
     static func fromSavedRaw(_ raw: String) -> TouchControlMode? {
         if let exact = Self.allCases.first(where: { $0.rawValue == raw }) { return exact }
-        // Backward compatibility with v2.2 saved labels
         switch raw {
         case "触控板": return .trackpad
         case "直接触屏": return .directTouch
@@ -47,7 +60,7 @@ enum TouchControlMode: String, CaseIterable, Identifiable {
 }
 
 /// Bridge allowing SwiftUI (`StreamView`) to invoke imperative operations on `StreamMTKContainerView`
-/// such as lossless desktop screenshot capture or 1-tap zoom reset without triggering view rebuilds.
+/// such as lossless desktop screenshot capture, 1-tap zoom reset, or reliable release-all.
 final class StreamSurfaceBridge: ObservableObject {
     weak var container: StreamMTKContainerView?
 
@@ -58,38 +71,14 @@ final class StreamSurfaceBridge: ObservableObject {
     func resetZoom() {
         container?.resetZoom()
     }
-}
 
-/// Shared non-linear pointer acceleration (MacBook / UU Remote ergonomics) with sub-pixel remainder tracking.
-struct PointerAccelerator {
-    private var remX: CGFloat = 0
-    private var remY: CGFloat = 0
-
-    mutating func reset() {
-        remX = 0
-        remY = 0
+    func releaseAllActiveInputs() {
+        container?.releaseAllActiveInputs()
     }
 
-    mutating func step(dx: CGFloat, dy: CGFloat, dt: CFTimeInterval, sensitivity: CGFloat) -> (Int16, Int16) {
-        let safeDt = max(dt, 1.0 / 240.0)
-        let speed = hypot(dx, dy) / CGFloat(safeDt) // pt/s
-        let accel: CGFloat
-        if speed < 120 {
-            accel = 0.75
-        } else if speed < 600 {
-            let t = (speed - 120) / 480.0
-            accel = 0.75 + t * 0.75 // smooth 0.75 -> 1.50
-        } else {
-            let t = min(1.0, (speed - 600) / 900.0)
-            accel = 1.50 + t * 1.10 // flick across 2K/4K screen up to 2.60
-        }
-        let fx = dx * sensitivity * accel + remX
-        let fy = dy * sensitivity * accel + remY
-        let ix = Int(fx.rounded(.towardZero))
-        let iy = Int(fy.rounded(.towardZero))
-        remX = fx - CGFloat(ix)
-        remY = fy - CGFloat(iy)
-        return (Int16(clamping: ix), Int16(clamping: iy))
+    /// Maps a point in the stream container's coordinate space to Windows normalized `[0, 65535]` coordinates.
+    func mapContainerPointToDesktop(_ point: CGPoint) -> (UInt16, UInt16)? {
+        container?.mapPointToDesktop(point)
     }
 }
 
@@ -102,6 +91,7 @@ struct StreamSurfaceView: UIViewRepresentable {
     @Binding var zoomScale: CGFloat
     var viewOnly: Bool = false
     var virtualDragLocked = false
+    var applePencilPenEnabled: Bool = true
     var pointerSensitivity: Double = 1.65
     var cursorScale: Double = 1.65
     var naturalScrolling: Bool = true
@@ -118,30 +108,40 @@ struct StreamSurfaceView: UIViewRepresentable {
         let container = StreamMTKContainerView(session: session, pipManager: pipManager)
         bridge.container = container
         pipManager.attach(to: container)
-        context.coordinator.attach(container: container)
+        container.onZoomChanged = { z in
+            DispatchQueue.main.async {
+                if abs(self.zoomScale - z) > 0.005 {
+                    self.zoomScale = z
+                }
+            }
+        }
         return container
     }
 
     func updateUIView(_ uiView: StreamMTKContainerView, context: Context) {
         bridge.container = uiView
-        uiView.controlMode = controlMode
-        uiView.viewOnly = viewOnly
-        uiView.virtualDragLocked = virtualDragLocked
-        uiView.pointerSensitivity = CGFloat(pointerSensitivity)
-        uiView.naturalScrolling = naturalScrolling
-        uiView.onThreeFingerSwipeUp = onThreeFingerSwipeUp
-        uiView.onThreeFingerSwipeDown = onThreeFingerSwipeDown
-        uiView.onZoomChanged = { [zoomBinding = $zoomScale] newZ in
-            DispatchQueue.main.async {
-                if abs(zoomBinding.wrappedValue - CGFloat(newZ)) > 0.01 {
-                    zoomBinding.wrappedValue = CGFloat(newZ)
-                }
-            }
+        uiView.updateConfiguration(
+            controlMode: controlMode,
+            viewOnly: viewOnly,
+            virtualDragLocked: virtualDragLocked,
+            applePencilPenEnabled: applePencilPenEnabled,
+            fillScreen: fillScreen,
+            pointerSensitivity: CGFloat(pointerSensitivity),
+            cursorScale: Float(cursorScale),
+            naturalScrolling: naturalScrolling,
+            smoothPacing: smoothPacing,
+            keyboardInsetHeight: keyboardInsetHeight,
+            onThreeFingerSwipeUp: onThreeFingerSwipeUp,
+            onThreeFingerSwipeDown: onThreeFingerSwipeDown
+        )
+        if abs(CGFloat(uiView.currentZoomScale) - zoomScale) > 0.02 {
+            uiView.setZoomFromSwiftUI(Float(zoomScale))
         }
-        uiView.renderer?.fillScreen = fillScreen
-        uiView.renderer?.smoothPacing = smoothPacing
-        uiView.renderer?.cursorScale = Float(cursorScale)
-        uiView.updateKeyboardAvoidance(insetHeight: keyboardInsetHeight)
+    }
+
+    static func dismantleUIView(_ uiView: StreamMTKContainerView, coordinator: Coordinator) {
+        uiView.releaseAllActiveInputs()
+        uiView.teardown()
     }
 
     final class Coordinator {
@@ -151,119 +151,95 @@ struct StreamSurfaceView: UIViewRepresentable {
             self.session = session
             self.pipManager = pipManager
         }
-        func attach(container: StreamMTKContainerView) {
-            container.renderer?.onFirstPresentedFrame = { [weak session] generation, time in
-                session?.recordFirstPresentation(generation: generation, at: time)
-            }
-            session.videoDecoder.onDecodedFrame = { [weak container, weak session] pb, ms, fullRange, hdr10, generation in
-                container?.renderer?.enqueue(pb, isFullRange: fullRange, isHdr10: hdr10, connectionGeneration: generation)
-                session?.recordDecodeLatency(ms)
-            }
-            session.videoDecoder.onSampleBuffer = { [weak pipManager] sb, isIdr in
-                pipManager?.enqueueSampleBuffer(sb, isIdr: isIdr)
-            }
-            pipManager.onRequestKeyframe = { [weak session] in
-                session?.requestKeyframe()
-            }
-            session.onCursorShape = { [weak container] shapeId, w, h, hx, hy, rgba in
-                container?.renderer?.updateCursorShape(
-                    shapeId: shapeId,
-                    width: w,
-                    height: h,
-                    hotspotX: hx,
-                    hotspotY: hy,
-                    rgbaData: rgba
-                )
-            }
-            session.onCursorPos = { [weak container] shapeId, xNorm, yNorm in
-                container?.renderer?.updateCursorPosition(shapeId: shapeId, xNorm: xNorm, yNorm: yNorm)
-            }
-        }
     }
 }
 
-/// v2.3.0 UU-Parity Touch & Gesture Surface:
-/// - Deterministic 2-finger mutual-exclusion arbiter (Pinch-Zoom vs Scroll/Pan NEVER fight!)
-/// - Non-linear MacBook/UU pointer acceleration curve with sub-pixel remainder tracking
-/// - Direct Touch: deferred click (zero accidental clicks before pinch/scroll) + 0.42s Long-Press Ring Right-Click!
-/// - Pointer Mode: single tap left-click, tap-and-hold OR 0.42s long-press drag lock, 2-finger tap right-click,
-///   2-finger vertical + horizontal inertial scroll, pinch-to-zoom (1.0x~4.0x) with anchored pan!
-/// - Automatic keyboard-avoidance viewport shift so typed text is never hidden behind iOS keyboard.
-final class StreamMTKContainerView: UIView, UIGestureRecognizerDelegate, UIPencilInteractionDelegate {
-    let mtkView = MTKView()
-    var renderer: MetalVideoRenderer?
-    let session: LumaStreamSession
+/// Strata v3.0 Deterministic 120Hz Touch & Stylus Surface Container:
+/// - 4 strictly isolated touch engines (`directTouch`, `trackpad`, `tabletTouch`, `gameMouse`) + native Apple Pencil `PT_PEN`.
+/// - Zero UIKit gesture recognizer conflicts: unified `touchesBegan/Moved/Ended/Cancelled` pipeline for all fingers.
+/// - Anchored cumulative pinch-zoom (120Hz ProMotion smooth 1.0x–5.0x, zero 1.0x deadlock).
+/// - Sub-pixel fractional two-finger scrolling + smart pinch/scroll cosine arbiter.
+/// - Instant UU cursor visibility sync (`屏幕触控` hides remote cursor; `鼠标指针` shows remote cursor).
+final class StreamMTKContainerView: UIView {
+    let mtkView: MTKView
+    let renderer: MetalVideoRenderer?
+    private weak var session: LumaStreamSession?
     private weak var pipManager: LumaPictureInPictureManager?
 
-    var controlMode: TouchControlMode = .trackpad {
-        didSet { if oldValue != controlMode { cancelActiveTouch() } }
-    }
-    var viewOnly: Bool = false {
-        didSet { if !oldValue && viewOnly { cancelActiveTouch() } }
-    }
-    var virtualDragLocked = false {
-        didSet {
-            guard oldValue != virtualDragLocked else { return }
-            // The virtual mouse owns the button while its drag lock is enabled.
-            cancelLongPressTimers()
-            touchPhase = .idle
-            lastTapEndTime = 0
-        }
-    }
-    var pointerSensitivity: CGFloat = 1.65
-    var naturalScrolling: Bool = true
+    var onZoomChanged: ((CGFloat) -> Void)?
     var onThreeFingerSwipeUp: (() -> Void)?
     var onThreeFingerSwipeDown: (() -> Void)?
-    var onZoomChanged: ((Float) -> Void)?
 
-    private enum SingleTouchPhase {
-        case idle
-        case pending       // finger down, waiting to distinguish tap / drag / long-press / multi-touch
-        case moving        // trackpad cursor move or game mouse look
-        case draggingLeft  // left mouse button held down
-        case rightClickFired
-    }
+    private(set) var controlMode: TouchControlMode = .directTouch
+    private var viewOnly: Bool = false
+    private var virtualDragLocked: Bool = false
+    private var applePencilPenEnabled: Bool = true
+    private var pointerSensitivity: CGFloat = 1.65
+    private var naturalScrolling: Bool = true
+    private var keyboardInsetHeight: CGFloat = 0
 
-    private enum TwoFingerArbiterMode {
-        case undecided
-        case pinchZoom
-        case scrollOrPan
-    }
+    var currentZoomScale: Float { renderer?.zoomScale ?? 1.0 }
 
-    private var touchPhase: SingleTouchPhase = .idle
-    private var activeTouchStartPt: CGPoint = .zero
-    private var activeTouchPrevPt: CGPoint = .zero
-    private var activeTouchPrevTime: CFTimeInterval = 0
-    private var touchStartTime: CFTimeInterval = 0
-    private var lastTapEndTime: CFTimeInterval = 0
-    private var touchMovedDist: CGFloat = 0
-    private var pointerAccel = PointerAccelerator()
+    // Active finger tracking
+    private var fingerTouches: [ObjectIdentifier: UITouch] = [:]
+    private var fingerStartPoints: [ObjectIdentifier: CGPoint] = [:]
+    private var fingerLastPoints: [ObjectIdentifier: CGPoint] = [:]
+    private var fingerStartTime: CFTimeInterval = 0
+    private var lastMoveTime: CFTimeInterval = 0
 
-    // Long-press right-click (Direct Touch) / drag-lock (Trackpad) timer & ring UI
-    private var longPressShowRingWork: DispatchWorkItem?
-    private var longPressTriggerWork: DispatchWorkItem?
-    private weak var activeRingLayer: CAShapeLayer?
-
-    // Two-finger mutual-exclusion arbiter & inertia state
-    private var twoFingerMode: TwoFingerArbiterMode = .undecided
-    private var twoFingerPrevCenter: CGPoint = .zero
-    private var twoFingerStartCenter: CGPoint = .zero
-    private var twoFingerAccumSpread: CGFloat = 0
-    private var twoFingerAccumTrans: CGFloat = 0
-    private var scrollVelocityX: CGFloat = 0
-    private var scrollVelocityY: CGFloat = 0
-    private var inertiaTimer: Timer?
-
-    // Module D2: Windows native multi-touch contact tracking (up to 10 simultaneous fingers)
-    private var nativeTouchIds: [ObjectIdentifier: (id: UInt32, xNorm: UInt16, yNorm: UInt16)] = [:]
+    // Native multi-touch ID mapping (1...10)
+    private var nativeTouchIdMap: [ObjectIdentifier: UInt32] = [:]
     private var nextNativeTouchId: UInt32 = 1
+
+    // Apple Pencil PT_PEN state
+    private var activePencilId: ObjectIdentifier?
+
+    // Single-finger state (DirectTouch & Trackpad)
+    private enum SingleFingerPhase {
+        case none
+        case pendingTap
+        case trackpadMoving
+        case draggingLeft
+        case rightClicked
+    }
+    private var singlePhase: SingleFingerPhase = .none
+    private var longPressTimer: DispatchWorkItem?
+    private var lastTrackpadTapUpTime: CFTimeInterval = 0
+    private var lastTrackpadTapUpPoint: CGPoint = .zero
+    private var leftButtonHeldByTouch: Bool = false
+
+    // Two-finger state (PinchZoomPan vs TwoFingerScroll vs TwoFingerRightTap)
+    private var twoFingerArbiter: TwoFingerGestureArbiter?
+    private var twoFingerIntent: TwoFingerIntent = .undecided
+    private var pinchAnchor: PinchZoomAnchor?
+    private var twoFingerInitialDistance: CGFloat = 1
+    private var twoFingerLastCentroid: CGPoint = .zero
+    private var twoFingerStartTime: CFTimeInterval = 0
+    private var twoFingerMovedExceedTap: Bool = false
+
+    // Three-finger swipe state
+    private var threeFingerStartY: CGFloat?
+    private var threeFingerTriggered: Bool = false
+
+    // Shared deterministic math engines
+    private var pointerAccel = PointerAccelerator()
+    private var scrollAccum = SubpixelScrollAccumulator()
+    private var coordMapper = DesktopCoordinateMapper()
+
+    // External mouse/trackpad hover & scroll gestures (iPadOS Magic Keyboard / BT mouse)
+    private var hoverRecognizer: UIHoverGestureRecognizer?
+    private var indirectScrollRecognizer: UIPanGestureRecognizer?
 
     init(session: LumaStreamSession, pipManager: LumaPictureInPictureManager) {
         self.session = session
         self.pipManager = pipManager
+        self.mtkView = MTKView(frame: .zero, device: MTLCreateSystemDefaultDevice())
+        self.renderer = MetalVideoRenderer(mtkView: self.mtkView)
         super.init(frame: .zero)
+
         backgroundColor = .black
         isMultipleTouchEnabled = true
+        isExclusiveTouch = false
 
         mtkView.translatesAutoresizingMaskIntoConstraints = false
         mtkView.isUserInteractionEnabled = false
@@ -275,960 +251,718 @@ final class StreamMTKContainerView: UIView, UIGestureRecognizerDelegate, UIPenci
             mtkView.bottomAnchor.constraint(equalTo: bottomAnchor)
         ])
 
-        self.renderer = MetalVideoRenderer(mtkView: mtkView)
-        setupGestures()
-
-        let pencil = UIPencilInteraction()
-        pencil.delegate = self
-        addInteraction(pencil)
+        bindSessionCallbacks(session)
+        installIndirectPointerRecognizers()
     }
 
-    required init?(coder: NSCoder) { fatalError() }
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) not supported")
+    }
 
-    deinit {
-        inertiaTimer?.invalidate()
-        cancelLongPressTimers()
+    private func bindSessionCallbacks(_ session: LumaStreamSession) {
+        renderer?.onFirstPresentedFrame = { [weak session] generation, presentedTime in
+            session?.markFirstFramePresented(generation: generation, presentedTime: presentedTime)
+        }
+        session.videoDecoder.onDecodedFrame = { [weak self, weak session] pb, fullRange, hdr10, generation in
+            self?.renderer?.enqueue(pixelBuffer: pb, isFullRange: fullRange, isHdr10: hdr10, generation: generation)
+            self?.pipManager?.enqueue(pixelBuffer: pb)
+            _ = session
+        }
+        session.onCursorShape = { [weak self] shapeId, w, h, hx, hy, rgba in
+            self?.renderer?.updateCursorShape(shapeId: shapeId, width: w, height: h, hotspotX: hx, hotspotY: hy, rgbaData: rgba)
+        }
+        session.onCursorPos = { [weak self] shapeId, xNorm, yNorm in
+            self?.renderer?.updateCursorPosition(shapeId: shapeId, xNorm: xNorm, yNorm: yNorm)
+        }
+        session.onStreamNativeSize = { [weak self] size in
+            self?.renderer?.updateNativeDesktopSize(size)
+        }
+    }
+
+    private func installIndirectPointerRecognizers() {
+        let hover = UIHoverGestureRecognizer(target: self, action: #selector(handleHardwareHover(_:)))
+        addGestureRecognizer(hover)
+        self.hoverRecognizer = hover
+
+        if #available(iOS 13.4, *) {
+            let scroll = UIPanGestureRecognizer(target: self, action: #selector(handleIndirectScroll(_:)))
+            scroll.allowedScrollTypesMask = [.continuous, .discrete]
+            scroll.allowedTouchTypes = [] // Only indirect trackpad/mouse wheel; never competes with screen touches!
+            addGestureRecognizer(scroll)
+            self.indirectScrollRecognizer = scroll
+        }
+    }
+
+    @objc private func handleHardwareHover(_ gr: UIHoverGestureRecognizer) {
+        guard !viewOnly, gr.state == .began || gr.state == .changed else { return }
+        let pt = gr.location(in: self)
+        if let (xNorm, yNorm) = mapPointToDesktop(pt) {
+            session?.sendInput([.mouseMoveAbs(xNorm: xNorm, yNorm: yNorm)])
+        }
+    }
+
+    @objc private func handleIndirectScroll(_ gr: UIPanGestureRecognizer) {
+        guard !viewOnly, gr.state == .changed else {
+            if gr.state == .ended || gr.state == .cancelled { scrollAccum.reset() }
+            return
+        }
+        let delta = gr.translation(in: self)
+        gr.setTranslation(.zero, in: self)
+        let (wx, wy) = scrollAccum.step(dx: delta.x, dy: delta.y, naturalScrolling: naturalScrolling, gain: 3.5)
+        if wx != 0 || wy != 0 {
+            session?.sendInput([.mouseWheel(dx: wx, dy: wy)])
+        }
+    }
+
+    func updateConfiguration(
+        controlMode: TouchControlMode,
+        viewOnly: Bool,
+        virtualDragLocked: Bool,
+        applePencilPenEnabled: Bool,
+        fillScreen: Bool,
+        pointerSensitivity: CGFloat,
+        cursorScale: Float,
+        naturalScrolling: Bool,
+        smoothPacing: Bool,
+        keyboardInsetHeight: CGFloat,
+        onThreeFingerSwipeUp: (() -> Void)?,
+        onThreeFingerSwipeDown: (() -> Void)?
+    ) {
+        let modeChanged = (self.controlMode != controlMode)
+        let viewOnlyTurnedOn = (!self.viewOnly && viewOnly)
+
+        self.controlMode = controlMode
+        self.viewOnly = viewOnly
+        self.virtualDragLocked = virtualDragLocked
+        self.applePencilPenEnabled = applePencilPenEnabled
+        self.pointerSensitivity = pointerSensitivity
+        self.naturalScrolling = naturalScrolling
+        self.onThreeFingerSwipeUp = onThreeFingerSwipeUp
+        self.onThreeFingerSwipeDown = onThreeFingerSwipeDown
+
+        // UU Mode Rule: instant 0ms cursor hide/show synced to mode!
+        renderer?.showRemoteCursor = controlMode.showsRemoteDesktopCursor
+        renderer?.fillScreen = fillScreen
+        renderer?.cursorScale = cursorScale
+        renderer?.smoothPacing = smoothPacing
+
+        if abs(self.keyboardInsetHeight - keyboardInsetHeight) > 0.5 {
+            self.keyboardInsetHeight = keyboardInsetHeight
+            updateKeyboardAvoidanceShift()
+        }
+
+        if modeChanged || viewOnlyTurnedOn {
+            releaseAllActiveInputs()
+        }
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        pipManager?.updateLayout(bounds: bounds)
+        updateKeyboardAvoidanceShift()
+    }
+
+    private func updateKeyboardAvoidanceShift() {
+        guard let renderer = renderer, bounds.height > 1 else { return }
+        if keyboardInsetHeight <= 1 {
+            renderer.keyboardShiftNdcY = 0
+            return
+        }
+        let cursorY = CGFloat(renderer.currentCursorNormalizedY)
+        let visibleRatio = max(0.25, (bounds.height - keyboardInsetHeight) / bounds.height)
+        if cursorY > visibleRatio - 0.08 {
+            let neededShiftNdc = Float(min(1.1, (keyboardInsetHeight / bounds.height) * 1.45))
+            renderer.keyboardShiftNdcY = neededShiftNdc
+        } else {
+            renderer.keyboardShiftNdcY = Float(min(0.65, (keyboardInsetHeight / bounds.height) * 0.8))
+        }
+    }
+
+    func setZoomFromSwiftUI(_ z: Float) {
+        let clamped = max(1.0, min(5.0, z))
+        renderer?.zoomScale = clamped
+        if clamped <= 1.001 {
+            renderer?.panOffset = .zero
+        }
     }
 
     func resetZoom() {
-        renderer?.resetZoomAndPan()
+        renderer?.zoomScale = 1.0
+        renderer?.panOffset = .zero
         onZoomChanged?(1.0)
     }
 
-    func updateKeyboardAvoidance(insetHeight: CGFloat) {
-        guard let r = renderer else { return }
-        let h = max(bounds.height, 1)
-        guard insetHeight > 20 else {
-            if abs(r.keyboardShiftNdcY) > 0.001 {
-                r.keyboardShiftNdcY = 0
-            }
-            return
-        }
-        // Shift video upward smoothly when keyboard covers the lower portion of the screen
-        // Weighted toward keeping the current remote cursor / lower desktop visible above keyboard
-        let coveredFrac = min(0.55, Float(insetHeight / h))
-        let cursorY = r.currentCursorNormalizedY
-        let targetShift: Float
-        if cursorY > 0.48 {
-            targetShift = coveredFrac * 1.15
-        } else {
-            targetShift = coveredFrac * 0.45
-        }
-        if abs(r.keyboardShiftNdcY - targetShift) > 0.01 {
-            r.keyboardShiftNdcY = targetShift
-        }
-    }
-
-    private func setupGestures() {
-        let twoTap = UITapGestureRecognizer(target: self, action: #selector(handleTwoFingerTap(_:)))
-        twoTap.numberOfTouchesRequired = 2
-        twoTap.delegate = self
-        addGestureRecognizer(twoTap)
-
-        let twoPan = UIPanGestureRecognizer(target: self, action: #selector(handleTwoFingerPan(_:)))
-        twoPan.minimumNumberOfTouches = 2
-        twoPan.maximumNumberOfTouches = 2
-        twoPan.delegate = self
-        addGestureRecognizer(twoPan)
-
-        let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
-        pinch.delegate = self
-        addGestureRecognizer(pinch)
-
-        let threeUp = UISwipeGestureRecognizer(target: self, action: #selector(handleThreeFingerUp))
-        threeUp.numberOfTouchesRequired = 3
-        threeUp.direction = .up
-        threeUp.delegate = self
-        addGestureRecognizer(threeUp)
-
-        let threeDown = UISwipeGestureRecognizer(target: self, action: #selector(handleThreeFingerDown))
-        threeDown.numberOfTouchesRequired = 3
-        threeDown.direction = .down
-        threeDown.delegate = self
-        addGestureRecognizer(threeDown)
-
-        let threeLeft = UISwipeGestureRecognizer(target: self, action: #selector(handleThreeFingerAltTab))
-        threeLeft.numberOfTouchesRequired = 3
-        threeLeft.direction = .left
-        threeLeft.delegate = self
-        addGestureRecognizer(threeLeft)
-
-        let threeRight = UISwipeGestureRecognizer(target: self, action: #selector(handleThreeFingerAltTab))
-        threeRight.numberOfTouchesRequired = 3
-        threeRight.direction = .right
-        threeRight.delegate = self
-        addGestureRecognizer(threeRight)
-
-        let hover = UIHoverGestureRecognizer(target: self, action: #selector(handleHover(_:)))
-        addGestureRecognizer(hover)
-    }
-
-    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        if controlMode == .tabletTouch {
-            if gestureRecognizer is UITapGestureRecognizer
-                || gestureRecognizer is UIPanGestureRecognizer
-                || gestureRecognizer is UIPinchGestureRecognizer
-                || gestureRecognizer is UISwipeGestureRecognizer {
-                return false
-            }
-        }
-        return true
-    }
-
-    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
-        // Allow twoPan + pinch to coexist so our deterministic arbiter can lock one cleanly after 8pt
-        let isTwoPanOrPinchA = (gestureRecognizer is UIPanGestureRecognizer || gestureRecognizer is UIPinchGestureRecognizer)
-        let isTwoPanOrPinchB = (other is UIPanGestureRecognizer || other is UIPinchGestureRecognizer)
-        if isTwoPanOrPinchA && isTwoPanOrPinchB { return true }
-        return false
-    }
-
-    // Apple Pencil double-tap -> Right Click
-    func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {
-        guard !viewOnly else { return }
-        StrataHaptics.light()
-        session.sendInput([
-            .mouseButton(button: 2, down: true),
-            .mouseButton(button: 2, down: false)
-        ])
-    }
-
-    @objc private func handleTwoFingerTap(_ gr: UITapGestureRecognizer) {
-        guard !viewOnly, !virtualDragLocked else { return }
-        cancelLongPressTimers()
-        StrataHaptics.light()
-        let pt = gr.location(in: self)
-        showRightClickBadge(at: pt)
-        if controlMode == .directTouch {
-            let norm = normalizedPoint(for: pt)
-            session.sendInput([
-                .mouseMoveAbs(xNorm: norm.x, yNorm: norm.y),
-                .mouseButton(button: 2, down: true),
-                .mouseButton(button: 2, down: false)
-            ])
-        } else {
-            session.sendInput([
-                .mouseButton(button: 2, down: true),
-                .mouseButton(button: 2, down: false)
-            ])
-        }
-    }
-
-    @objc private func handleThreeFingerUp() {
-        cancelLongPressTimers()
-        StrataHaptics.light()
-        onThreeFingerSwipeUp?()
-    }
-
-    @objc private func handleThreeFingerDown() {
-        cancelLongPressTimers()
-        StrataHaptics.light()
-        onThreeFingerSwipeDown?()
-    }
-
-    @objc private func handleThreeFingerAltTab() {
-        guard !viewOnly else { return }
-        cancelLongPressTimers()
-        StrataHaptics.light()
-        session.sendInput([
-            .keyEvent(vk: 0, scancode: 0x38, down: true, extended: false),
-            .keyEvent(vk: 0, scancode: 0x0F, down: true, extended: false),
-            .keyEvent(vk: 0, scancode: 0x0F, down: false, extended: false),
-            .keyEvent(vk: 0, scancode: 0x38, down: false, extended: false)
-        ])
-    }
-
-    @objc private func handleTwoFingerPan(_ gr: UIPanGestureRecognizer) {
-        let loc = gr.location(in: self)
-        switch gr.state {
-        case .began:
-            cancelLongPressTimers()
-            inertiaTimer?.invalidate()
-            inertiaTimer = nil
-            twoFingerPrevCenter = loc
-            twoFingerStartCenter = loc
-            twoFingerAccumTrans = 0
-            if twoFingerMode != .pinchZoom {
-                twoFingerMode = .undecided
-            }
-        case .changed:
-            let dx = loc.x - twoFingerPrevCenter.x
-            let dy = loc.y - twoFingerPrevCenter.y
-            twoFingerPrevCenter = loc
-
-            if twoFingerMode == .undecided {
-                twoFingerAccumTrans = hypot(loc.x - twoFingerStartCenter.x, loc.y - twoFingerStartCenter.y)
-                if twoFingerAccumTrans > 10 && twoFingerAccumTrans > twoFingerAccumSpread * 1.15 {
-                    twoFingerMode = .scrollOrPan
-                } else {
-                    return
-                }
-            }
-
-            if twoFingerMode == .pinchZoom {
-                // Allow smooth viewport panning while pinching zoomed desktop
-                panViewport(dx: dx, dy: dy)
-                return
-            }
-
-            // Locked to .scrollOrPan:
-            // If zoomed in (>1.05x) in Direct Touch (or viewOnly), two-finger pan glides smoothly across the desktop!
-            if (controlMode == .directTouch || viewOnly), (renderer?.zoomScale ?? 1.0) > 1.05 {
-                panViewport(dx: dx, dy: dy)
-                return
-            }
-
-            guard !viewOnly else { return }
-            let sign: CGFloat = naturalScrolling ? 1.0 : -1.0
-            let wheelX = Int16(clamping: Int(-dx * sign * 4.2))
-            let wheelY = Int16(clamping: Int(dy * sign * 5.6))
-            if wheelX != 0 || wheelY != 0 {
-                session.sendInput([.mouseWheel(dx: wheelX, dy: wheelY)])
-            }
-        case .ended, .cancelled:
-            if twoFingerMode == .scrollOrPan, !viewOnly, !((controlMode == .directTouch) && (renderer?.zoomScale ?? 1.0) > 1.05) {
-                let sign: CGFloat = naturalScrolling ? 1.0 : -1.0
-                let vel = gr.velocity(in: self)
-                let vx = -vel.x * sign
-                let vy = vel.y * sign
-                if hypot(vx, vy) > 220 {
-                    startScrollInertia(vx: vx, vy: vy)
-                }
-            }
-            resetArbiterSoon()
-        default:
-            break
-        }
-    }
-
-    @objc private func handlePinch(_ gr: UIPinchGestureRecognizer) {
-        guard let r = renderer else { return }
-        switch gr.state {
-        case .began:
-            cancelLongPressTimers()
-            twoFingerAccumSpread = 0
-            if twoFingerMode != .scrollOrPan {
-                twoFingerMode = .undecided
-            }
-        case .changed:
-            let spreadDelta = abs(gr.scale - 1.0) * 180.0
-            if twoFingerMode == .undecided {
-                twoFingerAccumSpread += spreadDelta
-                if twoFingerAccumSpread > 11 && twoFingerAccumSpread >= twoFingerAccumTrans * 0.9 {
-                    twoFingerMode = .pinchZoom
-                } else {
-                    gr.scale = 1.0
-                    return
-                }
-            }
-            guard twoFingerMode == .pinchZoom else {
-                gr.scale = 1.0
-                return
-            }
-            let oldZoom = r.zoomScale
-            let nextZoom = max(1.0, min(4.0, oldZoom * Float(gr.scale)))
-            if nextZoom <= 1.04 {
-                r.zoomScale = 1.0
-                r.panOffset = .zero
-                onZoomChanged?(1.0)
-            } else {
-                // Anchor zoom around the user's two-finger midpoint (iOS Photos / UU Remote feel)
-                let center = gr.location(in: self)
-                let w = max(Float(bounds.width), 1)
-                let h = max(Float(bounds.height), 1)
-                let anchorNdcX = (Float(center.x) / w) * 2.0 - 1.0
-                let anchorNdcY = 1.0 - (Float(center.y) / h) * 2.0
-                let ratio = nextZoom / max(oldZoom, 0.001)
-                let newPanX = anchorNdcX - (anchorNdcX - r.panOffset.x) * ratio
-                let newPanY = anchorNdcY - (anchorNdcY - r.panOffset.y) * ratio
-                r.zoomScale = nextZoom
-                r.panOffset = r.clampPanOffset(SIMD2<Float>(newPanX, newPanY), forZoom: nextZoom)
-                onZoomChanged?(nextZoom)
-            }
-            gr.scale = 1.0
-        case .ended, .cancelled:
-            resetArbiterSoon()
-        default:
-            break
-        }
-    }
-
-    private func resetArbiterSoon() {
-        twoFingerMode = .undecided
-        twoFingerAccumSpread = 0
-        twoFingerAccumTrans = 0
-    }
-
-    private func panViewport(dx: CGFloat, dy: CGFloat) {
-        guard let r = renderer, r.zoomScale > 1.03 else { return }
-        let w = max(Float(bounds.width), 1)
-        let h = max(Float(bounds.height), 1)
-        let ndcDx = (Float(dx) / w) * 2.0
-        let ndcDy = -(Float(dy) / h) * 2.0
-        r.panOffset = r.clampPanOffset(SIMD2<Float>(r.panOffset.x + ndcDx, r.panOffset.y + ndcDy))
-    }
-
-    private func startScrollInertia(vx: CGFloat, vy: CGFloat) {
-        inertiaTimer?.invalidate()
-        scrollVelocityX = max(-1600, min(1600, vx))
-        scrollVelocityY = max(-1800, min(1800, vy))
-        inertiaTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] timer in
-            guard let self = self else { timer.invalidate(); return }
-            let dx = Int16(clamping: Int(self.scrollVelocityX * (1.0 / 60.0) * 2.6))
-            let dy = Int16(clamping: Int(self.scrollVelocityY * (1.0 / 60.0) * 3.5))
-            if dx != 0 || dy != 0 {
-                self.session.sendInput([.mouseWheel(dx: dx, dy: dy)])
-            }
-            self.scrollVelocityX *= 0.87
-            self.scrollVelocityY *= 0.88
-            if hypot(self.scrollVelocityX, self.scrollVelocityY) < 42 {
-                timer.invalidate()
-                self.inertiaTimer = nil
-            }
-        }
-    }
-
-    @objc private func handleHover(_ gr: UIHoverGestureRecognizer) {
-        guard controlMode != .gameMouse, controlMode != .tabletTouch, !viewOnly else { return }
-        let pt = gr.location(in: self)
-        let norm = normalizedPoint(for: pt)
-        session.sendInput([.mouseMoveAbs(xNorm: norm.x, yNorm: norm.y)])
-    }
-
-    private func isInsideVideoRect(_ pt: CGPoint) -> Bool {
-        let w = max(bounds.width, 1)
-        let h = max(bounds.height, 1)
-        let rect = renderer?.renderedRectNormalized ?? CGRect(x: 0, y: 0, width: 1, height: 1)
-        let nx = pt.x / w
-        let ny = pt.y / h
-        return nx >= rect.minX && nx <= rect.maxX && ny >= rect.minY && ny <= rect.maxY
-    }
-
-    private func normalizedPoint(for pt: CGPoint) -> (x: UInt16, y: UInt16) {
-        let w = max(bounds.width, 1)
-        let h = max(bounds.height, 1)
-        let rect = renderer?.renderedRectNormalized ?? CGRect(x: 0, y: 0, width: 1, height: 1)
-        let vx = (pt.x / w - rect.minX) / max(rect.width, 0.001)
-        let vy = (pt.y / h - rect.minY) / max(rect.height, 0.001)
-        let cx = max(0, min(1, vx))
-        let cy = max(0, min(1, vy))
-        return (UInt16(cx * 65535.0), UInt16(cy * 65535.0))
-    }
-
-    // MARK: - Subtle Visual Feedback Layers (Tap Ripple, Long-Press Ring, Right-Click Badge)
-
-    private func cancelLongPressTimers() {
-        longPressShowRingWork?.cancel()
-        longPressShowRingWork = nil
-        longPressTriggerWork?.cancel()
-        longPressTriggerWork = nil
-        activeRingLayer?.removeFromSuperlayer()
-        activeRingLayer = nil
-    }
-
-    private func showLongPressRing(at point: CGPoint, duration: CFTimeInterval, tint: UIColor) {
-        activeRingLayer?.removeFromSuperlayer()
-        let ring = CAShapeLayer()
-        let r: CGFloat = 22
-        let path = UIBezierPath(
-            arcCenter: .zero,
-            radius: r,
-            startAngle: -.pi / 2,
-            endAngle: .pi * 1.5,
-            clockwise: true
+    func mapPointToDesktop(_ point: CGPoint) -> (UInt16, UInt16)? {
+        guard let renderer = renderer else { return nil }
+        return DesktopCoordinateMapper.mapViewPoint(
+            point,
+            in: bounds.size,
+            renderedRectNormalized: renderer.renderedRectNormalized
         )
-        ring.path = path.cgPath
-        ring.position = point
-        ring.fillColor = tint.withAlphaComponent(0.12).cgColor
-        ring.strokeColor = tint.cgColor
-        ring.lineWidth = 3.0
-        ring.lineCap = .round
-        ring.strokeEnd = 0
-        layer.addSublayer(ring)
-        activeRingLayer = ring
-
-        let anim = CABasicAnimation(keyPath: "strokeEnd")
-        anim.fromValue = 0.0
-        anim.toValue = 1.0
-        anim.duration = duration
-        anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-        anim.fillMode = .forwards
-        anim.isRemovedOnCompletion = false
-        ring.add(anim, forKey: "progress")
     }
 
-    private func showTapRipple(at point: CGPoint, tint: UIColor = .systemBlue) {
-        let ripple = CAShapeLayer()
-        let r: CGFloat = 14
-        ripple.path = UIBezierPath(ovalIn: CGRect(x: -r, y: -r, width: r * 2, height: r * 2)).cgPath
-        ripple.position = point
-        ripple.fillColor = tint.withAlphaComponent(0.22).cgColor
-        ripple.strokeColor = UIColor.white.withAlphaComponent(0.82).cgColor
-        ripple.lineWidth = 1.6
-        layer.addSublayer(ripple)
-
-        let scale = CABasicAnimation(keyPath: "transform.scale")
-        scale.fromValue = 0.45
-        scale.toValue = 1.65
-        let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = 0.92
-        fade.toValue = 0.0
-        let group = CAAnimationGroup()
-        group.animations = [scale, fade]
-        group.duration = 0.26
-        group.timingFunction = CAMediaTimingFunction(name: .easeOut)
-        group.isRemovedOnCompletion = false
-        group.fillMode = .forwards
-        ripple.add(group, forKey: "ripple")
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
-            ripple.removeFromSuperlayer()
-        }
+    func teardown() {
+        longPressTimer?.cancel()
+        longPressTimer = nil
+        renderer?.stop()
     }
 
-    private func showRightClickBadge(at point: CGPoint) {
-        showTapRipple(at: point, tint: .systemCyan)
-        let label = CATextLayer()
-        label.string = "右键"
-        label.fontSize = 11
-        label.alignmentMode = .center
-        label.foregroundColor = UIColor.white.cgColor
-        label.backgroundColor = UIColor.black.withAlphaComponent(0.72).cgColor
-        label.cornerRadius = 7
-        label.contentsScale = UIScreen.main.scale
-        label.frame = CGRect(x: point.x - 20, y: max(12, point.y - 40), width: 40, height: 19)
-        layer.addSublayer(label)
+    /// Reliably releases every active touch contact, held mouse button, and pen contact over ARQ.
+    func releaseAllActiveInputs() {
+        longPressTimer?.cancel()
+        longPressTimer = nil
 
-        let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = 1.0
-        fade.toValue = 0.0
-        fade.beginTime = CACurrentMediaTime() + 0.28
-        fade.duration = 0.22
-        fade.isRemovedOnCompletion = false
-        fade.fillMode = .forwards
-        label.add(fade, forKey: "fade")
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.52) {
-            label.removeFromSuperlayer()
+        var releases: [InputEvent] = []
+        if leftButtonHeldByTouch {
+            leftButtonHeldByTouch = false
+            releases.append(.mouseButton(button: 1, down: false))
         }
-    }
-
-    // MARK: - Unified Single-Finger Touch State Machine
-
-    private func cancelActiveTouch() {
-        cancelLongPressTimers()
-        inertiaTimer?.invalidate()
-        inertiaTimer = nil
-        if touchPhase == .draggingLeft {
-            session.sendInput([.mouseButton(button: 1, down: false)])
-        }
-        if !nativeTouchIds.isEmpty {
-            let cancelEvents = nativeTouchIds.values.map {
-                InputEvent.touchContact(id: $0.id, phase: 3, xNorm: $0.xNorm, yNorm: $0.yNorm)
+        if !nativeTouchIdMap.isEmpty {
+            for (_, tid) in nativeTouchIdMap {
+                releases.append(.touchContact(id: tid, phase: 3, xNorm: 0, yNorm: 0))
             }
-            nativeTouchIds.removeAll()
-            session.sendInput(cancelEvents)
+            nativeTouchIdMap.removeAll()
         }
-        touchPhase = .idle
-        lastTapEndTime = 0
+        if activePencilId != nil {
+            activePencilId = nil
+            releases.append(.penContact(phase: 3, xNorm: 0, yNorm: 0, pressure: 0, tiltX: 0, tiltY: 0, buttons: 0))
+        }
+        if !releases.isEmpty {
+            session?.sendReliableReleases(releases)
+        }
+
+        fingerTouches.removeAll()
+        fingerStartPoints.removeAll()
+        fingerLastPoints.removeAll()
+        singlePhase = .none
+        twoFingerArbiter = nil
+        twoFingerIntent = .undecided
+        pinchAnchor = nil
+        threeFingerStartY = nil
+        threeFingerTriggered = false
+        pointerAccel.reset()
+        scrollAccum.reset()
     }
+
+    // MARK: - Unified 120Hz Touch & Apple Pencil Pipeline
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        inertiaTimer?.invalidate()
-        inertiaTimer = nil
+        // 1. Apple Pencil PT_PEN fast path (independent of finger touch mode)
+        let pencilTouches = touches.filter { $0.type == .pencil && applePencilPenEnabled }
+        if !pencilTouches.isEmpty {
+            handlePencilTouches(pencilTouches, phase: 0)
+        }
+        let regularTouches = touches.filter { !($0.type == .pencil && applePencilPenEnabled) }
+        guard !regularTouches.isEmpty else { return }
 
-        if controlMode == .tabletTouch {
-            guard !viewOnly else { return }
-            var events: [InputEvent] = []
-            for t in touches {
-                let pt = t.location(in: self)
-                guard isInsideVideoRect(pt) else { continue }
-                guard nativeTouchIds.count < 10 else { continue }
-                let id = nextNativeTouchId
-                nextNativeTouchId &+= 1
-                if nextNativeTouchId == 0 { nextNativeTouchId = 1 }
-                let norm = normalizedPoint(for: pt)
-                nativeTouchIds[ObjectIdentifier(t)] = (id, norm.x, norm.y)
-                events.append(.touchContact(id: id, phase: 0, xNorm: norm.x, yNorm: norm.y))
-            }
-            if !events.isEmpty {
-                session.sendInput(events)
-            }
+        // 2. Native 10-finger Windows multi-touch mode (`平板触控模式`)
+        if controlMode == .tabletTouch && !viewOnly {
+            handleNativeMultiTouch(regularTouches, phase: 0)
             return
         }
 
-        let totalTouches = event?.allTouches?.filter { $0.phase != .ended && $0.phase != .cancelled }.count ?? touches.count
-        if totalTouches > 1 {
-            // Multi-touch arrived: immediately abort any pending single-finger tap/long-press so zero stray clicks fire!
-            cancelLongPressTimers()
-            if touchPhase == .draggingLeft {
-                session.sendInput([.mouseButton(button: 1, down: false)])
-            }
-            touchPhase = .idle
-            return
-        }
-
-        guard !viewOnly, let t = touches.first else { return }
-        let pt = t.location(in: self)
         let now = CACurrentMediaTime()
-        activeTouchStartPt = pt
-        activeTouchPrevPt = pt
-        activeTouchPrevTime = now
-        touchStartTime = now
-        touchMovedDist = 0
-        pointerAccel.reset()
-        cancelLongPressTimers()
+        for t in regularTouches {
+            let key = ObjectIdentifier(t)
+            let pt = t.location(in: self)
+            fingerTouches[key] = t
+            fingerStartPoints[key] = pt
+            fingerLastPoints[key] = pt
+        }
 
-        if virtualDragLocked {
-            touchPhase = .moving
-            if controlMode == .directTouch || t.type == .pencil {
-                let norm = normalizedPoint(for: pt)
-                session.sendInput([.mouseMoveAbs(xNorm: norm.x, yNorm: norm.y)])
-            }
+        let count = fingerTouches.count
+        if count == 1 {
+            startSingleFinger(now: now)
+        } else if count == 2 {
+            cancelSingleFingerToMulti()
+            startTwoFinger(now: now)
+        } else if count >= 3 {
+            cancelSingleFingerToMulti()
+            twoFingerArbiter = nil
+            twoFingerIntent = .undecided
+            pinchAnchor = nil
+            let avgY = fingerTouches.values.map { $0.location(in: self).y }.reduce(0, +) / CGFloat(count)
+            threeFingerStartY = avgY
+            threeFingerTriggered = false
+        }
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        let pencilTouches = touches.filter { $0.type == .pencil && applePencilPenEnabled }
+        if !pencilTouches.isEmpty {
+            handlePencilTouches(pencilTouches, phase: 1)
+        }
+        let regularTouches = touches.filter { !($0.type == .pencil && applePencilPenEnabled) }
+        guard !regularTouches.isEmpty else { return }
+
+        if controlMode == .tabletTouch && !viewOnly {
+            handleNativeMultiTouch(regularTouches, phase: 1)
             return
         }
 
-        // Apple Pencil always uses instant direct precision touch
-        if t.type == .pencil {
-            let norm = normalizedPoint(for: pt)
-            touchPhase = .draggingLeft
-            session.sendInput([
-                .mouseMoveAbs(xNorm: norm.x, yNorm: norm.y),
-                .mouseButton(button: 1, down: true)
-            ])
+        let now = CACurrentMediaTime()
+        let count = fingerTouches.count
+
+        if count == 1, let onlyTouch = fingerTouches.values.first {
+            moveSingleFinger(touch: onlyTouch, now: now)
+        } else if count == 2 {
+            moveTwoFingers()
+        } else if count >= 3 {
+            moveThreeFingers()
+        }
+
+        for t in regularTouches {
+            let key = ObjectIdentifier(t)
+            if fingerTouches[key] != nil {
+                fingerLastPoints[key] = t.location(in: self)
+            }
+        }
+        lastMoveTime = now
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        let pencilTouches = touches.filter { $0.type == .pencil && applePencilPenEnabled }
+        if !pencilTouches.isEmpty {
+            handlePencilTouches(pencilTouches, phase: 2)
+        }
+        let regularTouches = touches.filter { !($0.type == .pencil && applePencilPenEnabled) }
+        guard !regularTouches.isEmpty else { return }
+
+        if controlMode == .tabletTouch && !viewOnly {
+            handleNativeMultiTouch(regularTouches, phase: 2)
+            return
+        }
+
+        let now = CACurrentMediaTime()
+        let countBefore = fingerTouches.count
+
+        if countBefore == 1, let onlyTouch = regularTouches.first {
+            endSingleFinger(touch: onlyTouch, now: now)
+        } else if countBefore == 2 {
+            endTwoFingerIfTap(now: now)
+        }
+
+        for t in regularTouches {
+            let key = ObjectIdentifier(t)
+            fingerTouches.removeValue(forKey: key)
+            fingerStartPoints.removeValue(forKey: key)
+            fingerLastPoints.removeValue(forKey: key)
+        }
+
+        if fingerTouches.isEmpty {
+            resetTransientGestureState()
+        } else if fingerTouches.count == 1 {
+            // Remaining finger after pinch/scroll does NOT accidentally click
+            twoFingerArbiter = nil
+            twoFingerIntent = .undecided
+            pinchAnchor = nil
+            singlePhase = .trackpadMoving
+            if let rem = fingerTouches.values.first {
+                let k = ObjectIdentifier(rem)
+                fingerLastPoints[k] = rem.location(in: self)
+            }
+        }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        let pencilTouches = touches.filter { $0.type == .pencil && applePencilPenEnabled }
+        if !pencilTouches.isEmpty {
+            handlePencilTouches(pencilTouches, phase: 3)
+        }
+        let regularTouches = touches.filter { !($0.type == .pencil && applePencilPenEnabled) }
+        if controlMode == .tabletTouch && !regularTouches.isEmpty {
+            handleNativeMultiTouch(regularTouches, phase: 3)
+            return
+        }
+        releaseAllActiveInputs()
+    }
+
+    // MARK: - Apple Pencil PT_PEN Handler
+
+    private func handlePencilTouches(_ touches: Set<UITouch>, phase: UInt8) {
+        guard !viewOnly else { return }
+        var batch: [InputEvent] = []
+        for t in touches {
+            let key = ObjectIdentifier(t)
+            if phase == 0 {
+                activePencilId = key
+            } else if phase == 2 || phase == 3 {
+                if activePencilId == key { activePencilId = nil }
+            }
+            guard let (xNorm, yNorm) = mapPointToDesktop(t.location(in: self)) else { continue }
+            let pressure: UInt16 = (phase == 2 || phase == 3)
+                ? 0
+                : ApplePencilMath.mapPressure(force: t.force, maxForce: t.maximumPossibleForce)
+            let az = t.azimuthUnitVector(in: self)
+            let (tiltX, tiltY) = ApplePencilMath.mapTiltDegrees(altitudeRad: t.altitudeAngle, azimuthUnitVector: az)
+            batch.append(.penContact(
+                phase: phase,
+                xNorm: xNorm,
+                yNorm: yNorm,
+                pressure: pressure,
+                tiltX: tiltX,
+                tiltY: tiltY,
+                buttons: 0
+            ))
+        }
+        if !batch.isEmpty {
+            session?.sendInput(batch)
+        }
+    }
+
+    // MARK: - Native 10-Finger Multi-Touch Handler (`平板触控模式`)
+
+    private func handleNativeMultiTouch(_ touches: Set<UITouch>, phase: UInt8) {
+        var batch: [InputEvent] = []
+        batch.reserveCapacity(touches.count)
+        for t in touches {
+            let key = ObjectIdentifier(t)
+            let tid: UInt32
+            if let existing = nativeTouchIdMap[key] {
+                tid = existing
+            } else if phase == 0 || phase == 1 {
+                guard nativeTouchIdMap.count < 10 else { continue }
+                tid = allocateNativeTouchId()
+                nativeTouchIdMap[key] = tid
+            } else {
+                continue
+            }
+            if phase == 2 || phase == 3 {
+                nativeTouchIdMap.removeValue(forKey: key)
+            }
+            guard let (xNorm, yNorm) = mapPointToDesktop(t.location(in: self)) else { continue }
+            batch.append(.touchContact(id: tid, phase: phase, xNorm: xNorm, yNorm: yNorm))
+        }
+        if !batch.isEmpty {
+            session?.sendInput(batch)
+        }
+    }
+
+    private func allocateNativeTouchId() -> UInt32 {
+        let used = Set(nativeTouchIdMap.values)
+        for _ in 0..<10 {
+            let candidate = nextNativeTouchId
+            nextNativeTouchId = (nextNativeTouchId % 10) + 1
+            if !used.contains(candidate) {
+                return candidate
+            }
+        }
+        return 1
+    }
+
+    // MARK: - Single-Finger Isolated Handlers (DirectTouch / Trackpad / GameMouse)
+
+    private func startSingleFinger(now: CFTimeInterval) {
+        fingerStartTime = now
+        lastMoveTime = now
+        pointerAccel.reset()
+        longPressTimer?.cancel()
+        longPressTimer = nil
+
+        guard let touch = fingerTouches.values.first else { return }
+        let pt = touch.location(in: self)
+
+        if viewOnly {
+            singlePhase = .trackpadMoving
             return
         }
 
         switch controlMode {
+        case .gameMouse:
+            // Pure relative FPS camera — NEVER sends MouseMoveAbs!
+            singlePhase = .trackpadMoving
+
+        case .trackpad:
+            // Double-tap-and-hold drag on trackpad (MacBook ergonomic drag)
+            if !virtualDragLocked && (now - lastTrackpadTapUpTime) <= 0.28 && hypot(pt.x - lastTrackpadTapUpPoint.x, pt.y - lastTrackpadTapUpPoint.y) <= 28.0 {
+                singlePhase = .draggingLeft
+                leftButtonHeldByTouch = true
+                session?.sendInput([.mouseButton(button: 1, down: true)])
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            } else {
+                singlePhase = .pendingTap
+            }
+
         case .directTouch:
-            // Module B2: Ignore taps starting in letterbox/pillarbox black bars outside the rendered video rect
-            guard isInsideVideoRect(pt) else {
-                touchPhase = .idle
-                return
-            }
-            // Defer Left-Down! Allows clean pinch/scroll without stray clicks & enables 0.42s Long-Press Right-Click
-            touchPhase = .pending
-            let ringWork = DispatchWorkItem { [weak self] in
-                guard let self = self, self.touchPhase == .pending else { return }
-                self.showLongPressRing(at: pt, duration: 0.28, tint: .systemCyan)
-            }
-            let fireWork = DispatchWorkItem { [weak self] in
-                guard let self = self, self.touchPhase == .pending else { return }
-                self.touchPhase = .rightClickFired
-                self.activeRingLayer?.removeFromSuperlayer()
-                self.activeRingLayer = nil
-                StrataHaptics.medium()
-                self.showRightClickBadge(at: pt)
-                let norm = self.normalizedPoint(for: pt)
-                self.session.sendInput([
-                    .mouseMoveAbs(xNorm: norm.x, yNorm: norm.y),
+            singlePhase = .pendingTap
+            // 420ms stationary long-press -> Windows Right Click with crisp haptic feedback
+            let work = DispatchWorkItem { [weak self] in
+                guard let self = self, self.singlePhase == .pendingTap, self.fingerTouches.count == 1,
+                      let t = self.fingerTouches.values.first else { return }
+                let curPt = t.location(in: self)
+                guard let (xNorm, yNorm) = self.mapPointToDesktop(curPt) else { return }
+                self.singlePhase = .rightClicked
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                self.session?.sendInput([
+                    .mouseMoveAbs(xNorm: xNorm, yNorm: yNorm),
                     .mouseButton(button: 2, down: true),
                     .mouseButton(button: 2, down: false)
                 ])
             }
-            longPressShowRingWork = ringWork
-            longPressTriggerWork = fireWork
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: ringWork)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.42, execute: fireWork)
-
-        case .trackpad:
-            if (now - lastTapEndTime) < 0.26 {
-                // Classic tap-and-hold drag lock
-                touchPhase = .draggingLeft
-                StrataHaptics.light()
-                session.sendInput([.mouseButton(button: 1, down: true)])
-            } else {
-                touchPhase = .pending
-                // Also support UU-style long-press 0.42s -> drag lock (holds Left Mouse down while dragging)
-                let ringWork = DispatchWorkItem { [weak self] in
-                    guard let self = self, self.touchPhase == .pending else { return }
-                    self.showLongPressRing(at: pt, duration: 0.28, tint: .systemBlue)
-                }
-                let dragLockWork = DispatchWorkItem { [weak self] in
-                    guard let self = self, self.touchPhase == .pending else { return }
-                    self.touchPhase = .draggingLeft
-                    self.activeRingLayer?.removeFromSuperlayer()
-                    self.activeRingLayer = nil
-                    StrataHaptics.medium()
-                    self.showTapRipple(at: pt, tint: .systemBlue)
-                    self.session.sendInput([.mouseButton(button: 1, down: true)])
-                }
-                longPressShowRingWork = ringWork
-                longPressTriggerWork = dragLockWork
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: ringWork)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.42, execute: dragLockWork)
-            }
+            longPressTimer = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.42, execute: work)
 
         case .tabletTouch:
             break
-
-        case .gameMouse:
-            touchPhase = .moving
         }
     }
 
-    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        if controlMode == .tabletTouch {
-            guard !viewOnly else { return }
-            var events: [InputEvent] = []
-            for t in touches {
-                let key = ObjectIdentifier(t)
-                guard let info = nativeTouchIds[key] else { continue }
-                let norm = normalizedPoint(for: t.location(in: self))
-                nativeTouchIds[key] = (info.id, norm.x, norm.y)
-                events.append(.touchContact(id: info.id, phase: 1, xNorm: norm.x, yNorm: norm.y))
-            }
-            if !events.isEmpty {
-                session.sendInput(events)
-            }
-            return
-        }
-        let totalTouches = event?.allTouches?.filter { $0.phase != .ended && $0.phase != .cancelled }.count ?? touches.count
-        guard !viewOnly, totalTouches == 1, let t = touches.first else { return }
-        let pt = t.location(in: self)
-        let now = CACurrentMediaTime()
-        let dt = now - activeTouchPrevTime
-        let dx = pt.x - activeTouchPrevPt.x
-        let dy = pt.y - activeTouchPrevPt.y
-        activeTouchPrevPt = pt
-        activeTouchPrevTime = now
-        touchMovedDist += hypot(dx, dy)
+    private func moveSingleFinger(touch: UITouch, now: CFTimeInterval) {
+        let key = ObjectIdentifier(touch)
+        let pt = touch.location(in: self)
+        let startPt = fingerStartPoints[key] ?? pt
+        let prevPt = fingerLastPoints[key] ?? pt
+        let dx = pt.x - prevPt.x
+        let dy = pt.y - prevPt.y
+        let distFromStart = hypot(pt.x - startPt.x, pt.y - startPt.y)
 
-        if t.type == .pencil {
-            let norm = normalizedPoint(for: pt)
-            session.sendInput([.mouseMoveAbs(xNorm: norm.x, yNorm: norm.y)])
+        if viewOnly {
+            // In View-Only mode, single-finger drag pans smoothly when zoomed in
+            if let renderer = renderer, renderer.zoomScale > 1.01, bounds.width > 0, bounds.height > 0 {
+                let dNdcX = Float(dx / bounds.width) * 2.0
+                let dNdcY = Float(-dy / bounds.height) * 2.0
+                renderer.panOffset = renderer.clampPanOffset(
+                    SIMD2<Float>(renderer.panOffset.x + dNdcX, renderer.panOffset.y + dNdcY)
+                )
+            }
             return
         }
 
         switch controlMode {
-        case .directTouch:
-            if touchPhase == .rightClickFired { return }
-            if touchPhase == .pending && touchMovedDist > 5 {
-                cancelLongPressTimers()
-                touchPhase = .draggingLeft
-                let startNorm = normalizedPoint(for: activeTouchStartPt)
-                let curNorm = normalizedPoint(for: pt)
-                session.sendInput([
-                    .mouseMoveAbs(xNorm: startNorm.x, yNorm: startNorm.y),
-                    .mouseButton(button: 1, down: true),
-                    .mouseMoveAbs(xNorm: curNorm.x, yNorm: curNorm.y)
-                ])
-            } else if touchPhase == .draggingLeft || (virtualDragLocked && touchPhase == .moving) {
-                let norm = normalizedPoint(for: pt)
-                session.sendInput([.mouseMoveAbs(xNorm: norm.x, yNorm: norm.y)])
+        case .gameMouse:
+            let (rx, ry) = pointerAccel.stepLinear(dx: dx, dy: dy, sensitivity: pointerSensitivity)
+            if rx != 0 || ry != 0 {
+                session?.sendInput([.mouseMoveRel(dx: rx, dy: ry)])
             }
 
         case .trackpad:
-            if touchPhase == .pending && touchMovedDist > 6 {
-                cancelLongPressTimers()
-                touchPhase = .moving
+            if singlePhase == .pendingTap && distFromStart > 5.0 {
+                singlePhase = .trackpadMoving
             }
-            if touchPhase == .moving || touchPhase == .draggingLeft {
-                let (ix, iy) = pointerAccel.step(dx: dx, dy: dy, dt: dt, sensitivity: pointerSensitivity)
-                if ix != 0 || iy != 0 {
-                    session.sendInput([.mouseMoveRel(dx: ix, dy: iy)])
+            let dt = max(now - lastMoveTime, 1.0 / 240.0)
+            let (rx, ry) = pointerAccel.step(dx: dx, dy: dy, dt: dt, sensitivity: pointerSensitivity)
+            if rx != 0 || ry != 0 {
+                session?.sendInput([.mouseMoveRel(dx: rx, dy: ry)])
+            }
+
+        case .directTouch:
+            guard singlePhase != .rightClicked else { return }
+            if singlePhase == .pendingTap && distFromStart > 8.0 {
+                longPressTimer?.cancel()
+                longPressTimer = nil
+                singlePhase = .draggingLeft
+                if let (sx, sy) = mapPointToDesktop(startPt), let (cx, cy) = mapPointToDesktop(pt) {
+                    leftButtonHeldByTouch = true
+                    session?.sendInput([
+                        .mouseMoveAbs(xNorm: sx, yNorm: sy),
+                        .mouseButton(button: 1, down: true),
+                        .mouseMoveAbs(xNorm: cx, yNorm: cy)
+                    ])
+                }
+            } else if singlePhase == .draggingLeft {
+                if let (cx, cy) = mapPointToDesktop(pt) {
+                    session?.sendInput([.mouseMoveAbs(xNorm: cx, yNorm: cy)])
                 }
             }
 
         case .tabletTouch:
             break
-
-        case .gameMouse:
-            let s = pointerSensitivity * 1.35
-            let ix = Int16(clamping: Int((dx * s).rounded()))
-            let iy = Int16(clamping: Int((dy * s).rounded()))
-            if ix != 0 || iy != 0 {
-                session.sendInput([.mouseMoveRel(dx: ix, dy: iy)])
-            }
         }
     }
 
-    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        if controlMode == .tabletTouch {
-            var events: [InputEvent] = []
-            for t in touches {
-                let key = ObjectIdentifier(t)
-                guard let info = nativeTouchIds.removeValue(forKey: key) else { continue }
-                let norm = normalizedPoint(for: t.location(in: self))
-                events.append(.touchContact(id: info.id, phase: 2, xNorm: norm.x, yNorm: norm.y))
-            }
-            if !events.isEmpty {
-                session.sendInput(events)
-            }
-            return
-        }
-        cancelLongPressTimers()
-        guard !viewOnly else {
-            touchPhase = .idle
-            return
-        }
+    private func endSingleFinger(touch: UITouch, now: CFTimeInterval) {
+        longPressTimer?.cancel()
+        longPressTimer = nil
+        guard !viewOnly else { return }
 
-        let dt = CACurrentMediaTime() - touchStartTime
-        switch touchPhase {
-        case .draggingLeft:
-            session.sendInput([.mouseButton(button: 1, down: false)])
-            lastTapEndTime = 0
-        case .pending:
-            if dt < 0.40 && touchMovedDist < 14 {
-                if controlMode == .directTouch {
-                    let pt = touches.first?.location(in: self) ?? activeTouchStartPt
-                    let norm = normalizedPoint(for: pt)
-                    showTapRipple(at: pt)
-                    session.sendInput([
-                        .mouseMoveAbs(xNorm: norm.x, yNorm: norm.y),
-                        .mouseButton(button: 1, down: true),
-                        .mouseButton(button: 1, down: false)
-                    ])
-                } else if controlMode == .trackpad {
-                    lastTapEndTime = CACurrentMediaTime()
-                    session.sendInput([
+        let pt = touch.location(in: self)
+
+        switch controlMode {
+        case .gameMouse:
+            break
+
+        case .trackpad:
+            if leftButtonHeldByTouch {
+                leftButtonHeldByTouch = false
+                session?.sendInput([.mouseButton(button: 1, down: false)])
+            } else if singlePhase == .pendingTap && (now - fingerStartTime) < 0.30 {
+                lastTrackpadTapUpTime = now
+                lastTrackpadTapUpPoint = pt
+                if !virtualDragLocked {
+                    session?.sendInput([
                         .mouseButton(button: 1, down: true),
                         .mouseButton(button: 1, down: false)
                     ])
                 }
             }
-        case .moving:
-            if controlMode == .gameMouse && dt < 0.22 && touchMovedDist < 8 {
-                session.sendInput([
+
+        case .directTouch:
+            if leftButtonHeldByTouch {
+                leftButtonHeldByTouch = false
+                if let (cx, cy) = mapPointToDesktop(pt) {
+                    session?.sendInput([
+                        .mouseMoveAbs(xNorm: cx, yNorm: cy),
+                        .mouseButton(button: 1, down: false)
+                    ])
+                } else {
+                    session?.sendInput([.mouseButton(button: 1, down: false)])
+                }
+            } else if singlePhase == .pendingTap, let renderer = renderer {
+                let (nx, ny) = coordMapper.mapTapWithDoubleTapLock(
+                    pt,
+                    now: now,
+                    in: bounds.size,
+                    renderedRectNormalized: renderer.renderedRectNormalized
+                )
+                session?.sendInput([
+                    .mouseMoveAbs(xNorm: nx, yNorm: ny),
                     .mouseButton(button: 1, down: true),
                     .mouseButton(button: 1, down: false)
                 ])
             }
-        case .rightClickFired, .idle:
+
+        case .tabletTouch:
             break
         }
-        touchPhase = .idle
     }
 
-    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        if controlMode == .tabletTouch {
-            var events: [InputEvent] = []
-            for t in touches {
-                let key = ObjectIdentifier(t)
-                guard let info = nativeTouchIds.removeValue(forKey: key) else { continue }
-                events.append(.touchContact(id: info.id, phase: 3, xNorm: info.xNorm, yNorm: info.yNorm))
-            }
-            if !events.isEmpty {
-                session.sendInput(events)
-            }
-            return
+    private func cancelSingleFingerToMulti() {
+        longPressTimer?.cancel()
+        longPressTimer = nil
+        if leftButtonHeldByTouch {
+            leftButtonHeldByTouch = false
+            session?.sendInput([.mouseButton(button: 1, down: false)])
         }
-        cancelActiveTouch()
-    }
-}
-
-/// Full-featured UIKit One-Hand Trackpad surface for iPhone Portrait on-demand touchpad drawer:
-/// Supports non-linear pointer acceleration, tap left-click, tap-and-hold / 0.42s long-press drag,
-/// two-finger tap right-click, and two-finger vertical + horizontal inertial scroll!
-struct PortraitTrackpadSurfaceView: UIViewRepresentable {
-    let session: LumaStreamSession
-    var viewOnly: Bool
-    var pointerSensitivity: Double
-    var naturalScrolling: Bool
-
-    func makeUIView(context: Context) -> PortraitTrackpadUIView {
-        PortraitTrackpadUIView(session: session)
+        singlePhase = .none
     }
 
-    func updateUIView(_ uiView: PortraitTrackpadUIView, context: Context) {
-        uiView.viewOnly = viewOnly
-        uiView.pointerSensitivity = CGFloat(pointerSensitivity)
-        uiView.naturalScrolling = naturalScrolling
-    }
+    // MARK: - Two-Finger Arbitrated Engine (120Hz Pinch Zoom + Sub-pixel Scroll + 2-Finger Right Tap)
 
-    static func dismantleUIView(_ uiView: PortraitTrackpadUIView, coordinator: ()) {
-        uiView.cancelActiveInteraction()
-    }
-}
+    private func startTwoFinger(now: CFTimeInterval) {
+        let pts = fingerTouches.values.map { $0.location(in: self) }
+        guard pts.count == 2 else { return }
+        let a = pts[0], b = pts[1]
+        twoFingerArbiter = TwoFingerGestureArbiter(pointA: a, pointB: b)
+        twoFingerIntent = .undecided
+        twoFingerInitialDistance = max(hypot(a.x - b.x, a.y - b.y), 1.0)
+        twoFingerLastCentroid = CGPoint(x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5)
+        twoFingerStartTime = now
+        twoFingerMovedExceedTap = false
+        scrollAccum.reset()
 
-final class PortraitTrackpadUIView: UIView, UIGestureRecognizerDelegate {
-    private let session: LumaStreamSession
-    var viewOnly: Bool = false {
-        didSet { if !oldValue && viewOnly { cancelActiveInteraction() } }
-    }
-    var pointerSensitivity: CGFloat = 1.65
-    var naturalScrolling: Bool = true
-
-    private var prevPt: CGPoint = .zero
-    private var prevTime: CFTimeInterval = 0
-    private var startTime: CFTimeInterval = 0
-    private var lastTapEndTime: CFTimeInterval = 0
-    private var movedDist: CGFloat = 0
-    private var isDraggingLeft = false
-    private var accel = PointerAccelerator()
-    private var longPressWork: DispatchWorkItem?
-    private var twoPrev: CGPoint = .zero
-    private var velX: CGFloat = 0
-    private var velY: CGFloat = 0
-    private var inertiaTimer: Timer?
-
-    init(session: LumaStreamSession) {
-        self.session = session
-        super.init(frame: .zero)
-        backgroundColor = .clear
-        isMultipleTouchEnabled = true
-
-        let twoTap = UITapGestureRecognizer(target: self, action: #selector(onTwoTap))
-        twoTap.numberOfTouchesRequired = 2
-        twoTap.delegate = self
-        addGestureRecognizer(twoTap)
-
-        let twoPan = UIPanGestureRecognizer(target: self, action: #selector(onTwoPan(_:)))
-        twoPan.minimumNumberOfTouches = 2
-        twoPan.maximumNumberOfTouches = 2
-        twoPan.delegate = self
-        addGestureRecognizer(twoPan)
-    }
-
-    required init?(coder: NSCoder) { fatalError() }
-
-    deinit {
-        inertiaTimer?.invalidate()
-        longPressWork?.cancel()
-    }
-
-    func cancelActiveInteraction() {
-        longPressWork?.cancel()
-        longPressWork = nil
-        inertiaTimer?.invalidate()
-        inertiaTimer = nil
-        startTime = 0
-        lastTapEndTime = 0
-        if isDraggingLeft {
-            isDraggingLeft = false
-            session.sendInput([.mouseButton(button: 1, down: false)])
+        if let renderer = renderer, bounds.width > 0, bounds.height > 0 {
+            let centroidNorm = CGPoint(
+                x: twoFingerLastCentroid.x / bounds.width,
+                y: twoFingerLastCentroid.y / bounds.height
+            )
+            pinchAnchor = PinchZoomAnchor(
+                startZoom: renderer.zoomScale,
+                startPan: renderer.panOffset,
+                startCentroidNorm: centroidNorm
+            )
         }
     }
 
-    @objc private func onTwoTap() {
-        guard !viewOnly else { return }
-        longPressWork?.cancel()
-        StrataHaptics.light()
-        session.sendInput([
-            .mouseButton(button: 2, down: true),
-            .mouseButton(button: 2, down: false)
-        ])
-    }
+    private func moveTwoFingers() {
+        let pts = fingerTouches.values.map { $0.location(in: self) }
+        guard pts.count == 2 else { return }
+        let a = pts[0], b = pts[1]
+        let centroid = CGPoint(x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5)
+        let curDist = max(hypot(a.x - b.x, a.y - b.y), 1.0)
 
-    @objc private func onTwoPan(_ gr: UIPanGestureRecognizer) {
-        guard !viewOnly else { return }
-        let loc = gr.location(in: self)
-        let sign: CGFloat = naturalScrolling ? 1.0 : -1.0
-        switch gr.state {
-        case .began:
-            longPressWork?.cancel()
-            inertiaTimer?.invalidate()
-            twoPrev = loc
-        case .changed:
-            let dx = loc.x - twoPrev.x
-            let dy = loc.y - twoPrev.y
-            twoPrev = loc
-            let wx = Int16(clamping: Int(-dx * sign * 4.2))
-            let wy = Int16(clamping: Int(dy * sign * 5.6))
+        if twoFingerIntent == .undecided, let arbiter = twoFingerArbiter {
+            let next = arbiter.classify(currentA: a, currentB: b)
+            if next != .undecided {
+                twoFingerIntent = next
+                twoFingerMovedExceedTap = true
+            }
+        }
+
+        switch twoFingerIntent {
+        case .pinchZoomPan:
+            guard let renderer = renderer, let anchor = pinchAnchor,
+                  bounds.width > 0, bounds.height > 0 else { break }
+            let cumulativeScale = curDist / twoFingerInitialDistance
+            let curCentroidNorm = CGPoint(x: centroid.x / bounds.width, y: centroid.y / bounds.height)
+            let baseScale = computeCurrentBaseScale(renderer: renderer)
+            let (nextZoom, nextPan) = anchor.evaluate(
+                cumulativeScale: cumulativeScale,
+                currentCentroidNorm: curCentroidNorm,
+                baseScale: baseScale
+            )
+            renderer.zoomScale = nextZoom
+            renderer.panOffset = nextPan
+            onZoomChanged?(CGFloat(nextZoom))
+
+        case .scroll:
+            guard !viewOnly else { break }
+            let dx = centroid.x - twoFingerLastCentroid.x
+            let dy = centroid.y - twoFingerLastCentroid.y
+            let (wx, wy) = scrollAccum.step(dx: dx, dy: dy, naturalScrolling: naturalScrolling)
             if wx != 0 || wy != 0 {
-                session.sendInput([.mouseWheel(dx: wx, dy: wy)])
+                session?.sendInput([.mouseWheel(dx: wx, dy: wy)])
             }
-        case .ended:
-            let v = gr.velocity(in: self)
-            velX = max(-1500, min(1500, -v.x * sign))
-            velY = max(-1700, min(1700, v.y * sign))
-            if hypot(velX, velY) > 220 {
-                inertiaTimer?.invalidate()
-                inertiaTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] t in
-                    guard let self = self else { t.invalidate(); return }
-                    let wx = Int16(clamping: Int(self.velX * (1.0 / 60.0) * 2.5))
-                    let wy = Int16(clamping: Int(self.velY * (1.0 / 60.0) * 3.4))
-                    if wx != 0 || wy != 0 {
-                        self.session.sendInput([.mouseWheel(dx: wx, dy: wy)])
-                    }
-                    self.velX *= 0.87
-                    self.velY *= 0.88
-                    if hypot(self.velX, self.velY) < 42 {
-                        t.invalidate()
-                        self.inertiaTimer = nil
-                    }
-                }
+
+        case .undecided:
+            if hypot(centroid.x - twoFingerLastCentroid.x, centroid.y - twoFingerLastCentroid.y) > 8.0 {
+                twoFingerMovedExceedTap = true
             }
-        default:
-            break
         }
+
+        twoFingerLastCentroid = centroid
     }
 
-    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        inertiaTimer?.invalidate()
-        longPressWork?.cancel()
-        let count = event?.allTouches?.filter { $0.phase != .ended && $0.phase != .cancelled }.count ?? touches.count
-        guard !viewOnly, count == 1, let t = touches.first else {
-            cancelActiveInteraction()
-            return
-        }
-        let now = CACurrentMediaTime()
-        prevPt = t.location(in: self)
-        prevTime = now
-        startTime = now
-        movedDist = 0
-        accel.reset()
-
-        if (now - lastTapEndTime) < 0.26 {
-            isDraggingLeft = true
-            StrataHaptics.light()
-            session.sendInput([.mouseButton(button: 1, down: true)])
+    private func endTwoFingerIfTap(now: CFTimeInterval) {
+        guard !viewOnly, !twoFingerMovedExceedTap, twoFingerIntent == .undecided,
+              (now - twoFingerStartTime) <= 0.28 else { return }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        if controlMode == .directTouch, let (nx, ny) = mapPointToDesktop(twoFingerLastCentroid) {
+            session?.sendInput([
+                .mouseMoveAbs(xNorm: nx, yNorm: ny),
+                .mouseButton(button: 2, down: true),
+                .mouseButton(button: 2, down: false)
+            ])
         } else {
-            let work = DispatchWorkItem { [weak self] in
-                guard let self = self, !self.viewOnly, self.startTime > 0, self.movedDist < 8 else { return }
-                self.isDraggingLeft = true
-                StrataHaptics.medium()
-                self.session.sendInput([.mouseButton(button: 1, down: true)])
-            }
-            longPressWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.42, execute: work)
-        }
-    }
-
-    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        let count = event?.allTouches?.filter { $0.phase != .ended && $0.phase != .cancelled }.count ?? touches.count
-        guard !viewOnly, startTime > 0, count == 1, let t = touches.first else { return }
-        let pt = t.location(in: self)
-        let now = CACurrentMediaTime()
-        let dx = pt.x - prevPt.x
-        let dy = pt.y - prevPt.y
-        let dt = now - prevTime
-        prevPt = pt
-        prevTime = now
-        movedDist += hypot(dx, dy)
-        if movedDist > 8 { longPressWork?.cancel() }
-
-        let (ix, iy) = accel.step(dx: dx, dy: dy, dt: dt, sensitivity: pointerSensitivity * 1.15)
-        if ix != 0 || iy != 0 {
-            session.sendInput([.mouseMoveRel(dx: ix, dy: iy)])
-        }
-    }
-
-    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        longPressWork?.cancel()
-        guard !viewOnly, startTime > 0 else { return }
-        defer { startTime = 0 }
-        if isDraggingLeft {
-            isDraggingLeft = false
-            session.sendInput([.mouseButton(button: 1, down: false)])
-            lastTapEndTime = 0
-            return
-        }
-        if (CACurrentMediaTime() - startTime) < 0.28 && movedDist < 10 {
-            lastTapEndTime = CACurrentMediaTime()
-            session.sendInput([
-                .mouseButton(button: 1, down: true),
-                .mouseButton(button: 1, down: false)
+            session?.sendInput([
+                .mouseButton(button: 2, down: true),
+                .mouseButton(button: 2, down: false)
             ])
         }
     }
 
-    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        cancelActiveInteraction()
+    private func computeCurrentBaseScale(renderer: MetalVideoRenderer) -> SIMD2<Float> {
+        let rect = renderer.renderedRectNormalized
+        let z = max(renderer.zoomScale, 1.0)
+        return SIMD2<Float>(
+            max(Float(rect.width) / z, 0.2),
+            max(Float(rect.height) / z, 0.2)
+        )
+    }
+
+    // MARK: - Three-Finger Quick Gestures
+
+    private func moveThreeFingers() {
+        guard !threeFingerTriggered, let startY = threeFingerStartY, fingerTouches.count >= 3 else { return }
+        let avgY = fingerTouches.values.map { $0.location(in: self).y }.reduce(0, +) / CGFloat(fingerTouches.count)
+        let dy = avgY - startY
+        if dy < -56 {
+            threeFingerTriggered = true
+            onThreeFingerSwipeUp?()
+        } else if dy > 56 {
+            threeFingerTriggered = true
+            onThreeFingerSwipeDown?()
+        }
+    }
+
+    private func resetTransientGestureState() {
+        longPressTimer?.cancel()
+        longPressTimer = nil
+        singlePhase = .none
+        twoFingerArbiter = nil
+        twoFingerIntent = .undecided
+        pinchAnchor = nil
+        threeFingerStartY = nil
+        threeFingerTriggered = false
+        pointerAccel.reset()
+        scrollAccum.reset()
     }
 }

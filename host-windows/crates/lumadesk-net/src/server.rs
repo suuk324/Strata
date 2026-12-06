@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use base64::Engine as _;
+use lumadesk_audio::mic_render::{probe_virtual_mic_status, MicRenderer};
 use lumadesk_audio::opus_enc::LowLatencyOpusEncoder;
 use lumadesk_audio::{AudioCapturer, TARGET_CHANNELS, TARGET_SAMPLE_RATE};
 use lumadesk_capture::{
@@ -15,8 +16,9 @@ use lumadesk_capture::{
 use lumadesk_encode::{bgra_to_nv12_cpu, EncoderConfig, VideoEncoder};
 use lumadesk_input::gamepad::{VirtualGamepadBridge, XUsbReport};
 use lumadesk_input::{
-    get_clipboard_image_png, get_clipboard_text, lock_workstation, set_clipboard_image_png,
-    set_clipboard_text, switch_foreground_ime_english, InputInjector, MAX_CLIPBOARD_IMAGE_BYTES,
+    clipboard_sequence_number, get_clipboard_image_png, get_clipboard_text, lock_workstation,
+    set_clipboard_image_png, set_clipboard_text, switch_foreground_ime_english, InputInjector,
+    MAX_CLIPBOARD_IMAGE_BYTES,
 };
 use lumadesk_proto::arq::{
     ArqPacket, ArqStreamEngine, STREAM_CONTROL, STREAM_FILE, STREAM_TERMINAL,
@@ -230,12 +232,18 @@ struct ActiveSession {
     cursor_seq: AtomicU32,
     last_rx_unix_ms: AtomicU64,
     last_mic_uplink_ms: AtomicU64,
+    last_mic_notice_ms: AtomicU64,
+    mic_renderer: Mutex<Option<MicRenderer>>,
     input_idle_released: AtomicBool,
     input_tx: mpsc::Sender<InputTaskCmd>,
     input_worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
     recent_shards: Mutex<RecentShardsCache>,
     active_display_rect: Arc<Mutex<lumadesk_capture::RECT>>,
     stream_worker: Mutex<Option<StreamPipelineHandle>>,
+    stream_gen: AtomicU64,
+    stream_op_lock: Arc<tokio::sync::Mutex<()>>,
+    thumbnail_cache: Mutex<Option<(Instant, ThumbnailResponse)>>,
+    thumbnail_inflight: AtomicBool,
     file_manager: Mutex<FileTransferManager>,
     file_download: Mutex<Option<ActiveDownload>>,
     terminals: Mutex<HashMap<u32, RemoteTerminalSession>>,
@@ -253,6 +261,7 @@ struct NetworkFeedback {
 
 enum InputTaskCmd {
     Events { epoch: u64, events: Vec<InputEvent> },
+    ForceReleases { events: Vec<InputEvent> },
     ReleaseAll,
 }
 
@@ -473,6 +482,7 @@ impl HostServer {
         crate::upnp::cleanup_upnp_mapping();
         disable_privacy_curtain();
         lumadesk_audio::mute::restore_original_audio_endpoint();
+        lumadesk_audio::mute::restore_original_mic_endpoint();
         unsafe {
             SetThreadExecutionState(ES_CONTINUOUS);
         }
@@ -710,6 +720,18 @@ impl HostServer {
                         if idle_ms > 3_000 && !sess.input_idle_released.swap(true, Ordering::Relaxed) {
                             warn!("Session {} idle >3s, releasing held input keys safely", sess.session_id);
                             let _ = sess.input_tx.try_send(InputTaskCmd::ReleaseAll);
+                        }
+                        // Auto-stop virtual mic renderer and restore default physical mic after 3s silence
+                        {
+                            let mut mic_g = sess.mic_renderer.lock().unwrap();
+                            if let Some(ref renderer) = *mic_g {
+                                if renderer.idle_duration() > Duration::from_secs(3) {
+                                    if let Some(mut stopped) = mic_g.take() {
+                                        std::thread::spawn(move || stopped.stop());
+                                    }
+                                    sess.last_mic_uplink_ms.store(0, Ordering::Relaxed);
+                                }
+                            }
                         }
                         if idle_ms > 20_000 {
                             warn!("Session {} timed out after {}ms without UDP packets", sess.session_id, idle_ms);
@@ -1229,7 +1251,8 @@ impl HostServer {
             let last_img_rc = last_remote_img_hash.clone();
             let clip_store = self.store.clone();
             tokio::spawn(async move {
-                let mut last_local = if clip_store.state().settings.allow_clipboard {
+                let mut last_seq = clipboard_sequence_number();
+                let mut last_local_text = if clip_store.state().settings.allow_clipboard {
                     get_clipboard_text()
                 } else {
                     None
@@ -1241,26 +1264,54 @@ impl HostServer {
                         None
                     };
                 while !stop_c.load(Ordering::Relaxed) {
-                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    tokio::time::sleep(Duration::from_millis(450)).await;
                     if !clip_store.state().settings.allow_clipboard {
-                        last_local = None;
+                        last_local_text = None;
                         last_local_img_hash = None;
+                        last_seq = clipboard_sequence_number();
                         continue;
                     }
-                    if let Some(cur) = get_clipboard_text() {
-                        let changed = last_local.as_ref().is_some_and(|last| last != &cur);
-                        if changed && !cur.is_empty() && *last_rc.lock().unwrap() != cur {
-                            let _ = clip_tx.try_send((session_id, OutboundClipboard::Text(cur.clone())));
-                        }
-                        last_local = Some(cur);
-                    } else if let Some(png) = get_clipboard_image_png(MAX_CLIPBOARD_IMAGE_BYTES) {
-                        let h = sha256_bytes(&png);
-                        let changed = last_local_img_hash.is_some_and(|prev| prev != h);
-                        if changed && *last_img_rc.lock().unwrap() != h {
-                            let _ = clip_tx.try_send((session_id, OutboundClipboard::ImagePng(png)));
-                        }
-                        last_local_img_hash = Some(h);
+                    let seq = clipboard_sequence_number();
+                    if seq == last_seq {
+                        continue;
                     }
+                    last_seq = seq;
+
+                    // Clipboard sequence changed: inspect both image and text so stale text never shadows copied screenshots
+                    // and repeated copies of the same text still propagate cleanly.
+                    let cur_img = get_clipboard_image_png(MAX_CLIPBOARD_IMAGE_BYTES);
+                    let cur_text = get_clipboard_text();
+
+                    let img_sent = if let Some(png) = cur_img {
+                        let h = sha256_bytes(&png);
+                        let is_echo = *last_img_rc.lock().unwrap() == h;
+                        let changed = last_local_img_hash != Some(h) || cur_text.as_deref().unwrap_or("").is_empty();
+                        last_local_img_hash = Some(h);
+                        if !is_echo && changed {
+                            let _ = clip_tx.try_send((session_id, OutboundClipboard::ImagePng(png)));
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        last_local_img_hash = None;
+                        false
+                    };
+
+                    if !img_sent {
+                        if let Some(cur) = cur_text {
+                            let is_echo = *last_rc.lock().unwrap() == cur;
+                            if !cur.is_empty() && !is_echo {
+                                // Clear remote echo marker after genuine local copy so re-copying works
+                                last_rc.lock().unwrap().clear();
+                                let _ = clip_tx.try_send((session_id, OutboundClipboard::Text(cur.clone())));
+                            }
+                            last_local_text = Some(cur);
+                        } else {
+                            last_local_text = None;
+                        }
+                    }
+                    let _ = &last_local_text;
                 }
             });
         }
@@ -1286,12 +1337,18 @@ impl HostServer {
             cursor_seq: AtomicU32::new(1),
             last_rx_unix_ms: AtomicU64::new(now_ms()),
             last_mic_uplink_ms: AtomicU64::new(0),
+            last_mic_notice_ms: AtomicU64::new(0),
+            mic_renderer: Mutex::new(None),
             input_idle_released: AtomicBool::new(false),
             input_tx,
             input_worker: Mutex::new(None),
             recent_shards: Mutex::new(RecentShardsCache::new()),
             active_display_rect,
             stream_worker: Mutex::new(None),
+            stream_gen: AtomicU64::new(0),
+            stream_op_lock: Arc::new(tokio::sync::Mutex::new(())),
+            thumbnail_cache: Mutex::new(None),
+            thumbnail_inflight: AtomicBool::new(false),
             file_manager: Mutex::new(FileTransferManager::new()),
             file_download: Mutex::new(None),
             terminals: Mutex::new(HashMap::new()),
@@ -1320,6 +1377,7 @@ impl HostServer {
             let mut injector = InputInjector::new(*rect_ref.lock().unwrap());
             let mut gamepad: Option<VirtualGamepadBridge> = None;
             let mut last_attempt = None::<Instant>;
+            let mut last_uipi_notice = None::<Instant>;
             let mut last_pad_input = Instant::now();
             let mut last_rumble = Instant::now();
             let mut haptics = (0, 0);
@@ -1346,11 +1404,35 @@ impl HostServer {
                             }
                             let Some(sess) = session_ref.upgrade() else { break };
                             injector.set_display_rect(*sess.active_display_rect.lock().unwrap());
+                            // Coalesce contiguous non-gamepad events so multi-touch fingers inject in ONE atomic frame.
+                            let mut non_gamepad_batch: Vec<InputEvent> = Vec::new();
+                            let flush_non_gamepad = |batch: &mut Vec<InputEvent>,
+                                                     inj: &mut InputInjector,
+                                                     uipi_last: &mut Option<Instant>| {
+                                if batch.is_empty() {
+                                    return;
+                                }
+                                inj.apply_events(batch);
+                                batch.clear();
+                                if inj.take_uipi_blocked()
+                                    && uipi_last.is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
+                                {
+                                    *uipi_last = Some(Instant::now());
+                                    let notice = lumadesk_proto::control::HostNoticeMsg {
+                                        code: "ERR_UIPI_BLOCKED".into(),
+                                        message: "当前前景窗口为管理员权限，请以管理员身份运行叠境电脑端以控制该窗口".into(),
+                                    };
+                                    if let Ok(payload) = encode_control_payload(ControlMsgType::HostNotice, &notice) {
+                                        sess.arq_control.lock().unwrap().queue_message(&payload);
+                                    }
+                                }
+                            };
                             for event in events {
                                 let InputEvent::GamepadState { buttons, lt, rt, lx, ly, rx, ry } = event else {
-                                    injector.apply_event(&event);
+                                    non_gamepad_batch.push(event);
                                     continue;
                                 };
+                                flush_non_gamepad(&mut non_gamepad_batch, &mut injector, &mut last_uipi_notice);
                                 let report = XUsbReport {
                                     buttons, left_trigger: lt, right_trigger: rt,
                                     thumb_lx: lx, thumb_ly: ly, thumb_rx: rx, thumb_ry: ry,
@@ -1385,6 +1467,15 @@ impl HostServer {
                                         gamepad = None;
                                     }
                                 }
+                            }
+                            flush_non_gamepad(&mut non_gamepad_batch, &mut injector, &mut last_uipi_notice);
+                        }
+                        Some(InputTaskCmd::ForceReleases { events }) => {
+                            let Some(sess) = session_ref.upgrade() else { break };
+                            injector.set_display_rect(*sess.active_display_rect.lock().unwrap());
+                            let releases: Vec<InputEvent> = events.into_iter().filter(InputEvent::is_release).collect();
+                            if !releases.is_empty() {
+                                injector.apply_events(&releases);
                             }
                         }
                         Some(InputTaskCmd::ReleaseAll) => {
@@ -1533,14 +1624,84 @@ impl HostServer {
                 sess.keyframe_requested.store(true, Ordering::Relaxed);
             }
             UdpChannel::Audio => {
-                if self.store.state().settings.mic_passthrough && pt.len() <= 1400 {
-                    if let Ok(apkt) = AudioPacket::decode(&pt) {
+                if pt.len() <= 1400 {
+                    let settings = self.store.state().settings;
+                    if !settings.mic_passthrough {
+                        let now = now_ms();
+                        let prev_notice = sess.last_mic_notice_ms.load(Ordering::Relaxed);
+                        if now.saturating_sub(prev_notice) >= 10_000
+                            && sess
+                                .last_mic_notice_ms
+                                .compare_exchange(prev_notice, now, Ordering::Relaxed, Ordering::Relaxed)
+                                .is_ok()
+                        {
+                            let notice = lumadesk_proto::control::HostNoticeMsg {
+                                code: "ERR_MIC_DISABLED".into(),
+                                message: "电脑端未开启「麦克风语音穿透」，请在电脑端设置中开启".into(),
+                            };
+                            if let Ok(p) = encode_control_payload(ControlMsgType::HostNotice, &notice) {
+                                sess.arq_control.lock().unwrap().queue_message(&p);
+                            }
+                        }
+                    } else if let Ok(apkt) = AudioPacket::decode(&pt) {
                         let prev = sess.last_mic_uplink_ms.swap(now_ms(), Ordering::Relaxed);
-                        if prev == 0 {
+                        let mut mic_guard = sess.mic_renderer.lock().unwrap();
+                        if mic_guard.is_none() {
+                            let probe = probe_virtual_mic_status(Some(&settings.mic_target_device_id));
+                            if let (Some(render_id), Some(render_name)) =
+                                (probe.render_device_id, probe.render_device_name)
+                            {
+                                match MicRenderer::start(
+                                    render_id,
+                                    render_name.clone(),
+                                    probe.capture_device_id,
+                                    settings.mic_auto_default && probe.using_virtual_cable,
+                                ) {
+                                    Ok(renderer) => {
+                                        info!(
+                                            "Real virtual mic active from '{}' ({:?}, {}Hz, {}ch) -> '{}'",
+                                            sess.client_name, apkt.codec, apkt.sample_rate, apkt.channels, render_name
+                                        );
+                                        *mic_guard = Some(renderer);
+                                    }
+                                    Err(err) => {
+                                        warn!("Failed to start virtual mic renderer: {err:#}");
+                                        let now = now_ms();
+                                        let prev_notice = sess.last_mic_notice_ms.load(Ordering::Relaxed);
+                                        if now.saturating_sub(prev_notice) >= 10_000 {
+                                            sess.last_mic_notice_ms.store(now, Ordering::Relaxed);
+                                            let notice = lumadesk_proto::control::HostNoticeMsg {
+                                                code: "ERR_MIC_UNAVAILABLE".into(),
+                                                message: format!("电脑端虚拟麦克风启动失败：{err}"),
+                                            };
+                                            if let Ok(p) = encode_control_payload(ControlMsgType::HostNotice, &notice) {
+                                                sess.arq_control.lock().unwrap().queue_message(&p);
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                let now = now_ms();
+                                let prev_notice = sess.last_mic_notice_ms.load(Ordering::Relaxed);
+                                if now.saturating_sub(prev_notice) >= 10_000 {
+                                    sess.last_mic_notice_ms.store(now, Ordering::Relaxed);
+                                    let notice = lumadesk_proto::control::HostNoticeMsg {
+                                        code: "ERR_MIC_NO_DRIVER".into(),
+                                        message: "电脑端未检测到虚拟声卡驱动，请在电脑端「音频与外设」设置中一键安装免费 VB-Cable 或选择输出设备".into(),
+                                    };
+                                    if let Ok(p) = encode_control_payload(ControlMsgType::HostNotice, &notice) {
+                                        sess.arq_control.lock().unwrap().queue_message(&p);
+                                    }
+                                }
+                            }
+                        } else if prev == 0 {
                             info!(
-                                "Mic audio uplink active from '{}' ({:?}, {}Hz, {}ch)",
+                                "Mic audio uplink resumed from '{}' ({:?}, {}Hz, {}ch)",
                                 sess.client_name, apkt.codec, apkt.sample_rate, apkt.channels
                             );
+                        }
+                        if let Some(ref renderer) = *mic_guard {
+                            renderer.push_packet(&apkt);
                         }
                     }
                 }
@@ -1577,45 +1738,66 @@ impl HostServer {
             ControlMsgType::StartStream => {
                 if let Ok(req) = serde_json::from_slice::<StartStreamRequest>(mbody) {
                     *sess.last_stream_req.lock().unwrap() = Some(req.clone());
-                    if let Some(mut prev) = sess.stream_worker.lock().unwrap().take() {
-                        prev.stop();
-                    }
-                    match start_stream_pipeline(
-                        req,
-                        self.store.clone(),
-                        sess.clone(),
-                        udp_socket.clone(),
-                        self.turn_mgr.clone(),
-                    ) {
-                        Ok((started, worker, rect)) => {
-                            *sess.active_display_rect.lock().unwrap() = rect;
-                            *sess.stream_worker.lock().unwrap() = Some(worker);
-                            let peer_ip = sess.client_addr.lock().unwrap().ip();
-                            let is_external = sess.via_turn
-                                || match peer_ip {
-                                    std::net::IpAddr::V4(v4) => crate::stun::is_public_wan_ipv4(v4),
-                                    std::net::IpAddr::V6(v6) => {
-                                        !v6.is_loopback()
-                                            && !v6.is_unicast_link_local()
-                                            && (v6.segments()[0] & 0xfe00) != 0xfc00
-                                    }
-                                };
-                            if is_external {
-                                let label = if sess.via_turn { "TURN 中继" } else { "外网直连" };
-                                *self.verified_wan_info.lock().unwrap() =
-                                    Some((label.to_string(), now_ms() / 1000));
+                    let gen = sess.stream_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                    let sess_c = sess.clone();
+                    let store_c = self.store.clone();
+                    let udp_c = udp_socket.clone();
+                    let turn_c = self.turn_mgr.clone();
+                    let wan_info_c = self.verified_wan_info.clone();
+                    let op_lock = sess.stream_op_lock.clone();
+                    tokio::spawn(async move {
+                        let _guard = op_lock.lock().await;
+                        if sess_c.stream_gen.load(Ordering::Acquire) != gen {
+                            return;
+                        }
+                        let prev = sess_c.stream_worker.lock().unwrap().take();
+                        let sess_pipe = sess_c.clone();
+                        let res = tokio::task::spawn_blocking(move || {
+                            if let Some(mut p) = prev {
+                                p.stop();
                             }
-                            if let Ok(p) =
-                                encode_control_payload(ControlMsgType::StreamStarted, &started)
-                            {
-                                sess.arq_control.lock().unwrap().queue_message(&p);
+                            start_stream_pipeline(req, store_c, sess_pipe, udp_c, turn_c)
+                        })
+                        .await;
+                        match res {
+                            Ok(Ok((started, mut worker, rect))) => {
+                                if sess_c.stream_gen.load(Ordering::Acquire) != gen {
+                                    let _ = tokio::task::spawn_blocking(move || worker.stop()).await;
+                                    return;
+                                }
+                                *sess_c.active_display_rect.lock().unwrap() = rect;
+                                *sess_c.stream_worker.lock().unwrap() = Some(worker);
+                                let peer_ip = sess_c.client_addr.lock().unwrap().ip();
+                                let is_external = sess_c.via_turn
+                                    || match peer_ip {
+                                        std::net::IpAddr::V4(v4) => crate::stun::is_public_wan_ipv4(v4),
+                                        std::net::IpAddr::V6(v6) => {
+                                            !v6.is_loopback()
+                                                && !v6.is_unicast_link_local()
+                                                && (v6.segments()[0] & 0xfe00) != 0xfc00
+                                        }
+                                    };
+                                if is_external {
+                                    let label = if sess_c.via_turn { "TURN 中继" } else { "外网直连" };
+                                    *wan_info_c.lock().unwrap() =
+                                        Some((label.to_string(), now_ms() / 1000));
+                                }
+                                if let Ok(p) =
+                                    encode_control_payload(ControlMsgType::StreamStarted, &started)
+                                {
+                                    sess_c.arq_control.lock().unwrap().queue_message(&p);
+                                }
+                            }
+                            Ok(Err(e)) => {
+                                error!("start_stream_pipeline failed: {e:#}");
+                                queue_stream_error(&sess_c, "无法开始视频串流，请检查电脑显示和编码设置");
+                            }
+                            Err(e) => {
+                                error!("start_stream_pipeline task panicked: {e}");
+                                queue_stream_error(&sess_c, "视频串流任务异常，请重试连接");
                             }
                         }
-                        Err(e) => {
-                            error!("start_stream_pipeline failed: {e:#}");
-                            queue_stream_error(sess, "无法开始视频串流，请检查电脑显示和编码设置");
-                        }
-                    }
+                    });
                 }
             }
             ControlMsgType::UpdateStreamConfig => {
@@ -1639,31 +1821,51 @@ impl HostServer {
                             if let Some(hdr) = upd.hdr10 { new_req.hdr10 = hdr; }
                             if let Some(y444) = upd.yuv444 { new_req.yuv444 = y444; }
                             *sess.last_stream_req.lock().unwrap() = Some(new_req.clone());
-                            if let Some(mut prev) = sess.stream_worker.lock().unwrap().take() {
-                                prev.stop();
-                            }
-                            match start_stream_pipeline(
-                                new_req,
-                                self.store.clone(),
-                                sess.clone(),
-                                udp_socket.clone(),
-                                self.turn_mgr.clone(),
-                            ) {
-                                Ok((started, worker, rect)) => {
-                                    *sess.active_display_rect.lock().unwrap() = rect;
-                                    *sess.stream_worker.lock().unwrap() = Some(worker);
-                                    if let Ok(p) = encode_control_payload(
-                                        ControlMsgType::StreamStarted,
-                                        &started,
-                                    ) {
-                                        sess.arq_control.lock().unwrap().queue_message(&p);
+                            let gen = sess.stream_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                            let sess_c = sess.clone();
+                            let store_c = self.store.clone();
+                            let udp_c = udp_socket.clone();
+                            let turn_c = self.turn_mgr.clone();
+                            let op_lock = sess.stream_op_lock.clone();
+                            tokio::spawn(async move {
+                                let _guard = op_lock.lock().await;
+                                if sess_c.stream_gen.load(Ordering::Acquire) != gen {
+                                    return;
+                                }
+                                let prev = sess_c.stream_worker.lock().unwrap().take();
+                                let sess_pipe = sess_c.clone();
+                                let res = tokio::task::spawn_blocking(move || {
+                                    if let Some(mut p) = prev {
+                                        p.stop();
+                                    }
+                                    start_stream_pipeline(new_req, store_c, sess_pipe, udp_c, turn_c)
+                                })
+                                .await;
+                                match res {
+                                    Ok(Ok((started, mut worker, rect))) => {
+                                        if sess_c.stream_gen.load(Ordering::Acquire) != gen {
+                                            let _ = tokio::task::spawn_blocking(move || worker.stop()).await;
+                                            return;
+                                        }
+                                        *sess_c.active_display_rect.lock().unwrap() = rect;
+                                        *sess_c.stream_worker.lock().unwrap() = Some(worker);
+                                        if let Ok(p) = encode_control_payload(
+                                            ControlMsgType::StreamStarted,
+                                            &started,
+                                        ) {
+                                            sess_c.arq_control.lock().unwrap().queue_message(&p);
+                                        }
+                                    }
+                                    Ok(Err(e)) => {
+                                        error!("stream reconfigure restart failed: {e:#}");
+                                        queue_stream_error(&sess_c, "无法应用新的串流设置，请调整画质后重试");
+                                    }
+                                    Err(e) => {
+                                        error!("stream reconfigure task panicked: {e}");
+                                        queue_stream_error(&sess_c, "调整串流设置时发生异常，请重试");
                                     }
                                 }
-                                Err(e) => {
-                                    error!("stream reconfigure restart failed: {e:#}");
-                                    queue_stream_error(sess, "无法应用新的串流设置，请调整画质后重试");
-                                }
-                            }
+                            });
                         }
                     } else if let Some(ref worker) = *sess.stream_worker.lock().unwrap() {
                         if let Some(br) = upd.bitrate_kbps {
@@ -1736,31 +1938,65 @@ impl HostServer {
                 }
             }
             ControlMsgType::ReliableInput => {
-                if let Some(epoch) = self.store.input_epoch_if_allowed() {
-                    if let Ok(events) = serde_json::from_slice::<Vec<InputEvent>>(mbody) {
+                // Support both JSON Vec<InputEvent> and compact binary decode_input_batch payloads.
+                let parsed = if mbody.first() == Some(&b'[') {
+                    serde_json::from_slice::<Vec<InputEvent>>(mbody).ok()
+                } else {
+                    decode_input_batch(mbody).ok().or_else(|| serde_json::from_slice::<Vec<InputEvent>>(mbody).ok())
+                };
+                if let Some(events) = parsed {
+                    if let Some(epoch) = self.store.input_epoch_if_allowed() {
                         let _ = sess.input_tx.try_send(InputTaskCmd::Events { epoch, events });
+                    } else {
+                        // Even in view-only mode, allow release events so no held key/button can stick.
+                        let releases: Vec<InputEvent> = events.into_iter().filter(InputEvent::is_release).collect();
+                        if !releases.is_empty() {
+                            let _ = sess.input_tx.try_send(InputTaskCmd::ForceReleases { events: releases });
+                        }
                     }
                 }
             }
             ControlMsgType::LockScreen => {
-                info!("Client '{}' requested workstation lock", sess.client_name);
-                let _ = lock_workstation();
+                if !self.store.state().settings.allow_input_control {
+                    queue_control_disabled(sess);
+                } else {
+                    info!("Client '{}' requested workstation lock", sess.client_name);
+                    let _ = lock_workstation();
+                }
             }
             ControlMsgType::ThumbnailRequest => {
-                if let Ok((jpeg, w, h)) = capture_desktop_thumbnail_jpeg(480, 270, 72) {
-                    let resp = ThumbnailResponse {
-                        jpeg_b64: base64::engine::general_purpose::STANDARD.encode(jpeg),
-                        width: w,
-                        height: h,
-                    };
-                    if let Ok(p) = encode_control_payload(ControlMsgType::ThumbnailResponse, &resp)
-                    {
-                        sess.arq_control.lock().unwrap().queue_message(&p);
+                // Serve recent 2-second cache immediately; otherwise capture off the UDP loop via spawn_blocking.
+                if let Some((at, cached)) = sess.thumbnail_cache.lock().unwrap().as_ref() {
+                    if at.elapsed() < Duration::from_secs(2) {
+                        if let Ok(p) = encode_control_payload(ControlMsgType::ThumbnailResponse, cached) {
+                            sess.arq_control.lock().unwrap().queue_message(&p);
+                        }
+                        return false;
                     }
+                }
+                if !sess.thumbnail_inflight.swap(true, Ordering::AcqRel) {
+                    let sess_c = sess.clone();
+                    tokio::spawn(async move {
+                        let res = tokio::task::spawn_blocking(|| capture_desktop_thumbnail_jpeg(480, 270, 72)).await;
+                        sess_c.thumbnail_inflight.store(false, Ordering::Release);
+                        if let Ok(Ok((jpeg, w, h))) = res {
+                            let resp = ThumbnailResponse {
+                                jpeg_b64: base64::engine::general_purpose::STANDARD.encode(jpeg),
+                                width: w,
+                                height: h,
+                            };
+                            *sess_c.thumbnail_cache.lock().unwrap() = Some((Instant::now(), resp.clone()));
+                            if let Ok(p) = encode_control_payload(ControlMsgType::ThumbnailResponse, &resp) {
+                                sess_c.arq_control.lock().unwrap().queue_message(&p);
+                            }
+                        }
+                    });
                 }
             }
             ControlMsgType::PowerAction => {
-                if let Ok(pa) = serde_json::from_slice::<PowerActionMsg>(mbody) {
+                if !self.store.state().settings.allow_input_control {
+                    queue_control_disabled(sess);
+                } else if let Ok(pa) = serde_json::from_slice::<PowerActionMsg>(mbody) {
                     self.store.record_audit("power_action", &sess.client_id, &pa.action);
                     match pa.action.as_str() {
                         "lock" => {
@@ -1781,7 +2017,9 @@ impl HostServer {
                 }
             }
             ControlMsgType::PrivacyModeUpdate => {
-                if let Ok(pm) = serde_json::from_slice::<PrivacyModeMsg>(mbody) {
+                if !self.store.state().settings.allow_input_control {
+                    queue_control_disabled(sess);
+                } else if let Ok(pm) = serde_json::from_slice::<PrivacyModeMsg>(mbody) {
                     let mut st = self.store.state().settings;
                     st.privacy_mode = pm.mode.clone();
                     self.store.update_settings(st);
@@ -1808,10 +2046,12 @@ impl HostServer {
                 }
             }
             ControlMsgType::SendCtrlAltDel => {
-                if !send_sas_via_service_pipe() {
+                if !self.store.state().settings.allow_input_control {
+                    queue_control_disabled(sess);
+                } else if !send_sas_via_service_pipe() {
                     let notice = lumadesk_proto::control::HostNoticeMsg {
                         code: "ERR_NO_SVC".to_string(),
-                        message: "发送 Ctrl+Alt+Del 需要安装 LumaDesk 系统服务（lumadesk-svc --install）".to_string(),
+                        message: "发送 Ctrl+Alt+Del 需要安装 Strata 系统服务（lumadesk-svc --install）".to_string(),
                     };
                     if let Ok(p) = encode_control_payload(ControlMsgType::HostNotice, &notice) {
                         sess.arq_control.lock().unwrap().queue_message(&p);
@@ -1820,18 +2060,29 @@ impl HostServer {
             }
             ControlMsgType::FileListReq => {
                 if let Ok(req) = serde_json::from_slice::<FileListReq>(mbody) {
-                    let resp = if self.store.state().settings.allow_file_transfer {
-                        list_directory(&req.path)
-                    } else {
-                        lumadesk_proto::control::FileListResp {
-                            path: req.path,
-                            entries: Vec::new(),
-                            error: Some("电脑端未开启文件传输".into()),
+                    let allow = self.store.state().settings.allow_file_transfer;
+                    let sess_c = sess.clone();
+                    tokio::spawn(async move {
+                        let resp = if allow {
+                            let req_path = req.path.clone();
+                            tokio::task::spawn_blocking(move || list_directory(&req_path))
+                                .await
+                                .unwrap_or_else(|_| lumadesk_proto::control::FileListResp {
+                                    path: req.path,
+                                    entries: Vec::new(),
+                                    error: Some("读取目录失败".into()),
+                                })
+                        } else {
+                            lumadesk_proto::control::FileListResp {
+                                path: req.path,
+                                entries: Vec::new(),
+                                error: Some("电脑端未开启文件传输".into()),
+                            }
+                        };
+                        if let Ok(p) = encode_control_payload(ControlMsgType::FileListResp, &resp) {
+                            sess_c.arq_file.lock().unwrap().queue_message(&p);
                         }
-                    };
-                    if let Ok(p) = encode_control_payload(ControlMsgType::FileListResp, &resp) {
-                        sess.arq_file.lock().unwrap().queue_message(&p);
-                    }
+                    });
                 }
             }
             ControlMsgType::FileDownloadReq => {
@@ -1948,28 +2199,43 @@ impl HostServer {
                 }
             }
             ControlMsgType::AppListReq => {
-                let apps = crate::apps::enumerate_quick_launch_apps();
-                let resp = lumadesk_proto::control::AppListResp { apps };
-                if let Ok(p) = encode_control_payload(ControlMsgType::AppListResp, &resp) {
-                    sess.arq_control.lock().unwrap().queue_message(&p);
-                }
-            }
-            ControlMsgType::LaunchAppReq => {
-                if self.store.settings().allow_input_control {
-                    if let Ok(req) = serde_json::from_slice::<lumadesk_proto::control::LaunchAppReq>(mbody) {
-                        if let Err(e) = crate::apps::launch_quick_app(&req.path) {
-                            warn!("LaunchAppReq rejected for '{}': {e}", req.path);
-                            let notice = lumadesk_proto::control::HostNoticeMsg {
-                                code: "ERR_LAUNCH_APP".into(),
-                                message: format!("无法启动应用：{e}"),
-                            };
-                            if let Ok(p) = encode_control_payload(ControlMsgType::HostNotice, &notice) {
-                                sess.arq_control.lock().unwrap().queue_message(&p);
-                            }
-                        } else {
-                            info!("Client '{}' quick-launched app '{}'", sess.client_name, req.path);
+                let sess_c = sess.clone();
+                tokio::spawn(async move {
+                    if let Ok(apps) = tokio::task::spawn_blocking(crate::apps::enumerate_quick_launch_apps).await {
+                        let resp = lumadesk_proto::control::AppListResp { apps };
+                        if let Ok(p) = encode_control_payload(ControlMsgType::AppListResp, &resp) {
+                            sess_c.arq_control.lock().unwrap().queue_message(&p);
                         }
                     }
+                });
+            }
+            ControlMsgType::LaunchAppReq => {
+                if !self.store.settings().allow_input_control {
+                    queue_control_disabled(sess);
+                } else if let Ok(req) = serde_json::from_slice::<lumadesk_proto::control::LaunchAppReq>(mbody) {
+                    let sess_c = sess.clone();
+                    let client_name = sess.client_name.clone();
+                    tokio::spawn(async move {
+                        let app_id = req.id.clone();
+                        match tokio::task::spawn_blocking(move || crate::apps::launch_quick_app_by_id(&app_id)).await {
+                            Ok(Ok(launched_path)) => {
+                                info!("Client '{}' quick-launched app id='{}' ({})", client_name, req.id, launched_path);
+                            }
+                            Ok(Err(e)) => {
+                                warn!("LaunchAppReq rejected for id='{}': {e}", req.id);
+                                let notice = lumadesk_proto::control::HostNoticeMsg {
+                                    code: "ERR_LAUNCH_APP".into(),
+                                    message: format!("无法启动应用：{e}"),
+                                };
+                                if let Ok(p) = encode_control_payload(ControlMsgType::HostNotice, &notice) {
+                                    sess_c.arq_control.lock().unwrap().queue_message(&p);
+                                }
+                            }
+                            Err(e) => {
+                                warn!("LaunchAppReq task failed: {e}");
+                            }
+                        }
+                    });
                 }
             }
             ControlMsgType::Disconnect => {
@@ -2006,12 +2272,17 @@ impl HostServer {
         for (_, mut term) in sess.terminals.lock().unwrap().drain() {
             term.close();
         }
+        sess.stream_gen.fetch_add(1, Ordering::AcqRel);
         if let Some(mut worker) = sess.stream_worker.lock().unwrap().take() {
             worker.stop();
         }
-        // Always clear privacy curtain, restore physical audio, and allow display sleep on disconnect
+        if let Some(mut mic) = sess.mic_renderer.lock().unwrap().take() {
+            mic.stop();
+        }
+        // Always clear privacy curtain, restore physical audio & mic, and allow display sleep on disconnect
         disable_privacy_curtain();
         lumadesk_audio::mute::restore_original_audio_endpoint();
+        lumadesk_audio::mute::restore_original_mic_endpoint();
         unsafe {
             SetThreadExecutionState(ES_CONTINUOUS);
         }
@@ -2029,6 +2300,7 @@ impl HostServer {
 
     fn host_capabilities(&self, settings: &crate::state::HostSettings) -> HostCapabilities {
         let nv_caps = lumadesk_encode::nvenc_native::probe_native_nvenc_capabilities();
+        let mic_probe = probe_virtual_mic_status(Some(&settings.mic_target_device_id));
         HostCapabilities {
             codecs: vec!["hevc".to_string(), "h264".to_string()],
             audio_codecs: vec!["opus".to_string(), "pcm".to_string(), "adpcm".to_string()],
@@ -2038,6 +2310,10 @@ impl HostServer {
             supports_hdr10: nv_caps.supports_hdr10(),
             supports_yuv444: nv_caps.supports_yuv444(),
             supports_hardware_cursor: true,
+            virtual_mic_ready: settings.mic_passthrough && mic_probe.ready,
+            virtual_mic_name: mic_probe
+                .capture_device_name
+                .or(mic_probe.render_device_name),
         }
     }
 }
@@ -2115,6 +2391,16 @@ fn queue_stream_error(sess: &ActiveSession, message: &str) {
     let notice = lumadesk_proto::control::HostNoticeMsg {
         code: "ERR_STREAM".into(),
         message: message.into(),
+    };
+    if let Ok(payload) = encode_control_payload(ControlMsgType::HostNotice, &notice) {
+        sess.arq_control.lock().unwrap().queue_message(&payload);
+    }
+}
+
+fn queue_control_disabled(sess: &ActiveSession) {
+    let notice = lumadesk_proto::control::HostNoticeMsg {
+        code: "ERR_CONTROL_DISABLED".into(),
+        message: "电脑端已禁止远程控制操作（当前为仅观看模式）".into(),
     };
     if let Ok(payload) = encode_control_payload(ControlMsgType::HostNotice, &notice) {
         sess.arq_control.lock().unwrap().queue_message(&payload);
@@ -2225,6 +2511,8 @@ impl Drop for StreamPipelineHandle {
 struct VideoInitMeta {
     width: u32,
     height: u32,
+    native_width: u32,
+    native_height: u32,
     rect: lumadesk_capture::RECT,
     encoder_name: String,
     codec: String,
@@ -2620,6 +2908,8 @@ fn start_stream_pipeline(
         full_range: meta.full_range,
         hdr10: meta.hdr10,
         yuv444: meta.yuv444,
+        native_width: meta.native_width,
+        native_height: meta.native_height,
     };
 
     Ok((started, handle, meta.rect))
@@ -2656,7 +2946,7 @@ where
     let init_br = target_bitrate.load(Ordering::Relaxed);
 
     let build_path = |try_hdr, br, fps| -> Result<_> {
-        let mut cap = ScreenCapturer::new_with_hdr(display_index, try_hdr)?;
+        let mut cap = ScreenCapturer::new_with_options(display_index, try_hdr, hw_cursor)?;
         let build = |cap: &ScreenCapturer, codec, hdr| -> Result<_> {
             let src_width = cap.target.info.width;
             let src_height = cap.target.info.height;
@@ -2694,7 +2984,7 @@ where
                 Err(e) => warn!("HDR capture path unavailable ({e:#}), using SDR"),
             }
             drop(cap);
-            cap = ScreenCapturer::new(display_index)?;
+            cap = ScreenCapturer::new_with_options(display_index, false, hw_cursor)?;
         }
         let (encoder, codec, w, h) = match build(&cap, requested_codec, false) {
             Ok((encoder, w, h)) => (encoder, requested_codec, w, h),
@@ -2740,9 +3030,12 @@ where
         t.height = out_h;
     });
     if let Some(tx) = init_tx {
+        let (native_width, native_height) = capturer.native_size();
         let _ = tx.send(Ok(VideoInitMeta {
             width: out_w,
             height: out_h,
+            native_width,
+            native_height,
             rect: capturer.target.rect,
             encoder_name: encoder.encoder_name.clone(),
             codec: codec_str,
@@ -2867,6 +3160,26 @@ where
                         *sess.recovery.lock().unwrap() = FrameRecovery::None;
                         encoder.force_keyframe();
                         frame_timer.reset();
+                        // Notify iOS of updated resolution/native monitor dimensions so cursor & touch mapping stay exact.
+                        let (native_width, native_height) = capturer.native_size();
+                        let refreshed = StreamStartedResponse {
+                            width: out_w,
+                            height: out_h,
+                            fps: cur_fps,
+                            codec: if codec_id == VideoCodecId::Hevc { "hevc" } else { "h264" }.to_string(),
+                            audio_codec: if store.state().settings.audio_enabled { "opus" } else { "none" }.to_string(),
+                            sample_rate: TARGET_SAMPLE_RATE,
+                            channels: TARGET_CHANNELS,
+                            encoder_name: encoder.encoder_name.clone(),
+                            full_range: full_range && !encoder.is_hdr10,
+                            hdr10: encoder.is_hdr10,
+                            yuv444: encoder.is_yuv444,
+                            native_width,
+                            native_height,
+                        };
+                        if let Ok(p) = encode_control_payload(ControlMsgType::StreamStarted, &refreshed) {
+                            sess.arq_control.lock().unwrap().queue_message(&p);
+                        }
                     }
                     Err(e) => return Err(e.context("video pipeline rebuild failed")),
                 }

@@ -116,8 +116,8 @@ struct KeyboardShortcutBarView: View {
 
     var body: some View {
         VStack(spacing: 6) {
-            // Top Utility Bar
-            HStack(spacing: 8) {
+            // Top Utility Bar (horizontally adaptive so iPhone 390pt portrait never clips)
+            HStack(spacing: 6) {
                 Button {
                     StrataHaptics.light()
                     releaseAllStickyModifiers()
@@ -128,27 +128,32 @@ struct KeyboardShortcutBarView: View {
                         Text("系统输入法")
                     }
                     .font(.system(size: 11.5, weight: .bold))
-                    .padding(.horizontal, 11)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 10)
                     .frame(height: 32)
                     .background(LumaTheme.brandBlue, in: Capsule())
                     .foregroundStyle(.white)
                 }
 
-                HStack(spacing: 4) {
-                    ForEach(PCKeyboardTab.allCases) { tab in
-                        Button(tab.rawValue) {
-                            StrataHaptics.selection()
-                            activeTab = tab
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        ForEach(PCKeyboardTab.allCases) { tab in
+                            Button(tab.rawValue) {
+                                StrataHaptics.selection()
+                                activeTab = tab
+                            }
+                            .font(.system(size: 11, weight: .semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 9)
+                            .frame(height: 30)
+                            .background(activeTab == tab ? Color.white.opacity(0.26) : Color.white.opacity(0.08), in: Capsule())
+                            .foregroundStyle(.white)
                         }
-                        .font(.system(size: 11, weight: .semibold))
-                        .padding(.horizontal, 9)
-                        .frame(height: 30)
-                        .background(activeTab == tab ? Color.white.opacity(0.26) : Color.white.opacity(0.08), in: Capsule())
-                        .foregroundStyle(.white)
                     }
                 }
-
-                Spacer(minLength: 4)
+                .frame(maxWidth: .infinity)
 
                 Button {
                     StrataHaptics.light()
@@ -158,7 +163,7 @@ struct KeyboardShortcutBarView: View {
                 } label: {
                     Image(systemName: "circle.lefthalf.filled")
                         .font(.system(size: 14, weight: .semibold))
-                        .frame(width: 34, height: 34)
+                        .frame(width: 32, height: 32)
                         .background(showOpacitySlider ? LumaTheme.brandBlue.opacity(0.6) : Color.white.opacity(0.14), in: Circle())
                         .foregroundStyle(.white)
                 }
@@ -170,7 +175,7 @@ struct KeyboardShortcutBarView: View {
                 } label: {
                     Image(systemName: "keyboard.chevron.compact.down")
                         .font(.system(size: 14, weight: .bold))
-                        .frame(width: 34, height: 34)
+                        .frame(width: 32, height: 32)
                         .background(Color.white.opacity(0.16), in: Circle())
                         .foregroundStyle(.white)
                 }
@@ -237,23 +242,23 @@ struct KeyboardShortcutBarView: View {
                 stickyModifierKey("Alt", scancode: 0x38, extended: false, active: $stickyAlt)
                     .frame(width: 44, height: 40)
 
-                HoldRepeatKeyCap(spec: PCKeySpec("Space", sc: 0x39, repeatOnHold: true, showPopup: false), height: 40) { down in
-                    handleRegularKeyEdge(scancode: 0x39, extended: false, down: down)
+                HoldRepeatKeyCap(spec: PCKeySpec("Space", sc: 0x39, repeatOnHold: true, showPopup: false), height: 40) { down, isRepeat in
+                    handleRegularKeyEdge(scancode: 0x39, extended: false, down: down, isAutoRepeat: isRepeat)
                 }
                 .frame(maxWidth: .infinity)
 
-                HoldRepeatKeyCap(spec: PCKeySpec("←", sc: 0x4B, ext: true, repeatOnHold: true, showPopup: false), height: 40) { down in
-                    handleRegularKeyEdge(scancode: 0x4B, extended: true, down: down)
+                HoldRepeatKeyCap(spec: PCKeySpec("←", sc: 0x4B, ext: true, repeatOnHold: true, showPopup: false), height: 40) { down, isRepeat in
+                    handleRegularKeyEdge(scancode: 0x4B, extended: true, down: down, isAutoRepeat: isRepeat)
                 }
                 .frame(width: 38)
 
-                HoldRepeatKeyCap(spec: PCKeySpec("↓", sc: 0x50, ext: true, repeatOnHold: true, showPopup: false), height: 40) { down in
-                    handleRegularKeyEdge(scancode: 0x50, extended: true, down: down)
+                HoldRepeatKeyCap(spec: PCKeySpec("↓", sc: 0x50, ext: true, repeatOnHold: true, showPopup: false), height: 40) { down, isRepeat in
+                    handleRegularKeyEdge(scancode: 0x50, extended: true, down: down, isAutoRepeat: isRepeat)
                 }
                 .frame(width: 38)
 
-                HoldRepeatKeyCap(spec: PCKeySpec("→", sc: 0x4D, ext: true, repeatOnHold: true, showPopup: false), height: 40) { down in
-                    handleRegularKeyEdge(scancode: 0x4D, extended: true, down: down)
+                HoldRepeatKeyCap(spec: PCKeySpec("→", sc: 0x4D, ext: true, repeatOnHold: true, showPopup: false), height: 40) { down, isRepeat in
+                    handleRegularKeyEdge(scancode: 0x4D, extended: true, down: down, isAutoRepeat: isRepeat)
                 }
                 .frame(width: 38)
             }
@@ -319,8 +324,8 @@ struct KeyboardShortcutBarView: View {
             let usableW = max(1, geo.size.width - spacing * CGFloat(max(keys.count - 1, 0)))
             HStack(spacing: spacing) {
                 ForEach(keys) { spec in
-                    HoldRepeatKeyCap(spec: spec, height: height) { down in
-                        handleRegularKeyEdge(scancode: spec.scancode, extended: spec.extended, down: down)
+                    HoldRepeatKeyCap(spec: spec, height: height) { down, isRepeat in
+                        handleRegularKeyEdge(scancode: spec.scancode, extended: spec.extended, down: down, isAutoRepeat: isRepeat)
                     }
                     .frame(width: usableW * (spec.weight / max(totalWeight, 0.01)))
                 }
@@ -329,9 +334,10 @@ struct KeyboardShortcutBarView: View {
         .frame(height: height)
     }
 
-    private func handleRegularKeyEdge(scancode: UInt16, extended: Bool, down: Bool) {
+    private func handleRegularKeyEdge(scancode: UInt16, extended: Bool, down: Bool, isAutoRepeat: Bool) {
         sendInput([.keyEvent(vk: 0, scancode: scancode, down: down, extended: extended)])
-        if !down {
+        // Preserve sticky modifiers (e.g. Shift+Arrow / Ctrl+Backspace) throughout hold-repeat until finger lifts!
+        if !down && !isAutoRepeat {
             releaseAllStickyModifiers()
         }
     }
@@ -388,7 +394,7 @@ struct KeyboardShortcutBarView: View {
 private struct HoldRepeatKeyCap: View {
     let spec: PCKeySpec
     let height: CGFloat
-    let onKeyEdge: (Bool) -> Void
+    let onKeyEdge: (Bool, Bool) -> Void
     @GestureState private var isGestureActive = false
 
     @State private var isPressed = false
@@ -434,13 +440,13 @@ private struct HoldRepeatKeyCap: View {
                     guard !isPressed else { return }
                     isPressed = true
                     StrataHaptics.light()
-                    onKeyEdge(true)
+                    onKeyEdge(true, false)
                     if spec.repeatable {
                         let work = DispatchWorkItem {
                             repeatTimer?.invalidate()
                             repeatTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 15.0, repeats: true) { _ in
-                                onKeyEdge(true)
-                                onKeyEdge(false)
+                                onKeyEdge(true, true)
+                                onKeyEdge(false, true)
                             }
                         }
                         delayWork = work
@@ -457,7 +463,7 @@ private struct HoldRepeatKeyCap: View {
         stopRepeat()
         if isPressed {
             isPressed = false
-            onKeyEdge(false)
+            onKeyEdge(false, false)
         }
     }
 

@@ -119,6 +119,10 @@ pub struct HostCapabilities {
     pub supports_yuv444: bool,
     #[serde(default)]
     pub supports_hardware_cursor: bool,
+    #[serde(default)]
+    pub virtual_mic_ready: bool,
+    #[serde(default)]
+    pub virtual_mic_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -225,6 +229,10 @@ pub struct StreamStartedResponse {
     pub hdr10: bool,
     #[serde(default)]
     pub yuv444: bool,
+    #[serde(default)]
+    pub native_width: u32,
+    #[serde(default)]
+    pub native_height: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

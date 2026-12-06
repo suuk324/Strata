@@ -135,6 +135,8 @@ struct HostCapabilities: Codable {
     let supportsHdr10: Bool?
     let supportsYuv444: Bool?
     let supportsHardwareCursor: Bool?
+    let virtualMicReady: Bool?
+    let virtualMicName: String?
 
     enum CodingKeys: String, CodingKey {
         case codecs
@@ -145,6 +147,8 @@ struct HostCapabilities: Codable {
         case supportsHdr10 = "supports_hdr10"
         case supportsYuv444 = "supports_yuv444"
         case supportsHardwareCursor = "supports_hardware_cursor"
+        case virtualMicReady = "virtual_mic_ready"
+        case virtualMicName = "virtual_mic_name"
     }
 }
 
@@ -269,6 +273,8 @@ struct StreamStartedResponse: Codable {
     let fullRange: Bool?
     let hdr10: Bool?
     let yuv444: Bool?
+    let nativeWidth: UInt32?
+    let nativeHeight: UInt32?
 
     enum CodingKeys: String, CodingKey {
         case width, height, fps, codec, channels, hdr10, yuv444
@@ -276,6 +282,8 @@ struct StreamStartedResponse: Codable {
         case sampleRate = "sample_rate"
         case encoderName = "encoder_name"
         case fullRange = "full_range"
+        case nativeWidth = "native_width"
+        case nativeHeight = "native_height"
     }
 }
 
@@ -710,12 +718,15 @@ enum InputEvent: Equatable {
     case unicodeText(text: String)
     case lockStateSync(capsLock: Bool, numLock: Bool)
     case touchContact(id: UInt32, phase: UInt8, xNorm: UInt16, yNorm: UInt16)
+    case penContact(phase: UInt8, xNorm: UInt16, yNorm: UInt16, pressure: UInt16, tiltX: Int8, tiltY: Int8, buttons: UInt8)
 
     var isRelease: Bool {
         switch self {
         case .mouseButton(_, false), .keyEvent(_, _, false, _), .gamepadState(0, 0, 0, 0, 0, 0, 0):
             return true
         case .touchContact(_, let phase, _, _) where phase == 2 || phase == 3:
+            return true
+        case .penContact(let phase, _, _, _, _, _, _) where phase == 2 || phase == 3:
             return true
         default:
             return false
@@ -774,6 +785,15 @@ func encodeInputBatch(_ events: [InputEvent]) -> Data {
             out.append(phase)
             out.appendLE(x)
             out.appendLE(y)
+        case .penContact(let phase, let x, let y, let pressure, let tiltX, let tiltY, let buttons):
+            out.append(10)
+            out.append(phase)
+            out.appendLE(x)
+            out.appendLE(y)
+            out.appendLE(pressure)
+            out.append(UInt8(bitPattern: tiltX))
+            out.append(UInt8(bitPattern: tiltY))
+            out.append(buttons)
         }
     }
     return out

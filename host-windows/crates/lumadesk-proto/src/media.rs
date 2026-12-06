@@ -481,6 +481,40 @@ pub enum InputEvent {
         x_norm: u16,
         y_norm: u16,
     },
+    /// Native Windows Stylus / Apple Pencil contact (`phase`: 0=down, 1=move, 2=up, 3=cancel, 4=hover)
+    /// `pressure`: 0..=1024; `tilt_x`/`tilt_y`: -90..=90 deg; `buttons`: bit0=barrel, bit1=eraser
+    PenContact {
+        phase: u8,
+        x_norm: u16,
+        y_norm: u16,
+        pressure: u16,
+        tilt_x: i8,
+        tilt_y: i8,
+        buttons: u8,
+    },
+}
+
+impl InputEvent {
+    /// Returns true if this event releases an active held button, key, touch, pen, or neutralizes gamepad.
+    pub fn is_release(&self) -> bool {
+        match self {
+            Self::MouseButton { down: false, .. }
+            | Self::KeyEvent { down: false, .. }
+            | Self::GamepadState {
+                buttons: 0,
+                lt: 0,
+                rt: 0,
+                lx: 0,
+                ly: 0,
+                rx: 0,
+                ry: 0,
+            } => true,
+            Self::TouchContact { phase, .. } | Self::PenContact { phase, .. } => {
+                *phase == 2 || *phase == 3
+            }
+            _ => false,
+        }
+    }
 }
 
 pub fn encode_input_batch(events: &[InputEvent]) -> Vec<u8> {
@@ -565,6 +599,24 @@ pub fn encode_input_batch(events: &[InputEvent]) -> Vec<u8> {
                 out.push(*phase);
                 out.extend_from_slice(&x_norm.to_le_bytes());
                 out.extend_from_slice(&y_norm.to_le_bytes());
+            }
+            InputEvent::PenContact {
+                phase,
+                x_norm,
+                y_norm,
+                pressure,
+                tilt_x,
+                tilt_y,
+                buttons,
+            } => {
+                out.push(10);
+                out.push(*phase);
+                out.extend_from_slice(&x_norm.to_le_bytes());
+                out.extend_from_slice(&y_norm.to_le_bytes());
+                out.extend_from_slice(&pressure.to_le_bytes());
+                out.push(*tilt_x as u8);
+                out.push(*tilt_y as u8);
+                out.push(*buttons);
             }
         }
     }
@@ -662,6 +714,26 @@ pub fn decode_input_batch(bytes: &[u8]) -> Result<Vec<InputEvent>> {
                 pos += 9;
                 out.push(InputEvent::TouchContact { id, phase, x_norm, y_norm });
             }
+            10 => {
+                if pos + 10 > bytes.len() { return Err(anyhow!("truncated PenContact")); }
+                let phase = bytes[pos];
+                let x_norm = u16::from_le_bytes(bytes[pos + 1..pos + 3].try_into().unwrap());
+                let y_norm = u16::from_le_bytes(bytes[pos + 3..pos + 5].try_into().unwrap());
+                let pressure = u16::from_le_bytes(bytes[pos + 5..pos + 7].try_into().unwrap());
+                let tilt_x = bytes[pos + 7] as i8;
+                let tilt_y = bytes[pos + 8] as i8;
+                let buttons = bytes[pos + 9];
+                pos += 10;
+                out.push(InputEvent::PenContact {
+                    phase,
+                    x_norm,
+                    y_norm,
+                    pressure,
+                    tilt_x,
+                    tilt_y,
+                    buttons,
+                });
+            }
             other => return Err(anyhow!("unknown input event kind {other}")),
         }
     }
@@ -739,9 +811,21 @@ mod tests {
             InputEvent::KeyEvent { vk: 0x41, scancode: 0x1E, down: true, extended: false },
             InputEvent::UnicodeText { text: "流光远程🚀OK".to_string() },
             InputEvent::LockStateSync { caps_lock: true, num_lock: false },
+            InputEvent::TouchContact { id: 3, phase: 0, x_norm: 1000, y_norm: 2000 },
+            InputEvent::PenContact {
+                phase: 1,
+                x_norm: 32768,
+                y_norm: 49152,
+                pressure: 768,
+                tilt_x: -18,
+                tilt_y: 24,
+                buttons: 1,
+            },
         ];
         let encoded = encode_input_batch(&batch);
         let decoded = decode_input_batch(&encoded).unwrap();
         assert_eq!(batch, decoded);
+        assert!(InputEvent::PenContact { phase: 2, x_norm: 0, y_norm: 0, pressure: 0, tilt_x: 0, tilt_y: 0, buttons: 0 }.is_release());
+        assert!(!InputEvent::PenContact { phase: 1, x_norm: 0, y_norm: 0, pressure: 512, tilt_x: 0, tilt_y: 0, buttons: 0 }.is_release());
     }
 }

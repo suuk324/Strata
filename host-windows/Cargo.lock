@@ -1694,9 +1694,12 @@ name = "lumadesk-audio"
 version = "1.0.0"
 dependencies = [
  "anyhow",
+ "lumadesk-proto",
  "opus-pure",
+ "serde",
  "tracing",
  "windows",
+ "windows-core",
 ]
 
 [[package]]
@@ -1767,6 +1770,7 @@ dependencies = [
  "futures-util",
  "hex",
  "if-addrs",
+ "image",
  "lumadesk-audio",
  "lumadesk-capture",
  "lumadesk-encode",

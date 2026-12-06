@@ -71,10 +71,13 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
 
     // Independent hardware cursor layer state
     private var cursorCache: [UInt32: CursorTextureEntry] = [:]
+    private var cursorLruOrder: [UInt32] = []
+    private var lastValidCursorEntry: CursorTextureEntry?
     private var activeCursorShapeId: UInt32 = 0
     private var cursorNormX: Float = 0.5
     private var cursorNormY: Float = 0.5
     private var cursorVisible: Bool = false
+    private var nativeDesktopSize: CGSize = .zero
 
     // Last computed aspect scale (without zoom) for accurate pan clamping & Auto-Pan
     private var lastBaseScale: SIMD2<Float> = SIMD2<Float>(1.0, 1.0)
@@ -89,8 +92,18 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
     var keyboardShiftNdcY: Float = 0.0 { didSet { markDirty() } }
     var fillScreen: Bool = false { didSet { markDirty() } }
     var smoothPacing: Bool = false
+    /// UU Mode Rule: `屏幕触控` hides remote Windows cursor (`false`); `鼠标指针` shows it (`true`).
+    var showRemoteCursor: Bool = true { didSet { markDirty() } }
     var cursorScale: Float = (UIDevice.current.userInterfaceIdiom == .pad ? 1.25 : 1.65) {
         didSet { markDirty() }
+    }
+
+    func updateNativeDesktopSize(_ size: CGSize) {
+        guard size.width > 0, size.height > 0 else { return }
+        lock.lock()
+        nativeDesktopSize = size
+        dirty = true
+        lock.unlock()
     }
 
     private(set) var renderedRectNormalized: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)
@@ -293,10 +306,19 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
             hotspotY: hotspotY
         )
         lock.lock()
-        if cursorCache.count > 48 {
-            cursorCache.removeAll(keepingCapacity: true)
+        if cursorCache[shapeId] == nil {
+            cursorLruOrder.append(shapeId)
+            while cursorLruOrder.count > 64 {
+                let evicted = cursorLruOrder.removeFirst()
+                if evicted != activeCursorShapeId {
+                    cursorCache.removeValue(forKey: evicted)
+                }
+            }
         }
         cursorCache[shapeId] = entry
+        if shapeId == activeCursorShapeId || lastValidCursorEntry == nil {
+            lastValidCursorEntry = entry
+        }
         dirty = true
         idleLinkTicks = 0
         wakeDisplayLinkIfPaused()
@@ -401,8 +423,20 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         let fullRange = isFullRange
         let hdr10 = isHdr10
         let pendingPresentation = videoGeneration == generationReportedAsPresented ? nil : videoGeneration
-        let cVis = cursorVisible
-        let cEntry = cVis ? cursorCache[activeCursorShapeId] : nil
+        let cVis = cursorVisible && showRemoteCursor
+        let cEntry: CursorTextureEntry?
+        if cVis {
+            if let exact = cursorCache[activeCursorShapeId] {
+                lastValidCursorEntry = exact
+                cEntry = exact
+            } else {
+                // Hold last valid cursor texture for 1-3 frames while ARQ delivers new CursorShape (zero flicker)
+                cEntry = lastValidCursorEntry
+            }
+        } else {
+            cEntry = nil
+        }
+        let cNativeSize = (nativeDesktopSize.width > 0 && nativeDesktopSize.height > 0) ? nativeDesktopSize : vSize
         let cX = cursorNormX
         let cY = cursorNormY
         lock.unlock()
@@ -508,18 +542,20 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         enc.setFragmentBytes(&colorParams, length: MemoryLayout<MetalColorParams>.stride, index: 0)
         enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
 
-        // Pass 2: Independent 120Hz Hardware Cursor Overlay (with mobile adaptive scaling)
+        // Pass 2: Independent 120Hz Hardware Cursor Overlay (exact native-monitor scale & hotspot alignment)
         if let cPipe = cursorPipelineState, let cursor = cEntry {
             let videoLeftNdc = -sx + finalOffset.x
             let videoTopNdc = sy + finalOffset.y
             let videoSpanX = 2.0 * sx
             let videoSpanY = 2.0 * sy
 
+            let denomW = max(Float(cNativeSize.width), 1.0)
+            let denomH = max(Float(cNativeSize.height), 1.0)
             let cScale = max(0.8, min(2.4, cursorScale))
-            let cursorWFrac = (Float(cursor.width) * cScale) / max(Float(vSize.width), 1.0)
-            let cursorHFrac = (Float(cursor.height) * cScale) / max(Float(vSize.height), 1.0)
-            let hotXFrac = (Float(cursor.hotspotX) * cScale) / max(Float(vSize.width), 1.0)
-            let hotYFrac = (Float(cursor.hotspotY) * cScale) / max(Float(vSize.height), 1.0)
+            let cursorWFrac = (Float(cursor.width) * cScale) / denomW
+            let cursorHFrac = (Float(cursor.height) * cScale) / denomH
+            let hotXFrac = (Float(cursor.hotspotX) * cScale) / denomW
+            let hotYFrac = (Float(cursor.hotspotY) * cScale) / denomH
 
             let halfW = cursorWFrac * videoSpanX * 0.5
             let halfH = cursorHFrac * videoSpanY * 0.5

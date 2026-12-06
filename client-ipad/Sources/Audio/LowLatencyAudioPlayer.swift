@@ -43,7 +43,8 @@ final class LowLatencyAudioPlayer {
     private var micUplinkEnabled = false
     private var micInputInstalled = false
     private var micConverter: AVAudioConverter?
-    private var onMicAudioChunk: ((Data, UInt16) -> Void)?
+    private var micSampleAccum: [Int16] = []
+    private var onMicAudioChunk: ((Data, UInt16, Float) -> Void)?
 
     deinit {
         NotificationCenter.default.removeObserver(self)
@@ -164,12 +165,14 @@ final class LowLatencyAudioPlayer {
         }
     }
 
-    /// Opt-in 48kHz stereo Int16 voice mic capture (~5ms MTU-safe 960B chunks) without touching A2DP quality unless enabled.
-    func setMicUplinkEnabled(_ enabled: Bool, onChunk: ((Data, UInt16) -> Void)?) {
+    /// Opt-in 48kHz stereo 4:1 IMA-ADPCM voice mic capture (~10ms = 485B/pkt = 388kbps, with hardware AEC).
+    /// Automatically restores pure `.playback` A2DP 48kHz stereo when turned off.
+    func setMicUplinkEnabled(_ enabled: Bool, onChunk: ((Data, UInt16, Float) -> Void)?) {
         queue.async { [weak self] in
             guard let self = self else { return }
             self.micUplinkEnabled = enabled
             self.onMicAudioChunk = enabled ? onChunk : nil
+            self.micSampleAccum.removeAll(keepingCapacity: true)
             self.lastAllowMic = enabled
             if self.shouldBePlaying {
                 self.removeMicTapOnQueue()
@@ -177,6 +180,10 @@ final class LowLatencyAudioPlayer {
                 self.engine.stop()
                 self.isStarted = false
                 self.startInternalOnQueue(allowMicPassthrough: enabled)
+            } else if enabled {
+                // Allow mic uplink even if user muted remote playback audio
+                self.shouldBePlaying = true
+                self.startInternalOnQueue(allowMicPassthrough: true)
             }
         }
     }
@@ -184,18 +191,20 @@ final class LowLatencyAudioPlayer {
     private func startInternalOnQueue(allowMicPassthrough: Bool) {
         let session = AVAudioSession.sharedInstance()
         if allowMicPassthrough {
-            // Opt-in mic mode (M7): explicitly pass .allowBluetoothA2DP so output stays stereo
+            // Opt-in mic mode: enable voice chat AEC while keeping Bluetooth A2DP stereo output
             try? session.setCategory(
                 .playAndRecord,
-                mode: .default,
+                mode: .voiceChat,
                 options: [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP]
             )
+            try? engine.inputNode.setVoiceProcessingEnabled(true)
         } else {
-            // V5 Iron Rule: .playback + .default protects AirPods A2DP 48kHz stereo!
+            // V5 Iron Rule: disable voice processing and use .playback so AirPods stay in 48kHz stereo A2DP!
+            try? engine.inputNode.setVoiceProcessingEnabled(false)
             try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
         }
         try? session.setPreferredSampleRate(48_000)
-        try? session.setPreferredIOBufferDuration(0.005)
+        try? session.setPreferredIOBufferDuration(0.010)
         try? session.setActive(true)
         do {
             try self.engine.start()
@@ -221,10 +230,11 @@ final class LowLatencyAudioPlayer {
             interleaved: true
         ) else { return }
         micConverter = AVAudioConverter(from: hwFormat, to: targetFmt)
+        micSampleAccum.removeAll(keepingCapacity: true)
         micInputInstalled = true
         input.installTap(onBus: 0, bufferSize: 960, format: hwFormat) { [weak self] buf, _ in
             guard let self = self, self.micUplinkEnabled, let conv = self.micConverter else { return }
-            let outFrames = max(AVAudioFrameCount(Double(buf.frameLength) * (48_000.0 / hwFormat.sampleRate)), 240)
+            let outFrames = max(AVAudioFrameCount(Double(buf.frameLength) * (48_000.0 / hwFormat.sampleRate)) + 16, 480)
             guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFmt, frameCapacity: outFrames) else { return }
             var supplied = false
             var err: NSError?
@@ -238,15 +248,23 @@ final class LowLatencyAudioPlayer {
                 return buf
             }
             guard st != .error, outBuf.frameLength > 0, let ptr = outBuf.int16ChannelData?[0] else { return }
-            let totalFrames = Int(outBuf.frameLength)
-            let chunkFrames = 240 // 240 stereo frames * 4B = 960B (strictly <= 1200B MTU)
-            var offset = 0
-            while offset < totalFrames {
-                let n = min(chunkFrames, totalFrames - offset)
-                let byteCount = n * 4
-                let data = Data(bytes: ptr.advanced(by: offset * 2), count: byteCount)
-                self.onMicAudioChunk?(data, UInt16(n))
-                offset += n
+            let sampleCount = Int(outBuf.frameLength) * 2
+            let rawSlice = UnsafeBufferPointer(start: ptr, count: sampleCount)
+            self.micSampleAccum.append(contentsOf: rawSlice)
+
+            // Emit 10ms stereo IMA-ADPCM chunks (480 stereo frames = 960 i16 -> 485 bytes, 4x smaller than raw PCM!)
+            let chunkStereoSamples = 480 * 2
+            while self.micSampleAccum.count >= chunkStereoSamples {
+                let frameSamples = Array(self.micSampleAccum.prefix(chunkStereoSamples))
+                self.micSampleAccum.removeFirst(chunkStereoSamples)
+                var sumSq: Double = 0
+                for s in frameSamples {
+                    let norm = Double(s) / 32768.0
+                    sumSq += norm * norm
+                }
+                let rms = Float(min(1.0, sqrt(sumSq / Double(frameSamples.count)) * 3.2))
+                let encoded = ImaAdpcmDecoder.encodeStereoPacket(frameSamples)
+                self.onMicAudioChunk?(encoded, 480, rms)
             }
         }
     }
@@ -256,6 +274,7 @@ final class LowLatencyAudioPlayer {
         engine.inputNode.removeTap(onBus: 0)
         micInputInstalled = false
         micConverter = nil
+        micSampleAccum.removeAll(keepingCapacity: true)
     }
 
     func stop() {

@@ -2,6 +2,12 @@ import Photos
 import SwiftUI
 import UIKit
 
+/// Strata v3.0 Remote Desktop Stream Session Screen:
+/// - Zero legacy floatingControlBall dead code.
+/// - Landscape / iPad: 4-item Liquid Glass Right Rail (`操作 / 键盘 / 显示桌面 / 展开所有窗口`) with 1-tap direct keyboard.
+/// - Portrait: Floating Liquid Glass Bottom Dock (`R01b`) + bottom sheet Operation Drawer.
+/// - Far-left minimal vertical translucent HUD (never overlaps right rail or keyboard).
+/// - Mode-linked cursor visibility & dual mouse helpers (`屏幕触控` -> silhouette virtual mouse; `鼠标指针` -> floating circular L/R buttons).
 struct StreamView: View {
     let host: SavedHost
     let initialPanel: LaunchPanel
@@ -20,45 +26,35 @@ struct StreamView: View {
     @State private var showFileTransfer = false
     @State private var showRemoteTerminal = false
     @State private var initialPanelTriggered = false
-    @State private var controlMode: TouchControlMode = .trackpad
+
+    @State private var controlMode: TouchControlMode = .directTouch
     @State private var viewOnly = false
     @State private var fillScreen = false
     @State private var zoomScale: CGFloat = 1.0
 
     @State private var showControlCenter = false
-    @State private var controlCenterPage: ControlSubpage?
+    @State private var controlCenterPage: ControlSubpage? = nil
     @State private var rightRailCollapsed = false
     @State private var showStatsOverlay = true
-    @State private var showExpandedMetrics = false
-    @State private var hideBallInFullscreen = false
-    @State private var ballIsDimmed = false
-    @State private var ballDimTask: DispatchWorkItem?
 
     @State private var activeKeyboardMode: ActiveKeyboardMode = .hidden
     @State private var keyboardInsetHeight: CGFloat = 0
     @State private var showVirtualGamepad = false
     @State private var editVirtualGamepad = false
-    @State private var showPortraitTrackpadDrawer = false
     @State private var virtualDragLocked = false
-    @State private var virtualMousePosition = CGPoint(x: 240, y: 240)
-    @State private var virtualMouseNorm = CGPoint(
-        x: UserDefaults.standard.object(forKey: "strata_vmouse_nx") as? Double ?? 0.84,
-        y: UserDefaults.standard.object(forKey: "strata_vmouse_ny") as? Double ?? 0.78
-    )
-    @State private var virtualMousePositioned = false
 
-    @State private var ballPosition = CGPoint(x: 42, y: 120)
-    @State private var ballHasBeenPositioned = false
     @State private var selectedBitrateMbps: Double = 30
     @State private var selectedFps: UInt32 = 120
     @State private var privacyMode: String = "off"
     @State private var audioMutedLocal = false
     @State private var hostMuteEnabled = false
 
-    // Real-time RTT sparkline history (last 30 samples)
-    @State private var rttHistory: [Double] = []
-    @State private var noticeToast: String?
+    @State private var sessionStartDate: Date? = nil
+    @State private var elapsedSeconds: Int = 0
+    @State private var noticeToast: String? = nil
     @State private var showRouteLogs = false
+
+    private let hudClock = Timer.publish(every: 1.0, on: .main, in: .common).autoconnect()
 
     init(host: SavedHost, initialPanel: LaunchPanel = .desktop, appState: AppState, onExit: @escaping () -> Void) {
         self.host = host
@@ -75,26 +71,53 @@ struct StreamView: View {
         Binding(get: { activeKeyboardMode }, set: selectKeyboard)
     }
 
-    private var virtualMouseUnavailableReason: String? {
-        if viewOnly { return "退出仅观看后显示虚拟鼠标" }
-        if controlMode == .gameMouse { return "切换到屏幕触控或鼠标指针后显示虚拟鼠标" }
-        if controlMode == .tabletTouch { return "退出平板触控模式后显示虚拟鼠标" }
-        if activeKeyboardMode != .hidden { return "收起键盘后显示虚拟鼠标" }
-        if showPortraitTrackpadDrawer { return "收起竖屏触控板后显示虚拟鼠标" }
-        if session.state != .streaming || scenePhase != .active { return "返回远程桌面后显示虚拟鼠标" }
-        return nil
+    private var effectiveKeyboardAvoidanceHeight: CGFloat {
+        if activeKeyboardMode == .pcFull {
+            return 248
+        }
+        return keyboardInsetHeight
+    }
+
+    private var shouldShowSilhouetteVirtualMouse: Bool {
+        appState.preferences.showVirtualMouseButtons
+            && controlMode == .directTouch
+            && canControl
+            && activeKeyboardMode == .hidden
+            && !showControlCenter
+            && !showVirtualGamepad
+    }
+
+    private var shouldShowFloatingMouseButtons: Bool {
+        appState.preferences.showFloatingMouseButtons
+            && controlMode == .trackpad
+            && canControl
+            && activeKeyboardMode == .hidden
+            && !showControlCenter
+            && !showVirtualGamepad
     }
 
     var body: some View {
         GeometryReader { geo in
             let isIphonePortrait = (hSizeClass == .compact && geo.size.height > geo.size.width)
             let safeInsets = geo.safeAreaInsets
-            let clampedBall = clampBallPosition(ballPosition, in: geo.size, safe: safeInsets)
 
             ZStack {
                 Color.black.ignoresSafeArea()
 
-                // Invisible zero-delay iOS Native IME Bridge (Mode A)
+                // System edge gesture deferral, home bar auto-hide & iPadOS FPS Pointer Lock
+                SystemGestureAndPointerLockBridge(
+                    pointerLocked: controlMode == .gameMouse
+                        && canControl
+                        && !showControlCenter
+                        && activeKeyboardMode == .hidden,
+                    onStageManagerWarning: {
+                        showToast("台前调度小窗模式下系统限制鼠标锁定，请全屏使用游戏鼠标")
+                    }
+                )
+                .frame(width: 1, height: 1)
+                .allowsHitTesting(false)
+
+                // Invisible Zero-Delay Native iOS IME Bridge (Mode A)
                 NativeKeyboardBridgeView(
                     mode: keyboardSelection,
                     sendInput: session.sendInput,
@@ -113,8 +136,78 @@ struct StreamView: View {
                 .frame(width: 1, height: 1)
                 .allowsHitTesting(false)
 
-                // Single persistent StreamSurfaceView across portrait <-> landscape rotations (never destroys Metal/PiP)
-                unifiedSurfaceAndChrome(geo: geo, isPortrait: isIphonePortrait, clampedBall: clampedBall)
+                // Single persistent Metal Stream Surface across portrait <-> landscape rotations
+                StreamSurfaceView(
+                    session: session,
+                    pipManager: pipManager,
+                    bridge: surfaceBridge,
+                    controlMode: $controlMode,
+                    fillScreen: $fillScreen,
+                    zoomScale: $zoomScale,
+                    viewOnly: viewOnly || showControlCenter,
+                    virtualDragLocked: virtualDragLocked,
+                    applePencilPenEnabled: appState.preferences.applePencilPenEnabled,
+                    pointerSensitivity: appState.preferences.pointerSensitivity,
+                    cursorScale: appState.preferences.cursorScale,
+                    naturalScrolling: appState.preferences.naturalScrolling,
+                    smoothPacing: appState.preferences.framePacingMode == .smooth,
+                    keyboardInsetHeight: effectiveKeyboardAvoidanceHeight,
+                    onThreeFingerSwipeUp: {
+                        StrataHaptics.light()
+                        toggleDirectKeyboard()
+                    },
+                    onThreeFingerSwipeDown: {
+                        StrataHaptics.light()
+                        selectKeyboard(.hidden)
+                    }
+                )
+                .ignoresSafeArea()
+
+                // Far-Left Minimal Translucent Vertical HUD (matches UU screenshots 1-4)
+                if showStatsOverlay && session.state == .streaming {
+                    minimalVerticalHud
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .padding(.leading, max(12, safeInsets.leading + 8))
+                        .padding(.top, max(12, safeInsets.top + 8))
+                        .allowsHitTesting(false)
+                        .zIndex(5)
+                }
+
+                // Multi-Touch Game Keymap Overlay (`启用按键映射`)
+                if showVirtualGamepad && session.state == .streaming && !viewOnly {
+                    VirtualGamepadOverlayView(
+                        store: profileStore,
+                        editMode: $editVirtualGamepad,
+                        sensitivity: appState.preferences.pointerSensitivity,
+                        sendInput: session.sendInput
+                    )
+                    .zIndex(8)
+                }
+
+                // Dual Mouse Helper A: Silhouette Virtual Mouse (ONLY in `屏幕触控` mode)
+                if shouldShowSilhouetteVirtualMouse {
+                    VirtualMouseWidget(
+                        session: session,
+                        surfaceBridge: surfaceBridge,
+                        canvasSize: geo.size,
+                        onDragLockChanged: { locked in
+                            virtualDragLocked = locked
+                        }
+                    )
+                    .zIndex(10)
+                }
+
+                // Dual Mouse Helper B: Floating Circular Left/Right Buttons (ONLY in `鼠标指针` mode, UU Screenshot #3)
+                if shouldShowFloatingMouseButtons {
+                    FloatingMouseButtonsOverlay(
+                        session: session,
+                        canvasSize: geo.size,
+                        onLeftHoldChanged: { held in
+                            virtualDragLocked = held
+                        }
+                    )
+                    .zIndex(10)
+                }
 
                 // Mode B: Professional Frosted Multi-Touch PC Full Keyboard
                 if activeKeyboardMode == .pcFull {
@@ -152,113 +245,32 @@ struct StreamView: View {
                     .zIndex(15)
                 }
 
-                // Draggable Frosted Virtual Mouse Silhouette Widget (UU Remote 4.0 Parity)
-                if appState.preferences.showVirtualMouseButtons
-                    && virtualMouseUnavailableReason == nil
-                    && !showControlCenter
-                {
-                    VirtualMouseWidget(
-                        dragLocked: $virtualDragLocked,
-                        position: $virtualMousePosition,
-                        bounds: geo.size,
-                        safeInsets: safeInsets,
-                        pointerSensitivity: appState.preferences.pointerSensitivity,
-                        naturalScrolling: appState.preferences.naturalScrolling,
-                        onMouseEvent: session.sendInput,
-                        onPositionCommit: { pos in
-                            guard geo.size.width > 1, geo.size.height > 1 else { return }
-                            let nx = max(0.05, min(0.95, Double(pos.x / geo.size.width)))
-                            let ny = max(0.08, min(0.92, Double(pos.y / geo.size.height)))
-                            virtualMouseNorm = CGPoint(x: nx, y: ny)
-                            UserDefaults.standard.set(nx, forKey: "strata_vmouse_nx")
-                            UserDefaults.standard.set(ny, forKey: "strata_vmouse_ny")
-                        },
-                        onClose: {
-                            appState.preferences.showVirtualMouseButtons = false
-                            appState.savePreferences()
-                        }
-                    )
-                    .onAppear {
-                        if !virtualMousePositioned {
-                            virtualMousePositioned = true
-                            virtualMousePosition = CGPoint(
-                                x: max(92, min(geo.size.width - 92, geo.size.width * virtualMouseNorm.x)),
-                                y: max(112, min(geo.size.height - (isIphonePortrait ? 180 : 112), geo.size.height * virtualMouseNorm.y))
-                            )
-                        }
-                    }
-                    .zIndex(12)
-                }
-
-                // Native iPadOS/iOS Edge Gesture Deferral + FPS Pointer Lock bridge
-                SystemGestureAndPointerLockBridge(
-                    pointerLocked: canControl && controlMode == .gameMouse && !showControlCenter,
-                    onStageManagerWarning: {
-                        showToast("请将 App 全屏展开以启用 FPS 鼠标锁定（台前调度窗口受系统限制）")
-                    }
-                )
-                .frame(width: 0, height: 0)
-                .allowsHitTesting(false)
-
-                // UU-Parity Compact Two-Layer Glassmorphism Floating Menu
+                // Non-Passthrough Backdrop Dimmer when Operation Drawer is expanded (tap closes drawer without clicking PC!)
                 if showControlCenter {
-                    ControlCenterOverlay(
-                        host: host,
-                        session: session,
-                        appState: appState,
-                        profileStore: profileStore,
-                        orientation: orientation,
-                        isPresented: $showControlCenter,
-                        activeSubpage: $controlCenterPage,
-                        controlMode: $controlMode,
-                        viewOnly: Binding(
-                            get: { viewOnly },
-                            set: { enabled in
-                                viewOnly = enabled
-                                setForegroundInputEnabled(!enabled && scenePhase == .active && session.state == .streaming)
-                                if enabled {
-                                    releaseVirtualDrag()
-                                    selectKeyboard(.hidden)
-                                    showPortraitTrackpadDrawer = false
-                                }
+                    Color.black.opacity(0.28)
+                        .ignoresSafeArea()
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+                                showControlCenter = false
+                                controlCenterPage = nil
                             }
-                        ),
-                        fillScreen: $fillScreen,
-                        zoomScale: $zoomScale,
-                        showStatsOverlay: $showStatsOverlay,
-                        hideBallInFullscreen: $hideBallInFullscreen,
-                        activeKeyboardMode: keyboardSelection,
-                        showPortraitTrackpadDrawer: $showPortraitTrackpadDrawer,
-                        showVirtualGamepad: $showVirtualGamepad,
-                        editVirtualGamepad: $editVirtualGamepad,
-                        selectedBitrateMbps: $selectedBitrateMbps,
-                        selectedFps: $selectedFps,
-                        privacyMode: $privacyMode,
-                        audioMutedLocal: $audioMutedLocal,
-                        hostMuteEnabled: $hostMuteEnabled,
-                        anchorOnRight: (geo.size.width >= geo.size.height) || clampedBall.x > geo.size.width * 0.5,
-                        isIphonePortrait: isIphonePortrait,
-                        virtualMouseUnavailableReason: virtualMouseUnavailableReason,
-                        onDisconnect: { disconnectAndExit() },
-                        onOpenFileTransfer: { showFileTransfer = true },
-                        onOpenTerminal: { showRemoteTerminal = true },
-                        onTogglePiP: {
-                            if pipManager.isActive {
-                                pipManager.stopPiP()
-                            } else if pipManager.isSupported {
-                                pipManager.startPiP()
-                            } else {
-                                showToast("当前设备不支持画中画小窗模式")
-                            }
-                        },
-                        onCaptureScreenshot: { saveLosslessScreenshot() },
-                        onResetZoom: { surfaceBridge.resetZoom() },
-                        onNotice: { showToast($0) }
-                    )
-                    .zIndex(20)
+                        }
+                        .zIndex(18)
                 }
 
-                // 4-Step Blurred Connecting Screen / Reconnecting Pill / Actionable Error Diagnostics
+                // Streaming Chrome: Landscape Right Rail + Drawer OR Portrait Floating Bottom Dock + Sheet
+                if session.state == .streaming {
+                    if isIphonePortrait {
+                        portraitChrome(safeInsets: safeInsets)
+                            .zIndex(20)
+                    } else {
+                        landscapeChrome(safeInsets: safeInsets)
+                            .zIndex(20)
+                    }
+                }
+
+                // Connecting / Reconnecting / Failure Diagnostics
                 if case .connecting(let msg) = session.state {
                     connectingTransitionView(statusMessage: msg)
                         .zIndex(30)
@@ -270,7 +282,7 @@ struct StreamView: View {
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 9)
-                        .background(LumaTheme.brandBlue.opacity(0.92), in: Capsule())
+                        .strataCapsuleGlass(tint: LumaTheme.brandBlue.opacity(0.65), dark: true)
                         .padding(.top, max(16, safeInsets.top + 8))
                         Spacer()
                     }
@@ -281,6 +293,7 @@ struct StreamView: View {
                         .zIndex(30)
                 }
 
+                // Crisp Status Toast
                 if let notice = noticeToast {
                     VStack {
                         Spacer()
@@ -289,70 +302,27 @@ struct StreamView: View {
                             .foregroundStyle(.white)
                             .padding(.horizontal, 16)
                             .padding(.vertical, 9)
-                            .background(Color.black.opacity(0.84), in: Capsule())
-                            .padding(.bottom, max(28, safeInsets.bottom + (isIphonePortrait ? 64 : 18)))
+                            .strataCapsuleGlass(tint: Color.black.opacity(0.55), dark: true)
+                            .padding(.bottom, max(26, safeInsets.bottom + (isIphonePortrait ? 78 : 18)))
                     }
                     .transition(.opacity)
+                    .allowsHitTesting(false)
                     .zIndex(40)
                 }
             }
-            .onChange(of: geo.size) { newSize in
+            .onChange(of: geo.size) { _ in
                 orientation.syncCurrentInterfaceOrientation()
-                if !ballHasBeenPositioned {
-                    ballPosition = CGPoint(x: max(36, safeInsets.leading + 30), y: max(96, safeInsets.top + 70))
-                    ballHasBeenPositioned = true
-                } else {
-                    ballPosition = clampBallPosition(ballPosition, in: newSize, safe: safeInsets)
-                }
-                if virtualMousePositioned, newSize.width > 1, newSize.height > 1 {
-                    virtualMousePosition = CGPoint(
-                        x: max(84, min(newSize.width - 84, newSize.width * virtualMouseNorm.x)),
-                        y: max(88, min(newSize.height - (newSize.height > newSize.width ? 156 : 96), newSize.height * virtualMouseNorm.y))
-                    )
-                }
             }
         }
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
+        .onReceive(hudClock) { _ in
+            if session.state == .streaming, let start = sessionStartDate {
+                elapsedSeconds = max(0, Int(Date().timeIntervalSince(start)))
+            }
+        }
         .onAppear {
-            orientation.onOrientationDenied = { msg in showToast(msg) }
-            orientation.enterStream(preferredMode: appState.preferences.streamOrientationMode)
-            restorePerHostPreferences()
-            pipManager.onPiPError = { msg in showToast(msg) }
-            pipManager.onRestoreInterface = {
-                guard appState.activeHost?.id == host.id, session.state == .streaming else { return false }
-                selectKeyboard(.hidden)
-                releaseVirtualDrag()
-                showControlCenter = false
-                showFileTransfer = false
-                showRemoteTerminal = false
-                orientation.syncCurrentInterfaceOrientation()
-                return true
-            }
-            pipManager.onPiPStateChanged = { active in
-                if active { showToast("已进入系统画中画小窗") }
-            }
-            if initialPanel == .viewOnly {
-                viewOnly = true
-            }
-            startSession()
-            scheduleBallAutoDim()
-            let hw = HardwareInputManager { [weak session] events in
-                session?.sendInput(events)
-            }
-            hw.fnMapsToEsc = appState.preferences.fnMapsToEsc
-            hw.cmdMapsToWin = appState.preferences.cmdMapsToWin
-            hw.gyroAimEnabled = appState.preferences.gyroAimEnabled
-            hw.gyroSensitivity = appState.preferences.gyroSensitivity
-            hw.onToggleControlCenter = {
-                StrataHaptics.light()
-                openControlCenter()
-            }
-            hardwareInput = hw
-            setForegroundInputEnabled(canControl)
-            session.onGamepadHaptics = { [weak hw] l, r in
-                hw?.playRumble(leftMotor: l, rightMotor: r)
-            }
+            setupOnAppear()
         }
         .sheet(isPresented: $showFileTransfer) {
             FileTransferSheet(session: session)
@@ -361,16 +331,7 @@ struct StreamView: View {
             RemoteTerminalSheet(session: session)
         }
         .onDisappear {
-            setForegroundInputEnabled(false)
-            pipManager.setStreamReady(false)
-            pipManager.onRestoreInterface = nil
-            pipManager.onPiPError = nil
-            pipManager.onPiPStateChanged = nil
-            ballDimTask?.cancel()
-            selectKeyboard(.hidden)
-            releaseVirtualDrag()
-            session.disconnect()
-            orientation.exitStream()
+            cleanupOnDisappear()
         }
         .onChange(of: scenePhase) { phase in
             let inputEnabled = phase == .active && !viewOnly && session.state == .streaming
@@ -382,7 +343,7 @@ struct StreamView: View {
                 }
             } else {
                 selectKeyboard(.hidden)
-                releaseVirtualDrag()
+                releaseAllControlState()
             }
         }
         .onChange(of: session.state) { newState in
@@ -390,710 +351,331 @@ struct StreamView: View {
             setForegroundInputEnabled(inputEnabled)
             pipManager.setStreamReady(newState == .streaming)
             if newState == .streaming {
+                if sessionStartDate == nil {
+                    sessionStartDate = Date()
+                    elapsedSeconds = 0
+                }
                 StrataHaptics.success()
                 if inputEnabled && appState.preferences.autoClipboardSync {
                     session.sendClipboardFromiPad()
                 }
                 session.requestQuickLaunchApps()
-                if !initialPanelTriggered {
-                    initialPanelTriggered = true
-                    switch initialPanel {
-                    case .files:
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { showFileTransfer = true }
-                    case .terminal:
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { showRemoteTerminal = true }
-                    case .launchApp(let app):
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                            session.launchQuickApp(app)
-                            showToast("正在启动「\(app.name)」")
-                        }
-                    case .viewOnly:
-                        showToast("已进入仅观看防误触模式")
-                    case .desktop:
-                        break
-                    }
-                }
+                triggerInitialPanelIfNeeded()
             } else {
                 selectKeyboard(.hidden)
-                releaseVirtualDrag()
+                releaseAllControlState()
             }
         }
-        .onChange(of: orientation.isLandscape) { _ in
-            selectKeyboard(.hidden)
-            releaseVirtualDrag()
-            showPortraitTrackpadDrawer = false
-        }
-        .onChange(of: session.stats.rttMs) { rtt in
-            guard rtt > 0 else { return }
-            rttHistory.append(rtt)
-            if rttHistory.count > 30 {
-                rttHistory.removeFirst(rttHistory.count - 30)
+        .onChange(of: viewOnly) { locked in
+            setForegroundInputEnabled(!locked && scenePhase == .active && session.state == .streaming)
+            if locked {
+                selectKeyboard(.hidden)
+                releaseAllControlState()
             }
         }
-        .onChange(of: session.issuedAuthToken) { newToken in
-            if let token = newToken {
-                appState.updateAuthToken(hostId: host.id, token: token)
+        .onChange(of: controlMode) { mode in
+            persistPerHostPreferences()
+            if mode == .gameMouse {
+                session.notifyGameModeImeEnglish()
             }
         }
-        .onChange(of: session.verifiedIdentityPubB64) { pubB64 in
-            if let pubB64 = pubB64 {
-                appState.updatePinnedIdentity(hostId: host.id, pubB64: pubB64)
-            }
+        .onChange(of: fillScreen) { _ in persistPerHostPreferences() }
+        .onChange(of: selectedBitrateMbps) { _ in persistPerHostPreferences() }
+        .onChange(of: selectedFps) { _ in persistPerHostPreferences() }
+        .onReceive(session.$issuedAuthToken.compactMap { $0 }) { token in
+            appState.updateAuthToken(hostId: host.id, token: token)
         }
-        .onChange(of: session.quickApps) { apps in
+        .onReceive(session.$verifiedIdentityPubB64.compactMap { $0 }) { pub in
+            appState.updatePinnedIdentity(hostId: host.id, pubB64: pub)
+        }
+        .onReceive(session.$latestThumbnailB64.compactMap { $0 }) { thumb in
+            appState.updateThumbnail(hostId: host.id, jpegB64: thumb)
+        }
+        .onReceive(session.$quickApps) { apps in
             if !apps.isEmpty {
                 appState.updateQuickApps(hostId: host.id, apps: apps)
             }
         }
-        .onChange(of: session.latestHostNotice) { msg in
-            if let msg = msg, !msg.isEmpty {
-                showToast(msg)
+        .onReceive(session.$latestHostNotice.compactMap { $0 }) { notice in
+            showToast(notice)
+        }
+    }
+
+    // MARK: - Landscape & iPad Chrome (Right 4-Item Rail + Left-Docked Scrollable Drawer)
+
+    private func landscapeChrome(safeInsets: EdgeInsets) -> some View {
+        HStack(spacing: 8) {
+            Spacer(minLength: 0)
+
+            // Scrollable Operation Drawer (docked seamlessly left of the Right Rail)
+            if showControlCenter {
+                operationDrawer(isPortraitSheet: false)
+                    .padding(.vertical, max(10, safeInsets.top + 6))
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
             }
-        }
-        .onChange(of: showVirtualGamepad) { enabled in
-            if enabled { session.notifyGameModeImeEnglish() }
-        }
-        .onChange(of: controlMode) { mode in
-            if mode == .gameMouse { session.notifyGameModeImeEnglish() }
-            releaseVirtualDrag()
-            if mode != .trackpad { showPortraitTrackpadDrawer = false }
-        }
-        .onChange(of: appState.preferences.gyroAimEnabled) { enabled in
-            hardwareInput?.gyroAimEnabled = enabled
-        }
-        .onChange(of: appState.preferences.fnMapsToEsc) { enabled in
-            hardwareInput?.fnMapsToEsc = enabled
-        }
-        .onChange(of: appState.preferences.cmdMapsToWin) { enabled in
-            hardwareInput?.cmdMapsToWin = enabled
-        }
-        .onChange(of: appState.preferences.autoDimFloatingBall) { _ in
-            scheduleBallAutoDim()
-        }
-        .onChange(of: session.latestThumbnailB64) { b64 in
-            if let b64 = b64 {
-                appState.updateThumbnail(hostId: host.id, jpegB64: b64)
-            }
-        }
-    }
 
-    private func disconnectAndExit() {
-        setForegroundInputEnabled(false)
-        pipManager.setStreamReady(false)
-        selectKeyboard(.hidden)
-        releaseVirtualDrag()
-        session.disconnect()
-        orientation.exitStream()
-        onExit()
-    }
-
-    private func openControlCenter(_ page: ControlSubpage? = nil) {
-        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
-            controlCenterPage = page
-            showControlCenter = page != nil || !showControlCenter
-        }
-    }
-
-    private func selectKeyboard(_ mode: ActiveKeyboardMode) {
-        guard mode == .hidden || canControl else { return }
-        if mode != .hidden {
-            showPortraitTrackpadDrawer = false
-            releaseVirtualDrag()
-        }
-        if mode != .nativeIme { keyboardInsetHeight = 0 }
-        hardwareInput?.capturesKeyboard = mode != .nativeIme
-        activeKeyboardMode = mode
-    }
-
-    private func setForegroundInputEnabled(_ enabled: Bool) {
-        session.setLocalInputEnabled(enabled)
-        if enabled {
-            hardwareInput?.start()
-        } else {
-            hardwareInput?.stop()
-        }
-    }
-
-    private func releaseVirtualDrag() {
-        guard virtualDragLocked else { return }
-        virtualDragLocked = false
-        session.sendInput([.mouseButton(button: 1, down: false)])
-    }
-
-    private func clampBallPosition(_ raw: CGPoint, in size: CGSize, safe: EdgeInsets) -> CGPoint {
-        let minX = max(28, safe.leading + 24)
-        let maxX = max(minX, size.width - max(28, safe.trailing + 24))
-        let minY = max(36, safe.top + 28)
-        let maxY = max(minY, size.height - max(36, safe.bottom + 28))
-        return CGPoint(
-            x: max(minX, min(maxX, raw.x)),
-            y: max(minY, min(maxY, raw.y))
-        )
-    }
-
-    private func restorePerHostPreferences() {
-        let perHost = appState.preferences.perHostPreferences[host.id]
-        selectedBitrateMbps = perHost?.bitrateMbps ?? (Double(appState.preferences.bitrateKbps) / 1000.0)
-        selectedFps = perHost?.fps ?? appState.preferences.fps
-        fillScreen = perHost?.fillScreen ?? false
-        if let raw = perHost?.controlModeRaw,
-           let matched = TouchControlMode.fromSavedRaw(raw) {
-            controlMode = matched
-        } else if let def = TouchControlMode.fromSavedRaw(appState.preferences.defaultControlModeRaw) {
-            controlMode = def
-        }
-        if let profName = perHost?.keymapProfileName,
-           let idx = profileStore.profiles.firstIndex(where: { $0.name == profName }) {
-            profileStore.selectedIndex = idx
-        }
-        showStatsOverlay = appState.preferences.showStatsOverlay
-        hideBallInFullscreen = appState.preferences.hideBallInFullscreen
-    }
-
-    private func scheduleBallAutoDim() {
-        ballDimTask?.cancel()
-        ballIsDimmed = false
-        guard appState.preferences.autoDimFloatingBall else { return }
-        let work = DispatchWorkItem {
-            if !showControlCenter {
-                withAnimation(.easeInOut(duration: 0.35)) {
-                    ballIsDimmed = true
-                }
-            }
-        }
-        ballDimTask = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: work)
-    }
-
-    // MARK: - Unified Persistent Metal Surface + Adaptive Portrait / Fullscreen Chrome
-    private func unifiedSurfaceAndChrome(geo: GeometryProxy, isPortrait: Bool, clampedBall: CGPoint) -> some View {
-        let safe = geo.safeAreaInsets
-        return VStack(spacing: 0) {
-            ZStack(alignment: .top) {
-                StreamSurfaceView(
-                    session: session,
-                    pipManager: pipManager,
-                    bridge: surfaceBridge,
-                    controlMode: $controlMode,
-                    fillScreen: $fillScreen,
-                    zoomScale: $zoomScale,
-                    viewOnly: !canControl || showControlCenter,
-                    virtualDragLocked: virtualDragLocked,
-                    pointerSensitivity: appState.preferences.pointerSensitivity,
-                    cursorScale: appState.preferences.cursorScale,
-                    naturalScrolling: appState.preferences.naturalScrolling,
-                    smoothPacing: appState.preferences.framePacingMode == .smooth,
-                    keyboardInsetHeight: activeKeyboardMode == .nativeIme ? keyboardInsetHeight : 0,
-                    onThreeFingerSwipeUp: {
-                        withAnimation {
-                            selectKeyboard(activeKeyboardMode == .hidden ? .nativeIme : .hidden)
-                        }
-                    },
-                    onThreeFingerSwipeDown: {
-                        withAnimation { selectKeyboard(.hidden) }
-                    }
-                )
-                .ignoresSafeArea()
-
-                if isPortrait {
-                    // Minimal Translucent Top Status Bar (respects Dynamic Island safe area)
-                    HStack(spacing: 8) {
-                        Button {
-                            disconnectAndExit()
-                        } label: {
-                            Image(systemName: "power")
-                                .font(.system(size: 14, weight: .bold))
-                                .foregroundStyle(.white)
-                                .frame(width: 34, height: 34)
-                                .background(Color.black.opacity(0.55), in: Circle())
-                                .frame(width: 44, height: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .accessibilityLabel("断开远程连接")
-
-                        if showStatsOverlay {
-                            telemetryPill
-                        }
-
-                        Spacer()
-
-                        if zoomScale > 1.05 {
-                            Button {
-                                StrataHaptics.light()
-                                surfaceBridge.resetZoom()
-                            } label: {
-                                Text(String(format: "%.1fx 复原", zoomScale))
-                                    .font(.system(size: 10.5, weight: .bold))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 5)
-                                    .background(LumaTheme.brandBlue.opacity(0.85), in: Capsule())
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.top, max(8, safe.top + 2))
-                } else {
-                    if showVirtualGamepad && canControl {
-                        VirtualGamepadOverlayView(
-                            store: profileStore,
-                            editMode: $editVirtualGamepad,
-                            sensitivity: appState.preferences.pointerSensitivity,
-                            sendInput: session.sendInput
-                        )
-                        .ignoresSafeArea()
-                    }
-
-                    if showStatsOverlay && session.state == .streaming {
-                        VStack(alignment: .trailing, spacing: 8) {
-                            HStack(spacing: 8) {
-                                Spacer()
-                                if zoomScale > 1.05 {
-                                    Button {
-                                        StrataHaptics.light()
-                                        surfaceBridge.resetZoom()
-                                    } label: {
-                                        Label(String(format: "%.1fx 复原", zoomScale), systemImage: "arrow.down.right.and.arrow.up.left")
-                                            .font(.system(size: 10.5, weight: .bold))
-                                            .foregroundStyle(.white)
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 5.5)
-                                            .background(LumaTheme.brandBlue.opacity(0.86), in: Capsule())
-                                    }
-                                }
-                                telemetryPill
-                                    .onTapGesture {
-                                        StrataHaptics.light()
-                                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-                                            showExpandedMetrics.toggle()
-                                        }
-                                    }
-                            }
-                            .padding(.top, max(10, safe.top + 4))
-                            .padding(.trailing, max(14, safe.trailing + 8))
-
-                            if showExpandedMetrics {
-                                HStack {
-                                    Spacer()
-                                    expandedSparklineHud
-                                        .padding(.trailing, max(14, safe.trailing + 8))
-                                }
-                                .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .topTrailing)))
-                            }
-                            Spacer()
-                        }
-                    }
-
-                    if isPortrait {
-                        floatingControlBall(geo: geo, clampedPos: clampedBall)
-                    } else if !showControlCenter {
-                        landscapeRightRail(safe: safe)
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .clipped()
-
-            if isPortrait {
-                if showPortraitTrackpadDrawer {
-                    VStack(spacing: 8) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .fill(Color.white.opacity(0.08))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                        .stroke(Color.white.opacity(0.14), lineWidth: 1)
-                                )
-                            VStack(spacing: 4) {
-                                Image(systemName: "hand.draw")
-                                    .font(.title3)
-                                    .foregroundStyle(.white.opacity(0.26))
-                                Text("单指滑移加速 · 轻点左键 · 长按拖拽 · 双指右键/滚轮")
-                                    .font(.system(size: 10.5))
-                                    .foregroundStyle(.white.opacity(0.4))
-                            }
-                            .allowsHitTesting(false)
-
-                            PortraitTrackpadSurfaceView(
-                                session: session,
-                                viewOnly: !canControl || showControlCenter,
-                                pointerSensitivity: appState.preferences.pointerSensitivity,
-                                naturalScrolling: appState.preferences.naturalScrolling
-                            )
-                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                        }
-                        .frame(height: max(180, geo.size.height * 0.28))
-
-                        HStack(spacing: 8) {
-                            mouseDeckButton("左键", button: 1)
-                            mouseDeckButton("滚轮 ↑", wheel: 120)
-                            mouseDeckButton("滚轮 ↓", wheel: -120)
-                            mouseDeckButton("右键", button: 2)
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.top, 10)
-                    .padding(.bottom, 6)
-                    .background(Color(red: 0.07, green: 0.08, blue: 0.12))
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
-
-                // Sleek UU-Style Bottom Quick Action Bar (Portrait)
-                HStack(spacing: 6) {
-                    portraitBarButton(
-                        icon: "keyboard",
-                        title: "键盘",
-                        active: activeKeyboardMode != .hidden
-                    ) {
-                        StrataHaptics.light()
-                        openControlCenter(.keyboard)
-                    }
-
-                    portraitBarButton(
-                        icon: ControlSubpage.operation.icon,
-                        title: ControlSubpage.operation.rawValue,
-                        active: showPortraitTrackpadDrawer
-                    ) {
-                        StrataHaptics.selection()
-                        openControlCenter(.operation)
-                    }
-
-                    portraitBarButton(
-                        icon: "iphone.landscape",
-                        title: "横屏",
-                        active: false
-                    ) {
-                        StrataHaptics.light()
-                        showPortraitTrackpadDrawer = false
-                        orientation.toggleLandscapePortrait()
-                    }
-
-                    portraitBarButton(
-                        icon: "square.grid.2x2.fill",
-                        title: ControlSubpage.tools.rawValue,
-                        active: showControlCenter
-                    ) {
-                        StrataHaptics.light()
-                        openControlCenter(.tools)
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.top, 8)
-                .padding(.bottom, max(10, safe.bottom + 4))
-                .background(Color(red: 0.08, green: 0.09, blue: 0.13))
-                .overlay(alignment: .top) {
-                    Divider().overlay(Color.white.opacity(0.1))
-                }
-            }
-        }
-        .ignoresSafeArea(edges: isPortrait ? .bottom : .all)
-    }
-
-    private func landscapeRightRail(safe: EdgeInsets) -> some View {
-        HStack {
-            Spacer()
-            if rightRailCollapsed {
+            // Right Narrow Rail (STRICTLY 4 ITEMS, NO EXTRA "收起" BUTTON — matches UU screenshots!)
+            if rightRailCollapsed && !showControlCenter {
                 Button {
                     StrataHaptics.light()
-                    withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
                         rightRailCollapsed = false
                     }
                 } label: {
-                    Image(systemName: "chevron.compact.left")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(.white.opacity(0.85))
-                        .frame(width: 18, height: 60)
-                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .environment(\.colorScheme, .dark)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .stroke(Color.white.opacity(0.18), lineWidth: 0.8)
-                        )
+                    Capsule()
+                        .fill(Color.white.opacity(0.65))
+                        .frame(width: 4.5, height: 54)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 20)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .padding(.trailing, max(2, safe.trailing))
-                .transition(.move(edge: .trailing).combined(with: .opacity))
+                .padding(.trailing, max(2, safeInsets.trailing))
             } else {
-                VStack(spacing: 6) {
-                    railButton(icon: "hand.point.up.left", title: "操作", active: controlMode == .tabletTouch) {
-                        openControlCenter(nil)
-                    }
-                    railButton(icon: "keyboard", title: "键盘", active: activeKeyboardMode != .hidden) {
-                        openControlCenter(.keyboard)
-                    }
-                    railButton(icon: "macwindow.on.rectangle", title: "桌面", active: false) {
+                VStack(spacing: 4) {
+                    railActionButton(
+                        icon: "slider.horizontal.3",
+                        label: "操作",
+                        active: showControlCenter
+                    ) {
                         StrataHaptics.light()
-                        session.sendDesktopShortcut()
-                        showToast("已显示桌面 (Win+D)")
-                    }
-                    railButton(icon: "rectangle.3.group", title: "窗口", active: false) {
-                        StrataHaptics.light()
-                        session.sendTaskViewShortcut()
-                        showToast("已展示所有窗口 (Win+Tab)")
-                    }
-                    railButton(icon: "square.grid.2x2", title: "更多", active: false) {
-                        openControlCenter(nil)
-                    }
-
-                    Divider()
-                        .frame(width: 26)
-                        .overlay(Color.white.opacity(0.16))
-                        .padding(.vertical, 1)
-
-                    Button {
-                        StrataHaptics.light()
-                        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
-                            rightRailCollapsed = true
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+                            showControlCenter.toggle()
+                            if !showControlCenter { controlCenterPage = nil }
                         }
-                    } label: {
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(.white.opacity(0.65))
-                            .frame(width: 38, height: 22)
                     }
-                    .buttonStyle(.plain)
+
+                    // 1-TAP DIRECT KEYBOARD (NEVER opens a settings subpage!)
+                    railActionButton(
+                        icon: "keyboard",
+                        label: "键盘",
+                        active: activeKeyboardMode != .hidden
+                    ) {
+                        StrataHaptics.light()
+                        if showControlCenter {
+                            showControlCenter = false
+                            controlCenterPage = nil
+                        }
+                        toggleDirectKeyboard()
+                    }
+
+                    railActionButton(
+                        icon: "macwindow.on.rectangle",
+                        label: "显示桌面",
+                        active: false
+                    ) {
+                        StrataHaptics.light()
+                        guard canControl else {
+                            showToast("当前为仅观看模式")
+                            return
+                        }
+                        session.sendShowDesktop()
+                        showToast("已发送显示桌面 (Win+D)")
+                    }
+
+                    railActionButton(
+                        icon: "square.grid.2x2",
+                        label: "展开所有\n窗口",
+                        active: false
+                    ) {
+                        StrataHaptics.light()
+                        guard canControl else {
+                            showToast("当前为仅观看模式")
+                            return
+                        }
+                        session.sendTaskView()
+                    }
                 }
-                .padding(.vertical, 8)
+                .padding(.vertical, 10)
                 .padding(.horizontal, 5)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                .environment(\.colorScheme, .dark)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .stroke(Color.white.opacity(0.16), lineWidth: 0.8)
+                .frame(width: 64)
+                .strataLiquidGlass(cornerRadius: 18, tint: Color.black.opacity(0.32), dark: true, shadowRadius: 14)
+                .gesture(
+                    DragGesture(minimumDistance: 24)
+                        .onEnded { val in
+                            if val.translation.width > 26 && !showControlCenter {
+                                StrataHaptics.light()
+                                withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                                    rightRailCollapsed = true
+                                }
+                            }
+                        }
                 )
-                .shadow(color: .black.opacity(0.4), radius: 14, y: 6)
-                .padding(.trailing, max(8, safe.trailing + 4))
-                .transition(.move(edge: .trailing).combined(with: .opacity))
+                .padding(.trailing, max(8, safeInsets.trailing + 2))
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func railButton(icon: String, title: String, active: Bool, action: @escaping () -> Void) -> some View {
-        Button {
-            StrataHaptics.light()
-            action()
-        } label: {
-            VStack(spacing: 3) {
+    private func railActionButton(icon: String, label: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
                 Image(systemName: icon)
-                    .font(.system(size: 14, weight: .semibold))
-                Text(title)
-                    .font(.system(size: 9.5, weight: .semibold))
+                    .font(.system(size: 18, weight: .semibold))
+                Text(label)
+                    .font(.system(size: 10, weight: .medium))
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.8)
             }
-            .foregroundStyle(active ? LumaTheme.brandCyan : .white.opacity(0.9))
-            .frame(width: 42, height: 40)
+            .frame(width: 54, height: 58)
             .background(
-                active ? LumaTheme.brandBlue.opacity(0.32) : Color.white.opacity(0.05),
-                in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                active ? Color(red: 0.16, green: 0.49, blue: 1.0).opacity(0.88) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
             )
+            .foregroundStyle(active ? .white : .white.opacity(0.88))
         }
         .buttonStyle(.plain)
     }
 
-    private func floatingControlBall(geo: GeometryProxy, clampedPos: CGPoint) -> some View {
-        let safe = geo.safeAreaInsets
-        let isSlim = (hideBallInFullscreen || (ballIsDimmed && appState.preferences.autoDimFloatingBall)) && !showControlCenter
-        let onLeft = clampedPos.x < geo.size.width * 0.5
-        let leftSlimX = max(8, safe.leading + 6)
-        let rightSlimX = geo.size.width - max(8, safe.trailing + 6)
-        let displayX: CGFloat = isSlim ? (onLeft ? leftSlimX : rightSlimX) : clampedPos.x
+    // MARK: - Portrait Chrome (`R01b` Floating Liquid Glass Bottom Dock + Sheet Drawer)
 
-        return Group {
-            if isSlim {
-                Capsule()
-                    .fill(Color.white.opacity(0.36))
-                    .frame(width: 6.5, height: 46)
-                    .padding(14)
-            } else {
-                ZStack {
-                    Circle()
-                        .fill(.ultraThinMaterial)
-                        .environment(\.colorScheme, .dark)
-                        .frame(width: 46, height: 46)
-                        .overlay(
-                            Circle().stroke(Color.white.opacity(0.28), lineWidth: 1.2)
-                        )
-                        .shadow(color: .black.opacity(0.45), radius: 10, y: 3)
-                    Image("LaunchIcon")
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .frame(width: 28, height: 28)
-                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                }
-                .opacity(showControlCenter ? 1.0 : 0.9)
+    private func portraitChrome(safeInsets: EdgeInsets) -> some View {
+        VStack(spacing: 10) {
+            Spacer(minLength: 0)
+
+            if showControlCenter {
+                operationDrawer(isPortraitSheet: true)
+                    .padding(.horizontal, 10)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
             }
-        }
-        .contentShape(Rectangle())
-        .onTapGesture {
-            StrataHaptics.light()
-            if ballIsDimmed {
-                scheduleBallAutoDim()
-            }
-            openControlCenter()
-        }
-        .onLongPressGesture(minimumDuration: 0.45) {
-            StrataHaptics.medium()
-            scheduleBallAutoDim()
-            controlMode = (controlMode == .trackpad) ? .directTouch : .trackpad
-            appState.updatePerHostPreference(hostId: host.id) { $0.controlModeRaw = controlMode.rawValue }
-            showToast("快捷切换为「\(controlMode.displayName)」")
-        }
-        .position(x: displayX, y: clampedPos.y)
-        .gesture(
-            DragGesture()
-                .onChanged { val in
-                    ballDimTask?.cancel()
-                    ballIsDimmed = false
-                    ballPosition = clampBallPosition(val.location, in: geo.size, safe: safe)
-                }
-                .onEnded { val in
-                    StrataHaptics.light()
-                    let minX = max(28, safe.leading + 24)
-                    let maxX = geo.size.width - max(28, safe.trailing + 24)
-                    let snapX: CGFloat = val.location.x < geo.size.width * 0.5 ? minX : maxX
-                    let snapped = clampBallPosition(CGPoint(x: snapX, y: ballPosition.y), in: geo.size, safe: safe)
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
-                        ballPosition = snapped
+
+            if activeKeyboardMode == .hidden {
+                HStack(spacing: 6) {
+                    dockButton(icon: "slider.horizontal.3", title: "操作", active: showControlCenter) {
+                        StrataHaptics.light()
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+                            showControlCenter.toggle()
+                            if !showControlCenter { controlCenterPage = nil }
+                        }
                     }
-                    scheduleBallAutoDim()
+                    dockButton(icon: "keyboard", title: "键盘", active: activeKeyboardMode != .hidden) {
+                        StrataHaptics.light()
+                        showControlCenter = false
+                        controlCenterPage = nil
+                        toggleDirectKeyboard()
+                    }
+                    dockButton(icon: "macwindow.on.rectangle", title: "显示桌面", active: false) {
+                        StrataHaptics.light()
+                        if canControl {
+                            session.sendShowDesktop()
+                            showToast("已发送显示桌面 (Win+D)")
+                        }
+                    }
+                    dockButton(icon: "square.grid.2x2", title: "所有窗口", active: false) {
+                        StrataHaptics.light()
+                        if canControl { session.sendTaskView() }
+                    }
                 }
-        )
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .strataCapsuleGlass(tint: Color.black.opacity(0.36), dark: true, shadowRadius: 14)
+                .padding(.horizontal, 16)
+                .padding(.bottom, max(10, safeInsets.bottom + 2))
+            }
+        }
     }
 
-    private func portraitBarButton(icon: String, title: String, active: Bool, action: @escaping () -> Void) -> some View {
+    private func dockButton(icon: String, title: String, active: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             VStack(spacing: 3) {
                 Image(systemName: icon)
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.system(size: 16, weight: .semibold))
                 Text(title)
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.system(size: 10, weight: .medium))
+                    .lineLimit(1)
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 6)
-            .background(active ? LumaTheme.brandBlue.opacity(0.32) : Color.clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .foregroundStyle(active ? LumaTheme.brandCyan : .white.opacity(0.88))
+            .frame(height: 44)
+            .background(active ? Color(red: 0.16, green: 0.49, blue: 1.0).opacity(0.88) : Color.clear, in: Capsule())
+            .foregroundStyle(.white)
         }
         .buttonStyle(.plain)
     }
 
-    private func mouseDeckButton(_ title: String, button: UInt8? = nil, wheel: Int16? = nil) -> some View {
-        Button {
-            guard canControl && !showControlCenter else { return }
-            StrataHaptics.light()
-            if let b = button {
-                session.sendInput([.mouseButton(button: b, down: true), .mouseButton(button: b, down: false)])
-            } else if let w = wheel {
-                session.sendInput([.mouseWheel(dx: 0, dy: w)])
-            }
-        } label: {
-            Text(title)
-                .font(.caption.bold())
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 10)
-                .background(Color.white.opacity(0.11), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                .foregroundStyle(.white)
-        }
-        .disabled(!canControl || showControlCenter)
-    }
-
-    // MARK: - Lossless Screenshot Capture to Photos (B9)
-    private func saveLosslessScreenshot() {
-        guard let img = surfaceBridge.captureScreenshot() else {
-            showToast("当前暂无可截取的远端画面")
-            return
-        }
-        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
-            DispatchQueue.main.async {
-                if status == .authorized || status == .limited {
-                    PHPhotoLibrary.shared().performChanges({
-                        PHAssetChangeRequest.creationRequestForAsset(from: img)
-                    }) { ok, err in
-                        DispatchQueue.main.async {
-                            if ok {
-                                StrataHaptics.success()
-                                showToast("已保存纯净无损桌面截图到相册")
-                            } else {
-                                showToast("保存截图失败：\(err?.localizedDescription ?? "未知错误")")
-                            }
-                        }
-                    }
+    private func operationDrawer(isPortraitSheet: Bool) -> some View {
+        ControlCenterOverlay(
+            session: session,
+            appState: appState,
+            profileStore: profileStore,
+            orientation: orientation,
+            isPresented: $showControlCenter,
+            activePage: $controlCenterPage,
+            controlMode: $controlMode,
+            viewOnly: $viewOnly,
+            fillScreen: $fillScreen,
+            zoomScale: $zoomScale,
+            showStatsOverlay: $showStatsOverlay,
+            rightRailCollapsed: $rightRailCollapsed,
+            activeKeyboardMode: keyboardSelection,
+            showVirtualGamepad: $showVirtualGamepad,
+            editVirtualGamepad: $editVirtualGamepad,
+            selectedBitrateMbps: $selectedBitrateMbps,
+            selectedFps: $selectedFps,
+            privacyMode: $privacyMode,
+            audioMutedLocal: $audioMutedLocal,
+            hostMuteEnabled: $hostMuteEnabled,
+            isPortraitSheet: isPortraitSheet,
+            onDisconnect: { disconnectAndExit() },
+            onOpenFileTransfer: { showFileTransfer = true },
+            onOpenTerminal: { showRemoteTerminal = true },
+            onTogglePiP: {
+                if pipManager.isActive {
+                    pipManager.stopPiP()
+                } else if pipManager.isSupported {
+                    pipManager.startPiP()
                 } else {
-                    showToast("请在系统设置中允许「叠境」添加照片权限")
+                    showToast("当前设备不支持画中画小窗模式")
                 }
-            }
-        }
+            },
+            onCaptureScreenshot: { saveLosslessScreenshot() },
+            onResetZoom: { surfaceBridge.resetZoom() },
+            onNotice: { showToast($0) }
+        )
     }
 
-    // MARK: - Telemetry Pill + Sparkline HUD
-    private var telemetryPill: some View {
-        HStack(spacing: 7) {
-            Circle()
-                .fill(session.stats.rttMs < 25 ? LumaTheme.onlineGreen : LumaTheme.warnAmber)
-                .frame(width: 7, height: 7)
-            Text(String(format: "%.0fms", session.stats.rttMs))
-            Text("·")
-            Text(String(format: "%.0f FPS", session.stats.fps))
-            Text("·")
-            Text(session.activeRouteLabel)
-            if session.stats.lossPct > 0.2 {
-                Text(String(format: "丢包%.1f%%", session.stats.lossPct))
-                    .foregroundStyle(.yellow)
+    // MARK: - Far-Left Minimal Translucent Vertical HUD (Matches UU Screenshots 1-4)
+
+    private var minimalVerticalHud: some View {
+        let hrs = elapsedSeconds / 3600
+        let mins = (elapsedSeconds % 3600) / 60
+        let secs = elapsedSeconds % 60
+        let clockStr = String(format: "%02d:%02d:%02d", hrs, mins, secs)
+        let routeTag = session.activeRouteLabel.contains("中继") || session.activeRouteLabel.contains("TURN")
+            ? "TURN 中继"
+            : "UDP P2P"
+        let bitrateStr = session.stats.bitrateMbps >= 1.0
+            ? String(format: "%.1f Mbps", session.stats.bitrateMbps)
+            : String(format: "%.1f Kbps", session.stats.bitrateMbps * 1000.0)
+        let resShort: String = {
+            let parts = session.stats.resolutionText.split(separator: "x")
+            if parts.count == 2, let h = Int(parts[1]) {
+                if h >= 2100 { return "4K" }
+                if h >= 1400 { return "2K" }
+                return "\(h)P"
             }
+            return session.stats.resolutionText
+        }()
+
+        return VStack(alignment: .leading, spacing: 2) {
+            Text(clockStr)
+            Text(routeTag)
+            Text("\(Int(session.stats.fps.rounded())) fps")
+            Text(bitrateStr)
+            Text("\(Int(session.stats.rttMs.rounded())) ms")
+            Text(String(format: "%.1f ms dec", session.stats.decodeMs))
+            Text(String(format: "%.1f%% loss", session.stats.lossPct))
+            Text(resShort)
         }
-        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-        .foregroundStyle(.white.opacity(0.92))
-        .padding(.horizontal, 11)
-        .padding(.vertical, 5.5)
-        .background(Color.black.opacity(0.58), in: Capsule())
+        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+        .foregroundStyle(.white.opacity(0.76))
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(Color.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
-    private var expandedSparklineHud: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("实时传输监控").font(.caption.bold()).foregroundStyle(.white)
-                Spacer()
-                Text("\(session.stats.resolutionText) · \(session.stats.codecText)")
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.7))
-            }
+    // MARK: - Connecting & Failure Recovery Cards (Figma M04a / M04b)
 
-            GeometryReader { g in
-                let pts = rttHistory.isEmpty ? [session.stats.rttMs] : rttHistory
-                let maxVal = max(30.0, (pts.max() ?? 30.0) * 1.15)
-                Path { path in
-                    for (i, val) in pts.enumerated() {
-                        let x = pts.count > 1 ? g.size.width * CGFloat(i) / CGFloat(pts.count - 1) : g.size.width
-                        let y = g.size.height * (1.0 - CGFloat(min(val, maxVal) / maxVal))
-                        if i == 0 { path.move(to: CGPoint(x: x, y: y)) }
-                        else { path.addLine(to: CGPoint(x: x, y: y)) }
-                    }
-                }
-                .stroke(LumaTheme.brandCyan, style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
-            }
-            .frame(height: 36)
-            .padding(.vertical, 2)
-
-            HStack(spacing: 12) {
-                metricMini("码率", String(format: "%.1fM", session.stats.bitrateMbps))
-                metricMini("解码", String(format: "%.1fms", session.stats.decodeMs))
-                metricMini("抖动", String(format: "%.1fms", session.stats.jitterMs))
-                metricMini("线路", session.activeRouteLabel)
-            }
-        }
-        .padding(12)
-        .frame(width: 248)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .environment(\.colorScheme, .dark)
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.white.opacity(0.15)))
-    }
-
-    private func metricMini(_ label: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 1) {
-            Text(label).font(.system(size: 9.5)).foregroundStyle(.white.opacity(0.55))
-            Text(value).font(.system(size: 11, weight: .semibold, design: .monospaced)).foregroundStyle(.white)
-        }
-    }
-
-    // MARK: - Connection progress
     private func connectingTransitionView(statusMessage: String) -> some View {
         ZStack {
             if let b64 = host.thumbnailJpegB64,
@@ -1113,9 +695,9 @@ struct StreamView: View {
                 Image("LaunchIcon")
                     .resizable()
                     .aspectRatio(contentMode: .fit)
-                    .frame(width: 58, height: 58)
+                    .frame(width: 56, height: 56)
                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .shadow(color: LumaTheme.brandBlue.opacity(0.4), radius: 14)
+                    .shadow(color: LumaTheme.brandBlue.opacity(0.45), radius: 14)
 
                 VStack(spacing: 4) {
                     Text("正在连接 \(host.name)")
@@ -1157,13 +739,12 @@ struct StreamView: View {
                     disconnectAndExit()
                 }
                 .font(.subheadline.weight(.medium))
-                .foregroundStyle(.white.opacity(0.75))
+                .foregroundStyle(.white.opacity(0.78))
             }
             .padding(24)
             .frame(maxWidth: 340)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .strataLiquidGlass(cornerRadius: 24, tint: Color.black.opacity(0.28), dark: true, shadowRadius: 24)
             .environment(\.colorScheme, .dark)
-            .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(Color.white.opacity(0.14)))
         }
     }
 
@@ -1191,7 +772,6 @@ struct StreamView: View {
         }
     }
 
-    // MARK: - Actionable Chinese Error Diagnostics Card (with WAN Beacon Diagnosis!)
     private func errorDiagnosticCard(message: String) -> some View {
         VStack(spacing: 15) {
             Image(systemName: "wifi.exclamationmark")
@@ -1204,7 +784,7 @@ struct StreamView: View {
 
             Text(message)
                 .font(.caption)
-                .foregroundStyle(.white.opacity(0.8))
+                .foregroundStyle(.white.opacity(0.82))
                 .multilineTextAlignment(.center)
 
             if let hint = session.wanDiagnosticHint {
@@ -1214,7 +794,7 @@ struct StreamView: View {
                         .font(.subheadline)
                     Text(hint)
                         .font(.caption2)
-                        .foregroundStyle(.white.opacity(0.88))
+                        .foregroundStyle(.white.opacity(0.9))
                         .multilineTextAlignment(.leading)
                 }
                 .padding(10)
@@ -1226,12 +806,12 @@ struct StreamView: View {
                 Text("快速排查建议：")
                     .font(.caption.bold())
                     .foregroundStyle(.white.opacity(0.9))
-                Text("• 确认电脑端「Strata 叠境」已运行且完成了「一键网络初始化」")
+                Text("• 确认电脑端「Strata 叠境」已运行且处于在线状态")
                 Text("• 确认本机已在 iOS 设置中允许「本地网络」权限")
-                Text("• 外网直连失败时，检查电脑端是否已启用中继兜底")
+                Text("• 外网直连受限时，请检查电脑端是否已配置自定义 TURN 中继")
             }
             .font(.caption2)
-            .foregroundStyle(.white.opacity(0.72))
+            .foregroundStyle(.white.opacity(0.74))
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -1305,9 +885,185 @@ struct StreamView: View {
         }
         .padding(22)
         .frame(maxWidth: 356)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .strataLiquidGlass(cornerRadius: 22, tint: Color.black.opacity(0.32), dark: true, shadowRadius: 24)
         .environment(\.colorScheme, .dark)
-        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).stroke(Color.white.opacity(0.14)))
+    }
+
+    // MARK: - Session Lifecycle & Helpers
+
+    private func setupOnAppear() {
+        orientation.onOrientationDenied = { msg in showToast(msg) }
+        orientation.enterStream(preferredMode: appState.preferences.streamOrientationMode)
+        restorePerHostPreferences()
+
+        pipManager.onPiPError = { msg in showToast(msg) }
+        pipManager.onRestoreInterface = {
+            guard appState.activeHost?.id == host.id, session.state == .streaming else { return false }
+            selectKeyboard(.hidden)
+            releaseAllControlState()
+            showControlCenter = false
+            showFileTransfer = false
+            showRemoteTerminal = false
+            orientation.syncCurrentInterfaceOrientation()
+            return true
+        }
+        pipManager.onPiPStateChanged = { active in
+            if active { showToast("已进入系统画中画小窗") }
+        }
+        if initialPanel == .viewOnly {
+            viewOnly = true
+        }
+        startSession()
+
+        let hw = HardwareInputManager { [weak session] events in
+            session?.sendInput(events)
+        }
+        hw.fnMapsToEsc = appState.preferences.fnMapsToEsc
+        hw.cmdMapsToWin = appState.preferences.cmdMapsToWin
+        hw.gyroAimEnabled = appState.preferences.gyroAimEnabled
+        hw.gyroSensitivity = appState.preferences.gyroSensitivity
+        hw.onToggleControlCenter = {
+            StrataHaptics.light()
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+                showControlCenter.toggle()
+            }
+        }
+        hardwareInput = hw
+        setForegroundInputEnabled(canControl)
+        session.onGamepadHaptics = { [weak hw] l, r in
+            hw?.playRumble(leftMotor: l, rightMotor: r)
+        }
+    }
+
+    private func cleanupOnDisappear() {
+        setForegroundInputEnabled(false)
+        pipManager.setStreamReady(false)
+        pipManager.onRestoreInterface = nil
+        pipManager.onPiPError = nil
+        pipManager.onPiPStateChanged = nil
+        selectKeyboard(.hidden)
+        releaseAllControlState()
+        session.setMicUplinkEnabled(false)
+        session.disconnect()
+        orientation.exitStream()
+    }
+
+    private func triggerInitialPanelIfNeeded() {
+        guard !initialPanelTriggered else { return }
+        initialPanelTriggered = true
+        switch initialPanel {
+        case .files:
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { showFileTransfer = true }
+        case .terminal:
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { showRemoteTerminal = true }
+        case .launchApp(let app):
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                session.launchQuickApp(app)
+                showToast("正在启动「\(app.name)」")
+            }
+        case .viewOnly:
+            showToast("已进入仅观看防误触模式")
+        case .desktop:
+            break
+        }
+    }
+
+    private func toggleDirectKeyboard() {
+        guard canControl else {
+            showToast("当前为仅观看模式，无法输入键盘")
+            return
+        }
+        withAnimation(.easeInOut(duration: 0.16)) {
+            if activeKeyboardMode == .hidden {
+                selectKeyboard(.nativeIme)
+            } else {
+                selectKeyboard(.hidden)
+            }
+        }
+    }
+
+    private func selectKeyboard(_ next: ActiveKeyboardMode) {
+        let target = canControl ? next : .hidden
+        activeKeyboardMode = target
+        if target == .hidden {
+            keyboardInsetHeight = 0
+        }
+    }
+
+    private func setForegroundInputEnabled(_ enabled: Bool) {
+        session.setLocalInputEnabled(enabled)
+        if enabled {
+            hardwareInput?.start()
+        } else {
+            hardwareInput?.stop()
+        }
+    }
+
+    private func releaseAllControlState() {
+        surfaceBridge.releaseAllActiveInputs()
+        if virtualDragLocked {
+            virtualDragLocked = false
+            session.sendReliableReleases([.mouseButton(button: 1, down: false)])
+        }
+    }
+
+    private func restorePerHostPreferences() {
+        showStatsOverlay = appState.preferences.showStatsOverlay
+        selectedBitrateMbps = max(2, Double(appState.preferences.bitrateKbps) / 1000.0)
+        selectedFps = appState.preferences.fps
+        if let savedDefault = TouchControlMode.fromSavedRaw(appState.preferences.defaultControlModeRaw) {
+            controlMode = savedDefault
+        }
+        if let perHost = appState.preferences.perHostPreferences[host.id] {
+            if let raw = perHost.controlModeRaw, let m = TouchControlMode.fromSavedRaw(raw) {
+                controlMode = m
+            }
+            if let br = perHost.bitrateMbps { selectedBitrateMbps = br }
+            if let fps = perHost.fps { selectedFps = fps }
+            if let fill = perHost.fillScreen { fillScreen = fill }
+        }
+    }
+
+    private func persistPerHostPreferences() {
+        appState.updatePerHostPreference(hostId: host.id) { pref in
+            pref.controlModeRaw = controlMode.rawValue
+            pref.bitrateMbps = selectedBitrateMbps
+            pref.fps = selectedFps
+            pref.fillScreen = fillScreen
+        }
+    }
+
+    private func saveLosslessScreenshot() {
+        guard let img = surfaceBridge.captureScreenshot() else {
+            showToast("当前暂无画面可截取")
+            return
+        }
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+            guard status == .authorized || status == .limited else {
+                DispatchQueue.main.async { showToast("请在系统设置中允许「添加照片」权限") }
+                return
+            }
+            PHPhotoLibrary.shared().performChanges({
+                PHAssetChangeRequest.creationRequestForAsset(from: img)
+            }) { ok, _ in
+                DispatchQueue.main.async {
+                    if ok {
+                        StrataHaptics.success()
+                        showToast("无损远程桌面截图已保存到相册")
+                    } else {
+                        showToast("保存截图失败，请重试")
+                    }
+                }
+            }
+        }
+    }
+
+    private func disconnectAndExit() {
+        setForegroundInputEnabled(false)
+        releaseAllControlState()
+        session.setMicUplinkEnabled(false)
+        session.disconnect()
+        onExit()
     }
 
     private func showToast(_ text: String) {

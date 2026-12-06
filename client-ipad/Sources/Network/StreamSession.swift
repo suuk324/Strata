@@ -1,3 +1,4 @@
+import AVFoundation
 import Combine
 import Compression
 import CryptoKit
@@ -163,17 +164,26 @@ final class LumaStreamSession: ObservableObject {
     private var pendingDownloadQueue: [FileEntryInfo] = []
     @Published var terminalOutput: String = ""
     @Published private(set) var micUplinkEnabled = false
+    @Published private(set) var micInputLevel: Float = 0
+    @Published private(set) var micPermissionDenied = false
+    @Published private(set) var activePrivacyMode: String = "off"
+    @Published private(set) var activeHostMute: Bool = false
 
     let videoDecoder = HardwareVideoDecoder()
     private let audioPlayer = LowLatencyAudioPlayer()
     private var hostSendsAudio = false
     private var localAudioMuted = false
+    private var desiredMicEnabled = false
+    private var desiredPrivacyMode = "off"
+    private var desiredHostMute = false
     private var micFrameId: UInt32 = 1
+    private var inputPressGeneration: UInt64 = 0
 
     /// Callbacks wired by `StreamSurfaceView` & `HardwareInputManager`
     var onCursorShape: ((UInt32, Int, Int, Int, Int, Data) -> Void)?
     var onCursorPos: ((UInt32, UInt16, UInt16) -> Void)?
     var onGamepadHaptics: ((UInt8, UInt8) -> Void)?
+    var onStreamNativeSize: ((CGSize) -> Void)?
 
     private var incomingFile: IncomingFileTransfer?
     private var outgoingFile: OutgoingFileTransfer?
@@ -396,6 +406,7 @@ final class LumaStreamSession: ObservableObject {
             outgoingFile = nil
             updateFileTransfer("连接已断开，文件传输已结束")
         }
+        pendingDownloadQueue.removeAll()
         requestedFileListPath = nil
         DispatchQueue.main.async { self.isLoadingFileList = false }
         buckets.removeAll()
@@ -1133,6 +1144,12 @@ final class LumaStreamSession: ObservableObject {
             }
             if let req = targetStreamReq {
                 sendControlMessage(.startStream, body: req)
+                if desiredPrivacyMode != "off" {
+                    sendControlMessage(.privacyModeUpdate, body: PrivacyModeMsg(mode: desiredPrivacyMode))
+                }
+                if desiredHostMute {
+                    sendControlMessage(.audioControlUpdate, body: AudioControlMsg(streamAudio: nil, muteHost: true))
+                }
                 flushArqOnNetQueue()
             }
             startTelemetryTimer()
@@ -1140,10 +1157,14 @@ final class LumaStreamSession: ObservableObject {
         case .streamStarted:
             if authenticated, let resp = try? JSONDecoder().decode(StreamStartedResponse.self, from: body) {
                 hostSendsAudio = resp.audioCodec != "none"
+                let keepMic = desiredMicEnabled
                 audioPlayer.stop()
-                if hostSendsAudio && !localAudioMuted {
-                    audioPlayer.start()
+                if (hostSendsAudio && !localAudioMuted) || keepMic {
+                    audioPlayer.start(allowMicPassthrough: keepMic)
                 }
+                let nativeW = CGFloat((resp.nativeWidth ?? 0) > 0 ? (resp.nativeWidth ?? resp.width) : resp.width)
+                let nativeH = CGFloat((resp.nativeHeight ?? 0) > 0 ? (resp.nativeHeight ?? resp.height) : resp.height)
+                onStreamNativeSize?(CGSize(width: nativeW, height: nativeH))
                 DispatchQueue.main.async {
                     self.stats.resolutionText = "\(resp.width)x\(resp.height)"
                     self.stats.codecText = resp.codec.uppercased()
@@ -1430,7 +1451,37 @@ final class LumaStreamSession: ObservableObject {
             // Input can finish releasing after the controls are disabled or removed.
             let outbound = self.localInputEnabled ? events : events.filter(\.isRelease)
             guard !outbound.isEmpty else { return }
-            self.sendEncryptedUdp(channel: .input, plaintext: encodeInputBatch(outbound))
+            let hasPress = outbound.contains { !$0.isRelease }
+            if hasPress {
+                self.inputPressGeneration &+= 1
+            }
+            let payload = encodeInputBatch(outbound)
+            self.sendEncryptedUdp(channel: .input, plaintext: payload)
+
+            // Guard against stuck keys/buttons on lossy Wi-Fi/5G: send 1 idempotent release repeat after 18ms
+            // ONLY if no newer press has occurred since (zero out-of-order clobber).
+            let releases = outbound.filter(\.isRelease)
+            if !releases.isEmpty {
+                let genSnapshot = self.inputPressGeneration
+                let releasePayload = encodeInputBatch(releases)
+                self.netQueue.asyncAfter(deadline: .now() + 0.018) { [weak self] in
+                    guard let self = self, self.authenticated, self.inputPressGeneration == genSnapshot else { return }
+                    self.sendEncryptedUdp(channel: .input, plaintext: releasePayload)
+                }
+            }
+        }
+    }
+
+    /// Sends an ARQ-guaranteed batch of release events (used on View-Only toggle, mode switch, backgrounding).
+    func sendReliableReleases(_ events: [InputEvent]) {
+        let releases = events.filter(\.isRelease)
+        guard !releases.isEmpty else { return }
+        netQueue.async { [weak self] in
+            guard let self = self, self.authenticated else { return }
+            var frame = Data([ControlMsgType.reliableInput.rawValue])
+            frame.append(encodeInputBatch(releases))
+            self.arqControl.queueMessage(frame)
+            self.flushArqOnNetQueue()
         }
     }
 
@@ -1444,16 +1495,40 @@ final class LumaStreamSession: ObservableObject {
         }
     }
 
-    func updateQuality(bitrateKbps: UInt32? = nil, fps: UInt32? = nil, hdr10: Bool? = nil, yuv444: Bool? = nil) {
+    func updateQuality(
+        width: UInt32? = nil,
+        height: UInt32? = nil,
+        bitrateKbps: UInt32? = nil,
+        fps: UInt32? = nil,
+        codec: String? = nil,
+        hdr10: Bool? = nil,
+        yuv444: Bool? = nil
+    ) {
         netQueue.async { [weak self] in
             guard let self = self, self.authenticated else { return }
+            if let req = self.targetStreamReq {
+                self.targetStreamReq = StartStreamRequest(
+                    displayIndex: req.displayIndex,
+                    codec: codec ?? req.codec,
+                    width: width ?? req.width,
+                    height: height ?? req.height,
+                    fps: fps ?? req.fps,
+                    bitrateKbps: bitrateKbps ?? req.bitrateKbps,
+                    audioCodec: req.audioCodec,
+                    fecEnabled: req.fecEnabled,
+                    fullRangeSdr: req.fullRangeSdr,
+                    hdr10: hdr10 ?? req.hdr10,
+                    yuv444: yuv444 ?? req.yuv444,
+                    hardwareCursor: req.hardwareCursor
+                )
+            }
             let upd = UpdateStreamConfig(
                 displayIndex: nil,
                 bitrateKbps: bitrateKbps,
                 fps: fps,
-                width: nil,
-                height: nil,
-                codec: nil,
+                width: width,
+                height: height,
+                codec: codec,
                 hdr10: hdr10,
                 yuv444: yuv444
             )
@@ -1465,13 +1540,30 @@ final class LumaStreamSession: ObservableObject {
     func updateColorMode(hdr10: Bool, yuv444: Bool) {
         netQueue.async { [weak self] in
             guard let self = self, self.authenticated else { return }
+            let nextCodec = hdr10 ? "hevc" : nil
+            if let req = self.targetStreamReq {
+                self.targetStreamReq = StartStreamRequest(
+                    displayIndex: req.displayIndex,
+                    codec: nextCodec ?? req.codec,
+                    width: req.width,
+                    height: req.height,
+                    fps: req.fps,
+                    bitrateKbps: req.bitrateKbps,
+                    audioCodec: req.audioCodec,
+                    fecEnabled: req.fecEnabled,
+                    fullRangeSdr: req.fullRangeSdr,
+                    hdr10: hdr10,
+                    yuv444: yuv444,
+                    hardwareCursor: req.hardwareCursor
+                )
+            }
             let upd = UpdateStreamConfig(
                 displayIndex: nil,
                 bitrateKbps: nil,
                 fps: nil,
                 width: nil,
                 height: nil,
-                codec: hdr10 ? "hevc" : nil,
+                codec: nextCodec,
                 hdr10: hdr10,
                 yuv444: yuv444
             )
@@ -1562,35 +1654,72 @@ final class LumaStreamSession: ObservableObject {
 
     func sendClipboardFromiPad() {
         let text = UIPasteboard.general.string
-        let imgPng: Data? = {
-            guard let img = UIPasteboard.general.image, let png = img.pngData(),
-                  png.count <= 4 * 1024 * 1024 else { return nil }
-            return png
-        }()
-        guard (text != nil && !text!.isEmpty) || imgPng != nil else { return }
-        netQueue.async { [weak self] in
-            guard let self = self, self.authenticated, self.localInputEnabled else { return }
-            if let text = text, !text.isEmpty {
-                self.lastSentClip = text
-                self.sendControlMessage(.clipboardSync, body: ClipboardSyncMsg(text: text))
+        let img = UIPasteboard.general.image
+        guard (text != nil && !text!.isEmpty) || img != nil else { return }
+        // Perform expensive PNG encoding off the main thread to avoid UI stutters
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let imgPng: Data? = {
+                guard let img = img, let png = img.pngData(),
+                      png.count <= 4 * 1024 * 1024 else { return nil }
+                return png
+            }()
+            guard (text != nil && !text!.isEmpty) || imgPng != nil else { return }
+            self?.netQueue.async { [weak self] in
+                guard let self = self, self.authenticated, self.localInputEnabled else { return }
+                if let text = text, !text.isEmpty {
+                    self.lastSentClip = text
+                    self.sendControlMessage(.clipboardSync, body: ClipboardSyncMsg(text: text))
+                }
+                if let png = imgPng {
+                    self.sendControlMessage(
+                        .imageClipboardSync,
+                        body: ImageClipboardSyncMsg(pngB64: png.base64EncodedString())
+                    )
+                }
+                self.flushArqOnNetQueue()
             }
-            if let png = imgPng {
-                self.sendControlMessage(
-                    .imageClipboardSync,
-                    body: ImageClipboardSyncMsg(pngB64: png.base64EncodedString())
-                )
-            }
-            self.flushArqOnNetQueue()
         }
     }
 
     func setMicUplinkEnabled(_ enabled: Bool) {
-        DispatchQueue.main.async {
-            self.micUplinkEnabled = enabled
+        guard enabled else {
+            netQueue.async { [weak self] in
+                self?.desiredMicEnabled = false
+            }
+            audioPlayer.setMicUplinkEnabled(false, onChunk: nil)
+            DispatchQueue.main.async {
+                self.micUplinkEnabled = false
+                self.micInputLevel = 0
+            }
+            return
         }
-        if enabled {
-            audioPlayer.setMicUplinkEnabled(true) { [weak self] pcmChunk, sampleCount in
+
+        // Check host readiness honestly before activating mic capture
+        if let caps = hostCapabilities, caps.virtualMicReady == false {
+            netQueue.async { [weak self] in
+                self?.desiredMicEnabled = false
+            }
+            DispatchQueue.main.async {
+                self.micUplinkEnabled = false
+                self.latestHostNotice = "电脑端尚未开启麦克风穿透或未安装虚拟声卡（VB-Cable），请在电脑端「音频与外设」设置中开启"
+            }
+            return
+        }
+
+        let startCapture = { [weak self] in
+            guard let self = self else { return }
+            self.netQueue.async { [weak self] in
+                self?.desiredMicEnabled = true
+            }
+            DispatchQueue.main.async {
+                self.micPermissionDenied = false
+                self.micUplinkEnabled = true
+            }
+            self.audioPlayer.setMicUplinkEnabled(true) { [weak self] adpcmChunk, sampleCount, rms in
                 guard let self = self else { return }
+                DispatchQueue.main.async {
+                    self.micInputLevel = rms
+                }
                 self.netQueue.async { [weak self] in
                     guard let self = self, self.authenticated else { return }
                     let fid = self.micFrameId
@@ -1598,17 +1727,40 @@ final class LumaStreamSession: ObservableObject {
                     let pkt = AudioPacket(
                         frameId: fid,
                         timestampUs: Self.nowUs(),
-                        codec: .pcmS16Le,
+                        codec: .imaAdpcm,
                         channels: 2,
                         sampleRate: 48_000,
                         sampleCount: sampleCount,
-                        data: pcmChunk
+                        data: adpcmChunk
                     )
                     self.sendEncryptedUdp(channel: .audio, plaintext: pkt.encode())
                 }
             }
-        } else {
-            audioPlayer.setMicUplinkEnabled(false, onChunk: nil)
+        }
+
+        switch AVAudioSession.sharedInstance().recordPermission {
+        case .granted:
+            startCapture()
+        case .undetermined:
+            AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
+                if granted {
+                    startCapture()
+                } else {
+                    DispatchQueue.main.async {
+                        self?.micPermissionDenied = true
+                        self?.micUplinkEnabled = false
+                        self?.latestHostNotice = "未获得麦克风权限，请前往系统「设置 → 叠境 → 麦克风」开启"
+                    }
+                }
+            }
+        case .denied:
+            DispatchQueue.main.async {
+                self.micPermissionDenied = true
+                self.micUplinkEnabled = false
+                self.latestHostNotice = "未获得麦克风权限，请前往系统「设置 → 叠境 → 麦克风」开启"
+            }
+        @unknown default:
+            break
         }
     }
 
@@ -1625,16 +1777,26 @@ final class LumaStreamSession: ObservableObject {
     }
 
     func setPrivacyMode(_ mode: String) {
+        DispatchQueue.main.async {
+            self.activePrivacyMode = mode
+        }
         netQueue.async { [weak self] in
-            guard let self = self, self.authenticated else { return }
+            guard let self = self else { return }
+            self.desiredPrivacyMode = mode
+            guard self.authenticated else { return }
             self.sendControlMessage(.privacyModeUpdate, body: PrivacyModeMsg(mode: mode))
             self.flushArqOnNetQueue()
         }
     }
 
     func setHostMute(_ mute: Bool) {
+        DispatchQueue.main.async {
+            self.activeHostMute = mute
+        }
         netQueue.async { [weak self] in
-            guard let self = self, self.authenticated else { return }
+            guard let self = self else { return }
+            self.desiredHostMute = mute
+            guard self.authenticated else { return }
             self.sendControlMessage(.audioControlUpdate, body: AudioControlMsg(streamAudio: nil, muteHost: mute))
             self.flushArqOnNetQueue()
         }
@@ -1835,6 +1997,7 @@ final class LumaStreamSession: ObservableObject {
     func cancelFileTransfer() {
         netQueue.async { [weak self] in
             guard let self = self else { return }
+            self.pendingDownloadQueue.removeAll()
             if let file = self.incomingFile {
                 if let id = file.id { self.cancelFileOnHost(id) }
                 self.incomingFile = nil

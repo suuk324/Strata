@@ -223,7 +223,7 @@ struct WgcBackend {
 }
 
 impl WgcBackend {
-    fn new(device: &ID3D11Device, rect: RECT) -> Result<Self> {
+    fn new(device: &ID3D11Device, rect: RECT, capture_cursor_in_frame: bool) -> Result<Self> {
         unsafe {
             let _ = RoInitialize(RO_INIT_MULTITHREADED);
             let pt = POINT {
@@ -266,9 +266,9 @@ impl WgcBackend {
             }))?;
 
             let session = frame_pool.CreateCaptureSession(&item)?;
-            // Disable yellow capture border on Windows 11 when supported
+            // Disable yellow capture border on Windows 11 when supported; hide baked cursor when hardware cursor is active
             let _ = session.SetIsBorderRequired(false);
-            let _ = session.SetIsCursorCaptureEnabled(true);
+            let _ = session.SetIsCursorCaptureEnabled(capture_cursor_in_frame);
             session.StartCapture()?;
 
             Ok(Self {
@@ -416,7 +416,28 @@ pub struct ScreenCapturer {
     has_frame: bool,
     pointer_shape_buf: Vec<u8>,
     last_cursor_shape_id: u32,
+    last_cursor_hotspot: (i32, i32),
+    last_cursor_pos: (i32, i32),
+    last_cursor_visible: bool,
     pending_cursor_update: Option<CursorStateUpdate>,
+}
+
+/// Normalizes a DXGI cursor hotspot position (`pos + hotspot`) onto `[0, 65535]` over `(mon_w, mon_h)`.
+pub fn normalize_cursor_hotspot(
+    pos_x: i32,
+    pos_y: i32,
+    hotspot_x: i32,
+    hotspot_y: i32,
+    mon_w: u32,
+    mon_h: u32,
+) -> (u16, u16) {
+    let denom_w = mon_w.saturating_sub(1).max(1) as f64;
+    let denom_h = mon_h.saturating_sub(1).max(1) as f64;
+    let hx = (pos_x + hotspot_x) as f64;
+    let hy = (pos_y + hotspot_y) as f64;
+    let x_norm = ((hx / denom_w) * 65535.0).round().clamp(0.0, 65535.0) as u16;
+    let y_norm = ((hy / denom_h) * 65535.0).round().clamp(0.0, 65535.0) as u16;
+    (x_norm, y_norm)
 }
 
 unsafe fn duplicate_output_for(
@@ -447,10 +468,18 @@ unsafe fn duplicate_output_for(
 
 impl ScreenCapturer {
     pub fn new(display_index: u32) -> Result<Self> {
-        Self::new_with_hdr(display_index, false)
+        Self::new_with_options(display_index, false, true)
     }
 
     pub fn new_with_hdr(display_index: u32, prefer_fp16: bool) -> Result<Self> {
+        Self::new_with_options(display_index, prefer_fp16, true)
+    }
+
+    pub fn new_with_options(
+        display_index: u32,
+        prefer_fp16: bool,
+        hardware_cursor: bool,
+    ) -> Result<Self> {
         ensure_dpi_aware();
         try_attach_input_desktop();
 
@@ -538,7 +567,7 @@ impl ScreenCapturer {
                 }
                 Err(dxgi_err) => {
                     warn!("DXGI Desktop Duplication unavailable ({dxgi_err}), trying Windows.Graphics.Capture (WGC)...");
-                    match WgcBackend::new(&device, target.rect) {
+                    match WgcBackend::new(&device, target.rect, !hardware_cursor) {
                         Ok(wgc) => {
                             info!("Capture backend: Windows.Graphics.Capture (WGC GPU)");
                             (CaptureBackend::Wgc(wgc), "WGC")
@@ -570,9 +599,17 @@ impl ScreenCapturer {
                 has_frame: false,
                 pointer_shape_buf: Vec::new(),
                 last_cursor_shape_id: 0,
+                last_cursor_hotspot: (0, 0),
+                last_cursor_pos: (0, 0),
+                last_cursor_visible: false,
                 pending_cursor_update: None,
             })
         }
+    }
+
+    /// True native physical monitor dimensions (independent of encoder downscale).
+    pub fn native_size(&self) -> (u32, u32) {
+        (self.target.info.width, self.target.info.height)
     }
 
     fn recreate_dxgi(&mut self) -> Result<bool> {
@@ -666,8 +703,8 @@ impl ScreenCapturer {
 
     /// Captures the next desktop frame on GPU and extracts hardware cursor metadata.
     pub fn capture_frame(&mut self, timeout_ms: u32) -> Result<CaptureResult> {
-        let mon_w = self.target.info.width.saturating_sub(1).max(1) as f64;
-        let mon_h = self.target.info.height.saturating_sub(1).max(1) as f64;
+        let mon_w = self.target.info.width;
+        let mon_h = self.target.info.height;
 
         match &mut self.backend {
             CaptureBackend::Dxgi(duplication) => unsafe {
@@ -698,6 +735,8 @@ impl ScreenCapturer {
                                     &self.pointer_shape_buf[..req_size as usize],
                                     &shape_info,
                                 ) {
+                                    self.last_cursor_hotspot =
+                                        (shape.hotspot_x as i32, shape.hotspot_y as i32);
                                     if shape.shape_id != self.last_cursor_shape_id {
                                         self.last_cursor_shape_id = shape.shape_id;
                                         shape_changed = Some(shape);
@@ -706,21 +745,29 @@ impl ScreenCapturer {
                             }
                         }
 
+                        // DXGI spec: PointerPosition is only valid when LastMouseUpdateTime != 0.
+                        if info.LastMouseUpdateTime != 0 {
+                            self.last_cursor_visible = info.PointerPosition.Visible.as_bool();
+                            self.last_cursor_pos = (
+                                info.PointerPosition.Position.x,
+                                info.PointerPosition.Position.y,
+                            );
+                        }
+
                         if info.LastMouseUpdateTime != 0 || shape_changed.is_some() {
-                            let visible = info.PointerPosition.Visible.as_bool();
-                            let x_norm = ((info.PointerPosition.Position.x.max(0) as f64 / mon_w)
-                                * 65535.0)
-                                .round()
-                                .clamp(0.0, 65535.0) as u16;
-                            let y_norm = ((info.PointerPosition.Position.y.max(0) as f64 / mon_h)
-                                * 65535.0)
-                                .round()
-                                .clamp(0.0, 65535.0) as u16;
+                            let (x_norm, y_norm) = normalize_cursor_hotspot(
+                                self.last_cursor_pos.0,
+                                self.last_cursor_pos.1,
+                                self.last_cursor_hotspot.0,
+                                self.last_cursor_hotspot.1,
+                                mon_w,
+                                mon_h,
+                            );
                             self.pending_cursor_update = Some(CursorStateUpdate {
-                                visible,
+                                visible: self.last_cursor_visible,
                                 x_norm,
                                 y_norm,
-                                shape_id: if visible {
+                                shape_id: if self.last_cursor_visible {
                                     self.last_cursor_shape_id
                                 } else {
                                     0
@@ -1046,4 +1093,26 @@ pub fn capture_desktop_thumbnail_jpeg(
         .context("JPEG thumbnail encode failed")?;
 
     Ok((jpeg, dst_w, dst_h))
+}
+
+#[cfg(test)]
+mod cursor_hotspot_tests {
+    use super::*;
+
+    #[test]
+    fn cursor_hotspot_normalization_centers_ibeam_and_clamps_edges() {
+        // 1920x1080 screen, I-beam positioned at (952, 532) with hotspot (8, 8) -> exact pixel (960, 540)
+        let (x, y) = normalize_cursor_hotspot(952, 532, 8, 8, 1920, 1080);
+        assert_eq!(x, ((960.0_f64 / 1919.0) * 65535.0).round() as u16);
+        assert_eq!(y, ((540.0_f64 / 1079.0) * 65535.0).round() as u16);
+
+        // Top-left edge with negative bitmap origin (-4, -4) and hotspot (4, 4) -> (0, 0)
+        assert_eq!(normalize_cursor_hotspot(-4, -4, 4, 4, 1920, 1080), (0, 0));
+
+        // Bottom-right edge clamped cleanly to 65535
+        assert_eq!(
+            normalize_cursor_hotspot(1919, 1079, 8, 8, 1920, 1080),
+            (65535, 65535)
+        );
+    }
 }

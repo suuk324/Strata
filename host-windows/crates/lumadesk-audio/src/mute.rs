@@ -13,8 +13,8 @@ use tracing::{info, warn};
 use windows::core::{GUID, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::{
-    eCommunications, eConsole, eMultimedia, eRender, ERole, IMMDeviceEnumerator, MMDeviceEnumerator,
-    DEVICE_STATE_ACTIVE,
+    eCapture, eCommunications, eConsole, eMultimedia, eRender, EDataFlow, ERole,
+    IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::System::Com::{
@@ -59,6 +59,14 @@ fn saved_audio_backup_path() -> PathBuf {
     base.join("saved_audio_device.txt")
 }
 
+fn saved_mic_backup_path() -> PathBuf {
+    let base = std::env::var("APPDATA")
+        .map(|a| PathBuf::from(a).join("Strata"))
+        .unwrap_or_else(|_| PathBuf::from("StrataData"));
+    let _ = std::fs::create_dir_all(&base);
+    base.join("saved_mic_device.txt")
+}
+
 fn wide_null_to_string(pw: PWSTR) -> String {
     if pw.0.is_null() {
         return String::new();
@@ -80,12 +88,20 @@ pub struct AudioEndpointInfo {
 }
 
 pub fn enumerate_active_render_endpoints() -> Result<Vec<AudioEndpointInfo>> {
+    enumerate_active_endpoints(eRender)
+}
+
+pub fn enumerate_active_capture_endpoints() -> Result<Vec<AudioEndpointInfo>> {
+    enumerate_active_endpoints(eCapture)
+}
+
+fn enumerate_active_endpoints(flow: EDataFlow) -> Result<Vec<AudioEndpointInfo>> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                 .context("CoCreateInstance(MMDeviceEnumerator) failed")?;
-        let collection = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+        let collection = enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)?;
         let count = collection.GetCount()?;
         let mut out = Vec::new();
         for i in 0..count {
@@ -104,12 +120,14 @@ pub fn enumerate_active_render_endpoints() -> Result<Vec<AudioEndpointInfo>> {
                     CoTaskMemFree(Some(s.0 as *const _));
                     Some(name)
                 })
-                .unwrap_or_else(|| "Audio Output".to_string());
+                .unwrap_or_else(|| "Audio Device".to_string());
 
             let lower = friendly_name.to_lowercase();
             let is_virtual_sink = lower.contains("steam streaming speakers")
+                || lower.contains("virtual desktop audio")
                 || lower.contains("vb-audio virtual cable")
-                || lower.contains("cable input");
+                || lower.contains("cable input")
+                || lower.contains("voicemeeter input");
 
             out.push(AudioEndpointInfo {
                 id,
@@ -118,6 +136,21 @@ pub fn enumerate_active_render_endpoints() -> Result<Vec<AudioEndpointInfo>> {
             });
         }
         Ok(out)
+    }
+}
+
+pub fn get_default_capture_endpoint_id() -> Result<String> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let dev = enumerator
+            .GetDefaultAudioEndpoint(eCapture, eCommunications)
+            .or_else(|_| enumerator.GetDefaultAudioEndpoint(eCapture, eConsole))?;
+        let id_pw = dev.GetId()?;
+        let id = wide_null_to_string(id_pw);
+        CoTaskMemFree(Some(id_pw.0 as *const _));
+        Ok(id)
     }
 }
 
@@ -175,14 +208,18 @@ pub fn set_default_render_endpoint(device_id: &str) -> Result<()> {
 }
 
 static SAVED_ORIGINAL_ID: Mutex<Option<String>> = Mutex::new(None);
+static SAVED_ORIGINAL_MIC_ID: Mutex<Option<String>> = Mutex::new(None);
 
-/// Enables Host Mute by routing Windows audio to the discovered virtual sink
-/// (e.g. `Steam Streaming Speakers`) while preserving the original physical speaker ID.
+/// Enables Host Mute by routing Windows audio to a discovered virtual sink
+/// (preferring non-VB-Cable sinks like `Steam Streaming Speakers` to avoid colliding with Virtual Mic).
 pub fn enable_host_mute() -> Result<String> {
     let endpoints = enumerate_active_render_endpoints()?;
     let virtual_ep = endpoints
         .iter()
-        .find(|e| e.is_virtual_sink)
+        .find(|e| {
+            e.is_virtual_sink && !e.friendly_name.to_lowercase().contains("cable input")
+        })
+        .or_else(|| endpoints.iter().find(|e| e.is_virtual_sink))
         .ok_or_else(|| {
             anyhow!("未检测到虚拟声卡（Steam Streaming Speakers / VB-Cable），无法静音本机外放")
         })?;
@@ -201,6 +238,48 @@ pub fn enable_host_mute() -> Result<String> {
         );
     }
     Ok(virtual_ep.friendly_name.clone())
+}
+
+/// Switches Windows default communications/console microphone to the paired virtual cable output
+/// (e.g. `CABLE Output`) while persisting the original physical mic ID for guaranteed restore.
+pub fn enable_virtual_mic_default(capture_device_id: &str) -> Result<()> {
+    let current_id = get_default_capture_endpoint_id().ok();
+    if current_id.as_deref() == Some(capture_device_id) {
+        return Ok(());
+    }
+    if let Some(orig) = current_id {
+        let mut g = SAVED_ORIGINAL_MIC_ID.lock().unwrap();
+        if g.is_none() {
+            *g = Some(orig.clone());
+            let _ = std::fs::write(saved_mic_backup_path(), &orig);
+        }
+    }
+    set_default_render_endpoint(capture_device_id)?;
+    info!("Switched default Windows communications microphone to virtual cable output");
+    Ok(())
+}
+
+/// Restores the user's original physical microphone (safe on mic-off, disconnect, or crash recovery).
+pub fn restore_original_mic_endpoint() {
+    let saved = {
+        let mut g = SAVED_ORIGINAL_MIC_ID.lock().unwrap();
+        g.take().or_else(|| {
+            let p = saved_mic_backup_path();
+            let content = std::fs::read_to_string(&p).ok()?;
+            let trimmed = content.trim().to_string();
+            if trimmed.is_empty() { None } else { Some(trimmed) }
+        })
+    };
+
+    if let Some(orig_id) = saved {
+        match set_default_render_endpoint(&orig_id) {
+            Ok(()) => {
+                info!("Restored original physical Windows microphone endpoint");
+                let _ = std::fs::remove_file(saved_mic_backup_path());
+            }
+            Err(e) => warn!("Failed to restore original microphone endpoint: {e}"),
+        }
+    }
 }
 
 /// Restores the user's original physical speakers (safe to call on disconnect, Panic Hook, or startup).

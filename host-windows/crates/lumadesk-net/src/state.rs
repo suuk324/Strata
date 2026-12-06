@@ -93,6 +93,10 @@ pub struct HostSettings {
     #[serde(default)]
     pub mic_passthrough: bool,
     #[serde(default)]
+    pub mic_target_device_id: String,
+    #[serde(default = "default_true")]
+    pub mic_auto_default: bool,
+    #[serde(default)]
     pub use_fixed_pin: bool,
     #[serde(default)]
     pub fixed_pin_hash: Option<String>,
@@ -187,6 +191,8 @@ impl Default for HostSettings {
             audio_enabled: true,
             host_mute_enabled: false,
             mic_passthrough: false,
+            mic_target_device_id: String::new(),
+            mic_auto_default: true,
             use_fixed_pin: false,
             fixed_pin_hash: None,
             file_save_dir: default_save_dir(),

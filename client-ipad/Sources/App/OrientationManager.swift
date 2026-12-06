@@ -121,12 +121,15 @@ final class OrientationManager: ObservableObject {
     }
 
     /// Toggle locking current physical orientation vs allowing gravity rotation.
-    func toggleOrientationLock() {
-        DispatchQueue.main.async {
+    /// Returns the exact updated `isLocked` state synchronously on Main Thread (fixes inverted Toast bug).
+    @discardableResult
+    func toggleOrientationLock() -> Bool {
+        let apply = { () -> Bool in
             if self.isLocked {
                 self.isLocked = false
                 self.allowedMask = self.isPhone ? .allButUpsideDown : .all
                 self.refreshSupportedOrientations()
+                return false
             } else {
                 self.isLocked = true
                 let mask = self.currentSceneOrientationMask()
@@ -136,7 +139,13 @@ final class OrientationManager: ObservableObject {
                     self.activeLandscapeSide = mask
                 }
                 self.refreshSupportedOrientations()
+                return true
             }
+        }
+        if Thread.isMainThread {
+            return apply()
+        } else {
+            return DispatchQueue.main.sync { apply() }
         }
     }
 

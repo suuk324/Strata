@@ -53,7 +53,7 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
     private var stickyWin = false
     private var stickyButtons: [String: UIButton] = [:]
     private var isFlushing = false
-    private var suppressHideDismissOnce = false
+    private var suppressHideUntil: CFTimeInterval = 0
     private var wantsNativeKeyboard = false
     private var focusRevision = 0
 
@@ -103,13 +103,13 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
                 DispatchQueue.main.async { [weak self] in
                     guard let self = self, self.focusRevision == revision,
                           !self.textView.isFirstResponder else { return }
-                    self.suppressHideDismissOnce = false
+                    self.suppressHideUntil = 0
                     self.textView.becomeFirstResponder()
                 }
             }
         } else {
             if textView.isFirstResponder {
-                suppressHideDismissOnce = true
+                suppressHideUntil = CACurrentMediaTime() + 0.65
                 releaseAllStickyModifiers()
                 DispatchQueue.main.async { [weak self] in
                     guard let self = self, self.focusRevision == revision else { return }
@@ -139,8 +139,8 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
     }
 
     @objc private func handleKeyboardHide(_ note: Notification) {
-        let suppressed = suppressHideDismissOnce
-        suppressHideDismissOnce = false
+        let suppressed = CACurrentMediaTime() <= suppressHideUntil
+        suppressHideUntil = 0
         releaseAllStickyModifiers()
         let revision = focusRevision
         DispatchQueue.main.async { [weak self] in
@@ -302,7 +302,7 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
         // Pinned Left: Switch to PC Full Keyboard
         let pcBtn = makeKeyButton(title: "PC全键盘", bg: UIColor(red: 0.16, green: 0.50, blue: 1.0, alpha: 0.42)) { [weak self] in
             StrataHaptics.light()
-            self?.suppressHideDismissOnce = true
+            self?.suppressHideUntil = CACurrentMediaTime() + 0.65
             self?.releaseAllStickyModifiers()
             self?.textView.resignFirstResponder()
             self?.onSwitchToPcKeyboard?()
@@ -331,10 +331,12 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
         stack.addArrangedSubview(makeKeyButton(title: "Esc") { [weak self] in
             StrataHaptics.light()
             self?.sendHardwareKey(scancode: 0x01, extended: false)
+            self?.releaseStickyAfterComboIfNeeded()
         })
         stack.addArrangedSubview(makeKeyButton(title: "Tab") { [weak self] in
             StrataHaptics.light()
             self?.sendHardwareKey(scancode: 0x0F, extended: false)
+            self?.releaseStickyAfterComboIfNeeded()
         })
 
         for mod in [("Ctrl", UInt16(0x1D), false), ("Alt", UInt16(0x38), false), ("Shift", UInt16(0x2A), false), ("Win", UInt16(0x5B), true)] {
@@ -349,12 +351,14 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
             stack.addArrangedSubview(makeKeyButton(title: arrow.0) { [weak self] in
                 StrataHaptics.light()
                 self?.sendHardwareKey(scancode: arrow.1, extended: true)
+                self?.releaseStickyAfterComboIfNeeded()
             })
         }
 
         stack.addArrangedSubview(makeKeyButton(title: "Del") { [weak self] in
             StrataHaptics.light()
             self?.sendHardwareKey(scancode: 0x53, extended: true)
+            self?.releaseStickyAfterComboIfNeeded()
         })
         stack.addArrangedSubview(makeKeyButton(title: "复制") { [weak self] in
             self?.sendCombo([(0x1D, false), (0x2E, false)])
@@ -392,7 +396,7 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
         // Pinned Right: Hide Keyboard
         let hideBtn = makeKeyButton(title: "收起", bg: UIColor.white.withAlphaComponent(0.18)) { [weak self] in
             StrataHaptics.light()
-            self?.suppressHideDismissOnce = false
+            self?.suppressHideUntil = 0
             self?.releaseAllStickyModifiers()
             self?.textView.resignFirstResponder()
             self?.onDismissKeyboard?()

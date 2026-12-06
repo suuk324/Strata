@@ -1,47 +1,42 @@
 import SwiftUI
+import UIKit
 
-enum ControlSubpage: String, CaseIterable, Identifiable {
-    case operation = "操作"
-    case keyboard = "键盘"
-    case display = "画质"
+enum ControlSubpage: String, Identifiable {
+    case quality = "画质"
     case screen = "屏幕"
-    case keymap = "键位"
-    case audioSecurity = "声音与安全"
-    case tools = "更多"
+    case peripherals = "外设"
+    case security = "安全"
+    case tools = "工具"
+    case more = "更多"
+    case systemShortcuts = "系统快捷操作"
 
     var id: String { rawValue }
-    var icon: String {
-        switch self {
-        case .operation: return "hand.point.up.left"
-        case .keyboard: return "keyboard"
-        case .display: return "sparkles.tv"
-        case .screen: return "rectangle.landscape.rotate"
-        case .keymap: return "gamecontroller"
-        case .audioSecurity: return "shield.lefthalf.filled"
-        case .tools: return "wrench.and.screwdriver"
-        }
-    }
 }
 
-/// v2.5.0 UU-Remote 4.0 Parity Two-Layer Glassmorphism Floating Menu:
-/// Keeps the same operation, keyboard and more pages on iPhone and iPad.
+/// Strata v3.0 UU-Aligned Scrollable Operation Drawer & 7 Sub-Drawers:
+/// - Exact hierarchy verified from user's 4 real UU screenshots + Figma pages 3 & 6:
+///   1. Conditional amber banner: `隐私安全状态需关注` (jumps to `安全`)
+///   2. Horizontal-scroll 7 quick tiles: `退出远控 / 旋转屏幕 / 声音 / 麦克风 / 仅观看 / 小窗模式 / 全屏窗口`
+///   3. `操作` section: `[A] 启用按键映射` + Connected Dual-Tab Card `[ 屏幕触控 | 鼠标指针 ]`
+///      - `屏幕触控` (hides desktop cursor): `平板触控模式` + `虚拟鼠标`
+///      - `鼠标指针` (shows desktop cursor): `显示鼠标按键`
+///   4. Grouped 6-row card: `画质 / 屏幕 / 外设 / 安全 / 工具 / 更多`
+///   5. Separate bottom card: `系统快捷操作`
 struct ControlCenterOverlay: View {
-    let host: SavedHost
     @ObservedObject var session: LumaStreamSession
     @ObservedObject var appState: AppState
     @ObservedObject var profileStore: VirtualProfileStore
     @ObservedObject var orientation: OrientationManager
 
     @Binding var isPresented: Bool
-    @Binding var activeSubpage: ControlSubpage?
+    @Binding var activePage: ControlSubpage?
     @Binding var controlMode: TouchControlMode
     @Binding var viewOnly: Bool
     @Binding var fillScreen: Bool
     @Binding var zoomScale: CGFloat
     @Binding var showStatsOverlay: Bool
-    @Binding var hideBallInFullscreen: Bool
+    @Binding var rightRailCollapsed: Bool
     @Binding var activeKeyboardMode: ActiveKeyboardMode
-    @Binding var showPortraitTrackpadDrawer: Bool
     @Binding var showVirtualGamepad: Bool
     @Binding var editVirtualGamepad: Bool
     @Binding var selectedBitrateMbps: Double
@@ -49,10 +44,8 @@ struct ControlCenterOverlay: View {
     @Binding var privacyMode: String
     @Binding var audioMutedLocal: Bool
     @Binding var hostMuteEnabled: Bool
-    var anchorOnRight: Bool = false
-    let isIphonePortrait: Bool
-    let virtualMouseUnavailableReason: String?
 
+    let isPortraitSheet: Bool
     let onDisconnect: () -> Void
     let onOpenFileTransfer: () -> Void
     let onOpenTerminal: () -> Void
@@ -61,1033 +54,1168 @@ struct ControlCenterOverlay: View {
     let onResetZoom: () -> Void
     let onNotice: (String) -> Void
 
-    @State private var confirmPowerAction: String?
-    @State private var confirmDisconnect = false
+    @State private var confirmPowerAction: String? = nil
+
+    private var isScreenTouchTabSelected: Bool {
+        controlMode.isScreenTouchFamily
+    }
+
+    private var tabletTouchEnabled: Bool {
+        controlMode == .tabletTouch
+    }
 
     var body: some View {
-        GeometryReader { geo in
-            let isPortrait = geo.size.height > geo.size.width
-            let alignment: Alignment = isPortrait ? .bottom : (anchorOnRight ? .trailing : .leading)
+        VStack(spacing: 0) {
+            if let page = activePage {
+                subpageHeader(title: page.rawValue)
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(spacing: 12) {
+                        switch page {
+                        case .quality: qualitySubpage
+                        case .screen: screenSubpage
+                        case .peripherals: peripheralsSubpage
+                        case .security: securitySubpage
+                        case .tools: toolsSubpage
+                        case .more: moreSubpage
+                        case .systemShortcuts: systemShortcutsSubpage
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.top, 10)
+                    .padding(.bottom, 22)
+                }
+            } else {
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        // 1. Conditional Security Alert Banner
+                        if privacyMode == "off" {
+                            Button {
+                                StrataHaptics.light()
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    activePage = .security
+                                }
+                            } label: {
+                                HStack(spacing: 7) {
+                                    Image(systemName: "exclamationmark.shield.fill")
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundStyle(Color(red: 0.96, green: 0.68, blue: 0.22))
+                                    Text("隐私安全状态需关注")
+                                        .font(.system(size: 13.5, weight: .semibold))
+                                        .foregroundStyle(Color(red: 0.98, green: 0.72, blue: 0.26))
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(Color(red: 0.96, green: 0.68, blue: 0.22).opacity(0.75))
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .background(
+                                    Color(red: 0.96, green: 0.64, blue: 0.14).opacity(0.12),
+                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
 
-            ZStack(alignment: alignment) {
-                Color.black.opacity(0.32)
-                    .ignoresSafeArea()
-                    .contentShape(Rectangle())
-                    .onTapGesture { closePanel() }
+                        // 2. Horizontal-Scroll 7 Function Tiles (matches user's UU screenshots 1-3!)
+                        topTilesScrollRow
 
-                floatingCard(geo: geo, isPortrait: isPortrait)
-                    .padding(.top, max(10, geo.safeAreaInsets.top + 4))
-                    .padding(.bottom, max(10, geo.safeAreaInsets.bottom + 4))
-                    .padding(.leading, max(10, geo.safeAreaInsets.leading + 4))
-                    .padding(.trailing, max(10, geo.safeAreaInsets.trailing + 4))
-                    .transition(
-                        isPortrait
-                            ? .move(edge: .bottom).combined(with: .opacity)
-                            : .move(edge: anchorOnRight ? .trailing : .leading).combined(with: .opacity)
-                    )
+                        // 3. `操作` Section
+                        Text("操作")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.62))
+                            .padding(.leading, 4)
+                            .padding(.top, 2)
+
+                        // 3a. Standalone `[A] 启用按键映射` Card
+                        keymapToggleCard
+
+                        // 3b. Connected Dual-Tab Card `[ 屏幕触控 | 鼠标指针 ]`
+                        connectedModeTabCard
+
+                        // 4. Grouped 6-Row Menu Card (matches user's UU screenshot 4!)
+                        groupedSixRowCard
+
+                        // 5. Separate Bottom Card: `系统快捷操作`
+                        systemShortcutsEntryCard
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.top, isPortraitSheet ? 10 : 14)
+                    .padding(.bottom, 24)
+                }
             }
         }
-        .alert("确认退出当前远控？", isPresented: $confirmDisconnect) {
-            Button("确认断开连接", role: .destructive) { onDisconnect() }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("断开后「\(host.name)」电脑将继续留在设备列表中，下次可一键重连。")
-        }
-        .alert("确认执行远程电源操作？", isPresented: Binding(
+        .frame(maxWidth: isPortraitSheet ? .infinity : 306)
+        .frame(maxHeight: isPortraitSheet ? 520 : .infinity)
+        .strataLiquidGlass(
+            cornerRadius: isPortraitSheet ? 22 : 18,
+            tint: Color(red: 0.08, green: 0.09, blue: 0.12).opacity(0.35),
+            interactive: false,
+            dark: true,
+            shadowRadius: 20
+        )
+        .environment(\.colorScheme, .dark)
+        .alert("确认执行电脑电源操作？", isPresented: Binding(
             get: { confirmPowerAction != nil },
             set: { if !$0 { confirmPowerAction = nil } }
         )) {
-            Button("确认执行", role: .destructive) {
+            Button("取消", role: .cancel) { confirmPowerAction = nil }
+            Button(confirmPowerAction == "restart" ? "立即重启" : "立即关机", role: .destructive) {
                 if let act = confirmPowerAction {
                     session.sendPowerAction(act)
-                    confirmPowerAction = nil
-                    isPresented = false
+                    onNotice(act == "restart" ? "已发送重启指令（3秒后生效）" : "已发送关机指令（3秒后生效）")
                 }
+                confirmPowerAction = nil
             }
-            Button("取消", role: .cancel) { confirmPowerAction = nil }
         } message: {
-            Text(confirmPowerAction == "shutdown" ? "将立即关闭远程 Windows 电脑。" : "将立即重启远程 Windows 电脑。")
+            Text(confirmPowerAction == "restart" ? "被控 Windows 电脑将在 3 秒后重启，未保存的数据可能丢失。" : "被控 Windows 电脑将在 3 秒后关闭，未保存的数据可能丢失。")
         }
     }
 
-    private func closePanel() {
-        StrataHaptics.light()
-        withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
-            isPresented = false
-        }
-    }
+    // MARK: - Top 7 Horizontal Function Tiles
 
-    private func floatingCard(geo: GeometryProxy, isPortrait: Bool) -> some View {
-        let cardWidth: CGFloat = isPortrait
-            ? min(geo.size.width - 20, 384)
-            : min(352, max(316, geo.size.width * 0.44))
-        let fixedChromeHeight: CGFloat = activeSubpage == nil ? 122 : 174
-        let maxBodyHeight: CGFloat = isPortrait
-            ? min(geo.size.height * 0.58, 460)
-            : max(100, geo.size.height - geo.safeAreaInsets.top - geo.safeAreaInsets.bottom - fixedChromeHeight)
-
-        return VStack(spacing: 0) {
-            if isPortrait {
-                Capsule()
-                    .fill(Color.white.opacity(0.32))
-                    .frame(width: 38, height: 4)
-                    .padding(.top, 8)
-                    .padding(.bottom, 4)
-            }
-
-            headerBar
-            Divider().overlay(Color.white.opacity(0.1))
-
-            if let sub = activeSubpage {
-                subpageNavPills(current: sub)
-                Divider().overlay(Color.white.opacity(0.08))
-                ScrollView(showsIndicators: false) {
-                    subpageContent(sub)
-                        .padding(14)
-                }
-                .frame(maxHeight: maxBodyHeight)
-            } else {
-                ScrollView(showsIndicators: false) {
-                    rootLayer
-                        .padding(14)
-                }
-                .frame(maxHeight: maxBodyHeight)
-
-            }
-
-            Divider().overlay(Color.white.opacity(0.08))
-            Button {
-                StrataHaptics.medium()
-                confirmDisconnect = true
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "power")
-                        .font(.system(size: 13, weight: .bold))
-                    Text("断开远程连接")
-                        .font(.system(size: 13.5, weight: .bold))
-                }
-                .frame(maxWidth: .infinity)
-                .frame(height: 44)
-                .background(LumaTheme.dangerRed.opacity(0.22), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .foregroundStyle(Color(red: 1.0, green: 0.45, blue: 0.45))
-            }
-            .buttonStyle(.plain)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-        }
-        .frame(width: cardWidth)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .environment(\.colorScheme, .dark)
-        .overlay(
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .stroke(Color.white.opacity(0.16), lineWidth: 1)
-        )
-        .shadow(color: .black.opacity(0.48), radius: 24, y: 8)
-    }
-
-    // MARK: - Header
-    private var headerBar: some View {
-        HStack(spacing: 8) {
-            if activeSubpage != nil {
-                Button {
-                    StrataHaptics.light()
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        activeSubpage = nil
-                    }
-                } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 44, height: 36)
-                        .background(Color.white.opacity(0.12), in: Capsule())
-                }
-            } else {
-                Circle()
-                    .fill(session.stats.rttMs < 25 ? LumaTheme.onlineGreen : LumaTheme.warnAmber)
-                    .frame(width: 8, height: 8)
-            }
-
-            VStack(alignment: .leading, spacing: 1) {
-                Text(activeSubpage?.rawValue ?? host.name)
-                    .font(.system(size: 14.5, weight: .bold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                Text("\(session.activeRouteLabel) · \(Int(session.stats.rttMs))ms · \(Int(session.stats.fps)) FPS")
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.68))
-            }
-
-            Spacer(minLength: 4)
-
-            Button { closePanel() } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 12.5, weight: .bold))
-                    .foregroundStyle(.white.opacity(0.8))
-                    .frame(width: 36, height: 36)
-                    .background(Color.white.opacity(0.1), in: Circle())
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-    }
-
-    // MARK: - UU-Aligned Layer 1: Top 4 Quick Tiles + Direct Control Mode + Clean Subpage Rows
-    private var rootLayer: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            // 1. UU Top 4 Quick Action Tiles: 退出 / 旋转 / 全屏 / 声音
+    private var topTilesScrollRow: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                uuQuickTile(
-                    icon: "power",
-                    title: "退出",
+                quickSquareTile(
+                    icon: "rectangle.portrait.and.arrow.right",
+                    title: "退出远控",
                     active: false,
-                    tint: LumaTheme.dangerRed
+                    destructive: true
                 ) {
                     StrataHaptics.medium()
-                    confirmDisconnect = true
+                    onDisconnect()
                 }
 
-                uuQuickTile(
-                    icon: orientation.isLandscape ? "iphone" : "iphone.landscape",
-                    title: "旋转",
+                quickSquareTile(
+                    icon: "rotate.right",
+                    title: "旋转屏幕",
                     active: false
                 ) {
                     StrataHaptics.light()
                     orientation.toggleLandscapePortrait()
-                    isPresented = false
                 }
 
-                uuQuickTile(
-                    icon: fillScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
-                    title: fillScreen ? "原比例" : "全屏",
-                    active: fillScreen
-                ) {
-                    StrataHaptics.selection()
-                    fillScreen.toggle()
-                    appState.updatePerHostPreference(hostId: host.id) { $0.fillScreen = fillScreen }
-                }
-
-                uuQuickTile(
+                quickSquareTile(
                     icon: audioMutedLocal ? "speaker.slash.fill" : "speaker.wave.2.fill",
-                    title: audioMutedLocal ? "已静音" : "声音",
+                    title: "声音",
                     active: !audioMutedLocal
                 ) {
                     StrataHaptics.light()
                     audioMutedLocal.toggle()
                     session.setLocalAudioMuted(audioMutedLocal)
+                    onNotice(audioMutedLocal ? "已静音本机声音" : "已恢复远端声音")
                 }
-            }
 
-            // 2. Primary Input Mode (Screen Touch vs Mouse Pointer)
-            sectionLabel("触控与操作方式")
-            HStack(spacing: 8) {
-                visualModeCard(
-                    mode: .directTouch,
-                    subtitle: "点手指下方的位置",
-                    graphic: "hand.tap.fill"
-                )
-                visualModeCard(
-                    mode: .trackpad,
-                    subtitle: "滑动移光标，轻点左键",
-                    graphic: "cursorarrow.motionlines"
-                )
-            }
-
-            // 3. Direct Toggles: Tablet Multi-Touch, Virtual Mouse, View-Only
-            VStack(spacing: 6) {
-                toggleRow("平板触控模式（原生多点）", isOn: Binding(
-                    get: { controlMode == .tabletTouch },
-                    set: { enabled in
-                        StrataHaptics.selection()
-                        controlMode = enabled ? .tabletTouch : .directTouch
-                        appState.updatePerHostPreference(hostId: host.id) { $0.controlModeRaw = controlMode.rawValue }
-                        onNotice(enabled ? "已开启平板原生多点触控（支持最多 10 指）" : "已切回屏幕触控")
+                // Real Bidirectional Microphone Tile (with live animated voice level!)
+                Button {
+                    StrataHaptics.light()
+                    let target = !session.micUplinkEnabled
+                    session.setMicUplinkEnabled(target)
+                    if !target {
+                        onNotice("已关闭麦克风")
                     }
-                ))
-
-                toggleRow("虚拟鼠标", isOn: Binding(
-                    get: { appState.preferences.showVirtualMouseButtons },
-                    set: setVirtualMouseEnabled
-                ))
-
-                toggleRow("仅观看（防误触锁定）", isOn: $viewOnly)
-            }
-
-            // 4. Clean UU Grouped Menu Rows
-            sectionLabel("更多设置与工具")
-            VStack(spacing: 1) {
-                uuMenuRow(icon: "sparkles.tv", title: "画质与帧率", detail: "\(Int(selectedBitrateMbps))M · \(selectedFps)Hz") {
-                    activeSubpage = .display
-                }
-                uuMenuRow(icon: "rectangle.landscape.rotate", title: "屏幕与缩放", detail: zoomScale > 1.05 ? String(format: "%.1fx", zoomScale) : (fillScreen ? "铺满" : "原比例")) {
-                    activeSubpage = .screen
-                }
-                uuMenuRow(icon: "keyboard", title: "键盘与输入法", detail: activeKeyboardMode == .hidden ? "已收起" : "已打开") {
-                    activeSubpage = .keyboard
-                }
-                uuMenuRow(icon: "gamecontroller", title: "按键映射与手柄", detail: showVirtualGamepad ? "已开启" : "未开启") {
-                    activeSubpage = .keymap
-                }
-                uuMenuRow(icon: "shield.lefthalf.filled", title: "声音与防窥安全", detail: privacyMode == "off" ? "正常" : "防窥中") {
-                    activeSubpage = .audioSecurity
-                }
-                uuMenuRow(icon: "folder.fill", title: "文件传输", detail: "收发文件") {
-                    isPresented = false
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { onOpenFileTransfer() }
-                }
-                uuMenuRow(icon: "wrench.and.screwdriver", title: "更多工具", detail: "小窗 / 截屏 / 终端 / 电源") {
-                    activeSubpage = .tools
-                }
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-        }
-    }
-
-    private func uuQuickTile(icon: String, title: String, active: Bool, tint: Color = LumaTheme.brandBlue, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            VStack(spacing: 5) {
-                Image(systemName: icon)
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(tint == LumaTheme.dangerRed ? Color(red: 1.0, green: 0.45, blue: 0.45) : (active ? LumaTheme.brandCyan : .white))
-                Text(title)
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.92))
-                    .lineLimit(1)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 10)
-            .background(
-                tint == LumaTheme.dangerRed
-                    ? LumaTheme.dangerRed.opacity(0.18)
-                    : (active ? LumaTheme.brandBlue.opacity(0.32) : Color.white.opacity(0.08)),
-                in: RoundedRectangle(cornerRadius: 13, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                    .stroke(active ? LumaTheme.brandCyan.opacity(0.45) : Color.white.opacity(0.08), lineWidth: 0.8)
-            )
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func uuMenuRow(icon: String, title: String, detail: String, action: @escaping () -> Void) -> some View {
-        Button {
-            StrataHaptics.light()
-            withAnimation(.easeInOut(duration: 0.16)) { action() }
-        } label: {
-            HStack(spacing: 10) {
-                Image(systemName: icon)
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(LumaTheme.brandCyan)
-                    .frame(width: 22)
-                Text(title)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white)
-                Spacer()
-                Text(detail)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.white.opacity(0.58))
-                    .lineLimit(1)
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.38))
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 11)
-            .background(Color.white.opacity(0.07))
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func categoryTile(_ cat: ControlSubpage, detail: String) -> some View {
-        Button {
-            StrataHaptics.light()
-            withAnimation(.easeInOut(duration: 0.18)) {
-                activeSubpage = cat
-            }
-        } label: {
-            HStack(spacing: 10) {
-                Image(systemName: cat.icon)
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(LumaTheme.brandCyan)
-                    .frame(width: 34, height: 34)
-                    .background(LumaTheme.brandBlue.opacity(0.22), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(cat.rawValue)
-                        .font(.system(size: 12.5, weight: .bold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                    Text(detail)
-                        .font(.system(size: 10))
-                        .foregroundStyle(.white.opacity(0.58))
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 2)
-            }
-            .padding(.horizontal, 10)
-            .frame(minHeight: 54)
-            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .stroke(Color.white.opacity(0.08), lineWidth: 1)
-            )
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func miniPill(icon: String, title: String, active: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                Image(systemName: icon).font(.system(size: 11, weight: .semibold))
-                Text(title).font(.system(size: 11, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.8)
-            }
-            .frame(maxWidth: .infinity)
-            .frame(minHeight: 40)
-            .padding(.horizontal, 6)
-            .background(active ? LumaTheme.brandBlue.opacity(0.38) : Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .stroke(active ? LumaTheme.brandBlue.opacity(0.7) : Color.clear, lineWidth: 1)
-            )
-            .foregroundStyle(.white.opacity(0.92))
-        }
-        .buttonStyle(.plain)
-    }
-
-    // MARK: - Layer 2: Horizontal Category Bar
-    private func subpageNavPills(current: ControlSubpage) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(ControlSubpage.allCases) { page in
-                    Button {
-                        StrataHaptics.selection()
-                        activeSubpage = page
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: page.icon).font(.system(size: 11))
-                            Text(page.rawValue).font(.system(size: 11.5, weight: .semibold))
+                } label: {
+                    VStack(spacing: 6) {
+                        ZStack {
+                            if session.micUplinkEnabled {
+                                Circle()
+                                    .fill(Color.white.opacity(0.22))
+                                    .frame(width: 28 + CGFloat(session.micInputLevel) * 14, height: 28 + CGFloat(session.micInputLevel) * 14)
+                                    .animation(.easeOut(duration: 0.08), value: session.micInputLevel)
+                            }
+                            Image(systemName: session.micUplinkEnabled ? "mic.fill" : "mic.slash.fill")
+                                .font(.system(size: 19, weight: .semibold))
                         }
-                        .padding(.horizontal, 11)
-                        .frame(height: 34)
-                        .background(current == page ? LumaTheme.brandBlue : Color.white.opacity(0.08), in: Capsule())
-                        .foregroundStyle(.white)
+                        .frame(height: 24)
+                        Text("麦克风")
+                            .font(.system(size: 11, weight: .medium))
+                            .lineLimit(1)
                     }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-        }
-    }
-
-    @ViewBuilder
-    private func subpageContent(_ sub: ControlSubpage) -> some View {
-        switch sub {
-        case .operation: operationPane
-        case .keyboard: keyboardPane
-        case .display: displayPane
-        case .screen: screenPane
-        case .keymap: keymapPane
-        case .audioSecurity: audioSecurityPane
-        case .tools: toolsPane
-        }
-    }
-
-    // MARK: - Category 1: 操控与指针（含图文双模式对比卡）
-    private var operationPane: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            sectionLabel("操作方式")
-
-            HStack(spacing: 8) {
-                visualModeCard(
-                    mode: .trackpad,
-                    subtitle: "移动光标，再点光标所在处",
-                    graphic: "cursorarrow.motionlines"
-                )
-                visualModeCard(
-                    mode: .directTouch,
-                    subtitle: "点手指下方的位置",
-                    graphic: "hand.tap.fill"
-                )
-            }
-
-            // Module D2: Windows Native Multi-Touch (Tablet Touch Mode)
-            VStack(alignment: .leading, spacing: 5) {
-                toggleRow("平板触控模式（原生多点）", isOn: Binding(
-                    get: { controlMode == .tabletTouch },
-                    set: { enabled in
-                        StrataHaptics.selection()
-                        controlMode = enabled ? .tabletTouch : .directTouch
-                        appState.updatePerHostPreference(hostId: host.id) { $0.controlModeRaw = controlMode.rawValue }
-                        onNotice(enabled ? "已开启平板原生多点触控（支持最多 10 指）" : "已切回屏幕触控")
-                    }
-                ))
-                Text("原生多指透传（绘图/触屏游戏）；管理员窗口需电脑端以管理员运行")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.white.opacity(0.55))
-                    .padding(.horizontal, 4)
-            }
-
-            toggleRow("虚拟鼠标", isOn: Binding(
-                get: { appState.preferences.showVirtualMouseButtons },
-                set: setVirtualMouseEnabled
-            ))
-            if appState.preferences.showVirtualMouseButtons, let reason = virtualMouseUnavailableReason {
-                Text(reason)
-                    .font(.caption)
-                    .foregroundStyle(.white.opacity(0.65))
-            }
-            if isIphonePortrait && controlMode == .trackpad {
-                toggleRow("竖屏触控板", isOn: Binding(
-                    get: { showPortraitTrackpadDrawer },
-                    set: { enabled in
-                        if enabled { activeKeyboardMode = .hidden }
-                        showPortraitTrackpadDrawer = enabled
-                        isPresented = false
-                    }
-                ))
-                .disabled(viewOnly)
-            }
-
-            Button {
-                StrataHaptics.selection()
-                controlMode = .gameMouse
-                appState.updatePerHostPreference(hostId: host.id) { $0.controlModeRaw = controlMode.rawValue }
-                onNotice("已切换为「游戏视角」相对鼠标控制")
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "scope")
-                        .font(.system(size: 14, weight: .semibold))
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("游戏视角锁定（FPS 射击适用）")
-                            .font(.system(size: 12, weight: .bold))
-                        Text("隐藏本地鼠标并 360° 自由转身")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.white.opacity(0.65))
-                    }
-                    Spacer()
-                    if controlMode == .gameMouse {
-                        Image(systemName: "checkmark.circle.fill").foregroundStyle(LumaTheme.brandCyan)
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
-                .background(
-                    controlMode == .gameMouse ? LumaTheme.brandBlue.opacity(0.38) : Color.white.opacity(0.08),
-                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                )
-                .foregroundStyle(.white)
-            }
-            .buttonStyle(.plain)
-
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text("指针滑动灵敏度").font(.caption).foregroundStyle(.white.opacity(0.8))
-                    Spacer()
-                    Text(String(format: "%.2fx", appState.preferences.pointerSensitivity))
-                        .font(.caption.monospacedDigit()).foregroundStyle(LumaTheme.brandCyan)
-                }
-                Slider(value: $appState.preferences.pointerSensitivity, in: 0.6...3.5, step: 0.05) { editing in
-                    if !editing { appState.savePreferences() }
-                }
-                .tint(LumaTheme.brandBlue)
-            }
-
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text("手机端光标大小").font(.caption).foregroundStyle(.white.opacity(0.8))
-                    Spacer()
-                    Text(String(format: "%.2fx", appState.preferences.cursorScale))
-                        .font(.caption.monospacedDigit()).foregroundStyle(LumaTheme.brandCyan)
-                }
-                Slider(value: $appState.preferences.cursorScale, in: 1.0...2.2, step: 0.05) { editing in
-                    if !editing { appState.savePreferences() }
-                }
-                .tint(LumaTheme.brandCyan)
-            }
-
-            toggleRow("仅观看防误触（锁定远程操作）", isOn: $viewOnly)
-            toggleRow("双指自然滚动方向", isOn: $appState.preferences.naturalScrolling)
-                .onChange(of: appState.preferences.naturalScrolling) { _ in appState.savePreferences() }
-            toggleRow("FPS 陀螺仪微调瞄准", isOn: $appState.preferences.gyroAimEnabled)
-                .onChange(of: appState.preferences.gyroAimEnabled) { _ in appState.savePreferences() }
-            toggleRow("外接键盘 fn 键映射为 Esc", isOn: $appState.preferences.fnMapsToEsc)
-                .onChange(of: appState.preferences.fnMapsToEsc) { _ in appState.savePreferences() }
-            toggleRow("Command 键映射为 Win 键", isOn: $appState.preferences.cmdMapsToWin)
-                .onChange(of: appState.preferences.cmdMapsToWin) { _ in appState.savePreferences() }
-        }
-    }
-
-    private var keyboardPane: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                Button {
-                    activeKeyboardMode = .nativeIme
-                    isPresented = false
-                } label: {
-                    Label("系统输入法", systemImage: "character.textbox")
-                        .font(.caption.bold())
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 44)
-                        .background(LumaTheme.brandBlue, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                        .foregroundStyle(.white)
-                }
-                Button {
-                    activeKeyboardMode = .pcFull
-                    isPresented = false
-                } label: {
-                    Label("Windows 键盘", systemImage: "keyboard")
-                        .font(.caption.bold())
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 44)
-                        .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                        .foregroundStyle(.white)
-                }
-            }
-            .disabled(viewOnly || session.state != .streaming)
-            if activeKeyboardMode != .hidden {
-                Button("收起键盘") {
-                    activeKeyboardMode = .hidden
-                    isPresented = false
-                }
-            }
-            if viewOnly {
-                Text("仅观看期间，远程键盘已停用。")
-                    .font(.caption)
-                    .foregroundStyle(.white.opacity(0.65))
-            }
-        }
-    }
-
-    private func setVirtualMouseEnabled(_ enabled: Bool) {
-        appState.preferences.showVirtualMouseButtons = enabled
-        appState.savePreferences()
-        if !enabled {
-            onNotice("已关闭虚拟鼠标")
-        } else if let reason = virtualMouseUnavailableReason {
-            onNotice(reason)
-        } else {
-            isPresented = false
-            onNotice("已开启虚拟鼠标")
-        }
-    }
-
-    private func visualModeCard(mode: TouchControlMode, subtitle: String, graphic: String) -> some View {
-        let active = controlMode == mode
-        return Button {
-            StrataHaptics.selection()
-            controlMode = mode
-            appState.updatePerHostPreference(hostId: host.id) { $0.controlModeRaw = mode.rawValue }
-            onNotice("已切换为「\(mode.displayName)」")
-        } label: {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Image(systemName: graphic)
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(active ? LumaTheme.brandCyan : .white.opacity(0.75))
-                    Spacer()
-                    if active {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 13))
-                            .foregroundStyle(LumaTheme.brandCyan)
-                    }
-                }
-                Text(mode.rawValue)
-                    .font(.system(size: 12.5, weight: .bold))
-                    .foregroundStyle(.white)
-                Text(subtitle)
-                    .font(.system(size: 9.5))
-                    .foregroundStyle(.white.opacity(0.65))
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(11)
-            .frame(maxWidth: .infinity, minHeight: 92, alignment: .topLeading)
-            .background(
-                active ? LumaTheme.brandBlue.opacity(0.32) : Color.white.opacity(0.08),
-                in: RoundedRectangle(cornerRadius: 13, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                    .stroke(active ? LumaTheme.brandCyan.opacity(0.75) : Color.white.opacity(0.08), lineWidth: 1.2)
-            )
-        }
-        .buttonStyle(.plain)
-    }
-
-    // MARK: - Category 2: 画质与流畅度
-    private var displayPane: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            sectionLabel("画质档位")
-            HStack(spacing: 6) {
-                ForEach(QualityPreset.allCases) { q in
-                    let active = appState.preferences.qualityPreset == q
-                    Button(q.rawValue) {
-                        StrataHaptics.selection()
-                        appState.preferences.qualityPreset = q
-                        selectedBitrateMbps = Double(q.defaultBitrateKbps) / 1000.0
-                        session.updateQuality(bitrateKbps: q.defaultBitrateKbps)
-                        appState.savePreferences()
-                        appState.updatePerHostPreference(hostId: host.id) { $0.bitrateMbps = selectedBitrateMbps }
-                    }
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 38)
-                    .background(active ? LumaTheme.brandBlue : Color.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .frame(width: 66, height: 64)
+                    .background(
+                        session.micUplinkEnabled
+                            ? Color(red: 0.16, green: 0.49, blue: 1.0)
+                            : Color.white.opacity(0.14),
+                        in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    )
                     .foregroundStyle(.white)
                 }
-            }
+                .buttonStyle(.plain)
 
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text("传输码率上限").font(.caption).foregroundStyle(.white.opacity(0.8))
-                    Spacer()
-                    Text("\(Int(selectedBitrateMbps)) Mbps").font(.caption.monospacedDigit()).foregroundStyle(LumaTheme.brandCyan)
-                }
-                Slider(value: $selectedBitrateMbps, in: 3...100, step: 1) { editing in
-                    if !editing {
-                        session.updateQuality(bitrateKbps: UInt32(selectedBitrateMbps * 1000))
-                        appState.updatePerHostPreference(hostId: host.id) { $0.bitrateMbps = selectedBitrateMbps }
-                    }
-                }
-                .tint(LumaTheme.brandBlue)
-            }
-
-            sectionLabel("帧率上限")
-            HStack(spacing: 6) {
-                ForEach([UInt32(30), 60, 90, 120, 144], id: \.self) { fps in
-                    Button("\(fps)") {
-                        StrataHaptics.selection()
-                        selectedFps = fps
-                        session.updateQuality(fps: fps)
-                        appState.updatePerHostPreference(hostId: host.id) { $0.fps = fps }
-                    }
-                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 38)
-                    .background(selectedFps == fps ? LumaTheme.brandBlue : Color.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    .foregroundStyle(.white)
-                }
-            }
-
-            sectionLabel("画面节奏与色彩增强")
-            HStack(spacing: 8) {
-                ForEach(FramePacingMode.allCases) { mode in
-                    pillButton(title: mode.rawValue, active: appState.preferences.framePacingMode == mode) {
-                        StrataHaptics.selection()
-                        appState.preferences.framePacingMode = mode
-                        appState.savePreferences()
-                        onNotice("已切换为「\(mode.rawValue)」")
-                    }
-                }
-            }
-
-            toggleRow("原画全彩输出（色彩更饱满）", isOn: $appState.preferences.fullRangeSdr)
-                .onChange(of: appState.preferences.fullRangeSdr) { enabled in
-                    appState.savePreferences()
-                    session.updateFullRangeSdr(enabled)
-                    onNotice(enabled ? "已开启原画全彩输出" : "已切回标准色彩范围")
+                quickSquareTile(
+                    icon: viewOnly ? "eye.fill" : "eye",
+                    title: "仅观看",
+                    active: viewOnly
+                ) {
+                    StrataHaptics.light()
+                    viewOnly.toggle()
+                    onNotice(viewOnly ? "已开启仅观看（防误触锁定输入）" : "已恢复远程操控")
                 }
 
-            if session.hostCapabilities?.supportsHdr10 == true {
-                toggleRow("HDR 高动态光影（游戏亮部更通透）", isOn: $appState.preferences.hdrEnabled)
-                    .onChange(of: appState.preferences.hdrEnabled) { enabled in
-                        if enabled { appState.preferences.trueColor444 = false }
-                        appState.savePreferences()
-                        session.updateColorMode(hdr10: enabled, yuv444: appState.preferences.trueColor444)
-                        onNotice(enabled ? "已开启 HDR 高动态光影" : "已切回标准动态范围")
-                    }
-            }
-
-            if session.hostCapabilities?.supportsYuv444 == true {
-                toggleRow("文字超清锐利模式（写代码/办公推荐）", isOn: $appState.preferences.trueColor444)
-                    .onChange(of: appState.preferences.trueColor444) { enabled in
-                        if enabled { appState.preferences.hdrEnabled = false }
-                        appState.savePreferences()
-                        session.updateColorMode(hdr10: appState.preferences.hdrEnabled, yuv444: enabled)
-                        onNotice(enabled ? "已开启文字超清锐利模式" : "已切回常规流畅编码")
-                    }
-            }
-        }
-    }
-
-    // MARK: - Category 3: 屏幕与多显示
-    private var screenPane: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            sectionLabel("画面比例与裁剪")
-            HStack(spacing: 8) {
-                pillButton(title: "完整显示不裁剪", active: !fillScreen) {
-                    fillScreen = false
-                    appState.updatePerHostPreference(hostId: host.id) { $0.fillScreen = false }
-                }
-                pillButton(title: "铺满全屏去黑边", active: fillScreen) {
-                    fillScreen = true
-                    appState.updatePerHostPreference(hostId: host.id) { $0.fillScreen = true }
-                }
-            }
-
-            sectionLabel("屏幕旋转与方向锁")
-            HStack(spacing: 8) {
-                pillButton(
-                    title: orientation.isLandscape ? "切竖屏" : "切横屏",
+                quickSquareTile(
+                    icon: "pip.enter",
+                    title: "小窗模式",
                     active: false
                 ) {
                     StrataHaptics.light()
-                    orientation.toggleLandscapePortrait()
                     isPresented = false
+                    onTogglePiP()
                 }
-                pillButton(title: "旋转 180°", active: false) {
-                    StrataHaptics.light()
-                    orientation.flipLandscape180()
-                    onNotice("已翻转横屏方向 180°")
-                    isPresented = false
-                }
-                pillButton(
-                    title: orientation.isLocked ? "已锁方向" : "锁定方向",
-                    active: orientation.isLocked
+
+                quickSquareTile(
+                    icon: fillScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                    title: "全屏窗口",
+                    active: fillScreen
                 ) {
-                    StrataHaptics.selection()
-                    orientation.toggleOrientationLock()
-                    onNotice(orientation.isLocked ? "已锁定当前屏幕方向" : "已恢复跟随重力旋转")
+                    StrataHaptics.light()
+                    fillScreen.toggle()
+                    onNotice(fillScreen ? "已铺满屏幕显示" : "已恢复原始比例")
                 }
             }
-
-            if session.displays.count > 1 {
-                sectionLabel("切换电脑显示器")
-                VStack(spacing: 7) {
-                    ForEach(session.displays) { d in
-                        pillButton(title: "显示器 \(d.index + 1)（\(d.width)×\(d.height)）", active: session.activeDisplayIndex == d.index) {
-                            session.switchDisplay(index: d.index)
-                        }
-                    }
-                }
-            } else {
-                Text("当前电脑仅接入 1 块显示器")
-                    .font(.caption)
-                    .foregroundStyle(.white.opacity(0.6))
-            }
+            .padding(.horizontal, 1)
         }
     }
 
-    // MARK: - Category 4: 游戏键位
-    private var keymapPane: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            toggleRow("显示屏幕虚拟游戏按键", isOn: $showVirtualGamepad)
-
-            sectionLabel("游戏键位方案")
-            VStack(spacing: 7) {
-                ForEach(profileStore.profiles.indices, id: \.self) { idx in
-                    let p = profileStore.profiles[idx]
-                    Button {
-                        StrataHaptics.selection()
-                        profileStore.selectedIndex = idx
-                        showVirtualGamepad = true
-                        appState.updatePerHostPreference(hostId: host.id) { $0.keymapProfileName = p.name }
-                    } label: {
-                        HStack {
-                            Text(p.name).font(.subheadline.weight(.semibold))
-                            Spacer()
-                            if profileStore.selectedIndex == idx {
-                                Image(systemName: "checkmark.circle.fill").foregroundStyle(LumaTheme.brandCyan)
-                            }
-                        }
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 44)
-                        .background(Color.white.opacity(profileStore.selectedIndex == idx ? 0.16 : 0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .foregroundStyle(.white)
-                    }
-                }
-            }
-
-            Button {
-                showVirtualGamepad = true
-                editVirtualGamepad = true
-                isPresented = false
-            } label: {
-                Label("自定义按键位置、大小与连发", systemImage: "hand.draw.fill")
-                    .font(.subheadline.bold())
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 44)
-                    .background(LumaTheme.brandBlue, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    .foregroundStyle(.white)
-            }
-        }
-    }
-
-    // MARK: - Category 5: 声音与安全防窥
-    private var audioSecurityPane: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            sectionLabel("声音开关")
-            toggleRow("手机/平板端静音", isOn: $audioMutedLocal)
-                .onChange(of: audioMutedLocal) { muted in
-                    session.setLocalAudioMuted(muted)
-                }
-            toggleRow("远控时电脑自动静音不外放", isOn: $hostMuteEnabled)
-                .onChange(of: hostMuteEnabled) { mute in
-                    session.setHostMute(mute)
-                }
-            toggleRow("开启麦克风语音发言（实时回传电脑）", isOn: Binding(
-                get: { session.micUplinkEnabled },
-                set: { enabled in
-                    session.setMicUplinkEnabled(enabled)
-                    onNotice(enabled ? "已开启麦克风语音回传" : "已关闭麦克风语音回传")
-                }
-            ))
-
-            sectionLabel("电脑屏幕防窥保护（零黑屏安全）")
-            HStack(spacing: 8) {
-                pillButton(title: "不启用", active: privacyMode == "off") {
-                    privacyMode = "off"
-                    session.setPrivacyMode("off")
-                }
-                pillButton(title: "纯黑防窥", active: privacyMode == "black") {
-                    privacyMode = "black"
-                    session.setPrivacyMode("black")
-                }
-                pillButton(title: "隐私屏保", active: privacyMode == "wallpaper") {
-                    privacyMode = "wallpaper"
-                    session.setPrivacyMode("wallpaper")
-                }
-            }
-
-            sectionLabel("远程电源管理")
-            HStack(spacing: 8) {
-                Button {
-                    session.lockRemotePC()
-                    isPresented = false
-                } label: {
-                    Label("锁屏", systemImage: "lock.fill")
-                        .font(.caption.bold())
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 44)
-                        .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .foregroundStyle(.white)
-                }
-
-                Button { confirmPowerAction = "restart" } label: {
-                    Label("重启", systemImage: "arrow.clockwise")
-                        .font(.caption.bold())
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 44)
-                        .background(LumaTheme.warnAmber.opacity(0.25), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .foregroundStyle(LumaTheme.warnAmber)
-                }
-
-                Button { confirmPowerAction = "shutdown" } label: {
-                    Label("关机", systemImage: "power")
-                        .font(.caption.bold())
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 44)
-                        .background(LumaTheme.dangerRed.opacity(0.25), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .foregroundStyle(LumaTheme.dangerRed)
-                }
-            }
-        }
-    }
-
-    // MARK: - Category 6: 工具与界面偏好
-    private var toolsPane: some View {
-        VStack(alignment: .leading, spacing: 11) {
-            sectionLabel("实用工具")
-            toolActionRow(icon: "folder.fill", tint: LumaTheme.brandBlue, title: "跨端文件传输", subtitle: "双向浏览、下载与上传文件") {
-                isPresented = false
-                onOpenFileTransfer()
-            }
-            toolActionRow(icon: "terminal.fill", tint: LumaTheme.brandCyan, title: "远程命令行终端", subtitle: "轻流量直连电脑终端") {
-                isPresented = false
-                onOpenTerminal()
-            }
-            toolActionRow(icon: "camera.viewfinder", tint: .green, title: "高清截图存相册", subtitle: "抓取纯净电脑画面，不含悬浮球") {
-                isPresented = false
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { onCaptureScreenshot() }
-            }
-            toolActionRow(icon: "doc.on.clipboard", tint: .orange, title: "立即同步剪贴板", subtitle: "将本机复制的文字与图片传到电脑") {
-                guard !viewOnly, session.state == .streaming else { return }
-                session.sendClipboardFromiPad()
-                onNotice("已将本机剪贴板同步到电脑")
-            }
-            .disabled(viewOnly || session.state != .streaming)
-            toolActionRow(icon: "macwindow.on.rectangle", tint: LumaTheme.brandCyan, title: "显示桌面（Win + D）", subtitle: "快速最小化或恢复所有窗口，不退出远控") {
-                guard !viewOnly, session.state == .streaming else { return }
-                session.sendShowDesktop()
-                isPresented = false
-            }
-            .disabled(viewOnly || session.state != .streaming)
-            toolActionRow(icon: "rectangle.3.group", tint: LumaTheme.brandBlue, title: "展示所有窗口（Win + Tab）", subtitle: "打开 Windows 任务视图切换应用") {
-                guard !viewOnly, session.state == .streaming else { return }
-                session.sendTaskView()
-                isPresented = false
-            }
-            .disabled(viewOnly || session.state != .streaming)
-            toolActionRow(icon: "exclamationmark.shield", tint: LumaTheme.dangerRed, title: "发送 Ctrl + Alt + Del", subtitle: "打开安全选项与任务管理器") {
-                guard !viewOnly, session.state == .streaming else { return }
-                session.sendCtrlAltDel()
-                isPresented = false
-            }
-            .disabled(viewOnly || session.state != .streaming)
-
-            Divider().overlay(Color.white.opacity(0.1)).padding(.vertical, 2)
-
-            sectionLabel("悬浮球与状态栏")
-            toggleRow("顶部实时网速延迟浮窗", isOn: $showStatsOverlay)
-                .onChange(of: showStatsOverlay) { val in
-                    appState.preferences.showStatsOverlay = val
-                    appState.savePreferences()
-                }
-            toggleRow("悬浮球 3 秒静置自动隐身", isOn: $appState.preferences.autoDimFloatingBall)
-                .onChange(of: appState.preferences.autoDimFloatingBall) { _ in appState.savePreferences() }
-            toggleRow("全屏时收缩为极细侧边条", isOn: $hideBallInFullscreen)
-                .onChange(of: hideBallInFullscreen) { val in
-                    appState.preferences.hideBallInFullscreen = val
-                    appState.savePreferences()
-                }
-        }
-    }
-
-    // MARK: - Helpers
-    private func sectionLabel(_ text: String) -> some View {
-        Text(text)
-            .font(.system(size: 11.5, weight: .bold))
-            .foregroundStyle(.white.opacity(0.62))
-    }
-
-    private func pillButton(title: String, active: Bool, action: @escaping () -> Void) -> some View {
+    private func quickSquareTile(
+        icon: String,
+        title: String,
+        active: Bool,
+        destructive: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
         Button(action: action) {
-            Text(title)
-                .font(.system(size: 12, weight: .semibold))
-                .frame(maxWidth: .infinity)
-                .frame(minHeight: 40)
-                .background(active ? LumaTheme.brandBlue : Color.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .foregroundStyle(.white)
-        }
-    }
-
-    private func toggleRow(_ title: String, isOn: Binding<Bool>) -> some View {
-        Toggle(title, isOn: isOn)
-            .font(.system(size: 13, weight: .medium))
-            .foregroundStyle(.white)
-            .tint(LumaTheme.brandBlue)
-            .frame(minHeight: 38)
-    }
-
-    private func toolActionRow(icon: String, tint: Color, title: String, subtitle: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 11) {
+            VStack(spacing: 6) {
                 Image(systemName: icon)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 36, height: 36)
-                    .background(tint.opacity(0.85), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
-                    Text(subtitle).font(.system(size: 10.5)).foregroundStyle(.white.opacity(0.62))
-                }
-                Spacer()
-                Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.white.opacity(0.45))
+                    .font(.system(size: 19, weight: .semibold))
+                    .frame(height: 24)
+                Text(title)
+                    .font(.system(size: 11, weight: .medium))
+                    .lineLimit(1)
             }
-            .padding(9)
-            .frame(minHeight: 52)
-            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .frame(width: 66, height: 64)
+            .background(
+                active
+                    ? Color(red: 0.16, green: 0.49, blue: 1.0)
+                    : (destructive ? Color(red: 0.85, green: 0.24, blue: 0.24).opacity(0.32) : Color.white.opacity(0.14)),
+                in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+            )
+            .foregroundStyle(destructive ? Color(red: 1.0, green: 0.52, blue: 0.52) : .white)
         }
         .buttonStyle(.plain)
+    }
+
+    // MARK: - Keymap Card
+
+    private var keymapToggleCard: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(Color.white.opacity(0.72), lineWidth: 1.4)
+                        .frame(width: 22, height: 22)
+                    Text("A")
+                        .font(.system(size: 12, weight: .bold, design: .rounded))
+                        .foregroundStyle(.white)
+                }
+
+                Text("启用按键映射")
+                    .font(.system(size: 14.5, weight: .medium))
+                    .foregroundStyle(.white)
+
+                Spacer()
+
+                Toggle("", isOn: Binding(
+                    get: { showVirtualGamepad },
+                    set: { enabled in
+                        StrataHaptics.selection()
+                        showVirtualGamepad = enabled
+                        if enabled && controlMode == .tabletTouch {
+                            // Mutually exclusive with tablet native multi-touch (matches UU)
+                            controlMode = .directTouch
+                            onNotice("已开启按键映射（自动关闭平板触控模式）")
+                        } else if !enabled {
+                            editVirtualGamepad = false
+                        }
+                    }
+                ))
+                .labelsHidden()
+                .tint(Color(red: 0.16, green: 0.49, blue: 1.0))
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+
+            if showVirtualGamepad {
+                Divider().overlay(Color.white.opacity(0.10))
+                HStack {
+                    Text("方案：\(profileStore.currentProfile.name)")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.white.opacity(0.68))
+                    Spacer()
+                    Button {
+                        StrataHaptics.light()
+                        editVirtualGamepad = true
+                        isPresented = false
+                    } label: {
+                        Text("编辑键位 ›")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Color(red: 0.32, green: 0.65, blue: 1.0))
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+            }
+        }
+        .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    // MARK: - Connected Dual-Tab Card `[ 屏幕触控 | 鼠标指针 ]`
+
+    private var connectedModeTabCard: some View {
+        VStack(spacing: 0) {
+            // Top Connected Dual-Tab Header
+            HStack(spacing: 0) {
+                modeTabHeaderButton(
+                    title: "屏幕触控",
+                    selected: isScreenTouchTabSelected
+                ) {
+                    StrataHaptics.selection()
+                    if !isScreenTouchTabSelected {
+                        controlMode = .directTouch
+                        onNotice("已切换至屏幕触控（隐藏桌面指针）")
+                    }
+                }
+
+                modeTabHeaderButton(
+                    title: "鼠标指针",
+                    selected: !isScreenTouchTabSelected
+                ) {
+                    StrataHaptics.selection()
+                    if isScreenTouchTabSelected || controlMode == .gameMouse {
+                        controlMode = .trackpad
+                        onNotice("已切换至鼠标指针（显示桌面指针）")
+                    }
+                }
+            }
+            .padding(3)
+            .background(Color.black.opacity(0.24))
+
+            // Nested Body Swaps Dynamically Based on Active Tab
+            if isScreenTouchTabSelected {
+                VStack(spacing: 0) {
+                    // Nested Row 1: 平板触控模式
+                    HStack(alignment: .center, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("平板触控模式")
+                                .font(.system(size: 14.5, weight: .medium))
+                                .foregroundStyle(.white)
+                            Text("支持多点触控，建议玩原神、杀戮尖塔等游戏触屏版时开启。")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.white.opacity(0.56))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 6)
+                        Toggle("", isOn: Binding(
+                            get: { tabletTouchEnabled },
+                            set: { on in
+                                StrataHaptics.selection()
+                                if on {
+                                    if showVirtualGamepad {
+                                        showVirtualGamepad = false
+                                        editVirtualGamepad = false
+                                    }
+                                    controlMode = .tabletTouch
+                                    onNotice("已开启平板原生 10 指触控")
+                                } else {
+                                    controlMode = .directTouch
+                                }
+                            }
+                        ))
+                        .labelsHidden()
+                        .tint(Color(red: 0.16, green: 0.49, blue: 1.0))
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+
+                    Divider()
+                        .overlay(Color.white.opacity(0.10))
+                        .padding(.horizontal, 14)
+
+                    // Nested Row 2: 虚拟鼠标 (Silhouette Mouse with attached top white arrow)
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("虚拟鼠标")
+                                .font(.system(size: 14.5, weight: .medium))
+                                .foregroundStyle(.white)
+                            Text("悬浮透明鼠标轮廓，拖动即精准指点与滚动")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.white.opacity(0.50))
+                        }
+                        Spacer(minLength: 6)
+                        Toggle("", isOn: Binding(
+                            get: { appState.preferences.showVirtualMouseButtons },
+                            set: { on in
+                                StrataHaptics.selection()
+                                appState.preferences.showVirtualMouseButtons = on
+                                appState.savePreferences()
+                                if on && controlMode == .tabletTouch {
+                                    controlMode = .directTouch
+                                }
+                            }
+                        ))
+                        .labelsHidden()
+                        .tint(Color(red: 0.16, green: 0.49, blue: 1.0))
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                }
+            } else {
+                // `鼠标指针` Tab Nested Body: `显示鼠标按键` (renders 2 floating circular L/R buttons)
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("显示鼠标按键")
+                            .font(.system(size: 14.5, weight: .medium))
+                            .foregroundStyle(.white)
+                        Text("屏幕悬浮双圆形左右键，支持左手按住左键、右手滑屏框选")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.white.opacity(0.54))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 6)
+                    Toggle("", isOn: Binding(
+                        get: { appState.preferences.showFloatingMouseButtons },
+                        set: { on in
+                            StrataHaptics.selection()
+                            appState.preferences.showFloatingMouseButtons = on
+                            appState.savePreferences()
+                        }
+                    ))
+                    .labelsHidden()
+                    .tint(Color(red: 0.16, green: 0.49, blue: 1.0))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 14)
+            }
+        }
+        .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    private func modeTabHeaderButton(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 3) {
+                Text(title)
+                    .font(.system(size: 13.5, weight: selected ? .bold : .medium))
+                    .foregroundStyle(selected ? .white : .white.opacity(0.66))
+                Capsule()
+                    .fill(selected ? Color.white : Color.clear)
+                    .frame(width: 14, height: 2.2)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 40)
+            .background(
+                selected ? Color(red: 0.16, green: 0.49, blue: 1.0) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Grouped 6-Row Menu Card & Separate System Shortcuts Card (User Screenshot #4)
+
+    private var groupedSixRowCard: some View {
+        VStack(spacing: 0) {
+            menuNavRow(icon: "photo.on.rectangle.angled", title: "画质", badge: "\(selectedFps)Hz", page: .quality)
+            rowDivider
+            menuNavRow(icon: "rectangle.on.rectangle", title: "屏幕", badge: session.displays.count > 1 ? "\(session.displays.count)屏" : nil, page: .screen)
+            rowDivider
+            menuNavRow(icon: "cable.connector", title: "外设", badge: appState.preferences.applePencilPenEnabled ? "笔压感" : nil, page: .peripherals)
+            rowDivider
+            menuNavRow(
+                icon: "shield.lefthalf.filled",
+                title: "安全",
+                badge: privacyMode == "off" ? "需关注" : "已防护",
+                tint: privacyMode == "off" ? Color(red: 0.96, green: 0.68, blue: 0.22) : .white,
+                page: .security
+            )
+            rowDivider
+            menuNavRow(icon: "shippingbox", title: "工具", badge: nil, page: .tools)
+            rowDivider
+            menuNavRow(icon: "square.grid.2x2", title: "更多", badge: nil, page: .more)
+        }
+        .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    private var systemShortcutsEntryCard: some View {
+        menuNavRow(
+            icon: "square.grid.2x2.fill",
+            title: "系统快捷操作",
+            badge: nil,
+            page: .systemShortcuts
+        )
+        .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    private var rowDivider: some View {
+        Divider()
+            .overlay(Color.white.opacity(0.10))
+            .padding(.leading, 44)
+            .padding(.trailing, 14)
+    }
+
+    private func menuNavRow(
+        icon: String,
+        title: String,
+        badge: String?,
+        tint: Color = .white,
+        page: ControlSubpage
+    ) -> some View {
+        Button {
+            StrataHaptics.light()
+            withAnimation(.easeInOut(duration: 0.18)) {
+                activePage = page
+            }
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(tint)
+                    .frame(width: 22)
+                Text(title)
+                    .font(.system(size: 14.5, weight: .medium))
+                    .foregroundStyle(tint)
+                Spacer()
+                if let badge = badge {
+                    Text(badge)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(tint == .white ? .white.opacity(0.55) : tint)
+                }
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.38))
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 48)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Subpage Header
+
+    private func subpageHeader(title: String) -> some View {
+        HStack(spacing: 8) {
+            Button {
+                StrataHaptics.light()
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    activePage = nil
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 13, weight: .bold))
+                    Text("返回")
+                        .font(.system(size: 13, weight: .semibold))
+                }
+                .foregroundStyle(Color(red: 0.36, green: 0.68, blue: 1.0))
+                .padding(.vertical, 6)
+                .padding(.trailing, 6)
+            }
+            .buttonStyle(.plain)
+
+            Spacer()
+            Text(title)
+                .font(.system(size: 15, weight: .bold))
+                .foregroundStyle(.white)
+            Spacer()
+            Color.clear.frame(width: 48, height: 1)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .overlay(alignment: .bottom) {
+            Divider().overlay(Color.white.opacity(0.12))
+        }
+    }
+
+    // MARK: - Subpage 1: 画质
+
+    private var qualitySubpage: some View {
+        VStack(spacing: 12) {
+            subCard("画质预设") {
+                HStack(spacing: 6) {
+                    ForEach(QualityPreset.allCases) { preset in
+                        let mbps = Double(preset.defaultBitrateKbps) / 1000.0
+                        let selected = abs(selectedBitrateMbps - mbps) < 2.0
+                        Button(preset.rawValue) {
+                            StrataHaptics.selection()
+                            selectedBitrateMbps = mbps
+                            appState.preferences.qualityPreset = preset
+                            appState.preferences.bitrateKbps = preset.defaultBitrateKbps
+                            appState.savePreferences()
+                            session.updateQuality(bitrateKbps: preset.defaultBitrateKbps)
+                        }
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 32)
+                        .background(selected ? Color(red: 0.16, green: 0.49, blue: 1.0) : Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .foregroundStyle(.white)
+                    }
+                }
+            }
+
+            subCard("帧率上限") {
+                HStack(spacing: 6) {
+                    ForEach([UInt32(30), 60, 90, 120], id: \.self) { fps in
+                        Button("\(fps)fps") {
+                            StrataHaptics.selection()
+                            selectedFps = fps
+                            appState.preferences.fps = fps
+                            appState.savePreferences()
+                            session.updateQuality(fps: fps)
+                        }
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 32)
+                        .background(selectedFps == fps ? Color(red: 0.16, green: 0.49, blue: 1.0) : Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .foregroundStyle(.white)
+                    }
+                }
+            }
+
+            subCard("目标码率：\(Int(selectedBitrateMbps)) Mbps") {
+                Slider(value: $selectedBitrateMbps, in: 2...80, step: 2) { editing in
+                    if !editing {
+                        let kbps = UInt32(selectedBitrateMbps * 1000)
+                        appState.preferences.bitrateKbps = kbps
+                        appState.savePreferences()
+                        session.updateQuality(bitrateKbps: kbps)
+                    }
+                }
+                .tint(Color(red: 0.16, green: 0.49, blue: 1.0))
+            }
+
+            subCard("色彩与解码") {
+                VStack(spacing: 10) {
+                    Toggle("HDR10 10-bit 广色域", isOn: Binding(
+                        get: { appState.preferences.hdrEnabled },
+                        set: { on in
+                            appState.preferences.hdrEnabled = on
+                            if on { appState.preferences.trueColor444 = false }
+                            appState.savePreferences()
+                            session.updateColorMode(hdr10: on, yuv444: appState.preferences.trueColor444)
+                        }
+                    ))
+                    .font(.system(size: 13.5))
+                    .tint(Color(red: 0.16, green: 0.49, blue: 1.0))
+
+                    Toggle("真 4:4:4 无损文字色彩", isOn: Binding(
+                        get: { appState.preferences.trueColor444 },
+                        set: { on in
+                            appState.preferences.trueColor444 = on
+                            if on { appState.preferences.hdrEnabled = false }
+                            appState.savePreferences()
+                            session.updateColorMode(hdr10: appState.preferences.hdrEnabled, yuv444: on)
+                        }
+                    ))
+                    .font(.system(size: 13.5))
+                    .tint(Color(red: 0.16, green: 0.49, blue: 1.0))
+
+                    Toggle("全范围 SDR（防灰蒙）", isOn: Binding(
+                        get: { appState.preferences.fullRangeSdr },
+                        set: { on in
+                            appState.preferences.fullRangeSdr = on
+                            appState.savePreferences()
+                            session.updateFullRangeSdr(on)
+                        }
+                    ))
+                    .font(.system(size: 13.5))
+                    .tint(Color(red: 0.16, green: 0.49, blue: 1.0))
+
+                    Toggle("丝滑防抖帧 pacing", isOn: Binding(
+                        get: { appState.preferences.framePacingMode == .smooth },
+                        set: { on in
+                            appState.preferences.framePacingMode = on ? .smooth : .ultraLowLatency
+                            appState.savePreferences()
+                        }
+                    ))
+                    .font(.system(size: 13.5))
+                    .tint(Color(red: 0.16, green: 0.49, blue: 1.0))
+                }
+            }
+        }
+    }
+
+    // MARK: - Subpage 2: 屏幕
+
+    private var screenSubpage: some View {
+        VStack(spacing: 12) {
+            if !session.displays.isEmpty {
+                subCard("切换显示器") {
+                    VStack(spacing: 8) {
+                        ForEach(session.displays) { d in
+                            Button {
+                                StrataHaptics.selection()
+                                session.switchDisplay(index: d.index)
+                                onNotice("正在切换至 \(d.name)")
+                            } label: {
+                                HStack {
+                                    Image(systemName: "display")
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(d.name).font(.system(size: 13, weight: .semibold))
+                                        Text("\(d.width)×\(d.height) @\(d.refreshHz)Hz")
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .foregroundStyle(.white.opacity(0.6))
+                                    }
+                                    Spacer()
+                                    if session.activeDisplayIndex == d.index {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundStyle(Color(red: 0.24, green: 0.58, blue: 1.0))
+                                    }
+                                }
+                                .padding(10)
+                                .background(
+                                    session.activeDisplayIndex == d.index ? Color(red: 0.16, green: 0.49, blue: 1.0).opacity(0.24) : Color.white.opacity(0.08),
+                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                )
+                                .foregroundStyle(.white)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+
+            subCard("画面与方向") {
+                VStack(spacing: 8) {
+                    actionSubRow(icon: "rotate.left", title: "横屏 180° 翻转（换充电口方向）") {
+                        orientation.flipLandscape180()
+                    }
+                    actionSubRow(
+                        icon: orientation.isLocked ? "lock.rotation" : "lock.open.rotation",
+                        title: orientation.isLocked ? "方向锁：已锁定（点此解锁）" : "方向锁：跟随重力（点此锁定）"
+                    ) {
+                        let nowLocked = orientation.toggleOrientationLock()
+                        onNotice(nowLocked ? "已锁定当前屏幕方向" : "已恢复跟随重力旋转")
+                    }
+                    actionSubRow(icon: "arrow.up.left.and.down.right.magnifyingglass", title: "重置画面缩放（当前 \(String(format: "%.1fx", zoomScale))）") {
+                        onResetZoom()
+                        onNotice("已重置缩放至 1.0x")
+                    }
+                    actionSubRow(icon: "camera.viewfinder", title: "无损截图保存至相册") {
+                        isPresented = false
+                        onCaptureScreenshot()
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Subpage 3: 外设
+
+    private var peripheralsSubpage: some View {
+        VStack(spacing: 12) {
+            subCard("指针与滚轮") {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("指针灵敏度").font(.system(size: 13))
+                        Spacer()
+                        Text(String(format: "%.2fx", appState.preferences.pointerSensitivity))
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.7))
+                    }
+                    Slider(value: Binding(
+                        get: { appState.preferences.pointerSensitivity },
+                        set: { appState.preferences.pointerSensitivity = $0; appState.savePreferences() }
+                    ), in: 0.5...3.5, step: 0.1)
+                    .tint(Color(red: 0.16, green: 0.49, blue: 1.0))
+
+                    HStack {
+                        Text("鼠标指针大小").font(.system(size: 13))
+                        Spacer()
+                        Text(String(format: "%.2fx", appState.preferences.cursorScale))
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.7))
+                    }
+                    Slider(value: Binding(
+                        get: { appState.preferences.cursorScale },
+                        set: { appState.preferences.cursorScale = $0; appState.savePreferences() }
+                    ), in: 0.8...2.4, step: 0.1)
+                    .tint(Color(red: 0.16, green: 0.49, blue: 1.0))
+
+                    Toggle("自然滚动方向", isOn: Binding(
+                        get: { appState.preferences.naturalScrolling },
+                        set: { appState.preferences.naturalScrolling = $0; appState.savePreferences() }
+                    ))
+                    .font(.system(size: 13.5))
+                    .tint(Color(red: 0.16, green: 0.49, blue: 1.0))
+                }
+            }
+
+            subCard("触控笔与游戏外设") {
+                VStack(spacing: 10) {
+                    Toggle("Apple Pencil 原生压感/倾斜", isOn: Binding(
+                        get: { appState.preferences.applePencilPenEnabled },
+                        set: { appState.preferences.applePencilPenEnabled = $0; appState.savePreferences() }
+                    ))
+                    .font(.system(size: 13.5))
+                    .tint(Color(red: 0.16, green: 0.49, blue: 1.0))
+
+                    Toggle("FPS 3D 相对视角模式", isOn: Binding(
+                        get: { controlMode == .gameMouse },
+                        set: { on in
+                            controlMode = on ? .gameMouse : .trackpad
+                            onNotice(on ? "已进入 FPS 相对视角模式" : "已切回普通指针模式")
+                        }
+                    ))
+                    .font(.system(size: 13.5))
+                    .tint(Color(red: 0.16, green: 0.49, blue: 1.0))
+
+                    Toggle("体感陀螺仪辅助瞄准", isOn: Binding(
+                        get: { appState.preferences.gyroAimEnabled },
+                        set: { appState.preferences.gyroAimEnabled = $0; appState.savePreferences() }
+                    ))
+                    .font(.system(size: 13.5))
+                    .tint(Color(red: 0.16, green: 0.49, blue: 1.0))
+                }
+            }
+
+            subCard("双向语音麦克风") {
+                VStack(alignment: .leading, spacing: 6) {
+                    let ready = session.hostCapabilities?.virtualMicReady ?? false
+                    let name = session.hostCapabilities?.virtualMicName
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(ready ? Color.green : Color.orange)
+                            .frame(width: 8, height: 8)
+                        Text(ready ? "虚拟麦已就绪：\(name ?? "已连接")" : "电脑端尚未就绪虚拟麦克风")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.9))
+                    }
+                    Text(ready
+                         ? "微信 / Discord / 游戏内将录音设备选为该虚拟声卡，点击顶栏「麦克风」即可实时说话。"
+                         : "请在电脑端「音频与外设」设置中开启麦克风穿透并安装免费官方 VB-Cable 驱动。")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.white.opacity(0.58))
+                }
+            }
+        }
+    }
+
+    // MARK: - Subpage 4: 安全
+
+    private var securitySubpage: some View {
+        VStack(spacing: 12) {
+            subCard("防窥隐私屏（仅遮挡电脑物理屏幕）") {
+                HStack(spacing: 8) {
+                    privacyChip("关闭", value: "off")
+                    privacyChip("纯黑防窥", value: "black")
+                    privacyChip("壁纸防窥", value: "wallpaper")
+                }
+            }
+
+            subCard("电脑端外放与锁屏") {
+                VStack(spacing: 10) {
+                    Toggle("静音被控电脑外放", isOn: Binding(
+                        get: { hostMuteEnabled },
+                        set: { on in
+                            hostMuteEnabled = on
+                            session.setHostMute(on)
+                            onNotice(on ? "已请求静音电脑外放" : "已恢复电脑外放")
+                        }
+                    ))
+                    .font(.system(size: 13.5))
+                    .tint(Color(red: 0.16, green: 0.49, blue: 1.0))
+
+                    actionSubRow(icon: "lock.desktopcomputer", title: "立即锁定电脑屏幕 (Win+L)") {
+                        session.lockRemotePC()
+                        onNotice("已发送锁屏指令")
+                    }
+                }
+            }
+        }
+    }
+
+    private func privacyChip(_ label: String, value: String) -> some View {
+        let active = privacyMode == value
+        return Button(label) {
+            StrataHaptics.selection()
+            privacyMode = value
+            session.setPrivacyMode(value)
+            onNotice(value == "off" ? "已关闭防窥隐私屏" : "已开启「\(label)」")
+        }
+        .font(.system(size: 12.5, weight: .semibold))
+        .frame(maxWidth: .infinity)
+        .frame(height: 36)
+        .background(active ? Color(red: 0.16, green: 0.49, blue: 1.0) : Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .foregroundStyle(.white)
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Subpage 5: 工具
+
+    private var toolsSubpage: some View {
+        VStack(spacing: 12) {
+            subCard("实用远控工具") {
+                VStack(spacing: 8) {
+                    actionSubRow(icon: "folder.fill", title: "文件双向传输") {
+                        isPresented = false
+                        onOpenFileTransfer()
+                    }
+                    actionSubRow(icon: "terminal.fill", title: "远程命令行终端 (ConPTY)") {
+                        isPresented = false
+                        onOpenTerminal()
+                    }
+                    actionSubRow(icon: "doc.on.clipboard.fill", title: "立即发送本机剪贴板到电脑") {
+                        session.sendClipboardFromiPad()
+                        onNotice("已同步剪贴板（文字/图片）")
+                    }
+                    actionSubRow(icon: "arrow.triangle.2.circlepath", title: "强制刷新关键帧（解决花屏）") {
+                        session.requestKeyframe()
+                        onNotice("已请求电脑重发关键帧")
+                    }
+                }
+            }
+
+            if !session.quickApps.isEmpty {
+                subCard("快捷启动电脑应用") {
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                        ForEach(session.quickApps.prefix(9)) { app in
+                            Button {
+                                StrataHaptics.light()
+                                session.launchQuickApp(app)
+                                onNotice("正在启动「\(app.name)」")
+                                isPresented = false
+                            } label: {
+                                VStack(spacing: 5) {
+                                    QuickAppIconThumb(app: app, size: 34)
+                                    Text(app.name)
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .lineLimit(1)
+                                        .foregroundStyle(.white.opacity(0.88))
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Subpage 6: 更多
+
+    private var moreSubpage: some View {
+        VStack(spacing: 12) {
+            subCard("界面显示") {
+                VStack(spacing: 10) {
+                    Toggle("左侧极简传输数据 HUD", isOn: Binding(
+                        get: { showStatsOverlay },
+                        set: {
+                            showStatsOverlay = $0
+                            appState.preferences.showStatsOverlay = $0
+                            appState.savePreferences()
+                        }
+                    ))
+                    .font(.system(size: 13.5))
+                    .tint(Color(red: 0.16, green: 0.49, blue: 1.0))
+
+                    Toggle("收起右侧窄栏为边缘细拉条", isOn: $rightRailCollapsed)
+                        .font(.system(size: 13.5))
+                        .tint(Color(red: 0.16, green: 0.49, blue: 1.0))
+
+                    Toggle("自动双向同步剪贴板", isOn: Binding(
+                        get: { appState.preferences.autoClipboardSync },
+                        set: { appState.preferences.autoClipboardSync = $0; appState.savePreferences() }
+                    ))
+                    .font(.system(size: 13.5))
+                    .tint(Color(red: 0.16, green: 0.49, blue: 1.0))
+                }
+            }
+
+            subCard("连接线路信息") {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("当前线路：\(session.activeRouteLabel)")
+                        .font(.system(size: 12.5, weight: .semibold))
+                    Text("分辨率：\(session.stats.resolutionText) · \(session.stats.codecText)")
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.68))
+                    if !session.routeProbeLog.isEmpty {
+                        Button("复制线路探测日志") {
+                            UIPasteboard.general.string = session.routeProbeLog.joined(separator: "\n")
+                            onNotice("已复制线路日志")
+                        }
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Color(red: 0.34, green: 0.66, blue: 1.0))
+                        .padding(.top, 2)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Subpage 7: 系统快捷操作
+
+    private var systemShortcutsSubpage: some View {
+        VStack(spacing: 12) {
+            subCard("常用编辑与窗口") {
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                    shortcutTile("复制 Ctrl+C", icon: "doc.on.doc") { sendCombo([(0x1D, false), (0x2E, false)]) }
+                    shortcutTile("粘贴 Ctrl+V", icon: "doc.on.clipboard") { sendCombo([(0x1D, false), (0x2F, false)]) }
+                    shortcutTile("撤销 Ctrl+Z", icon: "arrow.uturn.backward") { sendCombo([(0x1D, false), (0x2C, false)]) }
+                    shortcutTile("全选 Ctrl+A", icon: "checkmark.square") { sendCombo([(0x1D, false), (0x1E, false)]) }
+                    shortcutTile("切换窗口 Alt+Tab", icon: "rectangle.stack") { sendCombo([(0x38, false), (0x0F, false)]) }
+                    shortcutTile("显示桌面 Win+D", icon: "macwindow") { session.sendShowDesktop() }
+                }
+            }
+
+            subCard("Windows 系统与电源") {
+                VStack(spacing: 8) {
+                    actionSubRow(icon: "lock.fill", title: "锁定电脑 (Win+L)") {
+                        session.lockRemotePC()
+                        onNotice("已发送锁屏指令")
+                    }
+                    actionSubRow(icon: "gauge.with.dots.needle.67percent", title: "任务管理器 (Ctrl+Shift+Esc)") {
+                        sendCombo([(0x1D, false), (0x2A, false), (0x01, false)])
+                        isPresented = false
+                    }
+                    actionSubRow(icon: "exclamationmark.triangle.fill", title: "安全注意键 (Ctrl+Alt+Del)") {
+                        session.sendCtrlAltDel()
+                        isPresented = false
+                    }
+                    HStack(spacing: 8) {
+                        Button {
+                            StrataHaptics.warning()
+                            confirmPowerAction = "restart"
+                        } label: {
+                            Label("重启电脑", systemImage: "arrow.clockwise")
+                                .font(.system(size: 13, weight: .semibold))
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 40)
+                                .background(Color.orange.opacity(0.24), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .foregroundStyle(Color(red: 1.0, green: 0.72, blue: 0.34))
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            StrataHaptics.warning()
+                            confirmPowerAction = "shutdown"
+                        } label: {
+                            Label("关闭电脑", systemImage: "power")
+                                .font(.system(size: 13, weight: .semibold))
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 40)
+                                .background(Color.red.opacity(0.24), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .foregroundStyle(Color(red: 1.0, green: 0.48, blue: 0.48))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+    }
+
+    private func sendCombo(_ keys: [(UInt16, Bool)]) {
+        StrataHaptics.light()
+        var evs: [InputEvent] = []
+        for k in keys { evs.append(.keyEvent(vk: 0, scancode: k.0, down: true, extended: k.1)) }
+        for k in keys.reversed() { evs.append(.keyEvent(vk: 0, scancode: k.0, down: false, extended: k.1)) }
+        session.sendInput(evs)
+    }
+
+    private func subCard<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.62))
+            content()
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    private func actionSubRow(icon: String, title: String, action: @escaping () -> Void) -> some View {
+        Button {
+            StrataHaptics.light()
+            action()
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: icon)
+                    .font(.system(size: 14, weight: .semibold))
+                    .frame(width: 22)
+                    .foregroundStyle(Color(red: 0.36, green: 0.68, blue: 1.0))
+                Text(title)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.white)
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.35))
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 40)
+            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func shortcutTile(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 15, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 52)
+            .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .foregroundStyle(.white)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// Shared crisp app icon thumbnail rendering real Windows 64×64 PNGs extracted via `IShellItemImageFactory`,
+/// with a refined gradient initial badge fallback when no icon is available.
+struct QuickAppIconThumb: View {
+    let app: QuickAppInfo
+    var size: CGFloat = 44
+
+    var body: some View {
+        if let b64 = app.iconPngB64,
+           let data = Data(base64Encoded: b64),
+           let uiImage = UIImage(data: data) {
+            Image(uiImage: uiImage)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+                .frame(width: size, height: size)
+                .clipShape(RoundedRectangle(cornerRadius: size * 0.24, style: .continuous))
+        } else {
+            let initial = String(app.name.prefix(1)).uppercased()
+            let hue = Double(abs(app.id.hashValue) % 360) / 360.0
+            ZStack {
+                RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                Color(hue: hue, saturation: 0.62, brightness: 0.78),
+                                Color(hue: (hue + 0.08).truncatingRemainder(dividingBy: 1.0), saturation: 0.72, brightness: 0.54)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                Text(initial.isEmpty ? "A" : initial)
+                    .font(.system(size: size * 0.44, weight: .bold, design: .rounded))
+                    .foregroundStyle(.white)
+            }
+            .frame(width: size, height: size)
+        }
     }
 }

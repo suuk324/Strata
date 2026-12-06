@@ -102,6 +102,8 @@ struct ClientPreferences: Codable {
     var streamOrientationMode: StreamOrientationMode = .autoLandscape
     var cursorScale: Double = UIDevice.current.userInterfaceIdiom == .pad ? 1.25 : 1.65
     var showVirtualMouseButtons: Bool = false
+    var showFloatingMouseButtons: Bool = false
+    var applePencilPenEnabled: Bool = true
     var pcKeyboardOpacity: Double = 0.86
     var hasCompletedOnboarding: Bool = false
     var perHostPreferences: [String: PerHostPreference] = [:]
@@ -137,6 +139,8 @@ struct ClientPreferences: Codable {
         let defaultCursorScale: Double = UIDevice.current.userInterfaceIdiom == .pad ? 1.25 : 1.65
         cursorScale = (try? c.decode(Double.self, forKey: .cursorScale)) ?? defaultCursorScale
         showVirtualMouseButtons = (try? c.decode(Bool.self, forKey: .showVirtualMouseButtons)) ?? false
+        showFloatingMouseButtons = (try? c.decode(Bool.self, forKey: .showFloatingMouseButtons)) ?? false
+        applePencilPenEnabled = (try? c.decode(Bool.self, forKey: .applePencilPenEnabled)) ?? true
         pcKeyboardOpacity = (try? c.decode(Double.self, forKey: .pcKeyboardOpacity)) ?? 0.86
         hasCompletedOnboarding = (try? c.decode(Bool.self, forKey: .hasCompletedOnboarding)) ?? false
         perHostPreferences = (try? c.decode([String: PerHostPreference].self, forKey: .perHostPreferences)) ?? [:]

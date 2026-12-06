@@ -11,10 +11,15 @@ use anyhow::{anyhow, Result};
 use lumadesk_proto::media::InputEvent;
 use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
+    SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Shutdown::LockWorkStation;
+use windows::Win32::UI::Controls::{
+    CreateSyntheticPointerDevice, DestroySyntheticPointerDevice, HSYNTHETICPOINTERDEVICE,
+    POINTER_FEEDBACK_DEFAULT, POINTER_TYPE_INFO, POINTER_TYPE_INFO_0,
+};
 use windows::Win32::UI::Input::Ime::{ImmGetDefaultIMEWnd, IMC_SETCONVERSIONMODE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
@@ -26,12 +31,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_NUMLOCK,
 };
 use windows::Win32::UI::Input::Pointer::{
-    InitializeTouchInjection, InjectTouchInput, POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN,
-    POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE, POINTER_FLAG_UP, POINTER_FLAG_UPDATE,
-    POINTER_INFO, POINTER_TOUCH_INFO,
+    InitializeTouchInjection, InjectSyntheticPointerInput, InjectTouchInput, POINTER_FLAG_CANCELED,
+    POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE, POINTER_FLAG_UP,
+    POINTER_FLAG_UPDATE, POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetSystemMetrics, PostMessageW, PT_TOUCH, SM_CXVIRTUALSCREEN,
+    GetForegroundWindow, GetSystemMetrics, PostMessageW, PT_PEN, PT_TOUCH, SM_CXVIRTUALSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_IME_CONTROL,
 };
 
@@ -41,16 +46,92 @@ const TOUCH_MASK_CONTACTAREA: u32 = 0x1;
 const TOUCH_MASK_ORIENTATION: u32 = 0x2;
 const TOUCH_MASK_PRESSURE: u32 = 0x4;
 
+const PEN_FLAG_BARREL: u32 = 0x1;
+const PEN_FLAG_ERASER: u32 = 0x4;
+const PEN_MASK_PRESSURE: u32 = 0x1;
+const PEN_MASK_TILT_X: u32 = 0x4;
+const PEN_MASK_TILT_Y: u32 = 0x8;
+
 const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
 pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Win32 `HSYNTHETICPOINTERDEVICE` is a process-wide kernel object handle safe to move across worker threads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SendSyntheticHandle(HSYNTHETICPOINTERDEVICE);
+unsafe impl Send for SendSyntheticHandle {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TouchBackend {
+    Uninitialized,
+    Synthetic(SendSyntheticHandle),
+    Legacy,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PenBackend {
+    Uninitialized,
+    Synthetic(SendSyntheticHandle),
+    Failed,
+}
+
+/// Maps normalized `[0, 65535]` coordinates onto the target monitor's virtual-screen pixel rect
+/// (fully preserving negative left/top coordinates on multi-monitor layouts).
+pub fn map_norm_to_display_pixel(rect: RECT, x_norm: u16, y_norm: u16) -> (i32, i32) {
+    let mon_w = (rect.right - rect.left - 1).max(1) as f64;
+    let mon_h = (rect.bottom - rect.top - 1).max(1) as f64;
+    let px = (rect.left as f64 + (x_norm as f64 / 65535.0) * mon_w).round() as i32;
+    let py = (rect.top as f64 + (y_norm as f64 / 65535.0) * mon_h).round() as i32;
+    let max_x = (rect.right - 1).max(rect.left);
+    let max_y = (rect.bottom - 1).max(rect.top);
+    (px.clamp(rect.left, max_x), py.clamp(rect.top, max_y))
+}
+
+/// Clamps a touch contact area strictly within `display_rect` without truncating negative monitor coordinates.
+pub fn compute_contact_rect(rect: RECT, px: i32, py: i32, radius: i32) -> RECT {
+    let min_x = rect.left;
+    let min_y = rect.top;
+    let max_x = (rect.right - 1).max(min_x);
+    let max_y = (rect.bottom - 1).max(min_y);
+    RECT {
+        left: (px - radius).clamp(min_x, max_x),
+        top: (py - radius).clamp(min_y, max_y),
+        right: (px + radius).clamp(min_x, max_x),
+        bottom: (py + radius).clamp(min_y, max_y),
+    }
+}
+
+/// Splits contiguous touch updates into atomic multi-touch frames so simultaneous fingers submit in
+/// ONE Win32 pointer injection call, while splitting if the same finger ID transitions twice (e.g. fast Down+Up).
+fn split_atomic_touch_frames(contacts: &[(u32, u8, u16, u16)]) -> Vec<Vec<(u32, u8, u16, u16)>> {
+    let mut frames: Vec<Vec<(u32, u8, u16, u16)>> = Vec::new();
+    let mut cur: Vec<(u32, u8, u16, u16)> = Vec::new();
+    let mut seen_ids: HashSet<u32> = HashSet::new();
+    for &item in contacts {
+        if seen_ids.contains(&item.0) && !cur.is_empty() {
+            frames.push(std::mem::take(&mut cur));
+            seen_ids.clear();
+        }
+        seen_ids.insert(item.0);
+        cur.push(item);
+    }
+    if !cur.is_empty() {
+        frames.push(cur);
+    }
+    frames
+}
 
 pub struct InputInjector {
     display_rect: RECT,
     held_keys: HashSet<(u16, u16, bool)>,
     held_buttons: HashSet<u8>,
-    touch_initialized: bool,
+    touch_backend: TouchBackend,
+    pen_backend: PenBackend,
     active_touches: HashMap<u32, (i32, i32)>,
+    pen_active: bool,
+    last_pen_pos: (i32, i32),
+    uipi_blocked_flag: bool,
 }
 
 impl InputInjector {
@@ -59,8 +140,12 @@ impl InputInjector {
             display_rect,
             held_keys: HashSet::new(),
             held_buttons: HashSet::new(),
-            touch_initialized: false,
+            touch_backend: TouchBackend::Uninitialized,
+            pen_backend: PenBackend::Uninitialized,
             active_touches: HashMap::new(),
+            pen_active: false,
+            last_pen_pos: (display_rect.left, display_rect.top),
+            uipi_blocked_flag: false,
         }
     }
 
@@ -68,9 +153,38 @@ impl InputInjector {
         self.display_rect = rect;
     }
 
+    /// Returns true once if synthetic touch/pen injection recently hit a UIPI/UAC privilege error.
+    pub fn take_uipi_blocked(&mut self) -> bool {
+        std::mem::replace(&mut self.uipi_blocked_flag, false)
+    }
+
+    /// Applies an event batch, coalescing contiguous multi-touch contacts into atomic pointer frames.
     pub fn apply_events(&mut self, events: &[InputEvent]) {
-        for ev in events {
-            self.apply_event(ev);
+        let mut idx = 0usize;
+        while idx < events.len() {
+            if matches!(events[idx], InputEvent::TouchContact { .. }) {
+                let mut batch = Vec::new();
+                while idx < events.len() {
+                    if let InputEvent::TouchContact {
+                        id,
+                        phase,
+                        x_norm,
+                        y_norm,
+                    } = events[idx]
+                    {
+                        batch.push((id, phase, x_norm, y_norm));
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+                for frame_updates in split_atomic_touch_frames(&batch) {
+                    self.inject_touch_frame(&frame_updates);
+                }
+            } else {
+                self.apply_event(&events[idx]);
+                idx += 1;
+            }
         }
     }
 
@@ -118,7 +232,7 @@ impl InputInjector {
                 self.sync_lock_state(VK_NUMLOCK.0, *num_lock);
             }
             InputEvent::GamepadState { .. } => {
-                // Handled by optional ViGEmBus bridge in M7
+                // Handled by optional ViGEmBus bridge in server.rs
             }
             InputEvent::TouchContact {
                 id,
@@ -126,12 +240,23 @@ impl InputInjector {
                 x_norm,
                 y_norm,
             } => {
-                self.inject_touch_contact(*id, *phase, *x_norm, *y_norm);
+                self.inject_touch_frame(&[(*id, *phase, *x_norm, *y_norm)]);
+            }
+            InputEvent::PenContact {
+                phase,
+                x_norm,
+                y_norm,
+                pressure,
+                tilt_x,
+                tilt_y,
+                buttons,
+            } => {
+                self.inject_pen_contact(*phase, *x_norm, *y_norm, *pressure, *tilt_x, *tilt_y, *buttons);
             }
         }
     }
 
-    /// Safely releases all held keys, mouse buttons & multi-touch contacts when client disconnects or times out.
+    /// Safely releases all held keys, mouse buttons, multi-touch contacts & pen state.
     pub fn release_all(&mut self) {
         let keys: Vec<_> = self.held_keys.drain().collect();
         for (vk, sc, ext) in keys {
@@ -142,17 +267,123 @@ impl InputInjector {
             self.inject_mouse_button(b, false);
         }
         if !self.active_touches.is_empty() {
-            let mut contacts = Vec::with_capacity(self.active_touches.len());
-            for (id, (px, py)) in self.active_touches.drain() {
-                contacts.push(Self::make_touch_info(id, px, py, POINTER_FLAG_UP | POINTER_FLAG_CANCELED));
+            let drained: Vec<_> = self.active_touches.drain().collect();
+            let touches: Vec<POINTER_TOUCH_INFO> = drained
+                .into_iter()
+                .map(|(id, (px, py))| {
+                    self.make_touch_info(id, px, py, POINTER_FLAG_UP | POINTER_FLAG_CANCELED)
+                })
+                .collect();
+            let _ = self.submit_touch_slice(&touches);
+        }
+        if self.pen_active {
+            self.pen_active = false;
+            let (px, py) = self.last_pen_pos;
+            let pen = self.make_pen_info(px, py, 0, 0, 0, 0, POINTER_FLAG_UP | POINTER_FLAG_CANCELED);
+            let _ = self.submit_pen_info(pen);
+        }
+    }
+
+    fn ensure_touch_backend(&mut self) -> bool {
+        match self.touch_backend {
+            TouchBackend::Synthetic(_) | TouchBackend::Legacy => return true,
+            TouchBackend::Failed => return false,
+            TouchBackend::Uninitialized => {}
+        }
+        unsafe {
+            // Prefer Windows 10 1809+ Synthetic Pointer Device for multi-monitor & DPI accuracy.
+            match CreateSyntheticPointerDevice(PT_TOUCH, 10, POINTER_FEEDBACK_DEFAULT) {
+                Ok(handle) => {
+                    tracing::info!("Touch backend initialized: CreateSyntheticPointerDevice(PT_TOUCH, 10)");
+                    self.touch_backend = TouchBackend::Synthetic(SendSyntheticHandle(handle));
+                    return true;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "CreateSyntheticPointerDevice(PT_TOUCH) unavailable ({err}), falling back to InitializeTouchInjection"
+                    );
+                }
             }
-            unsafe {
-                let _ = InjectTouchInput(&contacts);
+            if InitializeTouchInjection(
+                10,
+                windows::Win32::UI::Input::Pointer::TOUCH_FEEDBACK_MODE(TOUCH_FEEDBACK_DEFAULT),
+            )
+            .is_ok()
+            {
+                tracing::info!("Touch backend initialized: InitializeTouchInjection(10)");
+                self.touch_backend = TouchBackend::Legacy;
+                true
+            } else {
+                tracing::warn!("Touch injection initialization failed on both Synthetic & Legacy backends");
+                self.touch_backend = TouchBackend::Failed;
+                false
+            }
+        }
+    }
+
+    fn ensure_pen_backend(&mut self) -> bool {
+        match self.pen_backend {
+            PenBackend::Synthetic(_) => return true,
+            PenBackend::Failed => return false,
+            PenBackend::Uninitialized => {}
+        }
+        unsafe {
+            match CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT) {
+                Ok(handle) => {
+                    tracing::info!("Stylus backend initialized: CreateSyntheticPointerDevice(PT_PEN)");
+                    self.pen_backend = PenBackend::Synthetic(SendSyntheticHandle(handle));
+                    true
+                }
+                Err(err) => {
+                    tracing::warn!("CreateSyntheticPointerDevice(PT_PEN) unavailable: {err}");
+                    self.pen_backend = PenBackend::Failed;
+                    false
+                }
+            }
+        }
+    }
+
+    fn submit_touch_slice(&self, touches: &[POINTER_TOUCH_INFO]) -> windows::core::Result<()> {
+        if touches.is_empty() {
+            return Ok(());
+        }
+        unsafe {
+            match self.touch_backend {
+                TouchBackend::Synthetic(SendSyntheticHandle(handle)) => {
+                    let wrapped: Vec<POINTER_TYPE_INFO> = touches
+                        .iter()
+                        .copied()
+                        .map(|touch_info| POINTER_TYPE_INFO {
+                            r#type: PT_TOUCH,
+                            Anonymous: POINTER_TYPE_INFO_0 {
+                                touchInfo: touch_info,
+                            },
+                        })
+                        .collect();
+                    InjectSyntheticPointerInput(handle, &wrapped)
+                }
+                TouchBackend::Legacy => InjectTouchInput(touches),
+                _ => Ok(()),
+            }
+        }
+    }
+
+    fn submit_pen_info(&self, pen_info: POINTER_PEN_INFO) -> windows::core::Result<()> {
+        unsafe {
+            if let PenBackend::Synthetic(SendSyntheticHandle(handle)) = self.pen_backend {
+                let wrapped = [POINTER_TYPE_INFO {
+                    r#type: PT_PEN,
+                    Anonymous: POINTER_TYPE_INFO_0 { penInfo: pen_info },
+                }];
+                InjectSyntheticPointerInput(handle, &wrapped)
+            } else {
+                Ok(())
             }
         }
     }
 
     fn make_touch_info(
+        &self,
         id: u32,
         px: i32,
         py: i32,
@@ -168,42 +399,110 @@ impl InputInjector {
         };
         info.touchFlags = TOUCH_FLAG_NONE;
         info.touchMask = TOUCH_MASK_CONTACTAREA | TOUCH_MASK_ORIENTATION | TOUCH_MASK_PRESSURE;
-        info.rcContact = RECT {
-            left: (px - 2).max(0),
-            top: (py - 2).max(0),
-            right: px + 2,
-            bottom: py + 2,
-        };
+        info.rcContact = compute_contact_rect(self.display_rect, px, py, 2);
         info.orientation = 90;
-        // Win32 POINTER_TOUCH_INFO.pressure MUST be in [0, 1024]; values > 1024 fail with ERROR_INVALID_PARAMETER.
+        // Win32 POINTER_TOUCH_INFO.pressure MUST be in [0, 1024]
         info.pressure = 512;
         info
     }
 
-    fn inject_touch_contact(&mut self, id: u32, phase: u8, x_norm: u16, y_norm: u16) {
-        if !self.touch_initialized {
-            unsafe {
-                if InitializeTouchInjection(
-                    10,
-                    windows::Win32::UI::Input::Pointer::TOUCH_FEEDBACK_MODE(TOUCH_FEEDBACK_DEFAULT),
-                )
-                .is_ok()
-                {
-                    self.touch_initialized = true;
-                } else {
-                    return;
+    #[allow(clippy::too_many_arguments)]
+    fn make_pen_info(
+        &self,
+        px: i32,
+        py: i32,
+        pressure: u16,
+        tilt_x: i8,
+        tilt_y: i8,
+        buttons: u8,
+        flags: windows::Win32::UI::Input::Pointer::POINTER_FLAGS,
+    ) -> POINTER_PEN_INFO {
+        let mut pen_flags = 0u32;
+        if (buttons & 0x01) != 0 {
+            pen_flags |= PEN_FLAG_BARREL;
+        }
+        if (buttons & 0x02) != 0 {
+            pen_flags |= PEN_FLAG_ERASER;
+        }
+        let mut info = POINTER_PEN_INFO::default();
+        info.pointerInfo = POINTER_INFO {
+            pointerType: PT_PEN,
+            pointerId: 1,
+            pointerFlags: flags,
+            ptPixelLocation: POINT { x: px, y: py },
+            ..Default::default()
+        };
+        info.penFlags = pen_flags;
+        info.penMask = PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y;
+        info.pressure = (pressure as u32).min(1024);
+        info.tiltX = (tilt_x as i32).clamp(-90, 90);
+        info.tiltY = (tilt_y as i32).clamp(-90, 90);
+        info
+    }
+
+    fn inject_touch_frame(&mut self, updates: &[(u32, u8, u16, u16)]) {
+        if updates.is_empty() || !self.ensure_touch_backend() {
+            return;
+        }
+        let mut next_active = self.active_touches.clone();
+        let mut updated_ids: HashSet<u32> = HashSet::with_capacity(updates.len());
+        let mut frame: Vec<POINTER_TOUCH_INFO> = Vec::with_capacity(self.active_touches.len() + updates.len());
+
+        for &(id, phase, x_norm, y_norm) in updates {
+            let (px, py) = map_norm_to_display_pixel(self.display_rect, x_norm, y_norm);
+            let existed = self.active_touches.contains_key(&id);
+            match phase {
+                0 => {
+                    if !existed && next_active.len() >= 10 {
+                        continue;
+                    }
+                    let flags = if existed {
+                        POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
+                    } else {
+                        POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
+                    };
+                    next_active.insert(id, (px, py));
+                    updated_ids.insert(id);
+                    frame.push(self.make_touch_info(id, px, py, flags));
                 }
+                1 => {
+                    if !existed && next_active.len() >= 10 {
+                        continue;
+                    }
+                    let flags = if existed {
+                        POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
+                    } else {
+                        POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
+                    };
+                    next_active.insert(id, (px, py));
+                    updated_ids.insert(id);
+                    frame.push(self.make_touch_info(id, px, py, flags));
+                }
+                2 | 3 => {
+                    if !existed {
+                        continue;
+                    }
+                    next_active.remove(&id);
+                    updated_ids.insert(id);
+                    let flags = if phase == 3 {
+                        POINTER_FLAG_UP | POINTER_FLAG_CANCELED
+                    } else {
+                        POINTER_FLAG_UP
+                    };
+                    frame.push(self.make_touch_info(id, px, py, flags));
+                }
+                _ => continue,
             }
         }
-        let mon_w = (self.display_rect.right - self.display_rect.left - 1).max(1) as f64;
-        let mon_h = (self.display_rect.bottom - self.display_rect.top - 1).max(1) as f64;
-        let px = (self.display_rect.left as f64 + (x_norm as f64 / 65535.0) * mon_w).round() as i32;
-        let py = (self.display_rect.top as f64 + (y_norm as f64 / 65535.0) * mon_h).round() as i32;
 
-        let mut frame = Vec::with_capacity(self.active_touches.len() + 1);
+        if frame.is_empty() {
+            return;
+        }
+
+        // Include all other still-active fingers as UPDATE in the same atomic Win32 frame.
         for (&other_id, &(ox, oy)) in &self.active_touches {
-            if other_id != id {
-                frame.push(Self::make_touch_info(
+            if !updated_ids.contains(&other_id) {
+                frame.push(self.make_touch_info(
                     other_id,
                     ox,
                     oy,
@@ -212,60 +511,92 @@ impl InputInjector {
             }
         }
 
-        match phase {
-            0 => {
-                if self.active_touches.len() >= 10 && !self.active_touches.contains_key(&id) {
-                    return;
+        match self.submit_touch_slice(&frame) {
+            Ok(()) => {
+                self.active_touches = next_active;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "Multi-touch pointer injection failed ({} contacts): {err}; resetting active touches to prevent deadlock",
+                    frame.len()
+                );
+                // E_ACCESSDENIED (0x80070005) typically means foreground window is elevated (UIPI).
+                if err.code().0 as u32 == 0x8007_0005 {
+                    self.uipi_blocked_flag = true;
                 }
-                let flags = if self.active_touches.contains_key(&id) {
+                let drained: Vec<_> = self.active_touches.drain().collect();
+                if !drained.is_empty() {
+                    let cancel_frame: Vec<POINTER_TOUCH_INFO> = drained
+                        .into_iter()
+                        .map(|(cid, (cx, cy))| {
+                            self.make_touch_info(cid, cx, cy, POINTER_FLAG_UP | POINTER_FLAG_CANCELED)
+                        })
+                        .collect();
+                    let _ = self.submit_touch_slice(&cancel_frame);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn inject_pen_contact(
+        &mut self,
+        phase: u8,
+        x_norm: u16,
+        y_norm: u16,
+        pressure: u16,
+        tilt_x: i8,
+        tilt_y: i8,
+        buttons: u8,
+    ) {
+        if !self.ensure_pen_backend() {
+            return;
+        }
+        let (px, py) = map_norm_to_display_pixel(self.display_rect, x_norm, y_norm);
+        let (flags, next_active) = match phase {
+            0 => {
+                let f = if self.pen_active {
                     POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
                 } else {
                     POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
                 };
-                self.active_touches.insert(id, (px, py));
-                frame.push(Self::make_touch_info(id, px, py, flags));
+                (f, true)
             }
             1 => {
-                if !self.active_touches.contains_key(&id) {
-                    if self.active_touches.len() >= 10 {
-                        return;
-                    }
-                    self.active_touches.insert(id, (px, py));
-                    frame.push(Self::make_touch_info(
-                        id,
-                        px,
-                        py,
-                        POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
-                    ));
+                let f = if self.pen_active {
+                    POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
                 } else {
-                    self.active_touches.insert(id, (px, py));
-                    frame.push(Self::make_touch_info(
-                        id,
-                        px,
-                        py,
-                        POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
-                    ));
-                }
+                    POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
+                };
+                (f, true)
             }
-            2 | 3 => {
-                if self.active_touches.remove(&id).is_none() {
+            2 => {
+                if !self.pen_active {
                     return;
                 }
-                let flags = if phase == 3 {
-                    POINTER_FLAG_UP | POINTER_FLAG_CANCELED
-                } else {
-                    POINTER_FLAG_UP
-                };
-                frame.push(Self::make_touch_info(id, px, py, flags));
+                (POINTER_FLAG_UP | POINTER_FLAG_INRANGE, false)
             }
-            _ => return,
-        }
-
-        if !frame.is_empty() {
-            unsafe {
-                if let Err(err) = InjectTouchInput(&frame) {
-                    tracing::warn!("InjectTouchInput failed ({} contacts): {err}", frame.len());
+            3 => {
+                if !self.pen_active {
+                    return;
                 }
+                (POINTER_FLAG_UP | POINTER_FLAG_CANCELED, false)
+            }
+            4 => (POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE, false),
+            _ => return,
+        };
+        let pen = self.make_pen_info(px, py, pressure, tilt_x, tilt_y, buttons, flags);
+        match self.submit_pen_info(pen) {
+            Ok(()) => {
+                self.pen_active = next_active;
+                self.last_pen_pos = (px, py);
+            }
+            Err(err) => {
+                tracing::warn!("Stylus injection failed: {err}");
+                if err.code().0 as u32 == 0x8007_0005 {
+                    self.uipi_blocked_flag = true;
+                }
+                self.pen_active = false;
             }
         }
     }
@@ -484,7 +815,20 @@ impl InputInjector {
 impl Drop for InputInjector {
     fn drop(&mut self) {
         self.release_all();
+        unsafe {
+            if let TouchBackend::Synthetic(SendSyntheticHandle(handle)) = self.touch_backend {
+                DestroySyntheticPointerDevice(handle);
+            }
+            if let PenBackend::Synthetic(SendSyntheticHandle(handle)) = self.pen_backend {
+                DestroySyntheticPointerDevice(handle);
+            }
+        }
     }
+}
+
+/// Returns the monotonically incrementing Windows clipboard sequence number (changes on every copy).
+pub fn clipboard_sequence_number() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
 }
 
 /// Switches the foreground Windows application's IME to English alphanumeric mode so
@@ -705,5 +1049,65 @@ mod clipboard_tests {
         assert_eq!(decoded.dimensions(), (16, 12));
         assert_eq!(decoded.get_pixel(0, 0).0, [24, 144, 255, 255]);
         assert!(png_bytes_to_dib(&vec![0u8; MAX_CLIPBOARD_IMAGE_BYTES + 1]).is_err());
+    }
+
+    #[test]
+    fn negative_secondary_monitor_touch_coords_and_contact_rect_stay_valid() {
+        // Secondary monitor positioned to the left and slightly above primary
+        let left_monitor = RECT {
+            left: -1920,
+            top: -200,
+            right: 0,
+            bottom: 880,
+        };
+        let (px0, py0) = map_norm_to_display_pixel(left_monitor, 0, 0);
+        assert_eq!((px0, py0), (-1920, -200));
+        let rc0 = compute_contact_rect(left_monitor, px0, py0, 2);
+        assert_eq!(rc0.left, -1920);
+        assert_eq!(rc0.top, -200);
+        assert_eq!(rc0.right, -1918);
+        assert_eq!(rc0.bottom, -198);
+
+        let (px_mid, py_mid) = map_norm_to_display_pixel(left_monitor, 32768, 32768);
+        assert!(px_mid < 0 && px_mid > -1920);
+        let rc_mid = compute_contact_rect(left_monitor, px_mid, py_mid, 2);
+        assert_eq!(rc_mid.right - rc_mid.left, 4);
+        assert_eq!(rc_mid.bottom - rc_mid.top, 4);
+
+        let (px_end, py_end) = map_norm_to_display_pixel(left_monitor, 65535, 65535);
+        assert_eq!((px_end, py_end), (-1, 879));
+        let rc_end = compute_contact_rect(left_monitor, px_end, py_end, 2);
+        assert_eq!(rc_end.right, -1);
+        assert_eq!(rc_end.bottom, 879);
+    }
+
+    #[test]
+    fn atomic_touch_frame_splitter_batches_parallel_fingers_and_preserves_rapid_tap() {
+        // 3 simultaneous fingers move in one frame, then finger 1 lifts in the same UDP batch
+        let raw = vec![
+            (1, 0, 1000, 1000),
+            (2, 0, 2000, 2000),
+            (3, 1, 3000, 3000),
+            (1, 2, 1000, 1000),
+        ];
+        let frames = split_atomic_touch_frames(&raw);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].len(), 3);
+        assert_eq!(frames[1], vec![(1, 2, 1000, 1000)]);
+    }
+
+    #[test]
+    fn pen_info_clamps_pressure_and_tilt_bounds() {
+        let injector = InputInjector::new(RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1440,
+        });
+        let pen = injector.make_pen_info(100, 200, 5000, -120, 110, 0x03, POINTER_FLAG_DOWN);
+        assert_eq!(pen.pressure, 1024);
+        assert_eq!(pen.tiltX, -90);
+        assert_eq!(pen.tiltY, 90);
+        assert_eq!(pen.penFlags, PEN_FLAG_BARREL | PEN_FLAG_ERASER);
     }
 }

@@ -1,10 +1,10 @@
 import SwiftUI
 import UIKit
 
-/// UU-Aligned Compact Device List Card (M02):
-/// - Left 16:9 live desktop thumbnail preview + status dot
-/// - Middle device title, online/route badge, GPU/resolution subtitle
-/// - Right detail chevron (tap card -> M03 Device Detail) + single clear「进入桌面」primary button
+/// Strata v3.0 Crisp Device List Card (Figma M02):
+/// - Crisp high-contrast card surface (no murky blur over dense text).
+/// - Left 16:9 live desktop thumbnail + online pulse badge.
+/// - Tapping card pushes `DeviceDetailView` (M03) in `NavigationStack`; bottom bar gives 1-tap「进入桌面」.
 struct DeviceCardView: View {
     let title: String
     let subtitle: String
@@ -26,12 +26,12 @@ struct DeviceCardView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Top Row: Thumbnail + Info + Detail Chevron (tapping opens M03 Device Detail)
+            // Top Row: Thumbnail + Device Metadata + Detail Chevron
             HStack(spacing: 12) {
                 ZStack(alignment: .bottomLeading) {
                     thumbnailLayer
-                        .frame(width: 112, height: 66)
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .frame(width: 116, height: 68)
+                        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
 
                     HStack(spacing: 4) {
                         Circle()
@@ -41,16 +41,16 @@ struct DeviceCardView: View {
                             .font(.system(size: 9.5, weight: .bold))
                             .foregroundStyle(.white)
                     }
-                    .padding(.horizontal, 6)
+                    .padding(.horizontal, 6.5)
                     .padding(.vertical, 2.5)
-                    .background(Color.black.opacity(0.62), in: Capsule())
+                    .background(Color.black.opacity(0.66), in: Capsule())
                     .padding(5)
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
                         Text(title)
-                            .font(.system(size: 15.5, weight: .bold))
+                            .font(.system(size: 16, weight: .bold))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
                         Text(routeBadge)
@@ -79,8 +79,8 @@ struct DeviceCardView: View {
                 Spacer(minLength: 4)
 
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.secondary.opacity(0.7))
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.secondary.opacity(0.65))
             }
             .padding(12)
             .contentShape(Rectangle())
@@ -91,17 +91,17 @@ struct DeviceCardView: View {
 
             Divider().padding(.horizontal, 12)
 
-            // Bottom Action Bar: Single clear primary CTA「进入桌面」+「文件」+「···」
+            // Bottom Action Bar
             HStack(spacing: 8) {
                 Button {
                     StrataHaptics.light()
                     onConnect()
                 } label: {
-                    Label(isLanOnline ? "进入桌面" : "尝试进入桌面", systemImage: "play.fill")
-                        .font(.system(size: 13, weight: .semibold))
+                    Label(isLanOnline ? "进入桌面" : "尝试连接", systemImage: "play.fill")
+                        .font(.system(size: 13.5, weight: .semibold))
                         .frame(maxWidth: .infinity)
-                        .frame(height: 36)
-                        .background(LumaTheme.brandBlue, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .frame(height: 37)
+                        .background(LumaTheme.brandBlue, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                         .foregroundStyle(.white)
                 }
                 .buttonStyle(.plain)
@@ -113,9 +113,9 @@ struct DeviceCardView: View {
                     } label: {
                         Label("开机", systemImage: "power")
                             .font(.system(size: 12.5, weight: .semibold))
-                            .padding(.horizontal, 12)
-                            .frame(height: 36)
-                            .background(LumaTheme.surfaceSecondary(scheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .padding(.horizontal, 13)
+                            .frame(height: 37)
+                            .background(LumaTheme.surfaceSecondary(scheme), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                             .foregroundStyle(.primary)
                     }
                     .buttonStyle(.plain)
@@ -126,9 +126,9 @@ struct DeviceCardView: View {
                     } label: {
                         Label("文件", systemImage: "folder.fill")
                             .font(.system(size: 12.5, weight: .semibold))
-                            .padding(.horizontal, 12)
-                            .frame(height: 36)
-                            .background(LumaTheme.surfaceSecondary(scheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .padding(.horizontal, 13)
+                            .frame(height: 37)
+                            .background(LumaTheme.surfaceSecondary(scheme), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                             .foregroundStyle(.primary)
                     }
                     .buttonStyle(.plain)
@@ -156,16 +156,16 @@ struct DeviceCardView: View {
                     Image(systemName: "ellipsis")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(.secondary)
-                        .frame(width: 36, height: 36)
-                        .background(LumaTheme.surfaceSecondary(scheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .frame(width: 37, height: 37)
+                        .background(LumaTheme.surfaceSecondary(scheme), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                 }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
         }
-        .background(LumaTheme.card(scheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(LumaTheme.card(scheme), in: RoundedRectangle(cornerRadius: 17, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
+            RoundedRectangle(cornerRadius: 17, style: .continuous)
                 .stroke(LumaTheme.border(scheme), lineWidth: 1)
         )
         .shadow(color: Color.black.opacity(scheme == .dark ? 0.24 : 0.05), radius: 10, x: 0, y: 4)
@@ -183,15 +183,15 @@ struct DeviceCardView: View {
             ZStack {
                 LinearGradient(
                     colors: [
-                        Color(red: 0.09, green: 0.13, blue: 0.22),
-                        Color(red: 0.06, green: 0.08, blue: 0.14)
+                        Color(red: 0.10, green: 0.14, blue: 0.24),
+                        Color(red: 0.06, green: 0.08, blue: 0.15)
                     ],
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
                 )
                 Image(systemName: "desktopcomputer")
                     .font(.system(size: 24, weight: .light))
-                    .foregroundStyle(.white.opacity(0.35))
+                    .foregroundStyle(.white.opacity(0.36))
             }
         }
     }
