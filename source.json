@@ -15,6 +15,15 @@
       "tintColor": "#007AFF",
       "versions": [
         {
+          "version": "2.10.0",
+          "buildVersion": "12",
+          "date": "2026-12-06T02:52:00Z",
+          "localizedDescription": "Strata 叠境 v2.10.0（UU 交互收口 + 快速启动应用 + 平板真多点触控）— 横屏新增可折叠右侧窄栏（操作/键盘/显示桌面/展示所有窗口/更多）与点外防穿透关闭；新增设备详情页（桌面预览 + 进入桌面 + 文件传输/仅观看/更多 + 电脑常用应用快速启动网格）；新增 Windows 原生多点触控模式（纯用户态支持最多 10 指透传）；跨端文件传输页重组为顶部 3 大主动作卡 + 多选批量下载 + 传输中/已收/已发分组；Windows 控制台高级网络与 BYOR 中继收纳至折叠区。",
+          "downloadURL": "https://github.com/suuk324/Strata/releases/download/v2.10.0/Strata.ipa",
+          "size": 4521407,
+          "minOSVersion": "16.0"
+        },
+        {
           "version": "2.9.0",
           "buildVersion": "11",
           "date": "2026-12-06T02:25:00Z",
