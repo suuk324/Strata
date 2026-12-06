@@ -1754,6 +1754,24 @@ final class LumaStreamSession: ObservableObject {
         }
     }
 
+    func sendDesktopShortcut() {
+        sendInput([
+            .keyEvent(vk: 0, scancode: 0x5B, down: true, extended: true),
+            .keyEvent(vk: 0, scancode: 0x20, down: true, extended: false),
+            .keyEvent(vk: 0, scancode: 0x20, down: false, extended: false),
+            .keyEvent(vk: 0, scancode: 0x5B, down: false, extended: true),
+        ])
+    }
+
+    func sendTaskViewShortcut() {
+        sendInput([
+            .keyEvent(vk: 0, scancode: 0x5B, down: true, extended: true),
+            .keyEvent(vk: 0, scancode: 0x0F, down: true, extended: false),
+            .keyEvent(vk: 0, scancode: 0x0F, down: false, extended: false),
+            .keyEvent(vk: 0, scancode: 0x5B, down: false, extended: true),
+        ])
+    }
+
     func uploadLocalFile(url: URL, targetDir: String?) {
         queueFileUpload(url: url, targetDir: targetDir, importedPhoto: nil, expectedGeneration: nil)
     }
