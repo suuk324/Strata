@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
+use tokio::sync::watch;
 
 use anyhow::{anyhow, Result};
 use base64::Engine as _;
@@ -103,6 +104,8 @@ pub struct HostSettings {
     pub custom_signaling_url: String,
     #[serde(default = "default_stun_servers")]
     pub stun_servers: Vec<String>,
+    #[serde(default = "default_true")]
+    pub upnp_enabled: bool,
     // Stage 4 (Route 3A · BYOR): Optional user-owned TURN relay (zero author cost, DPAPI-encrypted)
     #[serde(default = "default_turn_mode")]
     pub turn_mode: String, // "off" | "cloudflare" | "custom"
@@ -119,6 +122,16 @@ pub struct HostSettings {
 }
 
 fn default_media_port() -> u16 { DEFAULT_MEDIA_PORT }
+
+#[derive(Deserialize)]
+pub struct TurnConfigPatch {
+    pub turn_mode: String,
+    cf_turn_key_id: Option<String>,
+    cf_api_token: Option<String>,
+    turn_server_url: Option<String>,
+    turn_username: Option<String>,
+    turn_credential: Option<String>,
+}
 fn default_theme() -> String { "light".to_string() }
 fn default_true() -> bool { true }
 fn default_codec() -> String { "hevc".to_string() }
@@ -180,6 +193,7 @@ impl Default for HostSettings {
             signaling_mode: default_signaling_mode(),
             custom_signaling_url: String::new(),
             stun_servers: default_stun_servers(),
+            upnp_enabled: true,
             turn_mode: default_turn_mode(),
             cf_turn_key_id: String::new(),
             cf_turn_api_token_dpapi_b64: String::new(),
@@ -209,9 +223,17 @@ pub struct PersistedHostState {
 
 fn default_schema_ver() -> u32 { 3 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionTransport {
+    Direct,
+    Relay,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StreamTelemetry {
     pub connected: bool,
+    pub transport: Option<SessionTransport>,
     pub client_name: Option<String>,
     pub client_addr: Option<String>,
     pub codec: String,
@@ -318,6 +340,7 @@ pub struct HostStateStore {
     inner: Arc<RwLock<PersistedHostState>>,
     identity: Arc<HostIdentity>,
     telemetry: Arc<RwLock<StreamTelemetry>>,
+    input_revocations: Arc<watch::Sender<u64>>,
     audit_log: Arc<RwLock<VecDeque<AuditEvent>>>,
 }
 
@@ -370,6 +393,7 @@ impl HostStateStore {
             inner: Arc::new(RwLock::new(state)),
             identity: Arc::new(identity),
             telemetry: Arc::new(RwLock::new(StreamTelemetry::default())),
+            input_revocations: Arc::new(watch::Sender::new(0)),
             audit_log: Arc::new(RwLock::new(VecDeque::with_capacity(200))),
         };
         let _ = store.save();
@@ -404,6 +428,24 @@ impl HostStateStore {
 
     pub fn settings(&self) -> HostSettings {
         self.inner.read().unwrap().settings.clone()
+    }
+
+    pub(crate) fn input_epoch_if_allowed(&self) -> Option<u64> {
+        let state = self.inner.read().unwrap();
+        state
+            .settings
+            .allow_input_control
+            .then(|| *self.input_revocations.borrow())
+    }
+
+    pub(crate) fn watch_input_revocations(&self) -> watch::Receiver<u64> {
+        self.input_revocations.subscribe()
+    }
+
+    fn record_input_revocation(&self, was_allowed: bool, is_allowed: bool) {
+        if was_allowed && !is_allowed {
+            self.input_revocations.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+        }
     }
 
     pub fn telemetry(&self) -> StreamTelemetry {
@@ -466,6 +508,7 @@ impl HostStateStore {
             if settings.turn_credential_dpapi_b64.is_empty() {
                 settings.turn_credential_dpapi_b64 = g.settings.turn_credential_dpapi_b64.clone();
             }
+            self.record_input_revocation(g.settings.allow_input_control, settings.allow_input_control);
             g.settings = settings;
         }
         let _ = self.save();
@@ -492,32 +535,39 @@ impl HostStateStore {
         let mut persisted = guard.clone();
         persisted.settings = settings.clone();
         self.write_state(&persisted)?;
+        self.record_input_revocation(previous.allow_input_control, settings.allow_input_control);
         guard.settings = settings.clone();
         Ok((previous, settings))
     }
 
-    /// Encrypts and persists BYOR TURN secrets using Windows DPAPI (never stored in plaintext).
-    pub fn set_turn_secrets(&self, cf_api_token: Option<&str>, custom_credential: Option<&str>) {
-        {
-            let mut g = self.inner.write().unwrap();
-            if let Some(tok) = cf_api_token {
-                let t = tok.trim();
-                if t.is_empty() {
-                    g.settings.cf_turn_api_token_dpapi_b64.clear();
-                } else if let Ok(sealed) = protect_bytes_b64(t.as_bytes()) {
-                    g.settings.cf_turn_api_token_dpapi_b64 = sealed;
+    /// Persists the relay mode, settings and DPAPI credentials as one update.
+    pub fn save_turn_config(&self, patch: TurnConfigPatch) -> Result<()> {
+        let mut guard = self.inner.write().unwrap();
+        let mut persisted = guard.clone();
+        let settings = &mut persisted.settings;
+        settings.turn_mode = patch.turn_mode;
+        if settings.turn_mode != "off" {
+            for (value, current) in [
+                (patch.cf_turn_key_id, &mut settings.cf_turn_key_id),
+                (patch.turn_server_url, &mut settings.turn_server_url),
+                (patch.turn_username, &mut settings.turn_username),
+            ] {
+                if let Some(value) = value {
+                    *current = value.trim().to_owned();
                 }
             }
-            if let Some(cred) = custom_credential {
-                let c = cred.trim();
-                if c.is_empty() {
-                    g.settings.turn_credential_dpapi_b64.clear();
-                } else if let Ok(sealed) = protect_bytes_b64(c.as_bytes()) {
-                    g.settings.turn_credential_dpapi_b64 = sealed;
+            for (value, sealed) in [
+                (patch.cf_api_token, &mut settings.cf_turn_api_token_dpapi_b64),
+                (patch.turn_credential, &mut settings.turn_credential_dpapi_b64),
+            ] {
+                if let Some(text) = value.as_deref().map(str::trim).filter(|text| !text.is_empty()) {
+                    *sealed = protect_bytes_b64(text.as_bytes())?;
                 }
             }
         }
-        let _ = self.save();
+        self.write_state(&persisted)?;
+        guard.settings = persisted.settings;
+        Ok(())
     }
 
     /// Decrypts the active BYOR TURN provider specification via Windows DPAPI.
@@ -616,12 +666,15 @@ impl HostStateStore {
         token
     }
 
-    pub fn revoke_device(&self, client_id: &str) {
-        {
-            let mut g = self.inner.write().unwrap();
-            g.paired_devices.retain(|d| d.client_id != client_id);
+    pub(crate) fn revoke_device(&self, client_id: &str) -> Result<()> {
+        let mut guard = self.inner.write().unwrap();
+        let mut persisted = guard.clone();
+        persisted.paired_devices.retain(|device| device.client_id != client_id);
+        if persisted.paired_devices.len() != guard.paired_devices.len() {
+            self.write_state(&persisted)?;
+            guard.paired_devices = persisted.paired_devices;
         }
-        let _ = self.save();
+        Ok(())
     }
 
     /// Exports sanitized JSON diagnostics (zero PINs, zero tokens, zero private keys).

@@ -22,7 +22,7 @@ final class HardwareVideoDecoder {
     private var cachedSps: Data?
     private var cachedPps: Data?
 
-    var onDecodedFrame: ((CVPixelBuffer, Double, Bool, Bool) -> Void)?
+    var onDecodedFrame: ((CVPixelBuffer, Double, Bool, Bool, UInt64) -> Void)?
     var onSampleBuffer: ((CMSampleBuffer, Bool) -> Void)?
     var onDecodeError: (() -> Void)?
 
@@ -73,13 +73,34 @@ final class HardwareVideoDecoder {
         }
     }
 
-    func decodeAnnexB(_ data: Data, codec: VideoCodecId, isFullRange: Bool = true, isHdr10: Bool = false, isYuv444: Bool = false) {
+    func decodeAnnexB(
+        _ data: Data,
+        codec: VideoCodecId,
+        isFullRange: Bool = true,
+        isHdr10: Bool = false,
+        isYuv444: Bool = false,
+        connectionGeneration: UInt64
+    ) {
         decodeQueue.async { [weak self] in
-            self?.decodeSync(data, codec: codec, isFullRange: isFullRange, isHdr10: isHdr10, isYuv444: isYuv444)
+            self?.decodeSync(
+                data,
+                codec: codec,
+                isFullRange: isFullRange,
+                isHdr10: isHdr10,
+                isYuv444: isYuv444,
+                connectionGeneration: connectionGeneration
+            )
         }
     }
 
-    private func decodeSync(_ data: Data, codec: VideoCodecId, isFullRange: Bool, isHdr10: Bool, isYuv444: Bool) {
+    private func decodeSync(
+        _ data: Data,
+        codec: VideoCodecId,
+        isFullRange: Bool,
+        isHdr10: Bool,
+        isYuv444: Bool,
+        connectionGeneration: UInt64
+    ) {
         let t0 = CACurrentMediaTime()
         if activeCodec != codec || activeFullRange != isFullRange || activeHdr10 != isHdr10 || activeYuv444 != isYuv444 {
             if let s = session { VTDecompressionSessionInvalidate(s) }
@@ -234,7 +255,7 @@ final class HardwareVideoDecoder {
             }
             if let pb = imageBuffer {
                 let ms = (CACurrentMediaTime() - t0) * 1000.0
-                self.onDecodedFrame?(pb, ms, fullRangeCopy, hdr10Copy)
+                self.onDecodedFrame?(pb, ms, fullRangeCopy, hdr10Copy, connectionGeneration)
             }
         }
         if decodeStatus == kVTInvalidSessionErr {

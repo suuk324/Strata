@@ -16,7 +16,7 @@ DEFAULT_SETTINGS = {
     "theme": "light", "minimize_to_tray": True, "quality_preset": "balanced",
     "default_codec": "hevc", "max_fps": 60, "allow_remote_control": True,
     "allow_input_control": True, "audio_enabled": True, "privacy_mode": "off",
-    "file_save_dir": "Fixture", "media_port": 47990,
+    "file_save_dir": "Fixture", "media_port": 47990, "turn_mode": "off",
 }
 state = {}
 
@@ -57,6 +57,23 @@ const suites = {
       results.textContent += 'PASS disconnect ' + method + '\n';
     }
   },
+  route: async () => {
+    for (const [name, connected, transport, route] of [
+      ['direct_with_relay_available', true, 'direct', '会话线路：直连'],
+      ['relay_in_use', true, 'relay', '会话线路：TURN 中继'],
+      ['missing_transport', true, null, '会话线路：线路未识别'],
+      ['disconnected', false, 'relay', ''],
+    ]) {
+      await changeFixture({ connected, transport, health: { turn_relay_active: true } });
+      const strip = document.getElementById('heroLiveStrip');
+      const label = document.getElementById('heroLiveRoute').textContent;
+      if (label !== route || strip.classList.contains('show') !== connected ||
+          document.getElementById('pillIpv6').textContent !== '外网未验证') {
+        throw new Error(name + ': ' + label);
+      }
+      results.textContent += 'PASS route ' + name + '\n';
+    }
+  },
   wan: async () => {
     for (const [name, health, expected, detail] of [
       ['address_only', {has_global_ipv6: true}, '外网未验证', '公网 IPv6 地址'],
@@ -77,6 +94,61 @@ const suites = {
         throw new Error(name + ': ' + title + ' / ' + description);
       }
       results.textContent += 'PASS wan ' + name + '\n';
+    }
+  },
+  selftest: async () => {
+    const button = document.getElementById('btnNetSelfTest');
+    const box = document.getElementById('netSelfTestBox');
+    const report = {ok: true, lan_ipv4s: [], media_port: 47990};
+    for (const [name, status, body, expected, hasReport] of [
+      ['stun_only', 200, {...report, stun_public_addr: '192.0.2.10:47990', stun_reply_count: 2,
+        nat_type: 'ConeDirect', turn_mode: 'off'}, '外网未验证', true],
+      ['relay_only', 200, {...report, turn_mode: 'custom', turn_active: true,
+        turn_relayed_addr: '192.0.2.20:5000'}, '外网未验证', true],
+      ['no_reply', 200, {...report, stun_reply_count: 0, turn_mode: 'off'}, '外网未验证', true],
+      ['reported_failure', 200, {ok: false, error: '本机探测未完成'}, '本机探测未完成', false],
+      ['host_offline', 503, {ok: false, error: '宿主网络未就绪'}, '宿主网络未就绪', false],
+      ['invalid_report', 200, {stun_public_addr: '192.0.2.10:47990'}, '宿主未返回有效自检结果', false],
+      ['ok_without_report', 200, {ok: true}, '宿主未返回有效自检结果', false],
+    ]) {
+      await changeFixture({ selfTest: {status, body} });
+      button.click();
+      await expectWhen(() => !button.disabled, 'network self-test button did not reset');
+      if (!box.textContent.includes(expected) ||
+          box.textContent.includes('物理局域网网卡') !== hasReport ||
+          box.textContent.includes('外网直连极佳') ||
+          (hasReport && (!box.textContent.includes('试连') || box.style.background === 'var(--green-soft)')) ||
+          (!hasReport && !box.textContent.includes('自检未完成'))) {
+        throw new Error(name + ': ' + box.textContent);
+      }
+      results.textContent += 'PASS selftest ' + name + '\n';
+    }
+  },
+  revoke: async () => {
+    const target = {client_id: 'test-phone', client_name: 'Test iPhone'};
+    const other = {client_id: 'other-phone', client_name: 'Other iPad'};
+    const button = () => document.querySelector('#pairedGrid [data-revoke-device="test-phone"]');
+    for (const [mode, expected, stillListed] of [
+      ['save_failure', '未能保存设备撤销，请重试', true],
+      ['unconfirmed', '宿主未确认撤销，请刷新设备列表核对', true],
+      ['timeout', '等待宿主确认撤销超时，请刷新设备列表核对', true],
+      ['confirmed', '已移除设备授权', false],
+    ]) {
+      await changeFixture({connected: true, paired_devices: [target, other], revoke: mode});
+      button().click();
+      if (!button().disabled || displayedToast() === '已移除设备授权') {
+        throw new Error(mode + ': removal changed before host confirmation');
+      }
+      button().click();
+      await expectWhen(() => !button() || !button().disabled, 'removal request did not settle');
+      const observed = await fixtureObservation();
+      if (Boolean(button()) !== stillListed || displayedToast() !== expected ||
+          !document.querySelector('#pairedGrid [data-revoke-device="other-phone"]') ||
+          observed.revokeRequests !== 1 ||
+          (document.getElementById('heroDiscBtn').style.display !== 'none') !== stillListed) {
+        throw new Error(mode + ': ' + displayedToast());
+      }
+      results.textContent += 'PASS revoke ' + mode + '\n';
     }
   },
   settings: async () => {
@@ -132,6 +204,132 @@ const suites = {
     }
     results.textContent += 'PASS settings quick_changes_and_out_of_order_status\n';
   },
+  turn: async () => {
+    openNetworkTurnSettings();
+    const field = id => document.getElementById(id);
+    const enter = (id, value) => {
+      const input = field(id);
+      input.focus();
+      input.value = value;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      if (id === 'sTurnMode') input.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+
+    await changeFixture({ turnSaves: ['refused', 'ok'] });
+    enter('sTurnMode', 'custom');
+    enter('sTurnUrl', 'turn:relay.example:3478');
+    await refreshAll(false);
+    if (field('sTurnMode').value !== 'custom' || field('turnCustomFields').style.display === 'none') {
+      throw new Error('a status refresh hid the selected relay form while typing');
+    }
+    enter('sTurnUser', 'fixture-user');
+    enter('sTurnPass', 'fixture-password');
+    await refreshAll(false);
+    if (field('sTurnUrl').value !== 'turn:relay.example:3478' || field('sTurnUser').value !== 'fixture-user') {
+      throw new Error('a status refresh replaced fields that had lost focus');
+    }
+    results.textContent += 'PASS turn custom_draft_across_status_refresh\n';
+
+    await saveTurnConfig();
+    if (displayedToast() !== '模拟中继保存失败' || field('sTurnPass').value !== 'fixture-password') {
+      throw new Error('failed save did not preserve the draft');
+    }
+    await saveTurnConfig();
+    await refreshAll(false);
+    const custom = (await fixtureObservation()).settings;
+    if (custom.turn_mode !== 'custom' || custom.turn_server_url !== 'turn:relay.example:3478' ||
+        custom.turn_username !== 'fixture-user' || !custom.turn_credential_dpapi_b64 ||
+        field('sTurnPass').value || field('turnCustomFields').style.display === 'none') {
+      throw new Error('custom relay save or displayed data disagrees with the host');
+    }
+    results.textContent += 'PASS turn failed_save_and_retry\n';
+
+    await changeFixture({ turnSaves: ['slow', 'ok'] });
+    enter('sTurnMode', 'cloudflare');
+    enter('sCfKeyId', 'fixture-key');
+    enter('sCfApiToken', 'fixture-token');
+    const firstSave = saveTurnConfig();
+    await expectWhen(async () => (await fixtureObservation()).received === 1, 'relay save did not start');
+    enter('sCfKeyId', 'new-fixture-key');
+    enter('sCfApiToken', 'new-fixture-token');
+    await firstSave;
+    await refreshAll(false);
+    if (field('turnCfFields').style.display === 'none' || field('sCfKeyId').value !== 'new-fixture-key' ||
+        field('sCfApiToken').value !== 'new-fixture-token') {
+      throw new Error('an older save response replaced the new Cloudflare draft');
+    }
+    await saveTurnConfig();
+    await refreshAll(false);
+    const cloudflare = (await fixtureObservation()).settings;
+    if (cloudflare.turn_mode !== 'cloudflare' || cloudflare.cf_turn_key_id !== 'new-fixture-key' ||
+        !cloudflare.cf_turn_api_token_dpapi_b64 || field('sCfApiToken').value) {
+      throw new Error('Cloudflare relay save did not preserve the latest inputs');
+    }
+    results.textContent += 'PASS turn cloudflare_draft_during_save\n';
+
+    await changeFixture({
+      settings: { turn_mode: 'cloudflare', cf_turn_key_id: 'saved-key', cf_turn_api_token_dpapi_b64: 'fixture-secret-present' },
+      health: { turn_relay_active: true, turn_relay_addr: '192.0.2.1:49000' },
+      turnSaves: ['refused', 'slow', 'ok'],
+    });
+    enter('sTurnMode', 'off');
+    await expectWhen(() => !field('btnTurnSave').disabled, 'automatic disable did not settle');
+    if (field('sTurnMode').value !== 'cloudflare' || displayedToast() !== '模拟中继保存失败') {
+      throw new Error('a failed disable did not restore the confirmed mode');
+    }
+    results.textContent += 'PASS turn disable_failure_restores_mode\n';
+
+    enter('sCfKeyId', 'updated-saved-key');
+    const pendingSave = saveTurnConfig();
+    await expectWhen(async () => (await fixtureObservation()).received === 2, 'existing relay save did not start');
+    enter('sTurnMode', 'off');
+    await pendingSave;
+    await expectWhen(() => !field('btnTurnSave').disabled, 'queued relay disable did not settle');
+    await refreshAll(false);
+    const disabled = await fixtureObservation();
+    if (disabled.settings.turn_mode !== 'off' || disabled.settings.cf_turn_key_id !== 'updated-saved-key' ||
+        !disabled.settings.cf_turn_api_token_dpapi_b64 || disabled.turnPatchKeys.join() !== 'turn_mode' ||
+        field('sTurnMode').value !== 'off' || field('turnStatusTag').textContent !== '已关闭（仅直连）') {
+      throw new Error('closing relay did not persist or retained a stale active badge');
+    }
+    results.textContent += 'PASS turn disable_applies_automatically_after_pending_save\n';
+  },
+  turn_reconcile: async () => {
+    const field = id => document.getElementById(id);
+    const enter = (id, value) => {
+      field(id).value = value;
+      field(id).dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    const settle = () => expectWhen(() => !field('btnTurnSave').disabled, 'relay save did not settle');
+    const saved = {turn_mode: 'custom', turn_server_url: 'turn:relay.example:3478'};
+    for (const [scenario, expectedMode, expectedToast] of [
+      ['write_then_error', 'off', '中继保存请求未确认，已同步宿主设置'],
+      ['unchanged', 'custom', '中继配置未保存，已同步宿主设置'],
+      ['unreadable', 'custom', '无法确认中继保存结果，暂用上次确认的设置'],
+    ]) {
+      await changeFixture({settings: saved, turnSaves: [scenario]});
+      enter('sTurnMode', 'off');
+      await settle();
+      if (field('sTurnMode').value !== expectedMode || displayedToast() !== expectedToast) {
+        throw new Error(scenario + ': ' + field('sTurnMode').value + ' / ' + displayedToast());
+      }
+      results.textContent += 'PASS turn_reconcile ' + scenario + '\n';
+    }
+
+    await changeFixture({settings: saved, turnSaves: ['write_then_error'], holdSettingsReadback: true});
+    enter('sTurnMode', 'off');
+    await expectWhen(async () => (await fixtureObservation()).settingsReadbackHeld, 'switch readback did not start');
+    enter('sTurnMode', 'cloudflare');
+    enter('sCfKeyId', 'newer-key');
+    enter('sCfApiToken', 'newer-token');
+    await settle();
+    if (field('sTurnMode').value !== 'cloudflare' || field('sCfKeyId').value !== 'newer-key' ||
+        field('sCfApiToken').value !== 'newer-token' || snapshot.settings.turn_mode !== 'off' ||
+        displayedToast().includes('已同步宿主设置')) {
+      throw new Error('an older relay readback replaced the newer draft or feedback');
+    }
+    results.textContent += 'PASS turn_reconcile newer_draft_while_readback_pending\n';
+  },
 };
 (async () => {
   try {
@@ -180,9 +378,11 @@ class FixtureHandler(BaseHTTPRequestHandler):
             health = {"bonjour_active": True, "firewall_rule_ok": True, **host.get("health", {})}
             telemetry = {"connected": host.get("connected", False), "client_name": "Fixture",
                          "fps": 60, "bitrate_mbps": 10, "rtt_ms": 1, "encode_ms": 2}
+            if host.get("transport") is not None:
+                telemetry["transport"] = host["transport"]
             self.json(200, {
                 "device_code": "123456789", "host_name": "Strata 隔离验收", "gpu_name": "Fixture",
-                "pin": "345678", "qr_svg": "", "displays": [], "paired_devices": [],
+                "pin": "345678", "qr_svg": "", "displays": [], "paired_devices": host.get("paired_devices", []),
                 "settings": {**DEFAULT_SETTINGS, **host.get("settings", {})},
                 "network_health": health, "telemetry": telemetry,
             })
@@ -190,6 +390,11 @@ class FixtureHandler(BaseHTTPRequestHandler):
             with LOCK:
                 settings = {**DEFAULT_SETTINGS, **state.get("settings", {})}
                 available = not state.get("settingsUnreadable", False)
+                delay = state.pop("holdSettingsReadback", False)
+                if delay:
+                    state["settingsReadbackHeld"] = True
+            if delay:
+                time.sleep(0.6)
             if available:
                 self.json(200, settings)
             else:
@@ -198,6 +403,7 @@ class FixtureHandler(BaseHTTPRequestHandler):
             with LOCK:
                 values = {key: state.get(key, default) for key, default in (
                     ("statusHeld", False), ("received", 0), ("maxActive", 0), ("settings", {}),
+                    ("turnPatchKeys", []), ("revokeRequests", 0), ("settingsReadbackHeld", False),
                 )}
             self.json(200, values)
         else:
@@ -214,6 +420,62 @@ class FixtureHandler(BaseHTTPRequestHandler):
             with LOCK:
                 state["holdStatus"] = True
             self.json(200, {"ok": True})
+        elif self.path == "/api/net-self-test":
+            with LOCK:
+                response = state.get("selfTest", {"status": 503, "body": {"ok": False}})
+            self.json(response["status"], response["body"])
+        elif self.path == "/api/revoke":
+            client_id = json.loads(data)["client_id"]
+            with LOCK:
+                mode = state["revoke"]
+                state["revokeRequests"] = state.get("revokeRequests", 0) + 1
+            if mode == "confirmed":
+                time.sleep(0.35)
+                with LOCK:
+                    state["paired_devices"] = [
+                        device for device in state["paired_devices"] if device["client_id"] != client_id
+                    ]
+                    if client_id == "test-phone":
+                        state["connected"] = False
+                self.json(200, {"ok": True, "revoked": True})
+            elif mode == "save_failure":
+                self.json(500, {"ok": False, "message": "未能保存设备撤销，请重试"})
+            elif mode == "timeout":
+                self.json(504, {"ok": False, "message": "等待宿主确认撤销超时，请刷新设备列表核对"})
+            else:
+                self.json(200, {"ok": True})
+        elif self.path == "/api/turn-config":
+            patch = json.loads(data)
+            with LOCK:
+                scenario = state["turnSaves"].pop(0)
+                state["received"] = state.get("received", 0) + 1
+                state["turnPatchKeys"] = sorted(patch)
+            if scenario == "refused":
+                self.json(500, {"ok": False, "message": "模拟中继保存失败"})
+                return
+            if scenario == "unchanged":
+                self.json(200, {"ok": True, "message": "模拟中继已保存"})
+                return
+            if scenario == "unreadable":
+                with LOCK:
+                    state["settingsUnreadable"] = True
+                self.json(500, {"ok": False, "message": "模拟中继保存失败"})
+                return
+            if scenario == "slow":
+                time.sleep(0.6)
+            with LOCK:
+                settings = state.setdefault("settings", {})
+                for key in ("turn_mode", "cf_turn_key_id", "turn_server_url", "turn_username"):
+                    if key in patch:
+                        settings[key] = patch[key]
+                for submitted, stored in (("cf_api_token", "cf_turn_api_token_dpapi_b64"),
+                                          ("turn_credential", "turn_credential_dpapi_b64")):
+                    if patch.get(submitted):
+                        settings[stored] = "fixture-secret-present"
+            if scenario == "write_then_error":
+                self.json(500, {"ok": False, "message": "模拟回执丢失"})
+            else:
+                self.json(200, {"ok": True, "message": "模拟中继已保存"})
         elif self.path == "/api/settings":
             patch = json.loads(data)
             with LOCK:

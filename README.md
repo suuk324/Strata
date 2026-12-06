@@ -3,7 +3,7 @@
   <h1>Strata（叠境）</h1>
   <p><strong>零月费、4K 120Hz 原画、单 UDP 端到端加密的 Windows ↔ iPad / iPhone 远程桌面与游戏串流套件</strong></p>
   <p>
-    <a href="https://github.com/suuk324/Strata/releases/latest"><img src="https://img.shields.io/badge/Release-v2.8.0-007AFF?style=flat-square" alt="Release v2.8.0" /></a>
+    <a href="https://github.com/suuk324/Strata/releases/latest"><img src="https://img.shields.io/badge/Release-v2.9.0-007AFF?style=flat-square" alt="Release v2.9.0" /></a>
     <img src="https://img.shields.io/badge/Platforms-Windows%2010%2F11%20%7C%20iOS%20%2F%20iPadOS%2016%2B-10B981?style=flat-square" alt="Platforms" />
     <img src="https://img.shields.io/badge/Protocol-Single%20UDP%2047990%20E2EE-6366F1?style=flat-square" alt="Protocol" />
     <img src="https://img.shields.io/badge/Sideload-Free%20SideStore%20Ready-F59E0B?style=flat-square" alt="Free SideStore" />

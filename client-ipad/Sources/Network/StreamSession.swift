@@ -3,6 +3,7 @@ import Compression
 import CryptoKit
 import Foundation
 import Network
+import QuartzCore
 import UIKit
 
 enum ConnectStage: Int, Equatable {
@@ -10,13 +11,15 @@ enum ConnectStage: Int, Equatable {
     case handshake = 1
     case verifying = 2
     case startingStream = 3
+    case waitingForFirstFrame = 4
 
     var title: String {
         switch self {
         case .routeDiscovery: return "正在探测最佳直连线路"
         case .handshake: return "正在建立端到端加密通道"
         case .verifying: return "正在校验主机安全指纹"
-        case .startingStream: return "正在拉起超清桌面画面"
+        case .startingStream: return "已授权，等待电脑启动串流"
+        case .waitingForFirstFrame: return "正在等待首帧画面"
         }
     }
 }
@@ -126,8 +129,7 @@ private final class FrameBucket {
 final class LumaStreamSession: ObservableObject {
     @Published var state: StreamConnectionState = .idle
     @Published var connectStage: ConnectStage = .routeDiscovery
-    @Published var activeRouteLabel: String = "局域网"
-    @Published var connectedHostIp: String?
+    @Published private(set) var activeRouteLabel = "未连接"
     @Published var stats = StreamStatsSnapshot()
     @Published var displays: [DisplayInfo] = []
     @Published var hostCapabilities: HostCapabilities?
@@ -141,6 +143,7 @@ final class LumaStreamSession: ObservableObject {
     @Published var remoteFileEntries: [FileEntryInfo] = []
     @Published var isLoadingFileList: Bool = false
     @Published var fileTransferStatus: String?
+    @Published private(set) var fileTransferConnectionGeneration: UInt64?
     @Published private(set) var canPauseFileTransfer = false
     @Published private(set) var fileTransferPaused = false
     @Published var terminalOutput: String = ""
@@ -168,6 +171,7 @@ final class LumaStreamSession: ObservableObject {
     private var pendingKeyExchange: LumaKeyExchange?
     private var handshakeCompleted = false
     private var authenticated = false
+    private var localInputEnabled = false // Accessed only on netQueue.
 
     private let netQueue = DispatchQueue(label: "com.lumadesk.net", qos: .userInteractive)
     private var txSeqByChannel: [UInt8: UInt64] = [:]
@@ -192,17 +196,43 @@ final class LumaStreamSession: ObservableObject {
     private var userRequestedDisconnect = false
     private var reconnectAttempt = 0
     private var handshakeRetryCount = 0
+    private var handshakeRetryLimit = 18
     private var cachedHelloPacket: Data?
     private var lastHelloSentTime: CFAbsoluteTime = 0
     private var lastRxPacketTime: CFAbsoluteTime = 0
+    private enum StartupWait: Equatable {
+        case authorization, streamReply, firstFrame
+
+        var timeout: CFTimeInterval {
+            switch self {
+            case .authorization, .streamReply: return 5
+            case .firstFrame: return 8
+            }
+        }
+
+        var failure: String {
+            switch self {
+            case .authorization: return "等待电脑授权超时，请检查电脑端连接状态"
+            case .streamReply: return "电脑尚未确认启动串流，请检查电脑端采集状态"
+            case .firstFrame: return "电脑已启动串流，但首帧未显示，请检查电脑端采集或降低分辨率后重试"
+            }
+        }
+    }
+    // Accessed only on netQueue; each reconnect invalidates the preceding presentation.
+    private var connectionGeneration: UInt64 = 0
+    private var attemptStartedAt: CFTimeInterval = 0
+    private var startupWait: StartupWait?
+    private var startupDeadline: CFTimeInterval = 0
+    private var firstFramePresentedAt: CFTimeInterval?
+    private var selectedRouteLabel: String?
+    private var selectedRouteUsesRelay = false
+    private var startupRelayFallback = StartupRelayFallback()
 
     // Happy Eyeballs parallel racing state (accessed only on netQueue)
     private struct RacerEntry {
-        let key: String
-        let host: String
-        let port: UInt16
         let routeLabel: String
         let conn: NWConnection
+        let usesRelay: Bool
     }
     private var racerConns: [RacerEntry] = []
     private var racerTurnConn: TurnRelayConnection?
@@ -253,6 +283,7 @@ final class LumaStreamSession: ObservableObject {
             guard let self = self else { return }
             self.userRequestedDisconnect = false
             self.reconnectAttempt = 0
+            self.startupRelayFallback = StartupRelayFallback()
             self.hostIp = hostIp
             self.mediaPort = port
             var eps = candidateIps
@@ -309,6 +340,18 @@ final class LumaStreamSession: ObservableObject {
     }
 
     private func teardownTransportOnNetQueue() {
+        connectionGeneration &+= 1
+        startupWait = nil
+        startupDeadline = 0
+        firstFramePresentedAt = nil
+        selectedRouteLabel = nil
+        selectedRouteUsesRelay = false
+        DispatchQueue.main.async {
+            self.activeRouteLabel = "未连接"
+            self.fileTransferConnectionGeneration = nil
+        }
+        lastRxPacketTime = 0
+        lastKeyframeReqTime = 0
         arqTimer?.cancel()
         arqTimer = nil
         telemetryTimer?.cancel()
@@ -344,11 +387,13 @@ final class LumaStreamSession: ObservableObject {
         lastDeliveredFrameId = 0
     }
 
-    private func startFreshUdpHandshake(isReconnect: Bool) {
+    private func startFreshUdpHandshake(isReconnect: Bool, tryRelayFirst: Bool = false) {
         teardownTransportOnNetQueue()
+        attemptStartedAt = CACurrentMediaTime()
 
         DispatchQueue.main.async {
             self.connectStage = .routeDiscovery
+            self.wanDiagnosticHint = nil
             if isReconnect {
                 self.state = .reconnecting(self.reconnectAttempt, "网络波动，正在无感重连（第 \(self.reconnectAttempt) 次）...")
             } else {
@@ -360,6 +405,7 @@ final class LumaStreamSession: ObservableObject {
         let kp = LumaKeyExchange()
         self.pendingKeyExchange = kp
         self.handshakeRetryCount = 0
+        self.handshakeRetryLimit = 18
         let hello = ClientHello(
             protocolVersion: LumaConstants.protocolVersion,
             minSupportedVersion: LumaConstants.minSupportedVersion,
@@ -377,6 +423,13 @@ final class LumaStreamSession: ObservableObject {
         // Stage 1 Happy Eyeballs: race known LAN/IPv6/Mesh/STUN endpoints immediately
         if !isReconnect {
             DispatchQueue.main.async { self.routeProbeLog.removeAll() }
+        }
+        startArqAndWatchdogTimer()
+        if tryRelayFirst,
+           let pubB64 = pinnedIdentityPubB64, let hostPub = Data(base64Encoded: pubB64),
+           let code = hostDeviceCode, !code.isEmpty {
+            discoverRelayForStartupRetry(hostPub: hostPub, deviceCode: code)
+            return
         }
         appendProbeLog("开始并发探测：已知节点 \(candidateEndpoints.count) 条")
         let initialList = candidateEndpoints.isEmpty ? [hostIp] : candidateEndpoints
@@ -397,9 +450,11 @@ final class LumaStreamSession: ObservableObject {
             var fetchedStun: WanSignalingClient.StunProbeResult?
             var wanDirectLaunched = false
             var punchOfferPublished = false
+            var relayFallbackScheduled = false
 
             let tryLaunchWanAndPublishPunch: (Bool) -> Void = { [weak self] allowUnpinnedFallback in
-                guard let self = self, !self.handshakeCompleted, !self.userRequestedDisconnect,
+                guard let self = self, self.wanSignaling === sigClient,
+                      !self.handshakeCompleted, !self.userRequestedDisconnect,
                       let beacon = fetchedBeacon else { return }
 
                 let localPinPort = fetchedStun?.localPort
@@ -407,38 +462,30 @@ final class LumaStreamSession: ObservableObject {
                     wanDirectLaunched = true
                     if let upnpAddr = beacon.upnpPublicAddr, !upnpAddr.isEmpty {
                         let u = Self.parseCandidate(upnpAddr, defaultPort: beacon.mediaPort)
-                        self.appendProbeLog("尝试 UPnP 公网端口直连：\(u.host):\(u.port)")
+                        self.appendProbeLog("正在试连 UPnP 直连候选")
                         self.launchRacerCandidate(
                             host: u.host,
                             port: u.port,
-                            routeLabel: "UPnP直连",
+                            routeLabel: "UPnP 直连",
                             sendPunchFirst: true,
                             pinnedLocalPort: localPinPort
                         )
                     }
                     if let stunAddr = beacon.stunPublicAddr {
                         let p = Self.parseCandidate(stunAddr, defaultPort: beacon.mediaPort)
-                        self.appendProbeLog("发起 UDP 打洞竞速：\(p.host):\(p.port)\(localPinPort.map { " (端口 \($0))" } ?? "")")
+                        self.appendProbeLog("正在试连 UDP 打洞候选")
                         self.launchRacerCandidate(
                             host: p.host,
                             port: p.port,
-                            routeLabel: "外网穿透",
+                            routeLabel: "UDP 打洞直连",
                             sendPunchFirst: true,
                             pinnedLocalPort: localPinPort
                         )
                     }
                 }
-                if let ice = beacon.turnIce, let hostRelay = beacon.turnRelayAddr, !hostRelay.isEmpty {
-                    // Arm double-symmetric-NAT TURN client relay after a brief 1.1s direct-race head start
-                    self.netQueue.asyncAfter(deadline: .now() + 1.1) { [weak self] in
-                        guard let self = self, !self.handshakeCompleted, !self.userRequestedDisconnect,
-                              self.turnConn == nil, self.udpConn == nil, self.racerTurnConn == nil else { return }
-                        self.startTurnRelayRacer(credentials: ice, peerRelayAddr: hostRelay)
-                    }
-                }
                 if !punchOfferPublished, let stun = fetchedStun, !stun.mappedAddrs.isEmpty {
                     punchOfferPublished = true
-                    self.appendProbeLog("发送打洞坐标：\(stun.mappedAddrs.first ?? "") (\(stun.isSymmetricNat ? "对称型NAT" : "锥型NAT"))")
+                    self.appendProbeLog("已发送打洞候选（\(stun.isSymmetricNat ? "对称型 NAT" : "锥型 NAT")）")
                     sigClient.fetchHostBeaconAndSendPunch(
                         hostEd25519Pub: hostPub,
                         deviceCode: code,
@@ -447,12 +494,25 @@ final class LumaStreamSession: ObservableObject {
                         clientSymmetric: stun.isSymmetricNat
                     ) { _ in }
                 }
+                if wanDirectLaunched, !relayFallbackScheduled,
+                   let relay = beacon.turnRelayAddr, !relay.isEmpty {
+                    relayFallbackScheduled = true
+                    self.handshakeRetryLimit = 36
+                    self.netQueue.asyncAfter(deadline: .now() + 2) { [weak self] in
+                        guard let self = self, self.wanSignaling === sigClient,
+                              !self.handshakeCompleted, !self.userRequestedDisconnect,
+                              self.turnConn == nil, self.udpConn == nil else { return }
+                        self.appendProbeLog("直连尚未完成，尝试中继兜底")
+                        self.launchRelayCandidates(beacon: beacon, relay: relay)
+                    }
+                }
             }
 
             WanSignalingClient.probeStunMultiEndpoint(queue: netQueue) { [weak self] stunRes in
-                guard let self = self, !self.handshakeCompleted, !self.userRequestedDisconnect else { return }
+                guard let self = self, self.wanSignaling === sigClient,
+                      !self.handshakeCompleted, !self.userRequestedDisconnect else { return }
                 fetchedStun = stunRes
-                self.appendProbeLog("STUN 探测完成：replies=\(stunRes.mappedAddrs.count), port=\(stunRes.localPort.map(String.init) ?? "none"), sym=\(stunRes.isSymmetricNat)")
+                self.appendProbeLog("STUN 探测结束：\(stunRes.mappedAddrs.count) 个映射")
                 tryLaunchWanAndPublishPunch(true)
             }
 
@@ -462,19 +522,20 @@ final class LumaStreamSession: ObservableObject {
             ) { [weak self] beacon in
                 guard let self = self, let beacon = beacon else { return }
                 self.netQueue.async {
-                    guard !self.handshakeCompleted, !self.userRequestedDisconnect else { return }
+                    guard self.wanSignaling === sigClient,
+                          !self.handshakeCompleted, !self.userRequestedDisconnect else { return }
                     fetchedBeacon = beacon
-                    self.appendProbeLog("信令信标就绪：v6=\(beacon.ipv6Addrs.count), lan=\(beacon.lanIpv4s.count), upnp=\(beacon.upnpPublicAddr ?? "无"), stun=\(beacon.stunPublicAddr ?? "无"), relay=\(beacon.turnRelayAddr ?? "无")")
-
                     var discovered: [(String, UInt16, String, Bool)] = []
                     let hasPublicV6 = !beacon.ipv6Addrs.isEmpty
-                    let hasUpnp = (beacon.upnpPublicAddr != nil && !(beacon.upnpPublicAddr?.isEmpty ?? true))
-                    let hasRelay = (beacon.turnRelayAddr != nil && !(beacon.turnRelayAddr?.isEmpty ?? true))
+                    let hasUpnp = beacon.upnpPublicAddr?.isEmpty == false
+                    let hasStun = beacon.stunPublicAddr?.isEmpty == false
+                    let hasRelay = beacon.turnRelayAddr?.isEmpty == false
+                    self.appendProbeLog("已发现候选：IPv6 \(beacon.ipv6Addrs.count) 条、局域网 \(beacon.lanIpv4s.count) 条、UPnP \(hasUpnp ? "有" : "无")、STUN \(hasStun ? "有" : "无")、中继 \(hasRelay ? "有" : "无")")
                     let hint: String?
-                    if !hasPublicV6 && !hasUpnp && !hasRelay {
-                        hint = "电脑已在线，但当前未检测到公网 IPv6、UPnP 或自定义中继；若出门 5G 处于严格对称 NAT 可能直连受阻，可在电脑端点击「连通性一键自检」或 1 分钟配置免费 Cloudflare 中继兜底。"
+                    if !hasPublicV6 && !hasUpnp && !hasStun && !hasRelay {
+                        hint = "已收到电脑的在线信息，本次没有发现公网直连或中继候选。可在电脑端运行「连通性一键自检」。"
                     } else if !hasRelay {
-                        hint = "电脑已发布直连地址；若当前网络屏蔽 UDP 打洞，可在电脑端配置免费 Cloudflare 中继兜底。"
+                        hint = "已发现公网直连候选，本次没有发现中继兜底。候选需实际连接才能确认可用。"
                     } else {
                         hint = nil
                     }
@@ -487,10 +548,6 @@ final class LumaStreamSession: ObservableObject {
                     }
                     for mesh in beacon.meshIpv4s ?? [] {
                         discovered.append((mesh, beacon.mediaPort, "虚拟组网", false))
-                    }
-                    if let relay = beacon.turnRelayAddr {
-                        let p = Self.parseCandidate(relay, defaultPort: beacon.mediaPort)
-                        discovered.append((p.host, p.port, "自定义中继", true))
                     }
                     for item in discovered {
                         self.launchRacerCandidate(
@@ -509,26 +566,61 @@ final class LumaStreamSession: ObservableObject {
                 }
             }
         }
+    }
 
-        startArqAndWatchdogTimer()
+    private func discoverRelayForStartupRetry(hostPub: Data, deviceCode: String) {
+        let discovery = WanSignalingClient()
+        wanSignaling = discovery
+        appendProbeLog("正在重新向已配对电脑读取中继候选")
+        publishStartup(.routeDiscovery, "直连未能出画面，正在确认中继兜底…")
+        discovery.fetchHostBeaconViaEmqx(hostEd25519Pub: hostPub, deviceCode: deviceCode) { [weak self] beacon in
+            guard let self = self else { return }
+            self.netQueue.async {
+                guard self.wanSignaling === discovery, !self.userRequestedDisconnect,
+                      !self.handshakeCompleted else { return }
+                guard let beacon = beacon,
+                      let relay = beacon.turnRelayAddr?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !relay.isEmpty else {
+                    self.appendProbeLog("本次未取得中继候选，继续按直连优先重试")
+                    self.startFreshUdpHandshake(isReconnect: true)
+                    return
+                }
+                self.handshakeRetryCount = 0
+                self.handshakeRetryLimit = 36
+                self.lastHelloSentTime = CFAbsoluteTimeGetCurrent()
+                self.appendProbeLog("已取得中继候选，本次优先试连中继")
+                self.publishStartup(.handshake, "直连未能出画面，正在试连中继…")
+                self.launchRelayCandidates(beacon: beacon, relay: relay)
+            }
+        }
+    }
+
+    private func launchRelayCandidates(beacon: SignalEndpointBeacon, relay: String) {
+        let endpoint = Self.parseCandidate(relay, defaultPort: beacon.mediaPort)
+        launchRacerCandidate(host: endpoint.host, port: endpoint.port,
+                             routeLabel: "TURN 中继", sendPunchFirst: true, usesRelay: true)
+        if let ice = beacon.turnIce {
+            startTurnRelayRacer(credentials: ice, peerRelayAddr: relay)
+        }
     }
 
     private func startTurnRelayRacer(credentials: TurnIceCredentials, peerRelayAddr: String) {
         guard let tc = TurnRelayConnection(credentials: credentials, peerAddrRaw: peerRelayAddr, queue: netQueue) else { return }
-        appendProbeLog("启动 TURN 双向中继兜底：\(peerRelayAddr)")
+        appendProbeLog("正在尝试 TURN 中继兜底")
         racerTurnConn = tc
-        tc.onReady = { [weak self, weak tc] allocated in
-            guard let self = self, let tc = tc, !self.handshakeCompleted, !self.userRequestedDisconnect else { return }
-            self.appendProbeLog("TURN 中继分配成功（\(allocated)），发送握手")
+        tc.onReady = { [weak self, weak tc] _ in
+            guard let self = self, let tc = tc, self.racerTurnConn === tc,
+                  !self.handshakeCompleted, !self.userRequestedDisconnect else { return }
+            self.appendProbeLog("TURN 中继已分配，正在与电脑握手")
             if let hello = self.cachedHelloPacket {
                 tc.send(payload: hello)
             }
         }
         tc.onInboundPayload = { [weak self, weak tc] data in
             guard let self = self, let tc = tc else { return }
-            if !self.handshakeCompleted && self.turnConn == nil && self.udpConn == nil {
+            if self.racerTurnConn === tc && !self.handshakeCompleted && self.turnConn == nil && self.udpConn == nil {
                 if let hdr = UdpEnvelopeHeader.parse(data), hdr.channel == .handshakePlain {
-                    self.promoteWinningTurn(tc, peerAddr: peerRelayAddr, initialDatagram: data)
+                    self.promoteWinningTurn(tc, initialDatagram: data)
                     return
                 }
             } else if self.turnConn === tc {
@@ -536,36 +628,33 @@ final class LumaStreamSession: ObservableObject {
             }
         }
         tc.onFailed = { [weak self, weak tc] in
-            guard let self = self else { return }
-            if self.racerTurnConn === tc {
-                self.racerTurnConn = nil
-            }
+            guard let self = self, let tc = tc, self.racerTurnConn === tc else { return }
+            self.racerTurnConn = nil
             self.appendProbeLog("TURN 中继通道连接失败")
         }
         tc.start()
     }
 
-    private func promoteWinningTurn(_ winner: TurnRelayConnection, peerAddr: String, initialDatagram: Data) {
+    private func promoteWinningTurn(_ winner: TurnRelayConnection, initialDatagram: Data) {
         self.turnConn = winner
+        selectedRouteLabel = "TURN 中继"
+        selectedRouteUsesRelay = true
         self.racerTurnConn = nil
-        self.hostIp = peerAddr
         for other in racerConns {
             other.conn.cancel()
         }
         racerConns.removeAll()
         wanSignaling?.cancel()
         wanSignaling = nil
-        appendProbeLog("TURN 中继竞速胜出：\(peerAddr)")
-        DispatchQueue.main.async {
-            self.activeRouteLabel = "TURN 中继"
-            self.connectedHostIp = peerAddr
-            self.connectStage = .verifying
-            self.state = .connecting("已通过「TURN 中继」连上主机，正在安全认证...")
-        }
+        appendProbeLog("TURN 中继候选收到回应，正在验证电脑身份")
+        publishStartup(.verifying, "「TURN 中继」已收到回应，正在验证电脑身份")
         handleUdpDatagram(initialDatagram)
     }
 
-    private func launchRacerCandidate(host: String, port: UInt16, routeLabel: String, sendPunchFirst: Bool, pinnedLocalPort: UInt16? = nil) {
+    private func launchRacerCandidate(
+        host: String, port: UInt16, routeLabel: String, sendPunchFirst: Bool,
+        pinnedLocalPort: UInt16? = nil, usesRelay: Bool = false
+    ) {
         let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, port > 0 else { return }
         let suffix = pinnedLocalPort.map { "@p\($0)" } ?? ""
@@ -583,13 +672,14 @@ final class LumaStreamSession: ObservableObject {
             params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.any), port: np)
         }
         let conn = NWConnection(to: endpoint, using: params)
-        let entry = RacerEntry(key: key, host: trimmed, port: port, routeLabel: routeLabel, conn: conn)
+        let entry = RacerEntry(routeLabel: routeLabel, conn: conn, usesRelay: usesRelay)
         racerConns.append(entry)
 
-        conn.stateUpdateHandler = { [weak self] st in
-            guard let self = self else { return }
+        conn.stateUpdateHandler = { [weak self, weak conn] st in
+            guard let self = self, let conn = conn else { return }
             if case .ready = st {
-                guard !self.handshakeCompleted, self.udpConn == nil else { return }
+                guard !self.handshakeCompleted, self.udpConn == nil, self.turnConn == nil,
+                      self.racerConns.contains(where: { $0.conn === conn }) else { return }
                 DispatchQueue.main.async {
                     if self.connectStage == .routeDiscovery {
                         self.connectStage = .handshake
@@ -610,8 +700,9 @@ final class LumaStreamSession: ObservableObject {
 
     private func receiveRacerLoop(_ entry: RacerEntry) {
         entry.conn.receiveMessage { [weak self] content, _, _, error in
-            guard let self = self else { return }
-            if let data = content, !data.isEmpty, !self.handshakeCompleted, self.udpConn == nil {
+            guard let self = self, !self.handshakeCompleted, self.udpConn == nil, self.turnConn == nil,
+                  self.racerConns.contains(where: { $0.conn === entry.conn }) else { return }
+            if let data = content, !data.isEmpty {
                 if let hdr = UdpEnvelopeHeader.parse(data) {
                     if hdr.channel == .handshakePlain {
                         self.promoteWinningRacer(entry, initialDatagram: data)
@@ -624,7 +715,7 @@ final class LumaStreamSession: ObservableObject {
                     }
                 }
             }
-            if error == nil && !self.handshakeCompleted && self.udpConn == nil {
+            if error == nil {
                 self.receiveRacerLoop(entry)
             }
         }
@@ -632,8 +723,8 @@ final class LumaStreamSession: ObservableObject {
 
     private func promoteWinningRacer(_ winner: RacerEntry, initialDatagram: Data) {
         self.udpConn = winner.conn
-        self.hostIp = winner.host
-        self.mediaPort = winner.port
+        selectedRouteLabel = winner.routeLabel
+        selectedRouteUsesRelay = winner.usesRelay
 
         for other in racerConns where other.conn !== winner.conn {
             other.conn.cancel()
@@ -643,14 +734,8 @@ final class LumaStreamSession: ObservableObject {
         racerTurnConn = nil
         wanSignaling?.cancel()
         wanSignaling = nil
-        appendProbeLog("直连竞速胜出：\(winner.routeLabel) (\(winner.key))")
-
-        DispatchQueue.main.async {
-            self.activeRouteLabel = winner.routeLabel
-            self.connectedHostIp = winner.host
-            self.connectStage = .verifying
-            self.state = .connecting("已通过「\(winner.routeLabel)」连上主机，正在安全认证...")
-        }
+        appendProbeLog("候选线路「\(winner.routeLabel)」收到回应，正在验证电脑身份")
+        publishStartup(.verifying, "「\(winner.routeLabel)」已收到回应，正在验证电脑身份")
 
         // Continue receiving on the winning socket and process ServerHello immediately
         receiveUdpLoop(winner.conn)
@@ -663,11 +748,11 @@ final class LumaStreamSession: ObservableObject {
             let host = String(s[s.index(after: s.startIndex)..<closeBracket])
             let rest = s[s.index(after: closeBracket)...]
             let port = rest.hasPrefix(":") ? (UInt16(rest.dropFirst()) ?? defaultPort) : defaultPort
-            return (host, port, "公网 IPv6", true)
+            return (host, port, "IPv6 直连", true)
         }
         let colonCount = s.filter { $0 == ":" }.count
         if colonCount > 1 {
-            return (s, defaultPort, "公网 IPv6", true)
+            return (s, defaultPort, "IPv6 直连", true)
         }
         if colonCount == 1, let idx = s.firstIndex(of: ":") {
             let host = String(s[..<idx])
@@ -688,11 +773,11 @@ final class LumaStreamSession: ObservableObject {
 
     private static func classifyIpv4Route(_ ip: String) -> String {
         if isPrivateLanIpv4(ip) { return "局域网" }
-        let parts = ip.split(separator: ".").compactMap { Int($0) }
-        if parts.count == 4 && parts[0] == 100 && (64...127).contains(parts[1]) {
-            return "虚拟组网"
+        let parts = ip.split(separator: ".", omittingEmptySubsequences: false)
+        if parts.count == 4 && parts.allSatisfy({ UInt8($0) != nil }) {
+            return "IPv4 直连"
         }
-        return "外网穿透"
+        return "主机地址直连"
     }
 
     private func startArqAndWatchdogTimer() {
@@ -712,8 +797,12 @@ final class LumaStreamSession: ObservableObject {
         if !handshakeCompleted {
             if let pkt = cachedHelloPacket, now - lastHelloSentTime >= 0.20 {
                 handshakeRetryCount += 1
-                if handshakeRetryCount > 18 {
-                    scheduleReconnectOrFail(reason: "连接超时：请确认电脑端「叠境」已运行、未开启代理冲突且已授权本地网络权限")
+                if handshakeRetryCount > handshakeRetryLimit {
+                    let onlyRelay = !racerConns.isEmpty && racerConns.allSatisfy(\.usesRelay)
+                    let reason = selectedRouteUsesRelay || onlyRelay
+                        ? "中继兜底握手超时"
+                        : "连接超时：请确认电脑端「叠境」已运行、未开启代理冲突且已授权本地网络权限"
+                    scheduleReconnectOrFail(reason: reason)
                     return
                 }
                 lastHelloSentTime = now
@@ -739,6 +828,10 @@ final class LumaStreamSession: ObservableObject {
         }
 
         guard udpConn != nil || turnConn != nil else { return }
+        if let startupWait = startupWait, CACurrentMediaTime() >= startupDeadline {
+            scheduleReconnectOrFail(reason: startupWait.failure)
+            return
+        }
         flushArqOnNetQueue()
 
         // Tail-loss selective NACK scan every 20ms for incomplete buckets >12ms old
@@ -771,21 +864,67 @@ final class LumaStreamSession: ObservableObject {
             }
             return
         }
+        let tryRelayFirst = startupRelayFallback.takeRetry(
+            stalledOnAuthorizedDirect: authenticated && !selectedRouteUsesRelay && startupWait != nil,
+            canReadHostBeacon: pinnedIdentityPubB64 != nil && hostDeviceCode?.isEmpty == false
+        )
+        if tryRelayFirst {
+            appendProbeLog("直连授权后仍未出画面，下次重试将尝试中继兜底")
+        }
         reconnectAttempt += 1
+        let retry = reconnectAttempt
         let delay = min(4.0, 0.5 * pow(2.0, Double(reconnectAttempt - 1)))
         teardownTransportOnNetQueue()
+        let retryGeneration = connectionGeneration
         DispatchQueue.main.async {
-            self.state = .reconnecting(self.reconnectAttempt, "\(reason)，\(String(format: "%.1f", delay))s 后重连...")
+            self.state = .reconnecting(retry, "\(reason)，\(String(format: "%.1f", delay))s 后重连...")
         }
         netQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self = self, !self.userRequestedDisconnect else { return }
-            self.startFreshUdpHandshake(isReconnect: true)
+            guard let self = self, !self.userRequestedDisconnect,
+                  self.connectionGeneration == retryGeneration else { return }
+            self.startFreshUdpHandshake(isReconnect: true, tryRelayFirst: tryRelayFirst)
+        }
+    }
+
+    private func waitForStartup(_ step: StartupWait) {
+        startupWait = step
+        startupDeadline = CACurrentMediaTime() + step.timeout
+    }
+
+    private func publishStartup(_ stage: ConnectStage, _ message: String) {
+        let retry = reconnectAttempt
+        DispatchQueue.main.async {
+            self.connectStage = stage
+            self.state = retry == 0 ? .connecting(message) : .reconnecting(retry, message)
+        }
+    }
+
+    func recordFirstPresentation(generation: UInt64, at presentedAt: CFTimeInterval) {
+        netQueue.async { [weak self] in
+            guard let self = self, self.connectionGeneration == generation, self.authenticated,
+                  self.firstFramePresentedAt == nil else { return }
+            self.firstFramePresentedAt = presentedAt
+            self.completeStartupIfReady()
+        }
+    }
+
+    private func completeStartupIfReady() {
+        guard startupWait == .firstFrame, let presentedAt = firstFramePresentedAt else { return }
+        startupWait = nil
+        reconnectAttempt = 0
+        startupRelayFallback = StartupRelayFallback()
+        let elapsed = max(0, (presentedAt - attemptStartedAt) * 1000)
+        let route = selectedRouteLabel ?? "线路未识别"
+        appendProbeLog("会话线路「\(route)」首帧已显示，用时 \(Int(elapsed)) ms")
+        DispatchQueue.main.async {
+            self.activeRouteLabel = route
+            self.state = .streaming
         }
     }
 
     private func receiveUdpLoop(_ udp: NWConnection) {
         udp.receiveMessage { [weak self] content, _, _, error in
-            guard let self = self else { return }
+            guard let self = self, self.udpConn === udp else { return }
             if let data = content, !data.isEmpty {
                 self.handleUdpDatagram(data)
             }
@@ -797,7 +936,6 @@ final class LumaStreamSession: ObservableObject {
 
     private func handleUdpDatagram(_ datagram: Data) {
         guard let hdr = UdpEnvelopeHeader.parse(datagram) else { return }
-        lastRxPacketTime = CFAbsoluteTimeGetCurrent()
 
         if hdr.channel == .handshakePlain {
             if !handshakeCompleted {
@@ -816,6 +954,7 @@ final class LumaStreamSession: ObservableObject {
         var rw = rxReplayByChannel[openedHdr.channel.rawValue] ?? ReplayWindow()
         guard rw.checkAndAccept(openedHdr.seq) else { return }
         rxReplayByChannel[openedHdr.channel.rawValue] = rw
+        lastRxPacketTime = CFAbsoluteTimeGetCurrent()
 
         switch openedHdr.channel {
         case .reliableControl:
@@ -837,7 +976,7 @@ final class LumaStreamSession: ObservableObject {
             flushArqOnNetQueue()
 
         case .video:
-            if let shard = VideoShard.decode(pt) {
+            if authenticated, let shard = VideoShard.decode(pt) {
                 processVideoShard(shard)
             }
 
@@ -932,6 +1071,7 @@ final class LumaStreamSession: ObservableObject {
             self.handshakeCompleted = true
             self.pendingKeyExchange = nil
             self.cachedHelloPacket = nil
+            waitForStartup(.authorization)
 
             let verifiedPub = serverHello.identityPubkeyB64
             let caps = serverHello.capabilities
@@ -955,7 +1095,8 @@ final class LumaStreamSession: ObservableObject {
         let body = Data(frame.dropFirst())
         switch msgType {
         case .authResponse:
-            guard let resp = try? JSONDecoder().decode(AuthResponse.self, from: body) else { return }
+            guard startupWait == .authorization,
+                  let resp = try? JSONDecoder().decode(AuthResponse.self, from: body) else { return }
             if !resp.ok {
                 userRequestedDisconnect = true
                 teardownTransportOnNetQueue()
@@ -964,17 +1105,16 @@ final class LumaStreamSession: ObservableObject {
                 return
             }
             self.authenticated = true
-            DispatchQueue.main.async {
-                self.connectStage = .startingStream
-                self.state = .connecting("认证通过，正在拉起超清桌面画面...")
-            }
-            self.reconnectAttempt = 0
+            waitForStartup(.streamReply)
+            publishStartup(.startingStream, ConnectStage.startingStream.title)
             if let tok = resp.authToken {
                 self.authToken = tok
             }
+            let generation = connectionGeneration
             DispatchQueue.main.async {
                 self.displays = resp.displays
                 self.issuedAuthToken = resp.authToken
+                self.fileTransferConnectionGeneration = generation
             }
             if let req = targetStreamReq {
                 sendControlMessage(.startStream, body: req)
@@ -983,7 +1123,7 @@ final class LumaStreamSession: ObservableObject {
             startTelemetryTimer()
 
         case .streamStarted:
-            if let resp = try? JSONDecoder().decode(StreamStartedResponse.self, from: body) {
+            if authenticated, let resp = try? JSONDecoder().decode(StreamStartedResponse.self, from: body) {
                 hostSendsAudio = resp.audioCodec != "none"
                 audioPlayer.stop()
                 if hostSendsAudio && !localAudioMuted {
@@ -992,7 +1132,12 @@ final class LumaStreamSession: ObservableObject {
                 DispatchQueue.main.async {
                     self.stats.resolutionText = "\(resp.width)x\(resp.height)"
                     self.stats.codecText = resp.codec.uppercased()
-                    self.state = .streaming
+                }
+                if startupWait == .streamReply {
+                    waitForStartup(.firstFrame)
+                    publishStartup(.waitingForFirstFrame, ConnectStage.waitingForFirstFrame.title)
+                    if firstFramePresentedAt == nil { requestKeyframe() }
+                    completeStartupIfReady()
                 }
                 sendUdpPing()
                 requestDesktopThumbnail()
@@ -1153,7 +1298,8 @@ final class LumaStreamSession: ObservableObject {
                     codec: shard.codec,
                     isFullRange: bucket.isFullRange,
                     isHdr10: bucket.isHdr10,
-                    isYuv444: bucket.isYuv444
+                    isYuv444: bucket.isYuv444,
+                    connectionGeneration: connectionGeneration
                 )
             } else {
                 requestKeyframe()
@@ -1244,11 +1390,20 @@ final class LumaStreamSession: ObservableObject {
 
     // MARK: - Outbound API
 
+    func setLocalInputEnabled(_ enabled: Bool) {
+        netQueue.async { [weak self] in
+            self?.localInputEnabled = enabled
+        }
+    }
+
     func sendInput(_ events: [InputEvent]) {
         guard !events.isEmpty else { return }
         netQueue.async { [weak self] in
-            guard let self = self, self.authenticated else { return }
-            self.sendEncryptedUdp(channel: .input, plaintext: encodeInputBatch(events))
+            guard let self = self, self.authenticated, self.startupWait == nil else { return }
+            // Input can finish releasing after the controls are disabled or removed.
+            let outbound = self.localInputEnabled ? events : events.filter(\.isRelease)
+            guard !outbound.isEmpty else { return }
+            self.sendEncryptedUdp(channel: .input, plaintext: encodeInputBatch(outbound))
         }
     }
 
@@ -1340,11 +1495,13 @@ final class LumaStreamSession: ObservableObject {
                 self.audioPlayer.ensureRunningIfNeeded()
             }
             let resumeTs = CFAbsoluteTimeGetCurrent()
+            let generation = self.connectionGeneration
             self.sendUdpPing()
             self.sendEncryptedUdp(channel: .keyframeReq, plaintext: Data([1]))
             // Fast 1.8s probe: if iOS backgrounding broke the UDP socket, silently reconnect immediately instead of waiting 5s
             self.netQueue.asyncAfter(deadline: .now() + 1.8) { [weak self] in
-                guard let self = self, !self.userRequestedDisconnect, self.authenticated else { return }
+                guard let self = self, !self.userRequestedDisconnect, self.authenticated,
+                      self.connectionGeneration == generation else { return }
                 if self.lastRxPacketTime < resumeTs {
                     self.scheduleReconnectOrFail(reason: "切回前台快速恢复连接")
                 }
@@ -1385,7 +1542,7 @@ final class LumaStreamSession: ObservableObject {
         }()
         guard (text != nil && !text!.isEmpty) || imgPng != nil else { return }
         netQueue.async { [weak self] in
-            guard let self = self, self.authenticated else { return }
+            guard let self = self, self.authenticated, self.localInputEnabled else { return }
             if let text = text, !text.isEmpty {
                 self.lastSentClip = text
                 self.sendControlMessage(.clipboardSync, body: ClipboardSyncMsg(text: text))
@@ -1458,15 +1615,32 @@ final class LumaStreamSession: ObservableObject {
 
     func sendCtrlAltDel() {
         netQueue.async { [weak self] in
-            guard let self = self, self.authenticated else { return }
+            guard let self = self, self.authenticated, self.localInputEnabled else { return }
             self.sendControlMessage(.sendCtrlAltDel, body: [String: String]())
             self.flushArqOnNetQueue()
         }
     }
 
+    func sendWinCombo(vk: UInt16, scancode: UInt16) {
+        sendInput([
+            .keyEvent(vk: 0x5B, scancode: 0x5B, down: true, extended: true),
+            .keyEvent(vk: vk, scancode: scancode, down: true, extended: false),
+            .keyEvent(vk: vk, scancode: scancode, down: false, extended: false),
+            .keyEvent(vk: 0x5B, scancode: 0x5B, down: false, extended: true)
+        ])
+    }
+
+    func sendShowDesktop() {
+        sendWinCombo(vk: 0x44, scancode: 0x20)
+    }
+
+    func sendTaskView() {
+        sendWinCombo(vk: 0x09, scancode: 0x0F)
+    }
+
     func notifyGameModeImeEnglish() {
         netQueue.async { [weak self] in
-            guard let self = self, self.authenticated else { return }
+            guard let self = self, self.authenticated, self.localInputEnabled else { return }
             self.sendControlMessage(.gameModeImeSwitch, body: [String: String]())
             self.flushArqOnNetQueue()
         }
@@ -1507,14 +1681,28 @@ final class LumaStreamSession: ObservableObject {
         }
     }
 
-    func uploadLocalFile(url: URL, targetDir: String?, temporaryDirectory: URL? = nil) {
+    func uploadLocalFile(url: URL, targetDir: String?) {
+        queueFileUpload(url: url, targetDir: targetDir, importedPhoto: nil, expectedGeneration: nil)
+    }
+
+    func uploadImportedPhoto(_ photo: ImportedPhoto, targetDir: String?, connectionGeneration: UInt64) {
+        queueFileUpload(
+            url: photo.url, targetDir: targetDir, importedPhoto: photo, expectedGeneration: connectionGeneration
+        )
+    }
+
+    private func queueFileUpload(
+        url: URL, targetDir: String?, importedPhoto: ImportedPhoto?, expectedGeneration: UInt64?
+    ) {
         netQueue.async { [weak self] in
-            guard let self = self, self.canStartFileTransfer() else {
-                if let directory = temporaryDirectory { try? FileManager.default.removeItem(at: directory) }
+            guard let self = self else { return }
+            if let expectedGeneration = expectedGeneration, expectedGeneration != self.connectionGeneration {
+                self.updateFileTransfer("连接已变化，请重新选择相册文件")
                 return
             }
+            guard self.canStartFileTransfer() else { return }
             do {
-                let file = try OutgoingFileTransfer(url: url, temporaryDirectory: temporaryDirectory)
+                let file = try OutgoingFileTransfer(url: url, importedPhoto: importedPhoto)
                 let initMsg = FileUploadInitMsg(
                     transferId: file.id, fileName: file.name, targetDir: targetDir,
                     totalSize: file.totalSize, offset: 0
@@ -1523,7 +1711,6 @@ final class LumaStreamSession: ObservableObject {
                 self.outgoingFile = file
                 self.updateFileTransfer("正在上传「\(file.name)」")
             } catch {
-                if let directory = temporaryDirectory { try? FileManager.default.removeItem(at: directory) }
                 self.updateFileTransfer("无法开始上传：\(error.localizedDescription)")
             }
             self.flushArqOnNetQueue()

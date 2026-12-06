@@ -55,6 +55,8 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
 
     private let lock = NSLock()
     private var latestPixelBuffer: CVPixelBuffer?
+    private var videoGeneration: UInt64?
+    private var generationReportedAsPresented: UInt64?
     private var smoothQueue: [(CVPixelBuffer, Bool, Bool, CFTimeInterval)] = []
     private var expectedFrameInterval: CFTimeInterval = 1.0 / 60.0
     private var lastEnqueueTime: CFTimeInterval = 0
@@ -92,6 +94,7 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
     }
 
     private(set) var renderedRectNormalized: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+    var onFirstPresentedFrame: ((UInt64, CFTimeInterval) -> Void)?
 
     var currentCursorNormalizedY: Float {
         lock.lock()
@@ -221,9 +224,20 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         return UIImage(cgImage: cgImage)
     }
 
-    func enqueue(_ pixelBuffer: CVPixelBuffer, isFullRange: Bool = true, isHdr10: Bool = false) {
+    func enqueue(_ pixelBuffer: CVPixelBuffer, isFullRange: Bool, isHdr10: Bool, connectionGeneration: UInt64) {
         let now = CACurrentMediaTime()
         lock.lock()
+        if let previous = videoGeneration, connectionGeneration < previous {
+            lock.unlock()
+            return
+        }
+        if videoGeneration != connectionGeneration {
+            videoGeneration = connectionGeneration
+            latestPixelBuffer = nil
+            smoothQueue.removeAll(keepingCapacity: true)
+            lastEnqueueTime = 0
+            lastPresentedTime = 0
+        }
         if lastEnqueueTime > 0 {
             let dt = now - lastEnqueueTime
             if dt >= (1.0 / 150.0) && dt <= (1.0 / 15.0) {
@@ -386,6 +400,7 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         let vSize = videoSize
         let fullRange = isFullRange
         let hdr10 = isHdr10
+        let pendingPresentation = videoGeneration == generationReportedAsPresented ? nil : videoGeneration
         let cVis = cursorVisible
         let cEntry = cVis ? cursorCache[activeCursorShapeId] : nil
         let cX = cursorNormX
@@ -522,6 +537,16 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         }
 
         enc.endEncoding()
+        if let generation = pendingPresentation, let presentationHandler = onFirstPresentedFrame {
+            drawable.addPresentedHandler { [weak self] presented in
+                guard let self = self, presented.presentedTime > 0 else { return }
+                self.lock.lock()
+                let shouldReport = self.videoGeneration == generation && self.generationReportedAsPresented != generation
+                if shouldReport { self.generationReportedAsPresented = generation }
+                self.lock.unlock()
+                if shouldReport { presentationHandler(generation, presented.presentedTime) }
+            }
+        }
         cmdBuf.present(drawable)
         cmdBuf.commit()
     }

@@ -389,6 +389,7 @@ private struct HoldRepeatKeyCap: View {
     let spec: PCKeySpec
     let height: CGFloat
     let onKeyEdge: (Bool) -> Void
+    @GestureState private var isGestureActive = false
 
     @State private var isPressed = false
     @State private var repeatTimer: Timer?
@@ -428,6 +429,7 @@ private struct HoldRepeatKeyCap: View {
         .zIndex(isPressed ? 10 : 0)
         .gesture(
             DragGesture(minimumDistance: 0)
+                .updating($isGestureActive) { _, active, _ in active = true }
                 .onChanged { _ in
                     guard !isPressed else { return }
                     isPressed = true
@@ -445,20 +447,17 @@ private struct HoldRepeatKeyCap: View {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
                     }
                 }
-                .onEnded { _ in
-                    stopRepeat()
-                    if isPressed {
-                        isPressed = false
-                        onKeyEdge(false)
-                    }
-                }
+                .onEnded { _ in finishPress() }
         )
-        .onDisappear {
-            stopRepeat()
-            if isPressed {
-                isPressed = false
-                onKeyEdge(false)
-            }
+        .onChange(of: isGestureActive) { if !$0 { finishPress() } }
+        .onDisappear { finishPress() }
+    }
+
+    private func finishPress() {
+        stopRepeat()
+        if isPressed {
+            isPressed = false
+            onKeyEdge(false)
         }
     }
 

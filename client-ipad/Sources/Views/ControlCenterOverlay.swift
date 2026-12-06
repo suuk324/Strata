@@ -1,17 +1,19 @@
 import SwiftUI
 
 enum ControlSubpage: String, CaseIterable, Identifiable {
-    case operation = "操控"
+    case operation = "操作"
+    case keyboard = "键盘"
     case display = "画质"
     case screen = "屏幕"
     case keymap = "键位"
     case audioSecurity = "声音与安全"
-    case tools = "工具"
+    case tools = "更多"
 
     var id: String { rawValue }
     var icon: String {
         switch self {
         case .operation: return "hand.point.up.left"
+        case .keyboard: return "keyboard"
         case .display: return "sparkles.tv"
         case .screen: return "rectangle.landscape.rotate"
         case .keymap: return "gamecontroller"
@@ -22,9 +24,7 @@ enum ControlSubpage: String, CaseIterable, Identifiable {
 }
 
 /// v2.5.0 UU-Remote 4.0 Parity Two-Layer Glassmorphism Floating Menu:
-/// - 5 top circular quick actions (>=44pt): Keyboard, Touch/Pointer switch, Rotate, PiP, Screenshot
-/// - 6 clear consumer categories (操控 / 画质 / 屏幕 / 键位 / 声音与安全 / 工具), zero engineering jargon
-/// - Dedicated bottom Disconnect button with confirmation dialog to prevent accidental drops
+/// Keeps the same operation, keyboard and more pages on iPhone and iPad.
 struct ControlCenterOverlay: View {
     let host: SavedHost
     @ObservedObject var session: LumaStreamSession
@@ -33,6 +33,7 @@ struct ControlCenterOverlay: View {
     @ObservedObject var orientation: OrientationManager
 
     @Binding var isPresented: Bool
+    @Binding var activeSubpage: ControlSubpage?
     @Binding var controlMode: TouchControlMode
     @Binding var viewOnly: Bool
     @Binding var fillScreen: Bool
@@ -40,6 +41,7 @@ struct ControlCenterOverlay: View {
     @Binding var showStatsOverlay: Bool
     @Binding var hideBallInFullscreen: Bool
     @Binding var activeKeyboardMode: ActiveKeyboardMode
+    @Binding var showPortraitTrackpadDrawer: Bool
     @Binding var showVirtualGamepad: Bool
     @Binding var editVirtualGamepad: Bool
     @Binding var selectedBitrateMbps: Double
@@ -48,6 +50,8 @@ struct ControlCenterOverlay: View {
     @Binding var audioMutedLocal: Bool
     @Binding var hostMuteEnabled: Bool
     var anchorOnRight: Bool = false
+    let isIphonePortrait: Bool
+    let virtualMouseUnavailableReason: String?
 
     let onDisconnect: () -> Void
     let onOpenFileTransfer: () -> Void
@@ -57,7 +61,6 @@ struct ControlCenterOverlay: View {
     let onResetZoom: () -> Void
     let onNotice: (String) -> Void
 
-    @State private var activeSubpage: ControlSubpage? = nil
     @State private var confirmPowerAction: String?
     @State private var confirmDisconnect = false
 
@@ -117,9 +120,10 @@ struct ControlCenterOverlay: View {
         let cardWidth: CGFloat = isPortrait
             ? min(geo.size.width - 20, 384)
             : min(352, max(316, geo.size.width * 0.44))
+        let fixedChromeHeight: CGFloat = activeSubpage == nil ? 122 : 174
         let maxBodyHeight: CGFloat = isPortrait
             ? min(geo.size.height * 0.58, 460)
-            : max(220, geo.size.height - geo.safeAreaInsets.top - geo.safeAreaInsets.bottom - 116)
+            : max(100, geo.size.height - geo.safeAreaInsets.top - geo.safeAreaInsets.bottom - fixedChromeHeight)
 
         return VStack(spacing: 0) {
             if isPortrait {
@@ -148,26 +152,27 @@ struct ControlCenterOverlay: View {
                 }
                 .frame(maxHeight: maxBodyHeight)
 
-                Divider().overlay(Color.white.opacity(0.08))
-                Button {
-                    StrataHaptics.medium()
-                    confirmDisconnect = true
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "power")
-                            .font(.system(size: 13, weight: .bold))
-                        Text("断开远程连接")
-                            .font(.system(size: 13.5, weight: .bold))
-                    }
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 44)
-                    .background(LumaTheme.dangerRed.opacity(0.22), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .foregroundStyle(Color(red: 1.0, green: 0.45, blue: 0.45))
-                }
-                .buttonStyle(.plain)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
             }
+
+            Divider().overlay(Color.white.opacity(0.08))
+            Button {
+                StrataHaptics.medium()
+                confirmDisconnect = true
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "power")
+                        .font(.system(size: 13, weight: .bold))
+                    Text("断开远程连接")
+                        .font(.system(size: 13.5, weight: .bold))
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 44)
+                .background(LumaTheme.dangerRed.opacity(0.22), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .foregroundStyle(Color(red: 1.0, green: 0.45, blue: 0.45))
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
         }
         .frame(width: cardWidth)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
@@ -236,21 +241,16 @@ struct ControlCenterOverlay: View {
                     active: activeKeyboardMode != .hidden
                 ) {
                     StrataHaptics.light()
-                    activeKeyboardMode = (activeKeyboardMode == .hidden) ? .nativeIme : .hidden
-                    isPresented = false
+                    activeSubpage = .keyboard
                 }
 
                 topQuickButton(
-                    icon: controlMode.icon,
-                    title: controlMode.shortLabel,
-                    active: true
+                    icon: ControlSubpage.operation.icon,
+                    title: ControlSubpage.operation.rawValue,
+                    active: false
                 ) {
                     StrataHaptics.selection()
-                    let all = TouchControlMode.allCases
-                    let nextIdx = ((all.firstIndex(of: controlMode) ?? 0) + 1) % all.count
-                    controlMode = all[nextIdx]
-                    appState.updatePerHostPreference(hostId: host.id) { $0.controlModeRaw = controlMode.rawValue }
-                    onNotice("已切换为「\(controlMode.rawValue)」")
+                    activeSubpage = .operation
                 }
 
                 topQuickButton(
@@ -291,7 +291,7 @@ struct ControlCenterOverlay: View {
             // 6 Standard UU Categories (2 x 3)
             let cols = [GridItem(.flexible(), spacing: 9), GridItem(.flexible(), spacing: 9)]
             LazyVGrid(columns: cols, spacing: 9) {
-                categoryTile(.operation, detail: controlMode.rawValue)
+                categoryTile(.operation, detail: controlMode.displayName)
                 categoryTile(.display, detail: "\(Int(selectedBitrateMbps))M · \(selectedFps)Hz")
                 categoryTile(.screen, detail: fillScreen ? "铺满全屏" : "原比例")
                 categoryTile(.keymap, detail: showVirtualGamepad ? "已开启" : "按键/手柄")
@@ -303,13 +303,11 @@ struct ControlCenterOverlay: View {
             HStack(spacing: 8) {
                 miniPill(
                     icon: "computermouse.fill",
-                    title: "虚拟鼠标浮窗",
+                    title: "虚拟鼠标",
                     active: appState.preferences.showVirtualMouseButtons
                 ) {
                     StrataHaptics.selection()
-                    appState.preferences.showVirtualMouseButtons.toggle()
-                    appState.savePreferences()
-                    onNotice(appState.preferences.showVirtualMouseButtons ? "已开启虚拟鼠标浮窗" : "已关闭虚拟鼠标浮窗")
+                    setVirtualMouseEnabled(!appState.preferences.showVirtualMouseButtons)
                 }
 
                 miniPill(
@@ -443,6 +441,7 @@ struct ControlCenterOverlay: View {
     private func subpageContent(_ sub: ControlSubpage) -> some View {
         switch sub {
         case .operation: operationPane
+        case .keyboard: keyboardPane
         case .display: displayPane
         case .screen: screenPane
         case .keymap: keymapPane
@@ -454,19 +453,40 @@ struct ControlCenterOverlay: View {
     // MARK: - Category 1: 操控与指针（含图文双模式对比卡）
     private var operationPane: some View {
         VStack(alignment: .leading, spacing: 14) {
-            sectionLabel("操控方式（图文对比）")
+            sectionLabel("操作方式")
 
             HStack(spacing: 8) {
                 visualModeCard(
                     mode: .trackpad,
-                    subtitle: "单指滑移光标 · 轻点左键 · 双指右键",
+                    subtitle: "移动光标，再点光标所在处",
                     graphic: "cursorarrow.motionlines"
                 )
                 visualModeCard(
                     mode: .directTouch,
-                    subtitle: "指哪点哪 · 长按出右键 · 双指放大",
+                    subtitle: "点手指下方的位置",
                     graphic: "hand.tap.fill"
                 )
+            }
+
+            toggleRow("虚拟鼠标", isOn: Binding(
+                get: { appState.preferences.showVirtualMouseButtons },
+                set: setVirtualMouseEnabled
+            ))
+            if appState.preferences.showVirtualMouseButtons, let reason = virtualMouseUnavailableReason {
+                Text(reason)
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.65))
+            }
+            if isIphonePortrait && controlMode == .trackpad {
+                toggleRow("竖屏触控板", isOn: Binding(
+                    get: { showPortraitTrackpadDrawer },
+                    set: { enabled in
+                        if enabled { activeKeyboardMode = .hidden }
+                        showPortraitTrackpadDrawer = enabled
+                        isPresented = false
+                    }
+                ))
+                .disabled(viewOnly)
             }
 
             Button {
@@ -526,8 +546,6 @@ struct ControlCenterOverlay: View {
                 .tint(LumaTheme.brandCyan)
             }
 
-            toggleRow("显示可拖拽虚拟鼠标（左/右/滚轮）", isOn: $appState.preferences.showVirtualMouseButtons)
-                .onChange(of: appState.preferences.showVirtualMouseButtons) { _ in appState.savePreferences() }
             toggleRow("仅观看防误触（锁定远程操作）", isOn: $viewOnly)
             toggleRow("双指自然滚动方向", isOn: $appState.preferences.naturalScrolling)
                 .onChange(of: appState.preferences.naturalScrolling) { _ in appState.savePreferences() }
@@ -537,13 +555,17 @@ struct ControlCenterOverlay: View {
                 .onChange(of: appState.preferences.fnMapsToEsc) { _ in appState.savePreferences() }
             toggleRow("Command 键映射为 Win 键", isOn: $appState.preferences.cmdMapsToWin)
                 .onChange(of: appState.preferences.cmdMapsToWin) { _ in appState.savePreferences() }
+        }
+    }
 
+    private var keyboardPane: some View {
+        VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
                 Button {
                     activeKeyboardMode = .nativeIme
                     isPresented = false
                 } label: {
-                    Label("系统输入法直输", systemImage: "character.textbox")
+                    Label("系统输入法", systemImage: "character.textbox")
                         .font(.caption.bold())
                         .frame(maxWidth: .infinity)
                         .frame(height: 44)
@@ -554,7 +576,7 @@ struct ControlCenterOverlay: View {
                     activeKeyboardMode = .pcFull
                     isPresented = false
                 } label: {
-                    Label("65% PC 全键盘", systemImage: "keyboard")
+                    Label("Windows 键盘", systemImage: "keyboard")
                         .font(.caption.bold())
                         .frame(maxWidth: .infinity)
                         .frame(height: 44)
@@ -562,6 +584,31 @@ struct ControlCenterOverlay: View {
                         .foregroundStyle(.white)
                 }
             }
+            .disabled(viewOnly || session.state != .streaming)
+            if activeKeyboardMode != .hidden {
+                Button("收起键盘") {
+                    activeKeyboardMode = .hidden
+                    isPresented = false
+                }
+            }
+            if viewOnly {
+                Text("仅观看期间，远程键盘已停用。")
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.65))
+            }
+        }
+    }
+
+    private func setVirtualMouseEnabled(_ enabled: Bool) {
+        appState.preferences.showVirtualMouseButtons = enabled
+        appState.savePreferences()
+        if !enabled {
+            onNotice("已关闭虚拟鼠标")
+        } else if let reason = virtualMouseUnavailableReason {
+            onNotice(reason)
+        } else {
+            isPresented = false
+            onNotice("已开启虚拟鼠标")
         }
     }
 
@@ -571,7 +618,7 @@ struct ControlCenterOverlay: View {
             StrataHaptics.selection()
             controlMode = mode
             appState.updatePerHostPreference(hostId: host.id) { $0.controlModeRaw = mode.rawValue }
-            onNotice("已切换为「\(mode.rawValue)」")
+            onNotice("已切换为「\(mode.displayName)」")
         } label: {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
@@ -895,13 +942,29 @@ struct ControlCenterOverlay: View {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { onCaptureScreenshot() }
             }
             toolActionRow(icon: "doc.on.clipboard", tint: .orange, title: "立即同步剪贴板", subtitle: "将本机复制的文字与图片传到电脑") {
+                guard !viewOnly, session.state == .streaming else { return }
                 session.sendClipboardFromiPad()
                 onNotice("已将本机剪贴板同步到电脑")
             }
+            .disabled(viewOnly || session.state != .streaming)
+            toolActionRow(icon: "macwindow.on.rectangle", tint: LumaTheme.brandCyan, title: "显示桌面（Win + D）", subtitle: "快速最小化或恢复所有窗口，不退出远控") {
+                guard !viewOnly, session.state == .streaming else { return }
+                session.sendShowDesktop()
+                isPresented = false
+            }
+            .disabled(viewOnly || session.state != .streaming)
+            toolActionRow(icon: "rectangle.3.group", tint: LumaTheme.brandBlue, title: "展示所有窗口（Win + Tab）", subtitle: "打开 Windows 任务视图切换应用") {
+                guard !viewOnly, session.state == .streaming else { return }
+                session.sendTaskView()
+                isPresented = false
+            }
+            .disabled(viewOnly || session.state != .streaming)
             toolActionRow(icon: "exclamationmark.shield", tint: LumaTheme.dangerRed, title: "发送 Ctrl + Alt + Del", subtitle: "打开安全选项与任务管理器") {
+                guard !viewOnly, session.state == .streaming else { return }
                 session.sendCtrlAltDel()
                 isPresented = false
             }
+            .disabled(viewOnly || session.state != .streaming)
 
             Divider().overlay(Color.white.opacity(0.1)).padding(.vertical, 2)
 

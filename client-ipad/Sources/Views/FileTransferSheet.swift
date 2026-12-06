@@ -1,4 +1,3 @@
-import CoreTransferable
 import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
@@ -12,8 +11,33 @@ struct FileTransferSheet: View {
 
     @State private var pathStack: [String] = [""]
     @State private var showFileImporter = false
-    @State private var selectedPhoto: PhotosPickerItem?
+    @State private var pendingPhoto: PhotoSelection?
     @State private var statusBanner: String?
+
+    private struct PhotoSelection {
+        let id = UUID()
+        let item: PhotosPickerItem
+        let target: String?
+        let connectionGeneration: UInt64
+    }
+
+    private var photoSelection: Binding<PhotosPickerItem?> {
+        Binding(get: { pendingPhoto?.item }, set: { item in
+            guard let item = item else {
+                pendingPhoto = nil
+                return
+            }
+            guard let generation = session.fileTransferConnectionGeneration else {
+                pendingPhoto = nil
+                statusBanner = "连接电脑后才能上传相册文件"
+                return
+            }
+            pendingPhoto = PhotoSelection(
+                item: item, target: currentPath.isEmpty ? nil : currentPath, connectionGeneration: generation
+            )
+            statusBanner = nil
+        })
+    }
 
     private var currentPath: String {
         pathStack.last ?? ""
@@ -40,10 +64,11 @@ struct FileTransferSheet: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer()
-                    PhotosPicker(selection: $selectedPhoto, matching: .any(of: [.images, .videos]), preferredItemEncoding: .current) {
+                    PhotosPicker(selection: photoSelection, matching: .any(of: [.images, .videos]), preferredItemEncoding: .current) {
                         Image(systemName: "photo.on.rectangle")
                             .accessibilityLabel("从相册上传")
                     }
+                    .disabled(session.canPauseFileTransfer)
                     Button {
                         showFileImporter = true
                     } label: {
@@ -54,18 +79,25 @@ struct FileTransferSheet: View {
                             .background(LumaTheme.brandBlue, in: Capsule())
                             .foregroundStyle(.white)
                     }
+                    .disabled(pendingPhoto != nil)
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
                 .background(Color.secondary.opacity(0.08))
 
-                if let banner = statusBanner ?? session.fileTransferStatus {
+                if let banner = pendingPhoto != nil ? "正在从相册读取文件…" : (statusBanner ?? session.fileTransferStatus) {
                     HStack(spacing: 8) {
                         Image(systemName: "arrow.up.arrow.down.circle.fill")
                             .foregroundStyle(LumaTheme.brandBlue)
                         Text(banner).font(.caption).lineLimit(2)
                         Spacer()
-                        if session.canPauseFileTransfer {
+                        if pendingPhoto != nil {
+                            Button("取消", role: .cancel) {
+                                pendingPhoto = nil
+                                statusBanner = "已取消相册读取"
+                            }
+                            .font(.caption)
+                        } else if session.canPauseFileTransfer {
                             Button(session.fileTransferPaused ? "继续" : "暂停") {
                                 session.toggleFileTransferPause()
                             }
@@ -121,6 +153,7 @@ struct FileTransferSheet: View {
                                         .foregroundStyle(entry.isDir ? Color.secondary : LumaTheme.brandBlue)
                                 }
                             }
+                            .disabled(pendingPhoto != nil && !entry.isDir)
                         }
                     }
                 }
@@ -130,7 +163,10 @@ struct FileTransferSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
+                    Button("关闭") {
+                        pendingPhoto = nil
+                        dismiss()
+                    }
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Button {
@@ -144,8 +180,14 @@ struct FileTransferSheet: View {
                 session.requestFileList(path: currentPath)
             }
             .onChange(of: session.fileTransferStatus) { newStatus in
-                if newStatus != nil {
+                if newStatus != nil, pendingPhoto == nil {
                     statusBanner = nil
+                }
+            }
+            .onChange(of: session.fileTransferConnectionGeneration) { generation in
+                if let selection = pendingPhoto, selection.connectionGeneration != generation {
+                    pendingPhoto = nil
+                    statusBanner = "连接已变化，请重新选择相册文件"
                 }
             }
             .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.item]) { result in
@@ -157,47 +199,34 @@ struct FileTransferSheet: View {
                     statusBanner = "无法打开文件：\(error.localizedDescription)"
                 }
             }
-            .onChange(of: selectedPhoto) { item in
-                guard let item = item else { return }
-                let target = currentPath.isEmpty ? nil : currentPath
-                statusBanner = "正在从相册读取文件…"
-                Task { @MainActor in
-                    do {
-                        guard let photo = try await item.loadTransferable(type: ImportedPhoto.self) else {
-                            throw TransferIOError.unreadableSource
-                        }
-                        statusBanner = nil
-                        session.uploadLocalFile(url: photo.url, targetDir: target, temporaryDirectory: photo.directory)
-                    } catch {
-                        statusBanner = "无法读取相册文件：\(error.localizedDescription)"
-                    }
-                    if selectedPhoto == item { selectedPhoto = nil }
-                }
+            .task(id: pendingPhoto?.id) { [pendingPhoto] in
+                guard let selection = pendingPhoto else { return }
+                await importPhoto(selection)
             }
         }
     }
-}
 
-private struct ImportedPhoto: Transferable {
-    let url: URL
-    let directory: URL
-
-    static var transferRepresentation: some TransferRepresentation {
-        FileRepresentation(importedContentType: .image) { try importFile($0.file) }
-        FileRepresentation(importedContentType: .movie) { try importFile($0.file) }
+    @MainActor
+    private func importPhoto(_ selection: PhotoSelection) async {
+        guard isCurrent(selection) else { return }
+        do {
+            let result = try await selection.item.loadTransferable(type: ImportedPhoto.self)
+            guard isCurrent(selection) else { return }
+            guard let photo = result else { throw TransferIOError.unreadableSource }
+            session.uploadImportedPhoto(
+                photo, targetDir: selection.target, connectionGeneration: selection.connectionGeneration
+            )
+            statusBanner = nil
+        } catch {
+            guard isCurrent(selection) else { return }
+            statusBanner = "无法读取相册文件：\(error.localizedDescription)"
+        }
+        pendingPhoto = nil
     }
 
-    private static func importFile(_ source: URL) throws -> Self {
-        let fs = FileManager.default
-        let directory = fs.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try fs.createDirectory(at: directory, withIntermediateDirectories: false)
-        let url = directory.appendingPathComponent(source.lastPathComponent, isDirectory: false)
-        do {
-            try fs.copyItem(at: source, to: url)
-            return Self(url: url, directory: directory)
-        } catch {
-            try? fs.removeItem(at: directory)
-            throw error
-        }
+    @MainActor
+    private func isCurrent(_ selection: PhotoSelection) -> Bool {
+        !Task.isCancelled && pendingPhoto?.id == selection.id &&
+            session.fileTransferConnectionGeneration == selection.connectionGeneration
     }
 }

@@ -135,7 +135,7 @@ struct HomeView: View {
         .sheet(isPresented: $showQRScanner) {
             QRScannerSheet { payload in
                 let candidates = payload.ips.filter { $0 != payload.turnRelay }
-                let ip = candidates.first ?? payload.turnRelay ?? "127.0.0.1"
+                let ip = candidates.first ?? ""
                 let host = SavedHost(
                     id: payload.hostId,
                     deviceCode: payload.deviceCode,

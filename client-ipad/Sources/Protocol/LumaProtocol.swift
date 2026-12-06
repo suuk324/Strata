@@ -685,6 +685,15 @@ enum InputEvent: Equatable {
     case gamepadState(buttons: UInt16, lt: UInt8, rt: UInt8, lx: Int16, ly: Int16, rx: Int16, ry: Int16)
     case unicodeText(text: String)
     case lockStateSync(capsLock: Bool, numLock: Bool)
+
+    var isRelease: Bool {
+        switch self {
+        case .mouseButton(_, false), .keyEvent(_, _, false, _), .gamepadState(0, 0, 0, 0, 0, 0, 0):
+            return true
+        default:
+            return false
+        }
+    }
 }
 
 func encodeInputBatch(_ events: [InputEvent]) -> Data {

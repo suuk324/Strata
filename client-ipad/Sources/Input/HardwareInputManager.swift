@@ -26,6 +26,9 @@ final class HardwareInputManager {
 
     var cmdMapsToWin: Bool = true
     var fnMapsToEsc: Bool = true
+    var capturesKeyboard = true {
+        didSet { if !capturesKeyboard { releaseKeyboard() } }
+    }
     var gyroAimEnabled: Bool = false {
         didSet {
             if gyroAimEnabled { startGyroIfAvailable() } else { stopGyro() }
@@ -226,7 +229,7 @@ final class HardwareInputManager {
     private func attachKeyboard() {
         guard let kb = GCKeyboard.coalesced?.keyboardInput else { return }
         kb.keyChangedHandler = { [weak self] _, _, keyCode, pressed in
-            guard let self = self, self.running else { return }
+            guard let self = self, self.running, self.capturesKeyboard else { return }
             if !pressed {
                 if let mapped = self.heldKeys.removeValue(forKey: keyCode) {
                     self.sendInput([.keyEvent(vk: 0, scancode: mapped.scancode, down: false, extended: mapped.extended)])

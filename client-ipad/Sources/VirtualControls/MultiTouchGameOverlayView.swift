@@ -54,6 +54,10 @@ struct MultiTouchGameOverlayRepresentable: UIViewRepresentable {
         uiView.selectedEditItemId = selectedItemId
         uiView.applyProfile(store.currentProfile, isCompactPhone: isPhone)
     }
+
+    static func dismantleUIView(_ uiView: MultiTouchGameOverlayUIView, coordinator: ()) {
+        uiView.releaseAllActiveTouches()
+    }
 }
 
 final class MultiTouchGameOverlayUIView: UIView {

@@ -12,8 +12,14 @@ struct VirtualMouseWidget: View {
     let onClose: () -> Void
 
     @State private var leftPressed = false
+    @State private var leftDownSent = false
     @State private var rightPressed = false
     @State private var wheelAccum: CGFloat = 0
+    @State private var moveOrigin: CGPoint?
+    @GestureState private var leftGestureActive = false
+    @GestureState private var rightGestureActive = false
+    @GestureState private var wheelGestureActive = false
+    @GestureState private var moveGestureActive = false
 
     private let widgetW: CGFloat = 148
     private let widgetH: CGFloat = 152
@@ -29,10 +35,6 @@ struct VirtualMouseWidget: View {
                 Spacer()
                 Button {
                     StrataHaptics.light()
-                    if dragLocked {
-                        dragLocked = false
-                        onMouseEvent([.mouseButton(button: 1, down: false)])
-                    }
                     onClose()
                 } label: {
                     Image(systemName: "xmark")
@@ -46,11 +48,18 @@ struct VirtualMouseWidget: View {
             .padding(.top, 6)
             .contentShape(Rectangle())
             .gesture(
-                DragGesture()
-                    .onChanged { val in
-                        position = clamp(val.location)
+                DragGesture(coordinateSpace: .global)
+                    .updating($moveGestureActive) { _, active, _ in active = true }
+                    .onChanged { value in
+                        let origin = moveOrigin ?? clamped
+                        moveOrigin = origin
+                        position = clamp(CGPoint(
+                            x: origin.x + value.translation.width,
+                            y: origin.y + value.translation.height
+                        ))
                     }
             )
+            .onChange(of: moveGestureActive) { if !$0 { moveOrigin = nil } }
 
             // Upper Curved Mouse Buttons (Left / Wheel / Right)
             HStack(spacing: 5) {
@@ -70,6 +79,7 @@ struct VirtualMouseWidget: View {
                     .frame(height: 54)
                     .gesture(
                         DragGesture(minimumDistance: 0)
+                            .updating($leftGestureActive) { _, active, _ in active = true }
                             .onChanged { _ in
                                 if !leftPressed {
                                     leftPressed = true
@@ -78,19 +88,14 @@ struct VirtualMouseWidget: View {
                                         dragLocked = false
                                         onMouseEvent([.mouseButton(button: 1, down: false)])
                                     } else {
+                                        leftDownSent = true
                                         onMouseEvent([.mouseButton(button: 1, down: true)])
                                     }
                                 }
                             }
-                            .onEnded { _ in
-                                if leftPressed {
-                                    leftPressed = false
-                                    if !dragLocked {
-                                        onMouseEvent([.mouseButton(button: 1, down: false)])
-                                    }
-                                }
-                            }
+                            .onEnded { _ in releaseLeft() }
                     )
+                    .onChange(of: leftGestureActive) { if !$0 { releaseLeft() } }
 
                 // Center Scroll Wheel Track
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -106,6 +111,7 @@ struct VirtualMouseWidget: View {
                     .frame(width: 30, height: 54)
                     .gesture(
                         DragGesture(minimumDistance: 2)
+                            .updating($wheelGestureActive) { _, active, _ in active = true }
                             .onChanged { val in
                                 let dy = val.translation.height - wheelAccum
                                 if abs(dy) >= 8 {
@@ -118,6 +124,7 @@ struct VirtualMouseWidget: View {
                                 wheelAccum = 0
                             }
                     )
+                    .onChange(of: wheelGestureActive) { if !$0 { wheelAccum = 0 } }
 
                 // Right Button
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -135,6 +142,7 @@ struct VirtualMouseWidget: View {
                     .frame(height: 54)
                     .gesture(
                         DragGesture(minimumDistance: 0)
+                            .updating($rightGestureActive) { _, active, _ in active = true }
                             .onChanged { _ in
                                 if !rightPressed {
                                     rightPressed = true
@@ -142,37 +150,46 @@ struct VirtualMouseWidget: View {
                                     onMouseEvent([.mouseButton(button: 2, down: true)])
                                 }
                             }
-                            .onEnded { _ in
-                                if rightPressed {
-                                    rightPressed = false
-                                    onMouseEvent([.mouseButton(button: 2, down: false)])
-                                }
-                            }
+                            .onEnded { _ in releaseRight() }
                     )
+                    .onChange(of: rightGestureActive) { if !$0 { releaseRight() } }
             }
             .padding(.horizontal, 8)
 
-            // Bottom Drag Lock Bar (>=44pt hit area)
-            Button {
-                StrataHaptics.selection()
-                dragLocked.toggle()
-                onMouseEvent([.mouseButton(button: 1, down: dragLocked)])
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: dragLocked ? "lock.fill" : "hand.tap.fill")
-                        .font(.system(size: 11))
-                    Text(dragLocked ? "拖动已锁定" : "长按/拖动锁定")
+            HStack(spacing: 5) {
+                Button {
+                    StrataHaptics.light()
+                    onMouseEvent([
+                        .mouseButton(button: 3, down: true),
+                        .mouseButton(button: 3, down: false)
+                    ])
+                } label: {
+                    Text("中键")
                         .font(.system(size: 11, weight: .semibold))
+                        .frame(width: 44, height: 36)
+                        .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
                 }
-                .frame(maxWidth: .infinity)
-                .frame(height: 36)
-                .background(
-                    dragLocked ? LumaTheme.brandBlue : Color.white.opacity(0.12),
-                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                )
-                .foregroundStyle(.white)
+                Button {
+                    StrataHaptics.selection()
+                    dragLocked.toggle()
+                    onMouseEvent([.mouseButton(button: 1, down: dragLocked)])
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: dragLocked ? "lock.fill" : "hand.tap.fill")
+                            .font(.system(size: 10))
+                        Text(dragLocked ? "拖动已锁定" : "锁定拖动")
+                            .font(.system(size: 10.5, weight: .semibold))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 36)
+                    .background(
+                        dragLocked ? LumaTheme.brandBlue : Color.white.opacity(0.12),
+                        in: RoundedRectangle(cornerRadius: 10)
+                    )
+                }
             }
             .buttonStyle(.plain)
+            .foregroundStyle(.white)
             .padding(.horizontal, 8)
             .padding(.bottom, 8)
         }
@@ -185,6 +202,27 @@ struct VirtualMouseWidget: View {
         )
         .shadow(color: .black.opacity(0.42), radius: 16, y: 6)
         .position(clamped)
+        .onDisappear {
+            releaseLeft()
+            releaseRight()
+            if dragLocked {
+                dragLocked = false
+                onMouseEvent([.mouseButton(button: 1, down: false)])
+            }
+        }
+    }
+
+    private func releaseLeft() {
+        leftPressed = false
+        guard leftDownSent else { return }
+        leftDownSent = false
+        if !dragLocked { onMouseEvent([.mouseButton(button: 1, down: false)]) }
+    }
+
+    private func releaseRight() {
+        guard rightPressed else { return }
+        rightPressed = false
+        onMouseEvent([.mouseButton(button: 2, down: false)])
     }
 
     private func clamp(_ pt: CGPoint) -> CGPoint {

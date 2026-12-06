@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::discovery::collect_host_ip_inventory;
 use crate::state::HostStateStore;
@@ -17,10 +17,10 @@ struct MappedLease {
     control_url: String,
     service_type: String,
     external_port: u16,
-    external_ip: String,
 }
 
 static ACTIVE_UPNP_LEASE: Mutex<Option<MappedLease>> = Mutex::new(None);
+static UPNP_MAPPING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static UPNP_STOP: AtomicBool = AtomicBool::new(false);
 
 /// Parses `LOCATION: http://...` from an SSDP `M-SEARCH` HTTP-like response.
@@ -134,7 +134,43 @@ pub async fn try_map_udp_port(local_ip: Ipv4Addr, port: u16) -> Option<String> {
         .ok()?;
     let xml = client.get(&loc).send().await.ok()?.text().await.ok()?;
     let (service_type, control_url) = parse_igd_control_url(&loc, &xml)?;
+    let lease = MappedLease {
+        control_url,
+        service_type,
+        external_port: port,
+    };
+    add_udp_mapping(&client, &lease, local_ip).await?;
+    if UPNP_STOP.load(Ordering::Acquire) {
+        return None;
+    }
 
+    let ext_xml = soap_call(
+        &client,
+        &lease.control_url,
+        &lease.service_type,
+        "GetExternalIPAddress",
+        "",
+    )
+    .await?;
+    let s = ext_xml.find("<NewExternalIPAddress>")? + "<NewExternalIPAddress>".len();
+    let e = ext_xml[s..].find("</NewExternalIPAddress>")?;
+    let ext_ip = ext_xml[s..s + e].trim();
+    if ext_ip.is_empty() || ext_ip == "0.0.0.0" {
+        return None;
+    }
+    Some(format!("{ext_ip}:{port}"))
+}
+
+async fn add_udp_mapping(
+    client: &reqwest::Client,
+    lease: &MappedLease,
+    local_ip: Ipv4Addr,
+) -> Option<()> {
+    let _mapping = UPNP_MAPPING.lock().await;
+    if UPNP_STOP.load(Ordering::Acquire) {
+        return None;
+    }
+    let port = lease.external_port;
     let add_body = format!(
         "<NewRemoteHost></NewRemoteHost>\
          <NewExternalPort>{port}</NewExternalPort>\
@@ -145,50 +181,60 @@ pub async fn try_map_udp_port(local_ip: Ipv4Addr, port: u16) -> Option<String> {
          <NewPortMappingDescription>Strata</NewPortMappingDescription>\
          <NewLeaseDuration>1800</NewLeaseDuration>"
     );
-    soap_call(&client, &control_url, &service_type, "AddPortMapping", &add_body).await?;
-
-    let ext_xml = soap_call(
-        &client,
-        &control_url,
-        &service_type,
-        "GetExternalIPAddress",
-        "",
+    soap_call(
+        client,
+        &lease.control_url,
+        &lease.service_type,
+        "AddPortMapping",
+        &add_body,
     )
     .await?;
-    let s = ext_xml.find("<NewExternalIPAddress>")? + "<NewExternalIPAddress>".len();
-    let e = ext_xml[s..].find("</NewExternalIPAddress>")?;
-    let ext_ip = ext_xml[s..s + e].trim().to_string();
-    if ext_ip.is_empty() || ext_ip == "0.0.0.0" {
-        return None;
-    }
-    let mapped = format!("{ext_ip}:{port}");
-    *ACTIVE_UPNP_LEASE.lock().unwrap() = Some(MappedLease {
-        control_url,
-        service_type,
-        external_port: port,
-        external_ip: ext_ip,
-    });
-    Some(mapped)
+    // Keep the confirmed lease even if the next external-IP lookup cannot finish.
+    *ACTIVE_UPNP_LEASE.lock().unwrap() = Some(lease.clone());
+    Some(())
 }
 
 pub fn spawn_upnp_mapper(store: HostStateStore, upnp_addr_out: Arc<Mutex<Option<String>>>) {
-    UPNP_STOP.store(false, Ordering::Relaxed);
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(600)).await;
         while !UPNP_STOP.load(Ordering::Relaxed) {
-            let port = store.state().settings.media_port;
+            let settings = store.settings();
+            if !settings.upnp_enabled {
+                *upnp_addr_out.lock().unwrap() = None;
+                let existing = ACTIVE_UPNP_LEASE.lock().unwrap().take();
+                if let Some(lease) = existing {
+                    if let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(2)).build() {
+                        let del_body = format!(
+                            "<NewRemoteHost></NewRemoteHost><NewExternalPort>{}</NewExternalPort><NewProtocol>UDP</NewProtocol>",
+                            lease.external_port
+                        );
+                        let _ = soap_call(
+                            &client,
+                            &lease.control_url,
+                            &lease.service_type,
+                            "DeletePortMapping",
+                            &del_body,
+                        )
+                        .await;
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                continue;
+            }
+            let port = settings.media_port;
             let lan_ip = collect_host_ip_inventory()
                 .lan_ipv4s
                 .first()
                 .and_then(|s| s.parse::<Ipv4Addr>().ok());
             if let Some(ip) = lan_ip {
                 match try_map_udp_port(ip, port).await {
-                    Some(mapped) => {
+                    Some(mapped) if !UPNP_STOP.load(Ordering::Acquire) => {
                         let prev = upnp_addr_out.lock().unwrap().replace(mapped.clone());
                         if prev.as_deref() != Some(&mapped) {
                             info!("UPnP-IGD mapped external UDP endpoint {mapped} -> {ip}:{port}");
                         }
                     }
+                    Some(_) => return,
                     None => {
                         debug!("UPnP-IGD unavailable on router (expected on enterprise/campus NAT)");
                     }
@@ -205,37 +251,143 @@ pub fn spawn_upnp_mapper(store: HostStateStore, upnp_addr_out: Arc<Mutex<Option<
 }
 
 pub fn cleanup_upnp_mapping() {
-    UPNP_STOP.store(true, Ordering::Relaxed);
-    let Some(lease) = ACTIVE_UPNP_LEASE.lock().unwrap().take() else {
-        return;
-    };
-    std::thread::spawn(move || {
+    UPNP_STOP.store(true, Ordering::Release);
+    // Keep the host runtime alive while an in-flight Add settles and deletion finishes.
+    let completed = std::thread::spawn(move || {
         let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
-            return;
+            return false;
         };
         rt.block_on(async {
-            if let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(2)).build() {
-                let del_body = format!(
-                    "<NewRemoteHost></NewRemoteHost><NewExternalPort>{}</NewExternalPort><NewProtocol>UDP</NewProtocol>",
-                    lease.external_port
-                );
-                let _ = soap_call(
-                    &client,
-                    &lease.control_url,
-                    &lease.service_type,
-                    "DeletePortMapping",
-                    &del_body,
-                )
-                .await;
-                let _ = lease.external_ip;
-            }
-        });
-    });
+            // The add request has its own three-second HTTP deadline.
+            let Ok(_mapping) = tokio::time::timeout(Duration::from_secs(4), UPNP_MAPPING.lock()).await else {
+                return false;
+            };
+            let Some(lease) = ACTIVE_UPNP_LEASE.lock().unwrap().take() else {
+                return true;
+            };
+            let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(2)).build() else {
+                return false;
+            };
+            let del_body = format!(
+                "<NewRemoteHost></NewRemoteHost><NewExternalPort>{}</NewExternalPort><NewProtocol>UDP</NewProtocol>",
+                lease.external_port
+            );
+            soap_call(
+                &client,
+                &lease.control_url,
+                &lease.service_type,
+                "DeletePortMapping",
+                &del_body,
+            )
+            .await
+            .is_some()
+        })
+    })
+    .join();
+    if !matches!(completed, Ok(true)) {
+        warn!("Router did not confirm UPnP mapping removal before exit");
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn read_router_request(listener: &TcpListener) -> (TcpStream, String, String) {
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut headers = String::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            headers.push_str(&line);
+        }
+        let length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().unwrap())
+            })
+            .unwrap();
+        let mut bytes = vec![0; length];
+        reader.read_exact(&mut bytes).await.unwrap();
+        (reader.into_inner(), headers, String::from_utf8(bytes).unwrap())
+    }
+
+    async fn respond_ok(mut connection: TcpStream) {
+        connection
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+    }
+
+    async fn confirm_delete(listener: &TcpListener, mut cleanup: tokio::task::JoinHandle<()>) {
+        let (connection, headers, body) = read_router_request(listener).await;
+        assert!(headers.contains("#DeletePortMapping"));
+        assert!(body.contains("<NewExternalPort>47990</NewExternalPort>"));
+        assert!(body.contains("<NewProtocol>UDP</NewProtocol>"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), &mut cleanup).await.is_err(),
+            "cleanup returned before the router replied to DeletePortMapping"
+        );
+        respond_ok(connection).await;
+        cleanup.await.unwrap();
+        assert!(ACTIVE_UPNP_LEASE.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn cleanup_waits_for_router_delete_reply() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let lease = MappedLease {
+            control_url: format!("http://{endpoint}/control"),
+            service_type: "urn:schemas-upnp-org:service:WANIPConnection:1".into(),
+            external_port: 47990,
+        };
+        *ACTIVE_UPNP_LEASE.lock().unwrap() = Some(lease.clone());
+        confirm_delete(&listener, tokio::task::spawn_blocking(cleanup_upnp_mapping)).await;
+
+        // In the same fixture, exit while the router still owes the Add response.
+        UPNP_STOP.store(false, Ordering::Release);
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let add_client = client.clone();
+        let add_lease = lease.clone();
+        let add = tokio::spawn(async move {
+            add_udp_mapping(&add_client, &add_lease, Ipv4Addr::LOCALHOST).await
+        });
+        let (connection, headers, body) = read_router_request(&listener).await;
+        assert!(headers.contains("#AddPortMapping"));
+        assert!(body.contains("<NewExternalPort>47990</NewExternalPort>"));
+
+        let mut cleanup = tokio::task::spawn_blocking(cleanup_upnp_mapping);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), &mut cleanup).await.is_err(),
+            "cleanup did not wait for the in-flight add"
+        );
+        respond_ok(connection).await;
+        assert_eq!(add.await.unwrap(), Some(()));
+        confirm_delete(&listener, cleanup).await;
+        assert_eq!(
+            add_udp_mapping(&client, &lease, Ipv4Addr::LOCALHOST).await,
+            None,
+            "mapping restarted during shutdown"
+        );
+    }
 
     #[test]
     fn parses_ssdp_location_and_igd_control_url() {

@@ -31,3 +31,11 @@ lumadesk-encode = { path = "../lumadesk-encode" }
 lumadesk-audio = { path = "../lumadesk-audio" }
 lumadesk-input = { path = "../lumadesk-input" }
 lumadesk-net = { path = "../lumadesk-net" }
+
+[dev-dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_StationsAndDesktops",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }

@@ -8,6 +8,13 @@ enum TouchControlMode: String, CaseIterable, Identifiable {
     case gameMouse = "游戏视角"
 
     var id: String { rawValue }
+    var displayName: String {
+        switch self {
+        case .trackpad: return "鼠标指针"
+        case .directTouch: return "屏幕触控"
+        case .gameMouse: return rawValue
+        }
+    }
     var icon: String {
         switch self {
         case .trackpad: return "cursorarrow.motionlines"
@@ -90,6 +97,7 @@ struct StreamSurfaceView: UIViewRepresentable {
     @Binding var fillScreen: Bool
     @Binding var zoomScale: CGFloat
     var viewOnly: Bool = false
+    var virtualDragLocked = false
     var pointerSensitivity: Double = 1.65
     var cursorScale: Double = 1.65
     var naturalScrolling: Bool = true
@@ -114,6 +122,7 @@ struct StreamSurfaceView: UIViewRepresentable {
         bridge.container = uiView
         uiView.controlMode = controlMode
         uiView.viewOnly = viewOnly
+        uiView.virtualDragLocked = virtualDragLocked
         uiView.pointerSensitivity = CGFloat(pointerSensitivity)
         uiView.naturalScrolling = naturalScrolling
         uiView.onThreeFingerSwipeUp = onThreeFingerSwipeUp
@@ -139,8 +148,11 @@ struct StreamSurfaceView: UIViewRepresentable {
             self.pipManager = pipManager
         }
         func attach(container: StreamMTKContainerView) {
-            session.videoDecoder.onDecodedFrame = { [weak container, weak session] pb, ms, fullRange, hdr10 in
-                container?.renderer?.enqueue(pb, isFullRange: fullRange, isHdr10: hdr10)
+            container.renderer?.onFirstPresentedFrame = { [weak session] generation, time in
+                session?.recordFirstPresentation(generation: generation, at: time)
+            }
+            session.videoDecoder.onDecodedFrame = { [weak container, weak session] pb, ms, fullRange, hdr10, generation in
+                container?.renderer?.enqueue(pb, isFullRange: fullRange, isHdr10: hdr10, connectionGeneration: generation)
                 session?.recordDecodeLatency(ms)
             }
             session.videoDecoder.onSampleBuffer = { [weak pipManager] sb, isIdr in
@@ -179,8 +191,21 @@ final class StreamMTKContainerView: UIView, UIGestureRecognizerDelegate, UIPenci
     let session: LumaStreamSession
     private weak var pipManager: LumaPictureInPictureManager?
 
-    var controlMode: TouchControlMode = .trackpad
-    var viewOnly: Bool = false
+    var controlMode: TouchControlMode = .trackpad {
+        didSet { if oldValue != controlMode { cancelActiveTouch() } }
+    }
+    var viewOnly: Bool = false {
+        didSet { if !oldValue && viewOnly { cancelActiveTouch() } }
+    }
+    var virtualDragLocked = false {
+        didSet {
+            guard oldValue != virtualDragLocked else { return }
+            // The virtual mouse owns the button while its drag lock is enabled.
+            cancelLongPressTimers()
+            touchPhase = .idle
+            lastTapEndTime = 0
+        }
+    }
     var pointerSensitivity: CGFloat = 1.65
     var naturalScrolling: Bool = true
     var onThreeFingerSwipeUp: (() -> Void)?
@@ -354,7 +379,7 @@ final class StreamMTKContainerView: UIView, UIGestureRecognizerDelegate, UIPenci
     }
 
     @objc private func handleTwoFingerTap(_ gr: UITapGestureRecognizer) {
-        guard !viewOnly else { return }
+        guard !viewOnly, !virtualDragLocked else { return }
         cancelLongPressTimers()
         StrataHaptics.light()
         let pt = gr.location(in: self)
@@ -555,6 +580,15 @@ final class StreamMTKContainerView: UIView, UIGestureRecognizerDelegate, UIPenci
         session.sendInput([.mouseMoveAbs(xNorm: norm.x, yNorm: norm.y)])
     }
 
+    private func isInsideVideoRect(_ pt: CGPoint) -> Bool {
+        let w = max(bounds.width, 1)
+        let h = max(bounds.height, 1)
+        let rect = renderer?.renderedRectNormalized ?? CGRect(x: 0, y: 0, width: 1, height: 1)
+        let nx = pt.x / w
+        let ny = pt.y / h
+        return nx >= rect.minX && nx <= rect.maxX && ny >= rect.minY && ny <= rect.maxY
+    }
+
     private func normalizedPoint(for pt: CGPoint) -> (x: UInt16, y: UInt16) {
         let w = max(bounds.width, 1)
         let h = max(bounds.height, 1)
@@ -666,6 +700,17 @@ final class StreamMTKContainerView: UIView, UIGestureRecognizerDelegate, UIPenci
 
     // MARK: - Unified Single-Finger Touch State Machine
 
+    private func cancelActiveTouch() {
+        cancelLongPressTimers()
+        inertiaTimer?.invalidate()
+        inertiaTimer = nil
+        if touchPhase == .draggingLeft {
+            session.sendInput([.mouseButton(button: 1, down: false)])
+        }
+        touchPhase = .idle
+        lastTapEndTime = 0
+    }
+
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         inertiaTimer?.invalidate()
         inertiaTimer = nil
@@ -692,6 +737,15 @@ final class StreamMTKContainerView: UIView, UIGestureRecognizerDelegate, UIPenci
         pointerAccel.reset()
         cancelLongPressTimers()
 
+        if virtualDragLocked {
+            touchPhase = .moving
+            if controlMode == .directTouch || t.type == .pencil {
+                let norm = normalizedPoint(for: pt)
+                session.sendInput([.mouseMoveAbs(xNorm: norm.x, yNorm: norm.y)])
+            }
+            return
+        }
+
         // Apple Pencil always uses instant direct precision touch
         if t.type == .pencil {
             let norm = normalizedPoint(for: pt)
@@ -705,6 +759,11 @@ final class StreamMTKContainerView: UIView, UIGestureRecognizerDelegate, UIPenci
 
         switch controlMode {
         case .directTouch:
+            // Module B2: Ignore taps starting in letterbox/pillarbox black bars outside the rendered video rect
+            guard isInsideVideoRect(pt) else {
+                touchPhase = .idle
+                return
+            }
             // Defer Left-Down! Allows clean pinch/scroll without stray clicks & enables 0.42s Long-Press Right-Click
             touchPhase = .pending
             let ringWork = DispatchWorkItem { [weak self] in
@@ -794,7 +853,7 @@ final class StreamMTKContainerView: UIView, UIGestureRecognizerDelegate, UIPenci
                     .mouseButton(button: 1, down: true),
                     .mouseMoveAbs(xNorm: curNorm.x, yNorm: curNorm.y)
                 ])
-            } else if touchPhase == .draggingLeft {
+            } else if touchPhase == .draggingLeft || (virtualDragLocked && touchPhase == .moving) {
                 let norm = normalizedPoint(for: pt)
                 session.sendInput([.mouseMoveAbs(xNorm: norm.x, yNorm: norm.y)])
             }
@@ -866,11 +925,7 @@ final class StreamMTKContainerView: UIView, UIGestureRecognizerDelegate, UIPenci
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        cancelLongPressTimers()
-        if touchPhase == .draggingLeft {
-            session.sendInput([.mouseButton(button: 1, down: false)])
-        }
-        touchPhase = .idle
+        cancelActiveTouch()
     }
 }
 
@@ -892,11 +947,17 @@ struct PortraitTrackpadSurfaceView: UIViewRepresentable {
         uiView.pointerSensitivity = CGFloat(pointerSensitivity)
         uiView.naturalScrolling = naturalScrolling
     }
+
+    static func dismantleUIView(_ uiView: PortraitTrackpadUIView, coordinator: ()) {
+        uiView.cancelActiveInteraction()
+    }
 }
 
 final class PortraitTrackpadUIView: UIView, UIGestureRecognizerDelegate {
     private let session: LumaStreamSession
-    var viewOnly: Bool = false
+    var viewOnly: Bool = false {
+        didSet { if !oldValue && viewOnly { cancelActiveInteraction() } }
+    }
     var pointerSensitivity: CGFloat = 1.65
     var naturalScrolling: Bool = true
 
@@ -936,6 +997,19 @@ final class PortraitTrackpadUIView: UIView, UIGestureRecognizerDelegate {
     deinit {
         inertiaTimer?.invalidate()
         longPressWork?.cancel()
+    }
+
+    func cancelActiveInteraction() {
+        longPressWork?.cancel()
+        longPressWork = nil
+        inertiaTimer?.invalidate()
+        inertiaTimer = nil
+        startTime = 0
+        lastTapEndTime = 0
+        if isDraggingLeft {
+            isDraggingLeft = false
+            session.sendInput([.mouseButton(button: 1, down: false)])
+        }
     }
 
     @objc private func onTwoTap() {
@@ -997,10 +1071,7 @@ final class PortraitTrackpadUIView: UIView, UIGestureRecognizerDelegate {
         longPressWork?.cancel()
         let count = event?.allTouches?.filter { $0.phase != .ended && $0.phase != .cancelled }.count ?? touches.count
         guard !viewOnly, count == 1, let t = touches.first else {
-            if isDraggingLeft {
-                isDraggingLeft = false
-                session.sendInput([.mouseButton(button: 1, down: false)])
-            }
+            cancelActiveInteraction()
             return
         }
         let now = CACurrentMediaTime()
@@ -1016,7 +1087,7 @@ final class PortraitTrackpadUIView: UIView, UIGestureRecognizerDelegate {
             session.sendInput([.mouseButton(button: 1, down: true)])
         } else {
             let work = DispatchWorkItem { [weak self] in
-                guard let self = self, self.movedDist < 8 else { return }
+                guard let self = self, !self.viewOnly, self.startTime > 0, self.movedDist < 8 else { return }
                 self.isDraggingLeft = true
                 StrataHaptics.medium()
                 self.session.sendInput([.mouseButton(button: 1, down: true)])
@@ -1028,7 +1099,7 @@ final class PortraitTrackpadUIView: UIView, UIGestureRecognizerDelegate {
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         let count = event?.allTouches?.filter { $0.phase != .ended && $0.phase != .cancelled }.count ?? touches.count
-        guard !viewOnly, count == 1, let t = touches.first else { return }
+        guard !viewOnly, startTime > 0, count == 1, let t = touches.first else { return }
         let pt = t.location(in: self)
         let now = CACurrentMediaTime()
         let dx = pt.x - prevPt.x
@@ -1047,7 +1118,8 @@ final class PortraitTrackpadUIView: UIView, UIGestureRecognizerDelegate {
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         longPressWork?.cancel()
-        guard !viewOnly else { return }
+        guard !viewOnly, startTime > 0 else { return }
+        defer { startTime = 0 }
         if isDraggingLeft {
             isDraggingLeft = false
             session.sendInput([.mouseButton(button: 1, down: false)])
@@ -1064,10 +1136,6 @@ final class PortraitTrackpadUIView: UIView, UIGestureRecognizerDelegate {
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        longPressWork?.cancel()
-        if isDraggingLeft {
-            isDraggingLeft = false
-            session.sendInput([.mouseButton(button: 1, down: false)])
-        }
+        cancelActiveInteraction()
     }
 }

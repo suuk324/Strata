@@ -17,6 +17,9 @@ use lumadesk_proto::media::{
 };
 use lumadesk_proto::{MIN_SUPPORTED_VERSION, PROTOCOL_VERSION};
 use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
+
+pub type ObservedMedia = (Instant, UdpChannel, Vec<u8>);
 
 #[allow(dead_code)]
 pub struct TestUdpClient {
@@ -24,12 +27,14 @@ pub struct TestUdpClient {
     host_addr: SocketAddr,
     pub session_id: u32,
     pub cipher: SessionCipher,
+    rx_buffer: Vec<u8>,
     arq: ArqStreamEngine,
     arq_file: ArqStreamEngine,
     received: VecDeque<(u8, ControlMsgType, Vec<u8>)>,
     c2s_ctrl_seq: u64,
     pub c2s_ping_seq: u64,
     s2c_ctrl_replay: ReplayWindow,
+    media_observer: Option<mpsc::UnboundedSender<ObservedMedia>>,
 }
 
 impl TestUdpClient {
@@ -91,12 +96,14 @@ impl TestUdpClient {
             host_addr,
             session_id: sh.session_id,
             cipher: SessionCipher::new(&key),
+            rx_buffer: buf,
             arq: ArqStreamEngine::new(STREAM_CONTROL),
             arq_file: ArqStreamEngine::new(STREAM_FILE),
             received: VecDeque::new(),
             c2s_ctrl_seq: 1,
             c2s_ping_seq: 1,
             s2c_ctrl_replay: ReplayWindow::new(),
+            media_observer: None,
         };
         (client, sh)
     }
@@ -142,12 +149,27 @@ impl TestUdpClient {
     }
 
     #[allow(dead_code)]
+    pub fn observe_media(&mut self) -> mpsc::UnboundedReceiver<ObservedMedia> {
+        let (observer, receiver) = mpsc::unbounded_channel();
+        self.media_observer = Some(observer);
+        receiver
+    }
+
+    #[allow(dead_code)]
     pub async fn recv_file(&mut self) -> (ControlMsgType, Vec<u8>) {
         self.recv_stream(STREAM_FILE).await
     }
 
+    #[allow(dead_code)]
+    pub async fn wait_for_file_ack(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.arq_file.pending_count() != 0 && Instant::now() < deadline {
+            self.service_arq().await;
+        }
+        assert_eq!(self.arq_file.pending_count(), 0, "file ARQ acknowledgements timed out");
+    }
+
     async fn recv_stream(&mut self, stream: u8) -> (ControlMsgType, Vec<u8>) {
-        let mut buf = vec![0u8; 65536];
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             if let Some(index) = self
@@ -158,31 +180,44 @@ impl TestUdpClient {
                 let (_, kind, body) = self.received.remove(index).unwrap();
                 return (kind, body);
             }
-            self.flush_arq().await;
-            if let Ok(Ok((n, _))) =
-                tokio::time::timeout(Duration::from_millis(200), self.udp.recv_from(&mut buf)).await
-            {
-                if let Ok((hdr, pt)) = open_udp_packet(&self.cipher, DIRECTION_S2C, &buf[..n]) {
-                    if hdr.session_id == self.session_id
-                        && hdr.channel == UdpChannel::ReliableControl
-                    {
-                        assert!(self.s2c_ctrl_replay.check_and_accept(hdr.seq));
-                        let arq = ArqPacket::decode(&pt).unwrap();
-                        let stream = arq.stream_id;
-                        let msgs = match stream {
-                            STREAM_CONTROL => self.arq.on_receive(arq),
-                            STREAM_FILE => self.arq_file.on_receive(arq),
-                            _ => continue,
-                        };
-                        self.flush_arq().await;
-                        for message in msgs {
-                            let (mt, body) = decode_control_payload(&message).unwrap();
-                            self.received.push_back((stream, mt, body.to_vec()));
-                        }
-                    }
-                }
-            }
+            self.service_arq().await;
         }
         panic!("Timed out waiting for ReliableControl message");
+    }
+
+    async fn service_arq(&mut self) {
+        self.flush_arq().await;
+        let Ok(Ok((n, _))) =
+            tokio::time::timeout(Duration::from_millis(200), self.udp.recv_from(&mut self.rx_buffer)).await
+        else {
+            return;
+        };
+        let Ok((hdr, pt)) = open_udp_packet(&self.cipher, DIRECTION_S2C, &self.rx_buffer[..n]) else {
+            return;
+        };
+        if hdr.session_id != self.session_id {
+            return;
+        }
+        if hdr.channel != UdpChannel::ReliableControl {
+            if let Some(observer) = &self.media_observer {
+                if matches!(hdr.channel, UdpChannel::Video | UdpChannel::Audio) {
+                    let _ = observer.send((Instant::now(), hdr.channel, pt));
+                }
+            }
+            return;
+        }
+        assert!(self.s2c_ctrl_replay.check_and_accept(hdr.seq));
+        let arq = ArqPacket::decode(&pt).unwrap();
+        let stream = arq.stream_id;
+        let messages = match stream {
+            STREAM_CONTROL => self.arq.on_receive(arq),
+            STREAM_FILE => self.arq_file.on_receive(arq),
+            _ => return,
+        };
+        self.flush_arq().await;
+        for message in messages {
+            let (kind, body) = decode_control_payload(&message).unwrap();
+            self.received.push_back((stream, kind, body.to_vec()));
+        }
     }
 }

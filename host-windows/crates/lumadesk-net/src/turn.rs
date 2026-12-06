@@ -610,9 +610,17 @@ pub fn build_refresh_request(
     lifetime_secs: u32,
     auth: &TurnAuthContext<'_>,
 ) -> Vec<u8> {
+    build_refresh_packet(tx_id, lifetime_secs, Some(auth))
+}
+
+fn build_refresh_packet(
+    tx_id: &[u8; 12],
+    lifetime_secs: u32,
+    auth: Option<&TurnAuthContext<'_>>,
+) -> Vec<u8> {
     let mut attrs = Vec::new();
     push_attr(&mut attrs, ATTR_LIFETIME, &lifetime_secs.to_be_bytes());
-    finalize_stun_turn_packet(MSG_REFRESH_REQ, tx_id, &attrs, Some(auth))
+    finalize_stun_turn_packet(MSG_REFRESH_REQ, tx_id, &attrs, auth)
 }
 
 pub fn build_create_permission_request(
@@ -1174,9 +1182,19 @@ struct LiveAllocation {
 }
 
 /// Thread-safe TURN relay state shared across `HostServer::run()`, `signaling.rs`, and `strata-udp-pacer`.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct TurnRelayManager {
     inner: Arc<Mutex<Option<LiveAllocation>>>,
+    enabled: Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+impl Default for TurnRelayManager {
+    fn default() -> Self {
+        Self {
+            inner: Arc::default(),
+            enabled: Arc::new(tokio::sync::watch::Sender::new(true)),
+        }
+    }
 }
 
 impl TurnRelayManager {
@@ -1184,22 +1202,40 @@ impl TurnRelayManager {
         Self::default()
     }
 
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.send_if_modified(|current| {
+            if *current == enabled {
+                return false;
+            }
+            *current = enabled;
+            true
+        });
+    }
+
+    pub(crate) fn is_enabled(&self) -> bool {
+        *self.enabled.borrow()
+    }
+
+    pub(crate) fn watch_enabled(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.enabled.subscribe()
+    }
+
     pub fn is_active(&self) -> bool {
         let g = self.inner.lock().unwrap();
-        g.as_ref().is_some_and(|a| Instant::now() < a.expires_at)
+        self.is_enabled() && g.as_ref().is_some_and(|a| Instant::now() < a.expires_at)
     }
 
     pub fn active_relayed_addr(&self) -> Option<String> {
         let g = self.inner.lock().unwrap();
         g.as_ref()
-            .filter(|a| Instant::now() < a.expires_at)
+            .filter(|a| self.is_enabled() && Instant::now() < a.expires_at)
             .map(|a| a.relayed_addr.to_string())
     }
 
     pub fn active_ice_credentials(&self) -> Option<TurnIceCredentials> {
         let g = self.inner.lock().unwrap();
         g.as_ref()
-            .filter(|a| Instant::now() < a.expires_at)
+            .filter(|a| self.is_enabled() && Instant::now() < a.expires_at)
             .map(|a| a.ice.clone())
     }
 
@@ -1311,12 +1347,16 @@ impl TurnRelayManager {
             ha1_key: &a.ha1,
         };
         let tx = new_tx_id();
-        Some((a.server_addr, build_refresh_request(&tx, lifetime_secs, &auth)))
+        let auth = (!a.realm.is_empty()).then_some(&auth);
+        Some((a.server_addr, build_refresh_packet(&tx, lifetime_secs, auth)))
     }
 
     /// Builds a `CreatePermission` packet for a remote client's public IP (called on `SignalPunchOffer`).
     /// Per RFC 5766 §8, permission is IP-scoped, allowing ANY port from a Symmetric NAT client to reach `R_host`!
     pub fn build_permission_packet(&self, peer_ip: IpAddr) -> Option<(SocketAddr, Vec<u8>)> {
+        if !self.is_enabled() {
+            return None;
+        }
         let mut g = self.inner.lock().unwrap();
         let a = g.as_mut()?;
         if let Some(ts) = a.permitted_ips.get(&peer_ip) {
@@ -1390,6 +1430,9 @@ impl TurnRelayManager {
         raw_peer: SocketAddr,
         payload: &[u8],
     ) -> Option<(SocketAddr, Vec<u8>)> {
+        if !self.is_enabled() {
+            return None;
+        }
         let peer_addr = canonical_socket_addr(raw_peer);
         let g = self.inner.lock().unwrap();
         let a = g.as_ref()?;
@@ -1402,24 +1445,109 @@ impl TurnRelayManager {
     }
 }
 
+type TurnResponses = tokio::sync::mpsc::Receiver<(SocketAddr, TurnMessage)>;
+
+async fn exchange_turn_request(
+    udp_socket: &DualUdpSocket,
+    server: SocketAddr,
+    request: &[u8],
+    replies: &mut TurnResponses,
+    timeout: Duration,
+) -> std::io::Result<Option<TurnMessage>> {
+    let tx_id = &request[8..20];
+    let allocate = request[..2] == MSG_ALLOCATE_REQ.to_be_bytes();
+    let expected_error = if allocate { MSG_ALLOCATE_ERR } else { MSG_REFRESH_ERR };
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut retry_delay = Duration::from_millis(500);
+    loop {
+        send_normalized(udp_socket, server, request).await?;
+        let retry_at = (tokio::time::Instant::now() + retry_delay).min(deadline);
+        while tokio::time::Instant::now() < retry_at {
+            let Ok(Some((source, response))) = tokio::time::timeout_at(retry_at, replies.recv()).await else {
+                break;
+            };
+            if canonical_socket_addr(source) != canonical_socket_addr(server) {
+                continue;
+            }
+            let matched = match &response {
+                TurnMessage::AllocateSuccess { tx_id: id, .. } => allocate && id == tx_id,
+                TurnMessage::RefreshSuccess { tx_id: id, .. } => !allocate && id == tx_id,
+                TurnMessage::ErrorResponse { msg_type, tx_id: id, .. } => {
+                    *msg_type == expected_error && id == tx_id
+                }
+                _ => false,
+            };
+            if matched {
+                return Ok(Some(response));
+            }
+        }
+        if tokio::time::Instant::now() >= deadline || replies.is_closed() {
+            return Ok(None);
+        }
+        // Retransmit the same transaction so the server can replay a lost Allocate success.
+        retry_delay *= 2;
+    }
+}
+
+fn release_confirmed(response: &TurnMessage) -> bool {
+    matches!(response, TurnMessage::RefreshSuccess { lifetime_secs: 0, .. }
+        | TurnMessage::ErrorResponse { code: 437, .. })
+}
+
+async fn release_live_allocation(
+    udp_socket: &DualUdpSocket,
+    turn_mgr: &TurnRelayManager,
+    replies: &mut TurnResponses,
+) -> bool {
+    let mut released = true;
+    let retry_timeout = Duration::from_millis(800);
+    if let Some((server, request)) = turn_mgr.build_refresh_packet(0) {
+        let mut response = exchange_turn_request(udp_socket, server, &request, replies, retry_timeout).await;
+        if let Ok(Some(TurnMessage::ErrorResponse { code: 438, nonce: Some(nonce), .. })) = &response {
+            turn_mgr.update_nonce(nonce.clone());
+            if let Some((server, request)) = turn_mgr.build_refresh_packet(0) {
+                response = exchange_turn_request(udp_socket, server, &request, replies, retry_timeout).await;
+            }
+        }
+        released = matches!(response, Ok(Some(ref reply)) if release_confirmed(reply));
+        if released {
+            info!("TURN relay allocation released");
+        } else {
+            warn!("TURN relay release was not confirmed; the allocation will expire at the server");
+        }
+    }
+    turn_mgr.clear();
+    released
+}
+
 /// Spawns the shared-socket BYOR TURN lifecycle manager:
 /// Watches `HostStateStore` settings (`turn_mode`), mints Cloudflare credentials or loads custom `coturn`,
 /// performs RFC 5766 `Allocate` on the shared `:47990` UDP socket, and keeps the relay alive via `Refresh`.
-pub fn spawn_turn_relay_daemon(
+pub(crate) fn spawn_turn_relay_daemon(
     store: crate::state::HostStateStore,
     udp_socket: Arc<DualUdpSocket>,
     turn_mgr: TurnRelayManager,
-    mut turn_ctrl_rx: tokio::sync::mpsc::Receiver<(SocketAddr, TurnMessage)>,
-) {
+    mut turn_ctrl_rx: TurnResponses,
+) -> tokio::sync::mpsc::Sender<std::sync::mpsc::Sender<bool>> {
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::mpsc::channel::<std::sync::mpsc::Sender<bool>>(1);
     tokio::spawn(async move {
+        let mut relay_enabled = turn_mgr.watch_enabled();
         let mut last_cfg_fingerprint = String::new();
         let mut last_refresh = Instant::now();
-        let mut last_attempt = Instant::now() - Duration::from_secs(60);
+        let mut next_attempt = Instant::now();
+        let mut allocation_conflict = None;
+        let conflict_backoff = Duration::from_secs(120);
+        let allocate_timeout = Duration::from_secs(3);
 
-        loop {
-            tokio::time::sleep(Duration::from_secs(2)).await;
+        let shutdown = 'relay: loop {
+            tokio::select! {
+                biased;
+                request = shutdown_rx.recv() => break request,
+                _ = relay_enabled.changed() => {}
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            }
 
-            let spec = store.resolved_turn_spec();
+            let spec = if turn_mgr.is_enabled() { store.resolved_turn_spec() } else { TurnProviderSpec::Off };
             let fp = match &spec {
                 TurnProviderSpec::Off => "off".to_string(),
                 TurnProviderSpec::Cloudflare { key_id, api_token } => {
@@ -1438,8 +1566,8 @@ pub fn spawn_turn_relay_daemon(
 
             if fp != last_cfg_fingerprint {
                 last_cfg_fingerprint = fp;
-                turn_mgr.clear();
-                last_attempt = Instant::now() - Duration::from_secs(60);
+                release_live_allocation(&udp_socket, &turn_mgr, &mut turn_ctrl_rx).await;
+                next_attempt = Instant::now();
             }
 
             if matches!(spec, TurnProviderSpec::Off) {
@@ -1448,26 +1576,30 @@ pub fn spawn_turn_relay_daemon(
             }
 
             // Drain any asynchronous ChannelBind / Refresh / 438 Stale-Nonce confirmations
-            while let Ok((_, msg)) = turn_ctrl_rx.try_recv() {
+            while let Ok((source, msg)) = turn_ctrl_rx.try_recv() {
+                if !turn_mgr.is_from_server(source) {
+                    continue;
+                }
                 match msg {
                     TurnMessage::ChannelBindSuccess { .. } => {
                         turn_mgr.mark_all_channels_bound();
                     }
-                    TurnMessage::RefreshSuccess { lifetime_secs, .. } => {
+                    TurnMessage::RefreshSuccess { lifetime_secs, .. } if lifetime_secs > 0 => {
                         turn_mgr.update_refresh(lifetime_secs);
                     }
                     TurnMessage::ErrorResponse {
                         code: 438,
+                        msg_type,
                         nonce: Some(new_nonce),
                         ..
-                    } => {
+                    } if msg_type != MSG_ALLOCATE_ERR => {
                         info!("TURN 438 Stale Nonce received, updating nonce & retrying Refresh");
                         turn_mgr.update_nonce(new_nonce);
                         if let Some((srv, pkt)) = turn_mgr.build_refresh_packet(600) {
                             let _ = send_normalized(&udp_socket, srv, &pkt).await;
                         }
                     }
-                    TurnMessage::ErrorResponse { code: 437, .. } => {
+                    TurnMessage::ErrorResponse { code: 437, msg_type, .. } if msg_type != MSG_ALLOCATE_ERR => {
                         warn!("TURN Allocation mismatch/expired (437), forcing clean re-allocate");
                         turn_mgr.clear();
                     }
@@ -1491,14 +1623,19 @@ pub fn spawn_turn_relay_daemon(
             }
 
             // Backoff between Allocate retries (15s)
-            if last_attempt.elapsed() < Duration::from_secs(15) {
+            if Instant::now() < next_attempt {
                 continue;
             }
-            last_attempt = Instant::now();
+            next_attempt = Instant::now() + Duration::from_secs(15);
 
             let ice = match &spec {
                 TurnProviderSpec::Cloudflare { key_id, api_token } => {
-                    match mint_cloudflare_turn_credentials(key_id, api_token, 43_200).await {
+                    let credentials = tokio::select! {
+                        request = shutdown_rx.recv() => break 'relay request,
+                        _ = relay_enabled.changed() => continue 'relay,
+                        result = mint_cloudflare_turn_credentials(key_id, api_token, 43_200) => result,
+                    };
+                    match credentials {
                         Ok(c) => c,
                         Err(e) => {
                             warn!("BYOR Cloudflare TURN credential mint failed: {e}");
@@ -1522,19 +1659,20 @@ pub fn spawn_turn_relay_daemon(
                 warn!("BYOR TURN DNS resolve failed for {}", ice.turn_url);
                 continue;
             };
+            if let Some((server, until)) = allocation_conflict {
+                if server == server_addr && Instant::now() < until {
+                    next_attempt = until;
+                    continue;
+                }
+            }
 
             // Drain stale messages before Allocate handshake
             while turn_ctrl_rx.try_recv().is_ok() {}
 
             let tx1 = new_tx_id();
             let req1 = build_allocate_request(&tx1, 600, None);
-            if let Err(e) = send_normalized(&udp_socket, server_addr, &req1).await {
-                warn!("BYOR TURN send Allocate step 1 failed ({server_addr}): {e}");
-                continue;
-            }
-
-            let resp1 = match tokio::time::timeout(Duration::from_secs(3), turn_ctrl_rx.recv()).await {
-                Ok(Some((_, m))) => m,
+            let resp1 = match exchange_turn_request(&udp_socket, server_addr, &req1, &mut turn_ctrl_rx, allocate_timeout).await {
+                Ok(Some(message)) => message,
                 _ => {
                     warn!("BYOR TURN Allocate step 1 timed out ({server_addr})");
                     continue;
@@ -1566,12 +1704,21 @@ pub fn spawn_turn_relay_daemon(
                     nonce: Some(n),
                     ..
                 } => (r, n),
+                TurnMessage::ErrorResponse { code: 437, .. } => {
+                    warn!("TURN Allocate conflict (437); waiting before retrying the shared port");
+                    next_attempt = Instant::now() + conflict_backoff;
+                    allocation_conflict = Some((server_addr, next_attempt));
+                    continue;
+                }
                 other => {
                     warn!("BYOR TURN Allocate step 1 unexpected response: {:?}", other);
                     continue;
                 }
             };
 
+            if !turn_mgr.is_enabled() {
+                continue;
+            }
             let ha1 = compute_turn_ha1(&ice.username, &realm, &ice.credential);
             let auth = TurnAuthContext {
                 username: &ice.username,
@@ -1581,14 +1728,12 @@ pub fn spawn_turn_relay_daemon(
             };
             let tx2 = new_tx_id();
             let req2 = build_allocate_request(&tx2, 600, Some(&auth));
-            let _ = send_normalized(&udp_socket, server_addr, &req2).await;
-
-            match tokio::time::timeout(Duration::from_secs(3), turn_ctrl_rx.recv()).await {
-                Ok(Some((_, TurnMessage::AllocateSuccess {
+            match exchange_turn_request(&udp_socket, server_addr, &req2, &mut turn_ctrl_rx, allocate_timeout).await {
+                Ok(Some(TurnMessage::AllocateSuccess {
                     relayed_addr,
                     lifetime_secs,
                     ..
-                }))) => {
+                })) => {
                     turn_mgr.install_allocation(
                         server_addr,
                         relayed_addr,
@@ -1603,20 +1748,134 @@ pub fn spawn_turn_relay_daemon(
                         "BYOR TURN relay ONLINE via {server_addr} -> relayed={relayed_addr} (lifetime={lifetime_secs}s)"
                     );
                 }
-                Ok(Some((_, TurnMessage::ErrorResponse { code, reason, .. }))) => {
-                    warn!("BYOR TURN Allocate auth failed ({code}: {reason})");
+                Ok(Some(TurnMessage::ErrorResponse { code: 437, .. })) => {
+                    warn!("TURN Allocate conflict (437); waiting before retrying the shared port");
+                    next_attempt = Instant::now() + conflict_backoff;
+                    allocation_conflict = Some((server_addr, next_attempt));
+                }
+                Ok(Some(TurnMessage::ErrorResponse { code, .. })) => {
+                    warn!("BYOR TURN Allocate auth failed ({code})");
                 }
                 _ => {
                     warn!("BYOR TURN Allocate auth timed out ({server_addr})");
+                    // The request may have succeeded even though its response was lost.
+                    let refresh = build_refresh_request(&new_tx_id(), 0, &auth);
+                    let _ = exchange_turn_request(
+                        &udp_socket, server_addr, &refresh, &mut turn_ctrl_rx, Duration::from_millis(800),
+                    ).await;
                 }
             }
+        };
+        let released = release_live_allocation(&udp_socket, &turn_mgr, &mut turn_ctrl_rx).await;
+        if let Some(ack) = shutdown {
+            let _ = ack.send(released);
         }
     });
+    shutdown_tx
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn allocate_retries_same_transaction_after_lost_reply() {
+        let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server = relay.local_addr().unwrap();
+        let host = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let host_addr = host.local_addr().unwrap();
+        let socket = DualUdpSocket::from_v4(host);
+        let (reply, mut responses) = tokio::sync::mpsc::channel(4);
+        let id = new_tx_id();
+        let request = build_allocate_request(&id, 600, None);
+        let relay_task = tokio::spawn(async move {
+            let mut buf = [0; 1024];
+            let (length, sender) = relay.recv_from(&mut buf).await.unwrap();
+            let first = buf[..length].to_vec();
+            assert_eq!(sender, host_addr);
+            // A reply from an earlier transaction cannot end this Allocate exchange.
+            let old_response = TurnMessage::ErrorResponse {
+                msg_type: MSG_ALLOCATE_ERR,
+                tx_id: new_tx_id(),
+                code: 437,
+                reason: String::new(),
+                realm: None,
+                nonce: None,
+            };
+            reply.send((server, old_response)).await.unwrap();
+            let (length, sender) = relay.recv_from(&mut buf).await.unwrap();
+            assert_eq!(sender, host_addr);
+            assert_eq!(&buf[..length], first);
+            let success = TurnMessage::AllocateSuccess {
+                tx_id: id,
+                relayed_addr: server,
+                lifetime_secs: 600,
+            };
+            let unrelated = TurnMessage::RefreshSuccess { tx_id: id, lifetime_secs: 600 };
+            reply.send((server, unrelated)).await.unwrap();
+            let old_response_from_another_server = TurnMessage::ErrorResponse {
+                msg_type: MSG_ALLOCATE_ERR,
+                tx_id: id,
+                code: 437,
+                reason: String::new(),
+                realm: None,
+                nonce: None,
+            };
+            reply.send(("127.0.0.1:1".parse().unwrap(), old_response_from_another_server)).await.unwrap();
+            reply.send((server, success)).await.unwrap();
+        });
+        let response = exchange_turn_request(&socket, server, &request, &mut responses, Duration::from_secs(2))
+            .await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), relay_task).await.unwrap().unwrap();
+        assert!(matches!(response, Some(TurnMessage::AllocateSuccess { tx_id, .. }) if tx_id == id));
+    }
+
+    #[tokio::test]
+    async fn relay_release_waits_for_confirmation_and_retries_stale_nonce() {
+        let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server = relay.local_addr().unwrap();
+        let host = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let host_addr = host.local_addr().unwrap();
+        let socket = DualUdpSocket::from_v4(host);
+        let (reply, mut responses) = tokio::sync::mpsc::channel(4);
+        let manager = TurnRelayManager::new();
+        let ice = TurnIceCredentials {
+            turn_url: format!("turn:{server}"),
+            username: "fixture-user".into(),
+            credential: "fixture-password".into(),
+        };
+        manager.install_allocation(server, server, ice, "fixture-realm".into(), "old-nonce".into(), [0; 16], 600);
+        let observed_manager = manager.clone();
+        let relay_task = tokio::spawn(async move {
+            let mut buf = [0; 1024];
+            let (length, sender) = relay.recv_from(&mut buf).await.unwrap();
+            assert_eq!(sender, host_addr);
+            assert_eq!(&buf[..2], &MSG_REFRESH_REQ.to_be_bytes());
+            assert_eq!(&buf[20..28], &[0, 0x0d, 0, 4, 0, 0, 0, 0]); // LIFETIME=0
+            assert!(buf[..length].windows(9).any(|bytes| bytes == b"old-nonce"));
+            let first_id: [u8; 12] = buf[8..20].try_into().unwrap();
+            let stale = TurnMessage::ErrorResponse {
+                msg_type: MSG_REFRESH_ERR,
+                tx_id: first_id,
+                code: 438,
+                reason: String::new(),
+                realm: None,
+                nonce: Some("new-nonce".into()),
+            };
+            reply.send((server, stale)).await.unwrap();
+            let (length, sender) = relay.recv_from(&mut buf).await.unwrap();
+            assert_eq!(sender, host_addr);
+            assert_eq!(&buf[20..28], &[0, 0x0d, 0, 4, 0, 0, 0, 0]);
+            assert!(buf[..length].windows(9).any(|bytes| bytes == b"new-nonce"));
+            let tx_id: [u8; 12] = buf[8..20].try_into().unwrap();
+            assert_ne!(tx_id, first_id);
+            assert!(observed_manager.is_active());
+            reply.send((server, TurnMessage::RefreshSuccess { tx_id, lifetime_secs: 0 })).await.unwrap();
+        });
+        assert!(release_live_allocation(&socket, &manager, &mut responses).await);
+        assert!(!manager.is_active());
+        tokio::time::timeout(Duration::from_secs(2), relay_task).await.unwrap().unwrap();
+    }
 
     #[test]
     fn rfc_crypto_vectors_md5_sha1_hmac() {

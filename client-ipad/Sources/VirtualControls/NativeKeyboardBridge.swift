@@ -18,30 +18,21 @@ struct NativeKeyboardBridgeView: UIViewRepresentable {
     let onKeyboardHeightChanged: (CGFloat) -> Void
 
     func makeUIView(context: Context) -> ZeroLatencyImeHostView {
-        let host = ZeroLatencyImeHostView()
-        host.sendInput = sendInput
-        host.onSendClipboard = onSendClipboard
-        host.onSendCtrlAltDel = onSendCtrlAltDel
-        host.onSwitchToPcKeyboard = {
-            DispatchQueue.main.async {
-                mode = .pcFull
-            }
-        }
-        host.onDismissKeyboard = {
-            DispatchQueue.main.async {
-                if mode == .nativeIme {
-                    mode = .hidden
-                }
-            }
-        }
-        host.onKeyboardHeightChanged = onKeyboardHeightChanged
-        return host
+        ZeroLatencyImeHostView()
     }
 
     func updateUIView(_ uiView: ZeroLatencyImeHostView, context: Context) {
         uiView.sendInput = sendInput
         uiView.onSendClipboard = onSendClipboard
         uiView.onSendCtrlAltDel = onSendCtrlAltDel
+        uiView.onSwitchToPcKeyboard = {
+            mode = .pcFull
+        }
+        uiView.onDismissKeyboard = {
+            if mode == .nativeIme {
+                mode = .hidden
+            }
+        }
         uiView.onKeyboardHeightChanged = onKeyboardHeightChanged
         uiView.setNativeKeyboardActive(mode == .nativeIme)
     }
@@ -63,6 +54,8 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
     private var stickyButtons: [String: UIButton] = [:]
     private var isFlushing = false
     private var suppressHideDismissOnce = false
+    private var wantsNativeKeyboard = false
+    private var focusRevision = 0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -81,7 +74,8 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
         textView.returnKeyType = .default
         textView.delegate = self
         textView.onUnmarkedBackspace = { [weak self] in
-            self?.sendHardwareKey(scancode: 0x0E, extended: false)
+            guard let self = self, self.wantsNativeKeyboard else { return }
+            self.sendHardwareKey(scancode: 0x0E, extended: false)
         }
         textView.inputAccessoryView = buildAccessoryToolbar()
         addSubview(textView)
@@ -99,11 +93,18 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
     }
 
     func setNativeKeyboardActive(_ active: Bool) {
+        if wantsNativeKeyboard != active {
+            wantsNativeKeyboard = active
+            focusRevision += 1
+        }
+        let revision = focusRevision
         if active {
-            suppressHideDismissOnce = false
             if !textView.isFirstResponder {
                 DispatchQueue.main.async { [weak self] in
-                    self?.textView.becomeFirstResponder()
+                    guard let self = self, self.focusRevision == revision,
+                          !self.textView.isFirstResponder else { return }
+                    self.suppressHideDismissOnce = false
+                    self.textView.becomeFirstResponder()
                 }
             }
         } else {
@@ -111,7 +112,9 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
                 suppressHideDismissOnce = true
                 releaseAllStickyModifiers()
                 DispatchQueue.main.async { [weak self] in
-                    self?.textView.resignFirstResponder()
+                    guard let self = self, self.focusRevision == revision else { return }
+                    self.textView.resignFirstResponder()
+                    self.textView.text = ""
                 }
             }
         }
@@ -128,8 +131,10 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
         let isFloatingPad = UIDevice.current.userInterfaceIdiom == .pad && endFrame.width < screenW * 0.72
         let isDockedVisible = !isFloatingPad && endFrame.origin.y < screenH - 12 && endFrame.height > 40
         let visibleH = isDockedVisible ? max(0, screenH - endFrame.origin.y) : 0
+        let revision = focusRevision
         DispatchQueue.main.async { [weak self] in
-            self?.onKeyboardHeightChanged?(visibleH)
+            guard let self = self, self.focusRevision == revision, self.wantsNativeKeyboard else { return }
+            self.onKeyboardHeightChanged?(visibleH)
         }
     }
 
@@ -137,10 +142,12 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
         let suppressed = suppressHideDismissOnce
         suppressHideDismissOnce = false
         releaseAllStickyModifiers()
+        let revision = focusRevision
         DispatchQueue.main.async { [weak self] in
-            self?.onKeyboardHeightChanged?(0)
-            if !suppressed {
-                self?.onDismissKeyboard?()
+            guard let self = self, self.focusRevision == revision else { return }
+            self.onKeyboardHeightChanged?(0)
+            if !suppressed && self.wantsNativeKeyboard {
+                self.onDismissKeyboard?()
             }
         }
     }
@@ -148,7 +155,7 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
     // MARK: - UITextViewDelegate (Zero-Delay Commit + Chinese Pinyin Safe)
 
     func textViewDidChange(_ textView: UITextView) {
-        guard !isFlushing else { return }
+        guard wantsNativeKeyboard, !isFlushing else { return }
         // While user is composing Chinese Pinyin/Japanese candidates, do not transmit yet!
         guard textView.markedTextRange == nil else { return }
         let committed = textView.text ?? ""

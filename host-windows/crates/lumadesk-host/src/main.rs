@@ -13,6 +13,7 @@ use lumadesk_net::discovery::{
     collect_host_ip_inventory, detect_virtual_audio_sink, evaluate_network_health,
 };
 use lumadesk_net::logging::{default_appdata_dir, default_logs_dir, RollingLogWriter};
+use lumadesk_net::server::{ConnectivitySelfTestError, RevokeDeviceError};
 use lumadesk_net::{DisconnectError, HostRuntimeSnapshot, HostServer, HostStateStore};
 use lumadesk_proto::control::PairingQrPayload;
 use lumadesk_proto::PROTOCOL_VERSION;
@@ -26,9 +27,10 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, MessageBoxW, SetForegroundWindow, SetWindowDisplayAffinity, ShowWindow,
-    MB_ICONERROR, MB_OK, SW_RESTORE, WDA_EXCLUDEFROMCAPTURE,
+    FindWindowW, MessageBoxW, SetForegroundWindow, ShowWindow, MB_ICONERROR, MB_OK, SW_RESTORE,
 };
+
+mod session_indicator;
 
 const UI_HTML: &str = include_str!("ui.html");
 const PILL_HTML: &str = include_str!("pill.html");
@@ -83,12 +85,39 @@ impl UiShared {
         let cached = self.snapshot.lock().unwrap().clone();
         let mut snap = cached.unwrap_or_else(|| build_snapshot(self));
         // Background discovery is cached. Session state and committed settings are read live.
-        snap.settings = self.server.store.settings();
+        let state = self.server.store.state();
+        snap.settings = state.settings;
+        snap.paired_devices = state.paired_devices;
         snap.has_fixed_pin = snap.settings.fixed_pin_hash.is_some();
         snap.telemetry = self.server.store.telemetry();
         snap.network_health.stun_public_addr = self.server.live_stun_public_addr();
         snap.network_health.nat_type = self.server.live_nat_type();
         snap.network_health.upnp_public_addr = self.server.live_upnp_public_addr();
+        let relay_addr = if snap.settings.turn_mode == "off" {
+            None
+        } else {
+            self.server.live_turn_relay_addr()
+        };
+        // A cached discovery snapshot can outlive a TURN setting or allocation change.
+        if snap.network_health.turn_relay_addr != relay_addr {
+            if let Ok(mut payload) = serde_json::from_str::<PairingQrPayload>(&snap.qr_payload_json) {
+                payload.turn_relay = relay_addr.clone();
+                (snap.qr_payload_json, snap.qr_svg) = render_pairing_qr(&payload);
+            } else {
+                snap.qr_payload_json.clear();
+                snap.qr_svg.clear();
+            }
+        }
+        if let Some(addr) = &relay_addr {
+            snap.network_health.ipv6_diagnostic =
+                format!("自定义中继在线（{addr}）。请从外部网络试连确认中继路径可达。");
+        }
+        if let Some((route, _ts)) = self.server.live_verified_wan() {
+            snap.network_health.wan_verification = lumadesk_net::state::WanVerification::Verified;
+            snap.network_health.ipv6_diagnostic = format!("已通过真实外部连接验证（{route}）。");
+        }
+        snap.network_health.turn_relay_active = relay_addr.is_some();
+        snap.network_health.turn_relay_addr = relay_addr;
         snap.network_health.tun_bypass_active = self.server.is_tun_bypass_active();
         snap.network_health.signaling_online = self.server.signaling_online.load(Ordering::Relaxed);
         serde_json::to_vec(&snap).unwrap_or_else(|_| b"{}".to_vec())
@@ -119,6 +148,21 @@ fn config_file_path() -> PathBuf {
         }
     }
     target
+}
+
+fn render_pairing_qr(payload: &PairingQrPayload) -> (String, String) {
+    let json = serde_json::to_string(payload).unwrap_or_default();
+    let image = QrCode::new(json.as_bytes())
+        .map(|code| {
+            code.render::<svg::Color>()
+                .quiet_zone(false)
+                .min_dimensions(180, 180)
+                .dark_color(svg::Color("#151922"))
+                .light_color(svg::Color("#ffffff"))
+                .build()
+        })
+        .unwrap_or_default();
+    (json, image)
 }
 
 fn build_snapshot(shared: &UiShared) -> HostRuntimeSnapshot {
@@ -156,17 +200,7 @@ fn build_snapshot(shared: &UiShared) -> HostRuntimeSnapshot {
         mac_addr: inv.primary_mac.clone(),
         turn_relay: turn_relay_addr.clone(),
     };
-    let qr_payload_json = serde_json::to_string(&qr_payload).unwrap_or_default();
-    let qr_svg = QrCode::new(qr_payload_json.as_bytes())
-        .map(|code| {
-            code.render::<svg::Color>()
-                .quiet_zone(false)
-                .min_dimensions(180, 180)
-                .dark_color(svg::Color("#151922"))
-                .light_color(svg::Color("#ffffff"))
-                .build()
-        })
-        .unwrap_or_default();
+    let (qr_payload_json, qr_svg) = render_pairing_qr(&qr_payload);
 
     let nv_caps = lumadesk_encode::nvenc_native::probe_native_nvenc_capabilities();
     let mut network_health = evaluate_network_health(
@@ -177,7 +211,7 @@ fn build_snapshot(shared: &UiShared) -> HostRuntimeSnapshot {
         server.live_nat_type(),
         server.signaling_online.load(Ordering::Relaxed),
     );
-    network_health.turn_relay_active = server.is_turn_relay_active();
+    network_health.turn_relay_active = turn_relay_addr.is_some();
     network_health.turn_relay_addr = turn_relay_addr;
     network_health.supports_hdr10 = nv_caps.supports_hdr10();
     network_health.supports_yuv444 = nv_caps.supports_yuv444();
@@ -185,12 +219,9 @@ fn build_snapshot(shared: &UiShared) -> HostRuntimeSnapshot {
     network_health.ipv6_binding_disabled = shared.ipv6_binding_disabled.load(Ordering::Relaxed);
     network_health.upnp_public_addr = server.live_upnp_public_addr();
     network_health.tun_bypass_active = server.is_tun_bypass_active();
-    if network_health.turn_relay_active {
-        if let Some(ref addr) = network_health.turn_relay_addr {
-            network_health.ipv6_diagnostic = format!(
-                "自定义中继在线（{addr}）。请从外部网络试连确认中继路径可达。"
-            );
-        }
+    if let Some((route, _ts)) = server.live_verified_wan() {
+        network_health.wan_verification = lumadesk_net::state::WanVerification::Verified;
+        network_health.ipv6_diagnostic = format!("已通过真实外部连接验证（{route}）。");
     }
 
     let has_fixed_pin = st.settings.fixed_pin_hash.is_some();
@@ -224,7 +255,7 @@ fn respond_custom_protocol(
     let is_async_post = request.method() == wry::http::Method::POST
         && matches!(
             request.uri().path(),
-            "/api/disconnect" | "/api/net-self-test" | "/api/turn-test"
+            "/api/disconnect" | "/api/net-self-test" | "/api/turn-test" | "/api/revoke"
         );
     if is_async_post {
         let shared = shared.clone();
@@ -350,18 +381,29 @@ fn handle_custom_protocol(
             )
         }
         ("POST", "/api/revoke") => {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body_str) {
-                if let Some(id) = v.get("client_id").and_then(|x| x.as_str()) {
-                    server.store.revoke_device(id);
-                    let s_bg = shared.clone();
-                    std::thread::spawn(move || s_bg.refresh_snapshot_now());
-                }
-            }
-            build_resp(
-                200,
-                "application/json; charset=utf-8",
-                b"{\"ok\":true}".to_vec(),
-            )
+            let request = serde_json::from_str::<serde_json::Value>(&body_str).ok();
+            let id = request
+                .as_ref()
+                .and_then(|value| value.get("client_id"))
+                .and_then(|value| value.as_str())
+                .filter(|id| !id.trim().is_empty());
+            let (status, message) = match id {
+                None => (400, "缺少要移除的设备"),
+                Some(id) => match server.revoke_device_and_confirm(id, Duration::from_secs(4)) {
+                    Ok(()) => (200, "已移除设备授权"),
+                    Err(RevokeDeviceError::Unavailable) => (503, "宿主未确认撤销，请重试"),
+                    Err(RevokeDeviceError::TimedOut) => {
+                        (504, "等待宿主确认撤销超时，请刷新设备列表核对")
+                    }
+                    Err(RevokeDeviceError::SaveFailed(error)) => {
+                        warn!("Could not persist device revocation: {error:#}");
+                        (500, "未能保存设备撤销，请重试")
+                    }
+                },
+            };
+            let revoked = status == 200;
+            let body = serde_json::json!({"ok": revoked, "revoked": revoked, "message": message});
+            build_resp(status, "application/json; charset=utf-8", body.to_string().into_bytes())
         }
         ("POST", "/api/disconnect") => {
             let (status, body) = match server.disconnect_and_confirm(Duration::from_secs(4)) {
@@ -547,50 +589,31 @@ fn handle_custom_protocol(
             build_resp(200, "application/json; charset=utf-8", body.into_bytes())
         }
         ("POST", "/api/turn-config") => {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body_str) {
-                let mut st = server.store.state().settings;
-                if let Some(m) = v.get("turn_mode").and_then(|x| x.as_str()) {
-                    st.turn_mode = m.to_string();
+            let (status, ok, message) = match serde_json::from_str::<lumadesk_net::state::TurnConfigPatch>(&body_str) {
+                Ok(patch) if matches!(patch.turn_mode.as_str(), "off" | "cloudflare" | "custom") => {
+                    let enabled = patch.turn_mode != "off";
+                    match server.store.save_turn_config(patch) {
+                        Ok(()) => {
+                            server.turn_mgr.set_enabled(enabled);
+                            let s_bg = shared.clone();
+                            std::thread::spawn(move || s_bg.refresh_snapshot_now());
+                            let message = if enabled {
+                                "中继配置已保存，将在直连不可用时作为兜底"
+                            } else {
+                                "中继已关闭，直连可继续使用"
+                            };
+                            (200, true, message)
+                        }
+                        Err(error) => {
+                            warn!("Could not save TURN settings: {error:#}");
+                            (500, false, "中继配置未保存，请重试")
+                        }
+                    }
                 }
-                if let Some(k) = v.get("cf_turn_key_id").and_then(|x| x.as_str()) {
-                    st.cf_turn_key_id = k.trim().to_string();
-                }
-                if let Some(u) = v.get("turn_server_url").and_then(|x| x.as_str()) {
-                    st.turn_server_url = u.trim().to_string();
-                }
-                if let Some(un) = v.get("turn_username").and_then(|x| x.as_str()) {
-                    st.turn_username = un.trim().to_string();
-                }
-                server.store.update_settings(st);
-
-                // Only overwrite DPAPI secrets if user typed a new non-empty value (or explicit clear)
-                let cf_tok = v
-                    .get("cf_api_token")
-                    .and_then(|x| x.as_str())
-                    .filter(|s| !s.trim().is_empty());
-                let custom_cred = v
-                    .get("turn_credential")
-                    .and_then(|x| x.as_str())
-                    .filter(|s| !s.trim().is_empty());
-                if cf_tok.is_some() || custom_cred.is_some() {
-                    server.store.set_turn_secrets(cf_tok, custom_cred);
-                }
-
-                let s_bg = shared.clone();
-                std::thread::spawn(move || s_bg.refresh_snapshot_now());
-                let body = serde_json::json!({
-                    "ok": true,
-                    "message": "外网中继配置已 DPAPI 加密保存，后台正在自动建立中继通道！"
-                })
-                .to_string();
-                build_resp(200, "application/json; charset=utf-8", body.into_bytes())
-            } else {
-                build_resp(
-                    400,
-                    "application/json; charset=utf-8",
-                    "{\"ok\":false,\"message\":\"配置格式无效\"}".as_bytes().to_vec(),
-                )
-            }
+                _ => (400, false, "中继配置格式无效"),
+            };
+            let body = serde_json::json!({ "ok": ok, "message": message }).to_string();
+            build_resp(status, "application/json; charset=utf-8", body.into_bytes())
         }
         ("POST", "/api/turn-test") => {
             // Allow testing unsaved form inputs directly OR saved DPAPI credentials
@@ -700,31 +723,28 @@ fn handle_custom_protocol(
             build_resp(200, "application/json; charset=utf-8", body)
         }
         ("POST", "/api/net-self-test") => {
-            let srv = server.clone();
-            let s_bg = shared.clone();
-            let snap = std::thread::spawn(move || {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build();
-                match rt {
-                    Ok(r) => r.block_on(srv.connectivity_self_test_snapshot()),
-                    Err(e) => serde_json::json!({
-                        "ok": false,
-                        "error": format!("创建异步运行时失败: {e}")
-                    }),
+            // This endpoint already runs off the UI thread in respond_custom_protocol.
+            let (status, snapshot) = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => match runtime.block_on(server.connectivity_self_test_snapshot()) {
+                    Ok(snapshot) => (200, snapshot),
+                    Err(ConnectivitySelfTestError::NetworkUnavailable) => (
+                        503,
+                        serde_json::json!({"ok": false, "error": "宿主网络尚未就绪，请稍后重试"}),
+                    ),
+                    Err(ConnectivitySelfTestError::ProbeTimedOut) => (
+                        504,
+                        serde_json::json!({"ok": false, "error": "未等到本轮探测结果，请检查网络后重试"}),
+                    ),
+                },
+                Err(error) => {
+                    warn!("Could not start network self-test: {error}");
+                    (500, serde_json::json!({"ok": false, "error": "宿主无法启动自检，请重试"}))
                 }
-            })
-            .join()
-            .unwrap_or_else(|_| serde_json::json!({ "ok": false, "error": "网络自检线程异常" }));
-            s_bg.refresh_snapshot_now();
-            let mut obj = match snap {
-                serde_json::Value::Object(m) => m,
-                _ => serde_json::Map::new(),
             };
-            obj.entry("ok").or_insert(serde_json::Value::Bool(true));
-            let body = serde_json::to_vec(&serde_json::Value::Object(obj))
-                .unwrap_or_else(|_| b"{\"ok\":false}".to_vec());
-            build_resp(200, "application/json; charset=utf-8", body)
+            build_resp(status, "application/json; charset=utf-8", snapshot.to_string().into_bytes())
         }
         _ => build_resp(404, "text/plain", b"Not Found".to_vec()),
     }
@@ -903,8 +923,25 @@ enum AppEvent {
     TrayCopyCode,
     TrayRefreshPin,
     TrayDisconnect,
+    TrayDisconnectFinished { confirmed: bool },
     TrayQuit,
-    SyncPillVisibility(bool),
+    SyncSessionStatus,
+}
+
+fn tray_session_text(
+    connected: bool,
+    disconnect_pending: bool,
+    disconnect_failed: bool,
+) -> (&'static str, &'static str) {
+    if disconnect_pending {
+        ("Strata 叠境 — 正在等待宿主确认断开", "正在断开远程连接…")
+    } else if connected && disconnect_failed {
+        ("Strata 叠境 — 断开未确认，仍在被控", "断开未确认 · 重试断开")
+    } else if connected {
+        ("Strata 叠境 — 正在被控，可右键断开", "断开当前远程连接")
+    } else {
+        ("Strata 叠境 — 等待连接", "断开当前远程连接")
+    }
 }
 
 fn init_logging_and_panic_hook() {
@@ -1045,10 +1082,11 @@ fn run_app(headless: bool) -> Result<()> {
             snap.identity_fingerprint
         );
         rt.block_on(tokio::signal::ctrl_c())?;
+        server.graceful_shutdown();
         return Ok(());
     }
 
-    use tao::dpi::{LogicalPosition, LogicalSize};
+    use tao::dpi::LogicalSize;
     use tao::event::{Event, WindowEvent};
     use tao::event_loop::{ControlFlow, EventLoopBuilder};
     use tao::platform::windows::WindowExtWindows;
@@ -1068,7 +1106,7 @@ fn run_app(headless: bool) -> Result<()> {
     let item_show = MenuItem::new("打开 Strata 叠境", true, None);
     let item_copy = MenuItem::new("复制本机 9 位设备码", true, None);
     let item_pin = MenuItem::new("刷新安全验证码", true, None);
-    let item_disc = MenuItem::new("断开当前远程连接", true, None);
+    let item_disc = MenuItem::new("断开当前远程连接", false, None);
     let item_quit = MenuItem::new("退出 Strata 叠境", true, None);
     let id_show = item_show.id().clone();
     let id_copy = item_copy.id().clone();
@@ -1165,34 +1203,10 @@ fn run_app(headless: bool) -> Result<()> {
         .build(&main_window)
         .context("初始化主界面 WebView2 失败")?;
 
-    // Bottom floating status pill window — protected by WDA_EXCLUDEFROMCAPTURE so remote viewers never see it!
-    let pill_w = 460.0f64;
-    let pill_h = 42.0f64;
-    let pill_pos = main_window
-        .current_monitor()
-        .map(|m| {
-            let sf = m.scale_factor();
-            let pos = m.position().to_logical::<f64>(sf);
-            let sz = m.size().to_logical::<f64>(sf);
-            LogicalPosition::new(pos.x + (sz.width - pill_w) * 0.5, pos.y + sz.height - 88.0)
-        })
-        .unwrap_or_else(|| LogicalPosition::new(400.0, 640.0));
-
-    let pill_window = WindowBuilder::new()
-        .with_title("Strata Status")
-        .with_decorations(false)
-        .with_transparent(true)
-        .with_always_on_top(true)
-        .with_resizable(false)
-        .with_visible(false)
-        .with_inner_size(LogicalSize::new(pill_w, pill_h))
-        .with_position(pill_pos)
-        .build(&event_loop)
-        .ok();
+    let pill_window = session_indicator::create(&event_loop, &main_window);
 
     let mut pill_web_ctx = WebContext::new(Some(webview_data_dir("pill")));
     let _pill_webview = if let Some(ref pw) = pill_window {
-        let proxy_pill_ipc = proxy.clone();
         let shared_pill = shared.clone();
         match WebViewBuilder::with_web_context(&mut pill_web_ctx)
             .with_asynchronous_custom_protocol("lumadesk".into(), move |_id, req, responder| {
@@ -1200,9 +1214,6 @@ fn run_app(headless: bool) -> Result<()> {
             })
             .with_url("lumadesk://localhost/pill")
             .with_transparent(true)
-            .with_ipc_handler(move |req| {
-                let _ = proxy_pill_ipc.send_event(AppEvent::Ipc(req.body().to_string()));
-            })
             .build(pw)
         {
             Ok(wv) => {
@@ -1215,9 +1226,6 @@ fn run_app(headless: bool) -> Result<()> {
                         &pref as *const _ as *const core::ffi::c_void,
                         std::mem::size_of_val(&pref) as u32,
                     );
-                    if let Err(e) = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) {
-                        warn!("SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) on status pill failed: {e}");
-                    }
                 }
                 Some(wv)
             }
@@ -1232,7 +1240,7 @@ fn run_app(headless: bool) -> Result<()> {
 
     info!("LumaDesk Desktop GUI initialized and visible.");
 
-    // Background watcher syncing the bottom floating status pill with live connection state
+    // Keep the local indicator and tray actions synchronized with the live session.
     {
         let srv_watch = server.clone();
         let proxy_watch = proxy.clone();
@@ -1240,11 +1248,10 @@ fn run_app(headless: bool) -> Result<()> {
             let mut last_vis = false;
             loop {
                 tokio::time::sleep(Duration::from_millis(600)).await;
-                let st = srv_watch.store.state().settings;
-                let cur = srv_watch.store.telemetry().connected && st.show_bottom_bar;
+                let cur = srv_watch.store.telemetry().connected;
                 if cur != last_vis {
                     last_vis = cur;
-                    let _ = proxy_watch.send_event(AppEvent::SyncPillVisibility(cur));
+                    let _ = proxy_watch.send_event(AppEvent::SyncSessionStatus);
                 }
             }
         });
@@ -1252,20 +1259,26 @@ fn run_app(headless: bool) -> Result<()> {
 
     let main_id = main_window.id();
     let srv_ev = server.clone();
+    let mut tray_disconnect_pending = false;
 
     event_loop.run(move |event, _, control_flow| {
         let _ = (&tray_icon, &_main_webview, &_pill_webview, &_instance_guard);
         *control_flow = ControlFlow::Wait;
+        let update_tray = |connected, pending, failed| {
+            let (tip, label) = tray_session_text(connected, pending, failed);
+            item_disc.set_text(label);
+            item_disc.set_enabled(connected && !pending);
+            if let Some(ref icon) = tray_icon {
+                if let Err(e) = icon.set_tooltip(Some(tip)) {
+                    warn!("Could not update Strata tray status: {e}");
+                }
+            }
+        };
         match event {
             Event::UserEvent(ev) => match ev {
                 AppEvent::Ipc(cmd) => match cmd.as_str() {
                     "drag" => {
                         let _ = main_window.drag_window();
-                    }
-                    "pill_drag" => {
-                        if let Some(ref pw) = pill_window {
-                            let _ = pw.drag_window();
-                        }
                     }
                     "minimize" => main_window.set_minimized(true),
                     "maximize" => main_window.set_maximized(!main_window.is_maximized()),
@@ -1313,15 +1326,37 @@ fn run_app(headless: bool) -> Result<()> {
                     srv_ev.store.refresh_pin();
                 }
                 AppEvent::TrayDisconnect => {
-                    srv_ev.disconnect_active_client();
+                    if !tray_disconnect_pending && srv_ev.store.telemetry().connected {
+                        tray_disconnect_pending = true;
+                        update_tray(true, true, false);
+                        let host = srv_ev.clone();
+                        let request_proxy = proxy.clone();
+                        std::thread::spawn(move || {
+                            let result = host.disconnect_and_confirm(Duration::from_secs(4));
+                            if let Err(error) = &result {
+                                warn!("Tray disconnect not confirmed by host: {error:?}");
+                            }
+                            let _ = request_proxy.send_event(AppEvent::TrayDisconnectFinished {
+                                confirmed: result.is_ok(),
+                            });
+                        });
+                    }
+                }
+                AppEvent::TrayDisconnectFinished { confirmed } => {
+                    tray_disconnect_pending = false;
+                    update_tray(srv_ev.store.telemetry().connected, false, !confirmed);
                 }
                 AppEvent::TrayQuit => {
                     srv_ev.graceful_shutdown();
                     *control_flow = ControlFlow::Exit;
                 }
-                AppEvent::SyncPillVisibility(visible) => {
-                    if let Some(ref pw) = pill_window {
-                        pw.set_visible(visible);
+                AppEvent::SyncSessionStatus => {
+                    let connected = srv_ev.store.telemetry().connected;
+                    update_tray(connected, tray_disconnect_pending, false);
+                    if _pill_webview.is_some() {
+                        if let Some(ref pw) = pill_window {
+                            session_indicator::set_connected(pw, connected);
+                        }
                     }
                 }
             },
@@ -1340,4 +1375,160 @@ fn run_app(headless: bool) -> Result<()> {
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod tray_tests {
+    use super::tray_session_text;
+
+    #[test]
+    fn tray_disconnect_feedback_uses_live_session_state() {
+        assert!(tray_session_text(true, true, false).0.contains("等待宿主确认"));
+        assert!(tray_session_text(true, false, true).0.contains("仍在被控"));
+        assert!(tray_session_text(true, false, true).1.contains("重试"));
+        assert!(tray_session_text(false, false, true).0.contains("等待连接"));
+        assert!(tray_session_text(true, false, false).0.contains("正在被控"));
+    }
+}
+
+#[cfg(test)]
+mod turn_status_tests {
+    use super::*;
+    use lumadesk_net::turn::TurnIceCredentials;
+    use std::{fs, time::Instant};
+
+    #[test]
+    fn turn_save_and_status_agree_when_discovery_snapshot_is_stale() {
+        let run = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory =
+            std::env::temp_dir().join(format!("strata-turn-status-{}-{run}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let config = directory.join("host.json");
+        let store = HostStateStore::load_or_create(&config);
+        store
+            .save_turn_config(
+                serde_json::from_value(serde_json::json!({
+                    "turn_mode": "custom",
+                    "turn_server_url": "turn:127.0.0.1:3478",
+                    "turn_username": "fixture",
+                    "turn_credential": "fixture",
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let relay = "127.0.0.1:3478".parse().unwrap();
+        let server = Arc::new(HostServer::new(store.clone()));
+        server.turn_mgr.install_allocation(
+            relay,
+            relay,
+            TurnIceCredentials {
+                turn_url: format!("turn:{relay}"),
+                username: "fixture".into(),
+                credential: "fixture".into(),
+            },
+            "fixture".into(),
+            "fixture".into(),
+            [0; 16],
+            600,
+        );
+        let shared = Arc::new(UiShared {
+            server,
+            virtual_audio_sink: None,
+            thumb_bytes: Mutex::new(Vec::new()),
+            snapshot: Mutex::new(None),
+            firewall_rule_ok: AtomicBool::new(false),
+            ipv6_binding_disabled: AtomicBool::new(false),
+        });
+        shared.refresh_snapshot_now();
+        let cached = shared.snapshot.lock().unwrap().clone().unwrap();
+        let request = |method, path, body: &[u8]| {
+            handle_custom_protocol(
+                &shared,
+                wry::http::Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .body(body.to_vec())
+                    .unwrap(),
+            )
+        };
+        let status = || {
+            let response = request("GET", "/api/status", b"");
+            assert_eq!(response.status().as_u16(), 200);
+            serde_json::from_slice::<HostRuntimeSnapshot>(response.body()).unwrap()
+        };
+        let mode = || {
+            let response = request("GET", "/api/settings", b"");
+            assert_eq!(response.status().as_u16(), 200);
+            serde_json::from_slice::<serde_json::Value>(response.body()).unwrap()
+        };
+        let off = || request("POST", "/api/turn-config", br#"{"turn_mode":"off"}"#);
+
+        let on = status();
+        assert!(on.network_health.turn_relay_active);
+        assert!(on.network_health.ipv6_diagnostic.contains("自定义中继在线"));
+        let old_pairing: PairingQrPayload = serde_json::from_str(&on.qr_payload_json).unwrap();
+        assert_eq!(old_pairing.turn_relay.as_deref(), Some("127.0.0.1:3478"));
+
+        let saved = directory.join("host.saved.json");
+        fs::rename(&config, &saved).unwrap();
+        fs::create_dir(&config).unwrap();
+        assert_eq!(off().status().as_u16(), 500);
+        assert_eq!(mode()["turn_mode"], "custom");
+        assert!(status().network_health.turn_relay_active);
+        fs::remove_dir(&config).unwrap();
+        fs::rename(&saved, &config).unwrap();
+        let reply = off();
+        assert_eq!(reply.status().as_u16(), 200);
+        assert_eq!(mode()["turn_mode"], "off");
+        assert!(!mode()["turn_credential_dpapi_b64"]
+            .as_str()
+            .unwrap()
+            .is_empty());
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        assert_eq!(persisted["settings"]["turn_mode"], "off");
+
+        // Let the background refresh finish, then reproduce a read from the older discovery snapshot.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let refreshed = shared
+                .snapshot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|snap| snap.settings.turn_mode == "off");
+            if refreshed {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "background snapshot refresh did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        *shared.snapshot.lock().unwrap() = Some(cached);
+        let after = status();
+        let pairing: PairingQrPayload = serde_json::from_str(&after.qr_payload_json).unwrap();
+        let stale_text = after
+            .network_health
+            .ipv6_diagnostic
+            .contains("自定义中继在线");
+        let stale_payload = pairing.turn_relay.is_some();
+        let stale_svg = after.qr_svg == on.qr_svg;
+        println!("Stale relay diagnostic: {stale_text}; stale pairing payload: {stale_payload}; stale QR image: {stale_svg}");
+        assert!(!after.network_health.turn_relay_active);
+        assert!(after.network_health.turn_relay_addr.is_none());
+        assert!(
+            !stale_text && !stale_payload && !stale_svg,
+            "status still exposes the closed relay"
+        );
+        assert_eq!(pairing.host_id, old_pairing.host_id);
+        assert_eq!(pairing.ips, old_pairing.ips);
+        assert_eq!(pairing.pin, old_pairing.pin);
+        fs::remove_file(config).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
 }

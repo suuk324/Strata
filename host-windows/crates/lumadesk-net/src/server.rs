@@ -55,7 +55,7 @@ use crate::file_transfer::{file_failure, list_directory, ActiveDownload, FileTra
 use crate::pacer::{compress_raw_deflate, GccRateController, HighResFrameTimer};
 use crate::privacy::{apply_privacy_mode, disable_privacy_curtain};
 use crate::signaling::spawn_emqx_signaling_daemon;
-use crate::state::HostStateStore;
+use crate::state::{HostStateStore, SessionTransport};
 use crate::stun::{
     classify_nat, is_stun_packet, parse_stun_binding_response, send_stun_probes_on_socket,
     DualUdpSocket,
@@ -182,6 +182,7 @@ impl FrameRecovery {
 }
 
 struct PendingSession {
+    via_turn: bool,
     session_id: u32,
     client_id: String,
     client_name: String,
@@ -209,6 +210,7 @@ fn sha256_bytes(data: &[u8]) -> [u8; 32] {
 }
 
 struct ActiveSession {
+    via_turn: bool,
     session_id: u32,
     client_id: String,
     client_name: String,
@@ -230,6 +232,7 @@ struct ActiveSession {
     last_mic_uplink_ms: AtomicU64,
     input_idle_released: AtomicBool,
     input_tx: mpsc::Sender<InputTaskCmd>,
+    input_worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
     recent_shards: Mutex<RecentShardsCache>,
     active_display_rect: Arc<Mutex<lumadesk_capture::RECT>>,
     stream_worker: Mutex<Option<StreamPipelineHandle>>,
@@ -249,7 +252,7 @@ struct NetworkFeedback {
 }
 
 enum InputTaskCmd {
-    Events(Vec<InputEvent>),
+    Events { epoch: u64, events: Vec<InputEvent> },
     ReleaseAll,
 }
 
@@ -260,17 +263,33 @@ pub struct HostServer {
     pub signaling_online: Arc<AtomicBool>,
     pub stun_public_addr: Arc<Mutex<Option<String>>>,
     pub upnp_public_addr: Arc<Mutex<Option<String>>>,
+    pub verified_wan_info: Arc<Mutex<Option<(String, u64)>>>,
     pub nat_type: Arc<Mutex<String>>,
     pub stun_reply_count: Arc<AtomicU32>,
     stun_gen: Arc<AtomicU64>,
     stun_wake: Arc<Notify>,
     pub turn_mgr: TurnRelayManager,
-    force_disconnect_tx: Arc<Mutex<Option<mpsc::Sender<DisconnectRequest>>>>,
+    turn_shutdown: Mutex<Option<mpsc::Sender<std::sync::mpsc::Sender<bool>>>>,
+    shutting_down: AtomicBool,
+    session_command_tx: Mutex<Option<mpsc::Sender<SessionCommand>>>,
+    #[cfg(test)]
+    input_release_observer: Mutex<Option<mpsc::UnboundedSender<()>>>,
+    #[cfg(test)]
+    paired_media_session: Mutex<Option<tokio::sync::oneshot::Sender<Arc<ActiveSession>>>>,
     udp_socket_ref: Arc<Mutex<Option<Arc<DualUdpSocket>>>>,
 }
 
 struct DisconnectRequest {
     confirmation: Option<(Instant, std::sync::mpsc::Sender<()>)>,
+}
+
+enum SessionCommand {
+    Disconnect(DisconnectRequest),
+    Revoke {
+        client_id: String,
+        deadline: Instant,
+        reply: std::sync::mpsc::Sender<Result<(), RevokeDeviceError>>,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -279,9 +298,24 @@ pub enum DisconnectError {
     TimedOut,
 }
 
+#[derive(Debug)]
+pub enum RevokeDeviceError {
+    Unavailable,
+    TimedOut,
+    SaveFailed(anyhow::Error),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ConnectivitySelfTestError {
+    NetworkUnavailable,
+    ProbeTimedOut,
+}
+
 impl HostServer {
     pub fn new(store: HostStateStore) -> Self {
         let gpu_name = detect_best_gpu_name();
+        let turn_mgr = TurnRelayManager::new();
+        turn_mgr.set_enabled(store.settings().turn_mode != "off");
         Self {
             store,
             gpu_name,
@@ -289,12 +323,19 @@ impl HostServer {
             signaling_online: Arc::new(AtomicBool::new(false)),
             stun_public_addr: Arc::new(Mutex::new(None)),
             upnp_public_addr: Arc::new(Mutex::new(None)),
+            verified_wan_info: Arc::new(Mutex::new(None)),
             nat_type: Arc::new(Mutex::new("检测中".to_string())),
             stun_reply_count: Arc::new(AtomicU32::new(0)),
             stun_gen: Arc::new(AtomicU64::new(0)),
             stun_wake: Arc::new(Notify::new()),
-            turn_mgr: TurnRelayManager::new(),
-            force_disconnect_tx: Arc::new(Mutex::new(None)),
+            turn_mgr,
+            turn_shutdown: Mutex::new(None),
+            shutting_down: AtomicBool::new(false),
+            session_command_tx: Mutex::new(None),
+            #[cfg(test)]
+            input_release_observer: Mutex::new(None),
+            #[cfg(test)]
+            paired_media_session: Mutex::new(None),
             udp_socket_ref: Arc::new(Mutex::new(None)),
         }
     }
@@ -315,6 +356,10 @@ impl HostServer {
         self.nat_type.lock().unwrap().clone()
     }
 
+    pub fn live_verified_wan(&self) -> Option<(String, u64)> {
+        self.verified_wan_info.lock().unwrap().clone()
+    }
+
     pub fn live_upnp_public_addr(&self) -> Option<String> {
         self.upnp_public_addr.lock().unwrap().clone()
     }
@@ -326,29 +371,32 @@ impl HostServer {
 
     /// Triggers an immediate live `:47990` TUN-bypass + STUN probe and returns a structured
     /// diagnostics snapshot for `POST /api/net-self-test`.
-    pub async fn connectivity_self_test_snapshot(&self) -> serde_json::Value {
-        if let Some(sock) = self.shared_udp_socket() {
-            sock.apply_tun_bypass_if_needed();
-        }
+    pub async fn connectivity_self_test_snapshot(
+        &self,
+    ) -> std::result::Result<serde_json::Value, ConnectivitySelfTestError> {
+        let socket = self
+            .shared_udp_socket()
+            .ok_or(ConnectivitySelfTestError::NetworkUnavailable)?;
         let prev_gen = self.stun_gen.load(Ordering::Acquire);
         self.stun_wake.notify_one();
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(2000);
-        while self.stun_gen.load(Ordering::Acquire) == prev_gen
-            && tokio::time::Instant::now() < deadline
-        {
-            tokio::time::sleep(Duration::from_millis(60)).await;
-        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while self.stun_gen.load(Ordering::Acquire) == prev_gen {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            }
+        })
+        .await
+        .map_err(|_| ConnectivitySelfTestError::ProbeTimedOut)?;
         let inv = collect_host_ip_inventory();
-        let settings = self.store.state().settings;
-        let sock = self.shared_udp_socket();
-        let media_port = sock.as_ref().map(|s| s.local_port()).unwrap_or(settings.media_port);
-        let pinned_if = sock.as_ref().and_then(|s| s.pinned_if_index());
-        serde_json::json!({
+        let settings = self.store.settings();
+        let pinned_if = socket.pinned_if_index();
+        Ok(serde_json::json!({
+            "ok": true,
+            "wan_verification": "unverified",
             "lan_ipv4s": inv.lan_ipv4s,
             "tun_proxy_detected": inv.tun_proxy_detected,
             "tun_bypass_active": pinned_if.is_some(),
             "pinned_if_index": pinned_if,
-            "media_port": media_port,
+            "media_port": socket.local_port(),
             "stun_public_addr": self.live_stun_public_addr(),
             "stun_reply_count": self.stun_reply_count.load(Ordering::Relaxed),
             "nat_type": self.live_nat_type(),
@@ -358,7 +406,7 @@ impl HostServer {
             "turn_server": settings.turn_server_url,
             "turn_relayed_addr": self.live_turn_relay_addr(),
             "turn_active": self.is_turn_relay_active(),
-        })
+        }))
     }
 
     pub fn disconnect_active_client(&self) {
@@ -378,19 +426,62 @@ impl HostServer {
     }
 
     fn queue_disconnect(&self, request: DisconnectRequest) -> std::result::Result<(), DisconnectError> {
-        self.force_disconnect_tx.lock().unwrap().as_ref()
+        self.session_command_tx.lock().unwrap().as_ref()
             .ok_or(DisconnectError::Unavailable)?
-            .try_send(request)
+            .try_send(SessionCommand::Disconnect(request))
             .map_err(|_| DisconnectError::Unavailable)
     }
 
+    pub fn revoke_device_and_confirm(
+        &self,
+        client_id: &str,
+        timeout: Duration,
+    ) -> Result<(), RevokeDeviceError> {
+        let deadline = Instant::now() + timeout;
+        let (reply, outcome) = std::sync::mpsc::channel();
+        {
+            let commands = self.session_command_tx.lock().unwrap();
+            if let Some(sender) = commands.as_ref().filter(|sender| !sender.is_closed()) {
+                sender
+                    .try_send(SessionCommand::Revoke {
+                        client_id: client_id.to_owned(),
+                        deadline,
+                        reply,
+                    })
+                    .map_err(|_| RevokeDeviceError::Unavailable)?;
+            } else {
+                // No session loop can start while its command slot is locked.
+                return self.store.revoke_device(client_id).map_err(RevokeDeviceError::SaveFailed);
+            }
+        }
+        outcome
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|error| match error {
+                std::sync::mpsc::RecvTimeoutError::Timeout => RevokeDeviceError::TimedOut,
+                std::sync::mpsc::RecvTimeoutError::Disconnected => RevokeDeviceError::Unavailable,
+            })?
+    }
+
     pub fn graceful_shutdown(&self) {
-        self.disconnect_active_client();
+        if self.shutting_down.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Err(error) = self.disconnect_and_confirm(Duration::from_secs(3)) {
+            warn!(?error, "Session cleanup was not confirmed before exit");
+            self.disconnect_active_client();
+        }
         crate::upnp::cleanup_upnp_mapping();
         disable_privacy_curtain();
         lumadesk_audio::mute::restore_original_audio_endpoint();
         unsafe {
             SetThreadExecutionState(ES_CONTINUOUS);
+        }
+        let shutdown = self.turn_shutdown.lock().unwrap().take();
+        if let Some(shutdown) = shutdown {
+            let (ack, released) = std::sync::mpsc::channel();
+            if shutdown.try_send(ack).is_ok() && released.recv_timeout(Duration::from_secs(8)).is_err() {
+                warn!("TURN relay shutdown did not finish before exit");
+            }
         }
     }
 
@@ -473,12 +564,13 @@ impl HostServer {
 
         // Stage 4 (Route 3A · BYOR): Shared-socket TURN relay lifecycle daemon
         let (turn_ctrl_tx, turn_ctrl_rx) = mpsc::channel::<(SocketAddr, TurnMessage)>(32);
-        spawn_turn_relay_daemon(
+        let turn_shutdown = spawn_turn_relay_daemon(
             self.store.clone(),
             udp_socket.clone(),
             self.turn_mgr.clone(),
             turn_ctrl_rx,
         );
+        *self.turn_shutdown.lock().unwrap() = Some(turn_shutdown);
 
         spawn_emqx_signaling_daemon(
             self.store.clone(),
@@ -507,8 +599,8 @@ impl HostServer {
         active_stun_txs: Arc<Mutex<Vec<[u8; 12]>>>,
         turn_ctrl_tx: mpsc::Sender<(SocketAddr, TurnMessage)>,
     ) -> Result<()> {
-        let (force_disc_tx, mut force_disc_rx) = mpsc::channel::<DisconnectRequest>(4);
-        *self.force_disconnect_tx.lock().unwrap() = Some(force_disc_tx);
+        let (commands, mut session_commands) = mpsc::channel::<SessionCommand>(4);
+        *self.session_command_tx.lock().unwrap() = Some(commands);
 
         let (clip_tx, mut clip_rx) = mpsc::channel::<(u32, OutboundClipboard)>(16);
 
@@ -523,16 +615,38 @@ impl HostServer {
 
         loop {
             tokio::select! {
-                Some(request) = force_disc_rx.recv() => {
-                    if request.confirmation.as_ref().is_some_and(|(deadline, _)| Instant::now() >= *deadline) {
-                        continue;
-                    }
-                    if let Some(sess) = active_session.take() {
-                        info!("Force-disconnecting active session {}", sess.session_id);
-                        self.teardown_session(sess, &udp_socket, true).await;
-                    }
-                    if let Some((_, reply)) = request.confirmation {
-                        let _ = reply.send(());
+                Some(command) = session_commands.recv() => {
+                    match command {
+                        SessionCommand::Disconnect(request) => {
+                            if request.confirmation.as_ref().is_some_and(|(deadline, _)| Instant::now() >= *deadline) {
+                                continue;
+                            }
+                            if let Some(sess) = active_session.take() {
+                                info!("Force-disconnecting active session {}", sess.session_id);
+                                self.teardown_session(sess, &udp_socket, true).await;
+                            }
+                            if let Some((_, reply)) = request.confirmation {
+                                let _ = reply.send(());
+                            }
+                        }
+                        SessionCommand::Revoke { client_id, deadline, reply } => {
+                            if Instant::now() >= deadline {
+                                let _ = reply.send(Err(RevokeDeviceError::TimedOut));
+                                continue;
+                            }
+                            if let Err(error) = self.store.revoke_device(&client_id) {
+                                let _ = reply.send(Err(RevokeDeviceError::SaveFailed(error)));
+                                continue;
+                            }
+                            pending_sessions.retain(|_, pending| pending.client_id != client_id);
+                            if active_session.as_ref().is_some_and(|session| session.client_id == client_id) {
+                                if let Some(session) = active_session.take() {
+                                    self.teardown_session(session, &udp_socket, true).await;
+                                }
+                            }
+                            self.store.record_audit("pairing_revoked", &client_id, "Revoked by the local host");
+                            let _ = reply.send(Ok(()));
+                        }
                     }
                 }
                 Some((sid, clip_item)) = clip_rx.recv() => {
@@ -559,6 +673,12 @@ impl HostServer {
                 }
                 _ = arq_tick.tick() => {
                     let now = Instant::now();
+                    if !self.turn_mgr.is_enabled() && active_session.as_ref().is_some_and(|session| session.via_turn) {
+                        if let Some(session) = active_session.take() {
+                            info!("Ending relayed session because TURN was disabled");
+                            self.teardown_session(session, &udp_socket, false).await;
+                        }
+                    }
                     // Prune expired pending handshakes (>15s)
                     pending_sessions.retain(|_, p| now.duration_since(p.created_at) < Duration::from_secs(15));
                     // Retransmit / flush pending ARQ responses (e.g. AuthResponse)
@@ -612,9 +732,11 @@ impl HostServer {
                     // is 0x4C44 which overlaps 0x4000..=0x7FFF ChannelData, so source-addr check is mandatory!).
                     let mut unwrapped_owned: Option<Vec<u8>> = None;
                     let mut peer = canonical_socket_addr(raw_peer);
+                    let shutting_down = self.shutting_down.load(Ordering::Acquire);
                     let from_turn_server = self.turn_mgr.is_from_server(raw_peer);
                     if from_turn_server {
                         if let Some((ch, inner)) = parse_channel_data(&buf[..raw_len]) {
+                            if shutting_down || !self.turn_mgr.is_enabled() { continue; }
                             if let Some(relayed_peer) = self.turn_mgr.lookup_channel_peer(ch) {
                                 peer = relayed_peer;
                                 unwrapped_owned = Some(inner.to_vec());
@@ -625,6 +747,7 @@ impl HostServer {
                             if let Some(msg) = parse_turn_message(&buf[..raw_len]) {
                                 match msg {
                                     TurnMessage::DataIndication { peer_addr, data } => {
+                                        if shutting_down || !self.turn_mgr.is_enabled() { continue; }
                                         // Auto-upgrade this relayed peer to 4-byte ChannelData framing
                                         if let Some((turn_srv, bind_pkt)) = self.turn_mgr.register_relayed_peer(peer_addr) {
                                             let _ = send_normalized(&udp_socket, turn_srv, &bind_pkt).await;
@@ -663,6 +786,11 @@ impl HostServer {
                         continue;
                     }
 
+                    // TURN control responses above must still reach the release worker.
+                    if shutting_down {
+                        continue;
+                    }
+                    let via_turn = unwrapped_owned.is_some();
                     let pkt_slice: &[u8] = match unwrapped_owned {
                         Some(ref v) => v.as_slice(),
                         None => &buf[..raw_len],
@@ -679,12 +807,13 @@ impl HostServer {
                         UdpChannel::PunchProbe => {
                             // Single-UDP hole punching echo: immediately bounce back to peer
                             let echo = build_plain_udp_packet(hdr.session_id, UdpChannel::PunchProbe, hdr.seq, &pkt_slice[UDP_HEADER_LEN..len]);
-                            send_udp_or_turn(&udp_socket, &self.turn_mgr, peer, &echo).await;
+                            send_udp_or_turn(&udp_socket, &self.turn_mgr, peer, via_turn, &echo).await;
                         }
                         UdpChannel::HandshakePlain => {
                             self.handle_handshake_plain(
                                 &pkt_slice[UDP_HEADER_LEN..len],
                                 peer,
+                                via_turn,
                                 &udp_socket,
                                 &mut pending_sessions,
                             )
@@ -694,6 +823,7 @@ impl HostServer {
                             // Route to active session first
                             if let Some(ref sess) = active_session {
                                 if sess.session_id == hdr.session_id {
+                                    if sess.via_turn != via_turn { continue; }
                                     let disconnect_requested = self
                                         .handle_active_udp_packet(sess, pkt_slice, peer, &udp_socket)
                                         .await;
@@ -713,6 +843,7 @@ impl HostServer {
                                         hdr.session_id,
                                         pkt_slice,
                                         peer,
+                                        via_turn,
                                         &udp_socket,
                                         &mut pending_sessions,
                                         &mut rate_limiter,
@@ -722,6 +853,21 @@ impl HostServer {
                                 {
                                     if let Some(prev) = active_session.take() {
                                         self.teardown_session(prev, &udp_socket, true).await;
+                                    }
+                                    let client_ip = promoted.client_addr.lock().unwrap().ip();
+                                    self.store.update_telemetry(|t| {
+                                        t.connected = true;
+                                        t.client_name = Some(promoted.client_name.clone());
+                                        t.client_addr = Some(client_ip.to_string());
+                                        t.transport = Some(if promoted.via_turn {
+                                            SessionTransport::Relay
+                                        } else {
+                                            SessionTransport::Direct
+                                        });
+                                    });
+                                    #[cfg(test)]
+                                    if let Some(observer) = self.paired_media_session.lock().unwrap().take() {
+                                        let _ = observer.send(promoted.clone());
                                     }
                                     active_session = Some(promoted);
                                 }
@@ -737,6 +883,7 @@ impl HostServer {
         &self,
         payload: &[u8],
         peer: SocketAddr,
+        via_turn: bool,
         udp_socket: &DualUdpSocket,
         pending_sessions: &mut HashMap<u32, PendingSession>,
     ) {
@@ -753,9 +900,9 @@ impl HostServer {
         // Retransmission deduplication: if same peer+ephemeral key retries within 15s, re-send cached ServerHello
         if let Some(existing) = pending_sessions
             .values_mut()
-            .find(|p| p.peer == peer && p.client_eph_b64 == client_hello.ephemeral_pubkey_b64)
+            .find(|p| p.peer == peer && p.via_turn == via_turn && p.client_eph_b64 == client_hello.ephemeral_pubkey_b64)
         {
-            send_udp_or_turn(udp_socket, &self.turn_mgr, peer, &existing.cached_server_hello_pkt)
+            send_udp_or_turn(udp_socket, &self.turn_mgr, peer, via_turn, &existing.cached_server_hello_pkt)
                 .await;
             return;
         }
@@ -791,7 +938,7 @@ impl HostServer {
                 encode_control_payload(ControlMsgType::ServerHello, &incompatible_hello)
             {
                 let pkt = build_plain_udp_packet(0, UdpChannel::HandshakePlain, 1, &sh_payload);
-                send_udp_or_turn(udp_socket, &self.turn_mgr, peer, &pkt).await;
+                send_udp_or_turn(udp_socket, &self.turn_mgr, peer, via_turn, &pkt).await;
             }
             return;
         }
@@ -852,7 +999,7 @@ impl HostServer {
             client_hello.nonce_id as u64,
             &sh_payload,
         );
-        send_udp_or_turn(udp_socket, &self.turn_mgr, peer, &pkt).await;
+        send_udp_or_turn(udp_socket, &self.turn_mgr, peer, via_turn, &pkt).await;
 
         // Bound pending table size to defend against handshake flooding
         if pending_sessions.len() >= 16 {
@@ -873,6 +1020,7 @@ impl HostServer {
         pending_sessions.insert(
             session_id,
             PendingSession {
+                via_turn,
                 session_id,
                 client_id: client_hello.client_id,
                 client_name: client_hello.client_name,
@@ -895,12 +1043,16 @@ impl HostServer {
         session_id: u32,
         datagram: &[u8],
         peer: SocketAddr,
+        via_turn: bool,
         udp_socket: &Arc<DualUdpSocket>,
         pending_sessions: &mut HashMap<u32, PendingSession>,
         rate_limiter: &mut AuthRateLimiter,
         clip_tx: mpsc::Sender<(u32, OutboundClipboard)>,
     ) -> Option<Arc<ActiveSession>> {
         let pend = pending_sessions.get_mut(&session_id)?;
+        if pend.via_turn != via_turn {
+            return None;
+        }
         let Ok((hdr, pt)) = open_udp_packet(&pend.cipher, DIRECTION_C2S, datagram) else {
             return None;
         };
@@ -1063,12 +1215,6 @@ impl HostServer {
             format!("client='{}' session={}", pend.client_name, session_id),
         );
 
-        self.store.update_telemetry(|t| {
-            t.connected = true;
-            t.client_name = Some(pend.client_name.clone());
-            t.client_addr = Some(peer.ip().to_string());
-        });
-
         let active_display_rect = Arc::new(Mutex::new(
             displays.first().map(|d| d.rect).unwrap_or_default(),
         ));
@@ -1120,6 +1266,7 @@ impl HostServer {
         }
 
         let session = Arc::new(ActiveSession {
+            via_turn,
             session_id,
             client_id: pend.client_id,
             client_name: pend.client_name,
@@ -1141,6 +1288,7 @@ impl HostServer {
             last_mic_uplink_ms: AtomicU64::new(0),
             input_idle_released: AtomicBool::new(false),
             input_tx,
+            input_worker: Mutex::new(None),
             recent_shards: Mutex::new(RecentShardsCache::new()),
             active_display_rect,
             stream_worker: Mutex::new(None),
@@ -1156,7 +1304,19 @@ impl HostServer {
         let socket = udp_socket.clone();
         let relay = self.turn_mgr.clone();
         let store = self.store.clone();
-        tokio::spawn(async move {
+        #[cfg(test)]
+        let input_release_observer = self.input_release_observer.lock().unwrap().clone();
+        let mut input_revocations = store.watch_input_revocations();
+        let input_worker = tokio::spawn(async move {
+            let release = |injector: &mut InputInjector, gamepad: &mut Option<VirtualGamepadBridge>| {
+                injector.release_all();
+                *gamepad = None;
+                #[cfg(test)]
+                if let Some(observer) = &input_release_observer {
+                    let _ = observer.send(());
+                }
+            };
+            let mut released_epoch = *input_revocations.borrow_and_update();
             let mut injector = InputInjector::new(*rect_ref.lock().unwrap());
             let mut gamepad: Option<VirtualGamepadBridge> = None;
             let mut last_attempt = None::<Instant>;
@@ -1167,8 +1327,23 @@ impl HostServer {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
+                    change = input_revocations.changed() => {
+                        if change.is_err() {
+                            break;
+                        }
+                        released_epoch = *input_revocations.borrow_and_update();
+                        release(&mut injector, &mut gamepad);
+                    }
                     cmd = input_rx.recv() => match cmd {
-                        Some(InputTaskCmd::Events(events)) if store.state().settings.allow_input_control => {
+                        Some(InputTaskCmd::Events { epoch, events }) => {
+                            let current_epoch = *input_revocations.borrow_and_update();
+                            if released_epoch != current_epoch {
+                                released_epoch = current_epoch;
+                                release(&mut injector, &mut gamepad);
+                            }
+                            if epoch != current_epoch || store.input_epoch_if_allowed() != Some(epoch) {
+                                continue;
+                            }
                             let Some(sess) = session_ref.upgrade() else { break };
                             injector.set_display_rect(*sess.active_display_rect.lock().unwrap());
                             for event in events {
@@ -1212,9 +1387,8 @@ impl HostServer {
                                 }
                             }
                         }
-                        Some(_) => {
-                            injector.release_all();
-                            gamepad = None;
+                        Some(InputTaskCmd::ReleaseAll) => {
+                            release(&mut injector, &mut gamepad);
                         }
                         None => break,
                     },
@@ -1222,7 +1396,7 @@ impl HostServer {
                         if gamepad.is_none() && haptics == (0, 0) {
                             continue;
                         }
-                        if last_pad_input.elapsed() > Duration::from_millis(750) || !store.state().settings.allow_input_control {
+                        if last_pad_input.elapsed() > Duration::from_millis(750) || store.input_epoch_if_allowed().is_none() {
                             gamepad = None;
                         }
                         let next = match gamepad.as_mut() {
@@ -1239,7 +1413,7 @@ impl HostServer {
                             if let Ok(packet) = seal_udp_packet(&sess.cipher, DIRECTION_S2C, sess.session_id,
                                 channel, sess.tx_seq.next(channel), &feedback.encode()) {
                                 let peer = *sess.client_addr.lock().unwrap();
-                                send_udp_or_turn(&socket, &relay, peer, &packet).await;
+                                send_udp_or_turn(&socket, &relay, peer, sess.via_turn, &packet).await;
                             }
                             haptics = next;
                             last_rumble = Instant::now();
@@ -1249,6 +1423,7 @@ impl HostServer {
             }
             injector.release_all();
         });
+        *session.input_worker.lock().unwrap() = Some(input_worker);
         Some(session)
     }
 
@@ -1293,11 +1468,17 @@ impl HostServer {
                 let Ok(arq) = ArqPacket::decode(&pt) else {
                     return false;
                 };
-                let msgs = match arq.stream_id {
-                    STREAM_CONTROL => sess.arq_control.lock().unwrap().on_receive(arq),
-                    STREAM_FILE => sess.arq_file.lock().unwrap().on_receive(arq),
-                    STREAM_TERMINAL => sess.arq_terminal.lock().unwrap().on_receive(arq),
-                    _ => Vec::new(),
+                let (msgs, file_window_ready) = match arq.stream_id {
+                    STREAM_CONTROL => (sess.arq_control.lock().unwrap().on_receive(arq), false),
+                    STREAM_FILE => {
+                        let mut file = sess.arq_file.lock().unwrap();
+                        let msgs = file.on_receive(arq);
+                        let ready = file.pending_count() == 0
+                            && file.in_flight_count() < file.max_window;
+                        (msgs, ready)
+                    }
+                    STREAM_TERMINAL => (sess.arq_terminal.lock().unwrap().on_receive(arq), false),
+                    _ => (Vec::new(), false),
                 };
 
                 let mut disconnect = false;
@@ -1307,13 +1488,18 @@ impl HostServer {
                         break;
                     }
                 }
+                if !disconnect && file_window_ready && self.store.settings().allow_file_transfer {
+                    // Refill from the file worker now that the ACK freed room. The timer
+                    // still checks for data when the worker has not produced the next chunk.
+                    queue_download_message(sess);
+                }
                 flush_active_arq(sess, udp_socket, &self.turn_mgr).await;
                 return disconnect;
             }
             UdpChannel::Input => {
-                if self.store.state().settings.allow_input_control {
+                if let Some(epoch) = self.store.input_epoch_if_allowed() {
                     if let Ok(events) = decode_input_batch(&pt) {
-                        let _ = sess.input_tx.try_send(InputTaskCmd::Events(events));
+                        let _ = sess.input_tx.try_send(InputTaskCmd::Events { epoch, events });
                     }
                 }
             }
@@ -1337,7 +1523,7 @@ impl HostServer {
                                 seq,
                                 &shard.encode(),
                             ) {
-                                send_udp_or_turn(udp_socket, &self.turn_mgr, peer, &sealed).await;
+                                send_udp_or_turn(udp_socket, &self.turn_mgr, peer, sess.via_turn, &sealed).await;
                             }
                         }
                     }
@@ -1369,7 +1555,7 @@ impl HostServer {
                     seq,
                     &pt,
                 ) {
-                    send_udp_or_turn(udp_socket, &self.turn_mgr, peer, &pong).await;
+                    send_udp_or_turn(udp_socket, &self.turn_mgr, peer, sess.via_turn, &pong).await;
                 }
             }
             _ => {}
@@ -1404,6 +1590,21 @@ impl HostServer {
                         Ok((started, worker, rect)) => {
                             *sess.active_display_rect.lock().unwrap() = rect;
                             *sess.stream_worker.lock().unwrap() = Some(worker);
+                            let peer_ip = sess.client_addr.lock().unwrap().ip();
+                            let is_external = sess.via_turn
+                                || match peer_ip {
+                                    std::net::IpAddr::V4(v4) => crate::stun::is_public_wan_ipv4(v4),
+                                    std::net::IpAddr::V6(v6) => {
+                                        !v6.is_loopback()
+                                            && !v6.is_unicast_link_local()
+                                            && (v6.segments()[0] & 0xfe00) != 0xfc00
+                                    }
+                                };
+                            if is_external {
+                                let label = if sess.via_turn { "TURN 中继" } else { "外网直连" };
+                                *self.verified_wan_info.lock().unwrap() =
+                                    Some((label.to_string(), now_ms() / 1000));
+                            }
                             if let Ok(p) =
                                 encode_control_payload(ControlMsgType::StreamStarted, &started)
                             {
@@ -1535,9 +1736,9 @@ impl HostServer {
                 }
             }
             ControlMsgType::ReliableInput => {
-                if self.store.state().settings.allow_input_control {
+                if let Some(epoch) = self.store.input_epoch_if_allowed() {
                     if let Ok(events) = serde_json::from_slice::<Vec<InputEvent>>(mbody) {
-                        let _ = sess.input_tx.try_send(InputTaskCmd::Events(events));
+                        let _ = sess.input_tx.try_send(InputTaskCmd::Events { epoch, events });
                     }
                 }
             }
@@ -1761,6 +1962,11 @@ impl HostServer {
         udp_socket: &DualUdpSocket,
         notify_client: bool,
     ) {
+        let input_worker = sess.input_worker.lock().unwrap().take();
+        if let Some(worker) = input_worker {
+            worker.abort();
+            let _ = worker.await;
+        }
         if notify_client {
             if let Ok(p) =
                 encode_control_payload(ControlMsgType::Disconnect, &serde_json::json!({}))
@@ -1770,7 +1976,8 @@ impl HostServer {
             }
         }
         sess.clip_stop.store(true, Ordering::Relaxed);
-        let _ = sess.input_tx.try_send(InputTaskCmd::ReleaseAll);
+        *sess.file_manager.lock().unwrap() = FileTransferManager::new();
+        drop(sess.file_download.lock().unwrap().take());
         for (_, mut term) in sess.terminals.lock().unwrap().drain() {
             term.close();
         }
@@ -1830,12 +2037,25 @@ async fn send_udp_or_turn(
     udp_socket: &DualUdpSocket,
     turn_mgr: &TurnRelayManager,
     peer: SocketAddr,
+    via_turn: bool,
     payload: &[u8],
 ) {
-    if let Some((turn_srv, wrapped)) = turn_mgr.wrap_outbound_if_relayed(peer, payload) {
-        let _ = send_normalized(udp_socket, turn_srv, &wrapped).await;
+    if let Some((destination, packet)) = peer_datagram(turn_mgr, peer, via_turn, payload) {
+        let _ = send_normalized(udp_socket, destination, &packet).await;
+    }
+}
+
+fn peer_datagram<'a>(
+    turn_mgr: &TurnRelayManager,
+    peer: SocketAddr,
+    via_turn: bool,
+    payload: &'a [u8],
+) -> Option<(SocketAddr, std::borrow::Cow<'a, [u8]>)> {
+    if via_turn {
+        turn_mgr.wrap_outbound_if_relayed(peer, payload)
+            .map(|(destination, packet)| (destination, std::borrow::Cow::Owned(packet)))
     } else {
-        let _ = send_normalized(udp_socket, peer, payload).await;
+        Some((peer, std::borrow::Cow::Borrowed(payload)))
     }
 }
 
@@ -1855,7 +2075,7 @@ async fn flush_pending_arq(
             seq,
             &pkt.encode(),
         ) {
-            send_udp_or_turn(udp_socket, turn_mgr, pend.peer, &sealed).await;
+            send_udp_or_turn(udp_socket, turn_mgr, pend.peer, pend.via_turn, &sealed).await;
         }
     }
 }
@@ -1906,7 +2126,26 @@ async fn flush_active_arq(
     let mut to_send = Vec::new();
     to_send.extend(sess.arq_control.lock().unwrap().poll_transmit(now));
     to_send.extend(sess.arq_terminal.lock().unwrap().poll_transmit(now));
-    to_send.extend(sess.arq_file.lock().unwrap().poll_transmit(now));
+
+    // Module A2: Yield bulk file transfer window & per-tick burst to video/audio/control
+    // whenever live video streaming, packet loss/jitter, or TURN relay is active.
+    let streaming_active = sess.stream_worker.lock().unwrap().is_some();
+    let recent_fb = (*sess.network_feedback.lock().unwrap())
+        .filter(|sample| sample.received_at.elapsed() < Duration::from_secs(3));
+    let (file_window, file_burst) = if sess.via_turn
+        || recent_fb.is_some_and(|fb| fb.loss_pct >= 2.0 || fb.delay_gradient_ms >= 20.0)
+    {
+        (4usize, 4usize)
+    } else if streaming_active || recent_fb.is_some_and(|fb| fb.loss_pct >= 0.5) {
+        (12usize, 8usize)
+    } else {
+        (32usize, 32usize)
+    };
+    {
+        let mut file_arq = sess.arq_file.lock().unwrap();
+        file_arq.set_max_window(file_window);
+        to_send.extend(file_arq.poll_transmit_budget(now, file_burst));
+    }
 
     for pkt in to_send {
         let seq = sess.tx_seq.next(UdpChannel::ReliableControl);
@@ -1918,7 +2157,7 @@ async fn flush_active_arq(
             seq,
             &pkt.encode(),
         ) {
-            send_udp_or_turn(udp_socket, turn_mgr, peer, &sealed).await;
+            send_udp_or_turn(udp_socket, turn_mgr, peer, sess.via_turn, &sealed).await;
         }
     }
 }
@@ -2020,8 +2259,13 @@ fn start_stream_pipeline(
         .clone();
 
     fit_stream_resolution(target.info.width, target.info.height, req.width, req.height)?;
-    let fps = req.fps.clamp(15, st_settings.max_fps.clamp(30, 144));
-    let bitrate_kbps = req.bitrate_kbps.clamp(1500, 120_000);
+    let mut fps = req.fps.clamp(15, st_settings.max_fps.clamp(30, 144));
+    let mut bitrate_kbps = req.bitrate_kbps.clamp(1500, 120_000);
+    // Module A3: Conservative startup cap on TURN relay so frame-1 bursts never saturate high-RTT relays
+    if sess.via_turn {
+        fps = fps.min(60);
+        bitrate_kbps = bitrate_kbps.min(12_000);
+    }
     let codec_pref = if req.codec.is_empty() || req.codec.eq_ignore_ascii_case("auto") {
         st_settings.default_codec.as_str()
     } else {
@@ -2064,17 +2308,11 @@ fn start_stream_pipeline(
             .name("strata-udp-pacer".to_string())
             .spawn(move || {
                 let send_now = |pkt: &[u8], peer: SocketAddr| {
-                    if let Some((turn_srv, wrapped)) = pacer_turn.wrap_outbound_if_relayed(peer, pkt) {
-                        if let Err(e) = try_send_normalized(&sock, turn_srv, &wrapped) {
-                            if e.kind() == std::io::ErrorKind::WouldBlock {
-                                std::thread::yield_now();
-                                let _ = try_send_normalized(&sock, turn_srv, &wrapped);
-                            }
-                        }
-                    } else if let Err(e) = try_send_normalized(&sock, peer, pkt) {
+                    let Some((destination, packet)) = peer_datagram(&pacer_turn, peer, s_ref.via_turn, pkt) else { return; };
+                    if let Err(e) = try_send_normalized(&sock, destination, &packet) {
                         if e.kind() == std::io::ErrorKind::WouldBlock {
                             std::thread::yield_now();
-                            let _ = try_send_normalized(&sock, peer, pkt);
+                            let _ = try_send_normalized(&sock, destination, &packet);
                         }
                     }
                 };
@@ -2186,6 +2424,7 @@ fn start_stream_pipeline(
                     sample_count,
                     data,
                 };
+                let encoded = pkt.encode();
                 let seq = a_sess.tx_seq.next(UdpChannel::Audio);
                 if let Ok(sealed) = seal_udp_packet(
                     &a_sess.cipher,
@@ -2193,9 +2432,30 @@ fn start_stream_pipeline(
                     a_sess.session_id,
                     UdpChannel::Audio,
                     seq,
-                    &pkt.encode(),
+                    &encoded,
                 ) {
                     let _ = a_tx.try_send(sealed);
+                }
+                // Module A4: Under packet loss, high jitter, or TURN relay, emit 1x lightweight redundant
+                // Opus copy (~150B, same frame_id -> deduplicated cleanly by iOS LowLatencyAudioPlayer).
+                if codec == AudioCodecId::Opus {
+                    let weak_audio_link = a_sess.via_turn
+                        || (*a_sess.network_feedback.lock().unwrap())
+                            .filter(|s| s.received_at.elapsed() < Duration::from_secs(3))
+                            .is_some_and(|s| s.loss_pct >= 0.8 || s.delay_gradient_ms >= 20.0);
+                    if weak_audio_link {
+                        let dup_seq = a_sess.tx_seq.next(UdpChannel::Audio);
+                        if let Ok(dup_sealed) = seal_udp_packet(
+                            &a_sess.cipher,
+                            DIRECTION_S2C,
+                            a_sess.session_id,
+                            UdpChannel::Audio,
+                            dup_seq,
+                            &encoded,
+                        ) {
+                            let _ = a_tx.try_send(dup_sealed);
+                        }
+                    }
                 }
             };
 
@@ -2492,6 +2752,14 @@ where
         let feedback = (*sess.network_feedback.lock().unwrap())
             .filter(|sample| sample.received_at.elapsed() < Duration::from_secs(3));
         let loss_pct = feedback.map_or(0.0, |sample| sample.loss_pct);
+        let delay_grad_ms = feedback.map_or(0.0, |sample| sample.delay_gradient_ms);
+        let fec_loss_pct = loss_pct.max(if sess.via_turn {
+            2.0
+        } else if delay_grad_ms >= 20.0 {
+            1.5
+        } else {
+            0.0
+        });
         let effective_br = match feedback {
             Some(sample) if Some(sample.received_at) != last_feedback_at => {
                 last_feedback_at = Some(sample.received_at);
@@ -2659,7 +2927,7 @@ where
                     extra_flags,
                     &ef.data,
                     fec_enabled,
-                    loss_pct,
+                    fec_loss_pct,
                 )?;
                 sess.recent_shards
                     .lock()

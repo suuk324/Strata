@@ -1,5 +1,7 @@
+import CoreTransferable
 import CryptoKit
 import Foundation
+import UniformTypeIdentifiers
 
 enum TransferIOError: LocalizedError {
     case unsafeName
@@ -7,6 +9,7 @@ enum TransferIOError: LocalizedError {
     case sourceChanged
     case invalidChunk
     case invalidCompletion
+    case destinationExists
 
     var errorDescription: String? {
         switch self {
@@ -15,6 +18,7 @@ enum TransferIOError: LocalizedError {
         case .sourceChanged: return "源文件在传输中发生变化"
         case .invalidChunk: return "接收的分块偏移或长度有误"
         case .invalidCompletion: return "文件大小或 SHA-256 校验失败"
+        case .destinationExists: return "手机上已有同名文件"
         }
     }
 }
@@ -38,6 +42,9 @@ final class IncomingFileTransfer {
         }
         let fs = FileManager.default
         let documents = try fs.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+        let destination = documents.appendingPathComponent(name, isDirectory: false)
+        guard !fs.fileExists(atPath: destination.path) else { throw TransferIOError.destinationExists }
+
         let stagingDir = documents.appendingPathComponent(".strata-transfers", isDirectory: true)
         try fs.createDirectory(at: stagingDir, withIntermediateDirectories: true)
         let temp = stagingDir.appendingPathComponent(UUID().uuidString)
@@ -49,7 +56,7 @@ final class IncomingFileTransfer {
             throw error
         }
         self.entry = entry
-        destination = documents.appendingPathComponent(name, isDirectory: false)
+        self.destination = destination
         staging = temp
     }
 
@@ -77,11 +84,15 @@ final class IncomingFileTransfer {
         }
         try handle.synchronize()
         try handle.close()
-        try FileManager.default.moveItem(at: staging, to: destination)
+        do {
+            try FileManager.default.moveItem(at: staging, to: destination)
+        } catch let error as CocoaError where error.code == .fileWriteFileExists {
+            throw TransferIOError.destinationExists
+        }
     }
 }
 
-/// Holds the file-importer security scope for the lifetime of the upload.
+/// Keeps the security scope and any app-owned photo copy alive during the upload.
 final class OutgoingFileTransfer {
     let id = UUID().uuidString
     let name: String
@@ -90,13 +101,13 @@ final class OutgoingFileTransfer {
     private(set) var byteCount: UInt64 = 0
     private(set) var expectedHash: String?
     private let url: URL
-    private let temporaryDirectory: URL?
+    private let importedPhoto: ImportedPhoto?
     private let scoped: Bool
     private let handle: FileHandle
     private let modificationDate: Date?
     private var digest = SHA256()
 
-    init(url: URL, temporaryDirectory: URL?) throws {
+    init(url: URL, importedPhoto: ImportedPhoto?) throws {
         let scoped = url.startAccessingSecurityScopedResource()
         do {
             let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey])
@@ -111,7 +122,7 @@ final class OutgoingFileTransfer {
             throw error
         }
         self.url = url
-        self.temporaryDirectory = temporaryDirectory
+        self.importedPhoto = importedPhoto
         self.scoped = scoped
         name = url.lastPathComponent
     }
@@ -119,7 +130,6 @@ final class OutgoingFileTransfer {
     deinit {
         try? handle.close()
         if scoped { url.stopAccessingSecurityScopedResource() }
-        if let directory = temporaryDirectory { try? FileManager.default.removeItem(at: directory) }
     }
 
     func nextChunk() throws -> FileChunkMsg? {
@@ -144,5 +154,38 @@ final class OutgoingFileTransfer {
         let sha = Data(digest.finalize()).hexString
         expectedHash = sha
         return FileCompleteMsg(transferId: id, totalSize: totalSize, sha256Hex: sha, ok: true, error: nil)
+    }
+}
+
+final class ImportedPhoto: Transferable {
+    let url: URL
+    private let directory: URL
+
+    private init(url: URL, directory: URL) {
+        self.url = url
+        self.directory = directory
+    }
+
+    deinit {
+        try? FileManager.default.removeItem(at: directory)
+    }
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(importedContentType: .image) { try ImportedPhoto.importFile($0.file) }
+        FileRepresentation(importedContentType: .movie) { try ImportedPhoto.importFile($0.file) }
+    }
+
+    private static func importFile(_ source: URL) throws -> ImportedPhoto {
+        let fs = FileManager.default
+        let directory = fs.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fs.createDirectory(at: directory, withIntermediateDirectories: false)
+        let url = directory.appendingPathComponent(source.lastPathComponent, isDirectory: false)
+        do {
+            try fs.copyItem(at: source, to: url)
+            return ImportedPhoto(url: url, directory: directory)
+        } catch {
+            try? fs.removeItem(at: directory)
+            throw error
+        }
     }
 }

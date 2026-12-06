@@ -33,6 +33,7 @@ final class OrientationManager: ObservableObject {
     @Published private(set) var isLocked: Bool = false
     @Published private(set) var isLandscape: Bool
     @Published private(set) var activeLandscapeSide: UIInterfaceOrientationMask = .landscapeRight
+    var onOrientationDenied: ((String) -> Void)?
 
     private var inStream = false
 
@@ -186,7 +187,11 @@ final class OrientationManager: ObservableObject {
         guard let scene = activeWindowScene() else { return }
         refreshSupportedOrientations()
         let prefs = UIWindowScene.GeometryPreferences.iOS(interfaceOrientations: target)
-        scene.requestGeometryUpdate(prefs) { _ in }
+        scene.requestGeometryUpdate(prefs) { [weak self] _ in
+            DispatchQueue.main.async {
+                self?.onOrientationDenied?("当前方向受系统限制，工具仍可在现有方向正常使用")
+            }
+        }
         // Re-assert once after SwiftUI layout tick in case transition was still settling
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
             guard let self = self, let s = self.activeWindowScene() else { return }

@@ -317,6 +317,7 @@
     background: var(--brand-soft); color: var(--brand);
     font-size: 12px; font-weight: 600;
     display: none; align-items: center; justify-content: space-between;
+    flex-wrap: wrap; gap: 4px 12px;
   }
   .live-strip.show { display: flex; }
   .card-actions {
@@ -480,7 +481,7 @@
       </div>
       <div>
         <div class="brand-name">Strata</div>
-        <div class="brand-sub">叠境 · 2.8</div>
+        <div class="brand-sub">叠境 · 2.9</div>
       </div>
     </div>
 
@@ -599,6 +600,7 @@
 
               <div class="live-strip" id="heroLiveStrip" style="margin-top:12px;">
                 <span id="heroLiveClient">已连接</span>
+                <span id="heroLiveRoute"></span>
                 <span id="heroLiveMetrics" style="font-family:Consolas,monospace">-- FPS · --ms</span>
               </div>
             </div>
@@ -854,6 +856,10 @@
                 <label class="sw"><input type="checkbox" id="sFec" onchange="saveSettingPatch({fec_enabled: this.checked})"><span class="sw-track"></span></label>
               </div>
               <div class="row">
+                <div><div class="row-title">路由器 UPnP 自动端口映射</div><div class="row-desc">家用路由器开启 UPnP 时自动映射外网直连端口，关闭后立即撤销映射</div></div>
+                <label class="sw"><input type="checkbox" id="sUpnp" onchange="saveSettingPatch({upnp_enabled: this.checked})"><span class="sw-track"></span></label>
+              </div>
+              <div class="row">
                 <div><div class="row-title">本机安全身份指纹（防伪装连接）</div><div class="row-desc" id="idFpDesc" style="font-family:Consolas,monospace">加载中...</div></div>
                 <span class="tag tag-green">硬件加密保护</span>
               </div>
@@ -876,7 +882,7 @@
               </div>
 
               <!-- Stage 4 Route 3A (BYOR): User-owned free 1TB/mo Cloudflare TURN or self-hosted coturn -->
-              <div style="margin-top:16px; padding-top:14px; border-top:1px solid var(--border);">
+              <div id="turnConfigForm" style="margin-top:16px; padding-top:14px; border-top:1px solid var(--border);">
                 <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:8px;">
                   <div>
                     <div class="row-title">外网中继（BYOR 可选 · 兜底极端双对称 NAT）</div>
@@ -887,7 +893,7 @@
 
                 <div class="row" style="padding:10px 0;">
                   <div class="row-title" style="font-size:13px;">中继模式</div>
-                  <select id="sTurnMode" onchange="onTurnModeChange(this.value)">
+                  <select id="sTurnMode">
                     <option value="off">关闭（仅直连，默认）</option>
                     <option value="cloudflare">Cloudflare Realtime TURN（免费 1TB/月，推荐）</option>
                     <option value="custom">自建 TURN / coturn 服务器</option>
@@ -925,7 +931,7 @@
                 </div>
 
                 <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:6px;">
-                  <button class="btn btn-primary" onclick="saveTurnConfig()">保存中继配置</button>
+                  <button class="btn btn-primary" id="btnTurnSave" onclick="saveTurnConfig()">保存中继配置</button>
                   <button class="btn" id="btnTurnTest" onclick="testTurnConnectivity()">一键测试连通性</button>
                 </div>
                 <div class="health-box" id="turnTestResultBox" style="display:none; margin-top:10px;"></div>
@@ -968,7 +974,6 @@
 
 <script>
 let snapshot = null;
-let hydrated = false;
 let pinMasked = false;
 let lastThumbTick = 0;
 let toastTimer;
@@ -978,6 +983,10 @@ let settingsEpoch = 0;
 let settingsSaving = false;
 let savingPatch = {};
 let queuedSettings = {};
+let turnDraftRevision = 0;
+let savedTurnRevision = 0;
+let turnDisableQueued = false;
+const revokingDevices = new Set();
 
 function hostIpc(cmd) {
   if (window.ipc && window.ipc.postMessage) {
@@ -1124,6 +1133,21 @@ function setPrivacyMode(mode) {
   saveSettingPatch({ privacy_mode: mode });
 }
 
+async function readHostSettings() {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 4000);
+  try {
+    const response = await fetch('/api/settings', { signal: controller.signal });
+    if (response.ok) {
+      const data = await response.json();
+      if (data && typeof data.minimize_to_tray === 'boolean') return data;
+    }
+  } catch {} finally {
+    clearTimeout(timeout);
+  }
+  return null;
+}
+
 async function saveSettingPatch(patch) {
   if (!snapshot) {
     toast('宿主设置尚未读取，请刷新后重试');
@@ -1149,18 +1173,7 @@ async function saveSettingPatch(patch) {
     } catch {}
 
     // Read back the live settings even when a save failed or its reply was lost.
-    let actual = null;
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 4000);
-    try {
-      const response = await fetch('/api/settings', { signal: controller.signal });
-      if (response.ok) {
-        const data = await response.json();
-        if (data && typeof data.minimize_to_tray === 'boolean') actual = data;
-      }
-    } catch {} finally {
-      clearTimeout(timeout);
-    }
+    const actual = await readHostSettings();
     settingsEpoch++;
     if (actual) snapshot.settings = actual;
     readBackAvailable = !!actual;
@@ -1204,13 +1217,34 @@ async function refreshPin() {
 }
 
 async function revokeDevice(id) {
-  await fetch('/api/revoke', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ client_id: id })
-  });
-  toast('已移除设备授权');
-  refreshAll(false);
+  if (revokingDevices.has(id)) return;
+  revokingDevices.add(id);
+  renderPairedDevices();
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 6000);
+  try {
+    const response = await fetch('/api/revoke', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ client_id: id }),
+      signal: controller.signal
+    });
+    const result = await response.json().catch(() => null);
+    if (response.ok && result?.ok === true && result.revoked === true) {
+      toast('已移除设备授权');
+    } else {
+      toast(result?.message || '宿主未确认撤销，请刷新设备列表核对');
+    }
+  } catch (error) {
+    toast(error.name === 'AbortError'
+      ? '等待宿主确认撤销超时，请刷新设备列表核对'
+      : '撤销请求未确认，请刷新设备列表核对');
+  } finally {
+    clearTimeout(timeout);
+    await refreshAll(false);
+    revokingDevices.delete(id);
+    renderPairedDevices();
+  }
 }
 
 async function disconnectClient() {
@@ -1327,28 +1361,85 @@ function onTurnModeChange(mode) {
   document.getElementById('turnCustomFields').style.display = mode === 'custom' ? 'block' : 'none';
 }
 
+document.getElementById('turnConfigForm').addEventListener('input', event => {
+  turnDraftRevision += 1;
+  if (event.target.id === 'sTurnMode') {
+    const mode = event.target.value;
+    onTurnModeChange(mode);
+    turnDisableQueued = mode === 'off';
+    if (turnDisableQueued) saveTurnConfig();
+  }
+});
+
 async function saveTurnConfig() {
+  const button = document.getElementById('btnTurnSave');
+  if (button.disabled) return;
+  turnDisableQueued = false;
+
+  const revision = turnDraftRevision;
   const mode = document.getElementById('sTurnMode').value;
-  const payload = {
+  const fields = mode === 'off' ? { turn_mode: mode } : {
     turn_mode: mode,
     cf_turn_key_id: (document.getElementById('sCfKeyId').value || '').trim(),
-    cf_api_token: (document.getElementById('sCfApiToken').value || '').trim(),
     turn_server_url: (document.getElementById('sTurnUrl').value || '').trim(),
     turn_username: (document.getElementById('sTurnUser').value || '').trim(),
+  };
+  const payload = mode === 'off' ? fields : {
+    ...fields,
+    cf_api_token: (document.getElementById('sCfApiToken').value || '').trim(),
     turn_credential: (document.getElementById('sTurnPass').value || '').trim(),
   };
-  const res = await fetch('/api/turn-config', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload)
-  });
-  const j = await res.json();
-  if (j.ok) {
-    document.getElementById('sCfApiToken').value = '';
-    document.getElementById('sTurnPass').value = '';
+  button.disabled = true;
+  let accepted = false;
+  let message = '未收到中继配置保存确认，请重试';
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 6000);
+  try {
+    const res = await fetch('/api/turn-config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: controller.signal
+    });
+    const result = await res.json();
+    accepted = res.ok && result?.ok === true;
+    if (typeof result?.message === 'string' && result.message) message = result.message;
+    else message = accepted ? '中继配置已保存' : '中继配置未保存，请重试';
+  } catch {} finally {
+    clearTimeout(timeout);
   }
-  toast(j.message || '中继配置已保存');
-  refreshAll(false);
+  try {
+    const settings = await readHostSettings();
+    const actual = settings && ['off', 'cloudflare', 'custom'].includes(settings.turn_mode) ? settings : null;
+    settingsEpoch += 1;
+    if (actual && snapshot) {
+      // Other settings can be saved while the relay form is being edited.
+      for (const key of ['turn_mode', 'cf_turn_key_id', 'turn_server_url', 'turn_username',
+                          'cf_turn_api_token_dpapi_b64', 'turn_credential_dpapi_b64']) {
+        snapshot.settings[key] = actual[key];
+      }
+    }
+    if (turnDraftRevision === revision) {
+      const matches = actual && Object.entries(fields).every(([key, value]) => actual[key] === value);
+      if (accepted && matches) {
+        savedTurnRevision = revision;
+        document.getElementById('sCfApiToken').value = '';
+        document.getElementById('sTurnPass').value = '';
+        toast(message);
+      } else {
+        if (mode === 'off' && snapshot) savedTurnRevision = revision;
+        if (!actual) toast('无法确认中继保存结果，暂用上次确认的设置');
+        else if (matches) toast('中继保存请求未确认，已同步宿主设置');
+        else if (accepted) toast('中继配置未保存，已同步宿主设置');
+        else toast(message);
+      }
+      if (snapshot) renderSettings(snapshot, true);
+    }
+    refreshAll(false);
+  } finally {
+    button.disabled = false;
+    if (turnDisableQueued) saveTurnConfig();
+  }
 }
 
 async function testTurnConnectivity() {
@@ -1392,26 +1483,32 @@ async function runNetSelfTest() {
   box.style.display = 'block';
   box.style.borderColor = 'var(--border)';
   box.style.background = 'var(--surface-2)';
-  box.textContent = '正在检测物理网卡直出、代理旁路、STUN 公网端口、UPnP 映射与信令在线状态...';
+  box.textContent = '正在检查本机网卡、代理旁路、地址映射和信令状态…';
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
   try {
-    const res = await fetch('/api/net-self-test', { method: 'POST' });
-    const d = await res.json();
-    const stunOk = !!d.stun_public_addr && (d.stun_reply_count || 0) >= 2;
-    const natLabel = String(d.nat_type || '').includes('Cone')
-      ? '全锥型 NAT（外网直连极佳）'
-      : (String(d.nat_type || '').includes('Symmetric') ? '对称型 NAT（建议配免费 Cloudflare 中继）' : '待确认（' + (d.nat_type || 'Unknown') + '）');
+    const res = await fetch('/api/net-self-test', { method: 'POST', signal: controller.signal });
+    const d = await res.json().catch(() => null);
+    if (!res.ok || d?.ok !== true || !Array.isArray(d.lan_ipv4s) || !Number.isInteger(d.media_port)) {
+      const message = typeof d?.error === 'string' ? d.error : '宿主未返回有效自检结果，请重试';
+      throw new Error(message);
+    }
+    const nat = String(d.nat_type || '');
+    const natLabel = nat.includes('Cone') ? '探测为全锥型'
+      : nat.includes('Symmetric') ? '探测为对称型' : '类型待确认';
     const tunLine = d.tun_proxy_detected
       ? (d.tun_bypass_active
         ? '已检测到代理虚拟网卡（TUN），实时端口 :' + d.media_port + ' 已强制走物理网卡直出（if=' + d.pinned_if_index + '）'
         : '检测到代理虚拟网卡（TUN），暂未绑定物理直出接口')
-      : '未检测到 TUN 代理冲突，直连物理网卡畅通';
+      : '未检测到 TUN 代理网卡';
     const upnpLine = d.upnp_public_addr
-      ? '已自动映射公网直连端口：' + d.upnp_public_addr
-      : '路由器暂未开启 UPnP 或处于多层运营商 NAT 后';
+      ? '发现映射地址：' + d.upnp_public_addr
+      : '未发现映射';
     const turnLine = d.turn_active && d.turn_relayed_addr
-      ? '中继在线：' + d.turn_relayed_addr
-      : (d.turn_mode === 'off' ? '未启用（可按需 1 分钟配置免费 1TB Cloudflare TURN）' : '已配置（' + d.turn_mode + '，待分配/按需触发）');
+      ? '已分配中继地址：' + d.turn_relayed_addr
+      : (d.turn_mode === 'off' || !d.turn_mode ? '未启用' : '已配置，待分配');
     const lines = [
+      '外网未验证。请用已配对的设备从目标外网试连，看到桌面并能操作后再确认。',
       '• 物理局域网网卡：' + ((d.lan_ipv4s || []).join(', ') || '未检测到'),
       '• 代理旁路状态：' + tunLine,
       '• STUN 公网映射：' + (d.stun_public_addr || '未获取到') + '（有效回包 ' + (d.stun_reply_count || 0) + ' 个 · ' + natLabel + '）',
@@ -1419,14 +1516,15 @@ async function runNetSelfTest() {
       '• 端到端加密信令：' + (d.signaling_online ? '在线（EMQX WSS 已连接）' : '离线 / 重连中'),
       '• 外网中继兜底：' + turnLine
     ];
-    box.style.borderColor = stunOk || d.upnp_public_addr || d.turn_active ? 'rgba(16,185,129,0.4)' : 'rgba(245,158,11,0.45)';
-    box.style.background = stunOk || d.upnp_public_addr || d.turn_active ? 'var(--green-soft)' : 'rgba(245,158,11,0.08)';
+    box.style.borderColor = 'rgba(245,158,11,0.45)';
+    box.style.background = 'rgba(245,158,11,0.08)';
     box.innerHTML = lines.map(l => '<div>' + escapeHtml(l) + '</div>').join('');
     refreshAll(false);
   } catch (e) {
     box.style.borderColor = 'rgba(239,68,68,0.4)';
-    box.textContent = '自检请求异常: ' + String(e);
+    box.textContent = '自检未完成：' + (e.name === 'AbortError' ? '等待宿主响应超时，请重试' : (e.message || '请求失败，请重试'));
   } finally {
+    clearTimeout(timeout);
     btn.disabled = false;
     btn.textContent = '连通性一键自检';
   }
@@ -1450,7 +1548,8 @@ function renderPairedDevices() {
           <div class="client-name">${escapeHtml(d.client_name)}</div>
           <div class="client-sub">已信任 · 免验证码一键直连</div>
         </div>
-        <button class="btn btn-danger-soft" onclick="revokeDevice('${escapeHtml(d.client_id)}')">移除</button>
+        <button type="button" class="btn btn-danger-soft" data-revoke-device="${escapeHtml(d.client_id)}"
+          ${revokingDevices.has(d.client_id) ? 'disabled' : ''}>${revokingDevices.has(d.client_id) ? '正在移除…' : '移除'}</button>
       </div>
     `;
   }).join('');
@@ -1520,6 +1619,8 @@ async function refreshAll(forceThumb) {
       document.getElementById('heroLiveClient').textContent = `已连入：${tel.client_name || 'iPad'}`;
       document.getElementById('heroLiveMetrics').textContent =
         `${tel.fps.toFixed(0)} FPS · ${tel.bitrate_mbps.toFixed(1)} Mbps · ${tel.rtt_ms.toFixed(0)}ms`;
+      const route = tel.transport === 'direct' ? '直连' : tel.transport === 'relay' ? 'TURN 中继' : '线路未识别';
+      document.getElementById('heroLiveRoute').textContent = `会话线路：${route}`;
       document.getElementById('heroEncPill').textContent = `${tel.codec || 'HEVC'} · ${tel.encode_ms.toFixed(1)}ms`;
     } else {
       sideDot.classList.remove('live');
@@ -1528,6 +1629,7 @@ async function refreshAll(forceThumb) {
       connBadge.textContent = '在线待命';
       connBadge.className = 'tag tag-green';
       strip.classList.remove('show');
+      document.getElementById('heroLiveRoute').textContent = '';
       discBtn.style.display = 'none';
       document.getElementById('heroEncPill').textContent = '硬件编码就绪';
     }
@@ -1630,15 +1732,15 @@ async function refreshAll(forceThumb) {
     }
     const turnTag = document.getElementById('turnStatusTag');
     if (turnTag) {
-      if (nh.turn_relay_active && nh.turn_relay_addr) {
+      if ((data.settings.turn_mode || 'off') === 'off') {
+        turnTag.textContent = '已关闭（仅直连）';
+        turnTag.className = 'tag tag-amber';
+      } else if (nh.turn_relay_active && nh.turn_relay_addr) {
         turnTag.textContent = '中继在线 · ' + nh.turn_relay_addr;
         turnTag.className = 'tag tag-green';
-      } else if ((data.settings.turn_mode || 'off') !== 'off') {
+      } else {
         turnTag.textContent = '正在建立中继...';
         turnTag.className = 'tag tag-blue';
-      } else {
-        turnTag.textContent = '未启用（直连优先）';
-        turnTag.className = 'tag tag-amber';
       }
     }
     const idEl = document.getElementById('idFpDesc');
@@ -1653,7 +1755,6 @@ async function refreshAll(forceThumb) {
       : '未检测到虚拟声卡（如 Steam Streaming Speakers / VB-Cable），建议安装以支持电脑静音不外放。';
 
     renderSettings(data);
-    hydrated = true;
   } catch (e) {
     hostIpc('js_err:refreshAll:' + String(e));
   }
@@ -1683,17 +1784,17 @@ function renderSettings(data, reconcile = false) {
     const initHdr = !!s.hdr_enabled && !init444;
     document.getElementById('sHdr10').checked = initHdr;
     document.getElementById('sYuv444').checked = init444;
-    const tMode = s.turn_mode || 'off';
-    if (!hydrated || activeId !== 'sTurnMode') {
+    if (turnDraftRevision === savedTurnRevision) {
+      const tMode = s.turn_mode || 'off';
       document.getElementById('sTurnMode').value = tMode;
       onTurnModeChange(tMode);
+      syncTextInput('sCfKeyId', s.cf_turn_key_id || '');
+      syncTextInput('sTurnUrl', s.turn_server_url || '');
+      syncTextInput('sTurnUser', s.turn_username || '');
     }
-    syncTextInput('sCfKeyId', s.cf_turn_key_id || '');
     document.getElementById('sCfApiToken').placeholder = s.cf_turn_api_token_dpapi_b64
       ? '已硬件加密保存（留空保持不变）'
       : '输入拥有 TURN 管理权限的 API Token';
-    syncTextInput('sTurnUrl', s.turn_server_url || '');
-    syncTextInput('sTurnUser', s.turn_username || '');
     document.getElementById('sTurnPass').placeholder = s.turn_credential_dpapi_b64
       ? '已硬件加密保存（留空保持不变）'
       : '输入 TURN Password';
@@ -1711,11 +1812,17 @@ function renderSettings(data, reconcile = false) {
     document.getElementById('sHostMute').checked = s.host_mute_enabled;
     document.getElementById('sMic').checked = s.mic_passthrough;
     document.getElementById('sFec').checked = s.fec_enabled;
+    const upnpEl = document.getElementById('sUpnp');
+    if (upnpEl) upnpEl.checked = s.upnp_enabled !== false;
     ['off','black','wallpaper'].forEach(m => {
       document.getElementById('pm-' + m).classList.toggle('selected', m === s.privacy_mode);
     });
 }
 
+document.getElementById('pairedGrid').addEventListener('click', event => {
+  const button = event.target.closest('button[data-revoke-device]');
+  if (button && !button.disabled) revokeDevice(button.dataset.revokeDevice);
+});
 refreshAll(true);
 setInterval(() => refreshAll(false), 1200);
 </script>

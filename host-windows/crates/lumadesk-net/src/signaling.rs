@@ -420,9 +420,13 @@ async fn run_emqx_session(
     let mut ping_tick = tokio::time::interval(Duration::from_secs(22));
     ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     ping_tick.tick().await;
+    let mut relay_enabled = turn_mgr.watch_enabled();
 
     loop {
         tokio::select! {
+            _ = relay_enabled.changed() => {
+                ws_tx.send(WsMessage::Binary(build_beacon_pkt()?)).await?;
+            }
             _ = beacon_tick.tick() => {
                 if store.state().settings.signaling_mode == "direct_only" {
                     signaling_online.store(false, Ordering::Relaxed);
