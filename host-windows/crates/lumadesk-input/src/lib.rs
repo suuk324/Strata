@@ -169,13 +169,14 @@ impl InputInjector {
         info.touchFlags = TOUCH_FLAG_NONE;
         info.touchMask = TOUCH_MASK_CONTACTAREA | TOUCH_MASK_ORIENTATION | TOUCH_MASK_PRESSURE;
         info.rcContact = RECT {
-            left: px - 2,
-            top: py - 2,
+            left: (px - 2).max(0),
+            top: (py - 2).max(0),
             right: px + 2,
             bottom: py + 2,
         };
         info.orientation = 90;
-        info.pressure = 32000;
+        // Win32 POINTER_TOUCH_INFO.pressure MUST be in [0, 1024]; values > 1024 fail with ERROR_INVALID_PARAMETER.
+        info.pressure = 512;
         info
     }
 
@@ -262,7 +263,9 @@ impl InputInjector {
 
         if !frame.is_empty() {
             unsafe {
-                let _ = InjectTouchInput(&frame);
+                if let Err(err) = InjectTouchInput(&frame) {
+                    tracing::warn!("InjectTouchInput failed ({} contacts): {err}", frame.len());
+                }
             }
         }
     }

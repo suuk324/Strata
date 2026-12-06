@@ -231,32 +231,24 @@ struct ControlCenterOverlay: View {
         .padding(.vertical, 10)
     }
 
-    // MARK: - Layer 1: Top 5 Quick Shortcuts + 6 UU Standard Category Grid
+    // MARK: - UU-Aligned Layer 1: Top 4 Quick Tiles + Direct Control Mode + Clean Subpage Rows
     private var rootLayer: some View {
-        VStack(spacing: 14) {
-            // 5 Quick Action Buttons (>=44pt hit targets)
-            HStack(spacing: 6) {
-                topQuickButton(
-                    icon: "keyboard",
-                    title: "键盘",
-                    active: activeKeyboardMode != .hidden
+        VStack(alignment: .leading, spacing: 14) {
+            // 1. UU Top 4 Quick Action Tiles: 退出 / 旋转 / 全屏 / 声音
+            HStack(spacing: 8) {
+                uuQuickTile(
+                    icon: "power",
+                    title: "退出",
+                    active: false,
+                    tint: LumaTheme.dangerRed
                 ) {
-                    StrataHaptics.light()
-                    activeSubpage = .keyboard
+                    StrataHaptics.medium()
+                    confirmDisconnect = true
                 }
 
-                topQuickButton(
-                    icon: ControlSubpage.operation.icon,
-                    title: ControlSubpage.operation.rawValue,
-                    active: false
-                ) {
-                    StrataHaptics.selection()
-                    activeSubpage = .operation
-                }
-
-                topQuickButton(
+                uuQuickTile(
                     icon: orientation.isLandscape ? "iphone" : "iphone.landscape",
-                    title: orientation.isLandscape ? "切竖屏" : "切横屏",
+                    title: "旋转",
                     active: false
                 ) {
                     StrataHaptics.light()
@@ -264,95 +256,144 @@ struct ControlCenterOverlay: View {
                     isPresented = false
                 }
 
-                topQuickButton(
-                    icon: "pip.enter",
-                    title: "小窗",
-                    active: false
-                ) {
-                    StrataHaptics.light()
-                    isPresented = false
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                        onTogglePiP()
-                    }
-                }
-
-                topQuickButton(
-                    icon: "camera.viewfinder",
-                    title: "截屏",
-                    active: false
-                ) {
-                    StrataHaptics.light()
-                    isPresented = false
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                        onCaptureScreenshot()
-                    }
-                }
-            }
-
-            // 6 Standard UU Categories (2 x 3)
-            let cols = [GridItem(.flexible(), spacing: 9), GridItem(.flexible(), spacing: 9)]
-            LazyVGrid(columns: cols, spacing: 9) {
-                categoryTile(.operation, detail: controlMode.displayName)
-                categoryTile(.display, detail: "\(Int(selectedBitrateMbps))M · \(selectedFps)Hz")
-                categoryTile(.screen, detail: fillScreen ? "铺满全屏" : "原比例")
-                categoryTile(.keymap, detail: showVirtualGamepad ? "已开启" : "按键/手柄")
-                categoryTile(.audioSecurity, detail: privacyMode == "off" ? (audioMutedLocal ? "已静音" : "声音正常") : "防窥中")
-                categoryTile(.tools, detail: "文件 / 终端")
-            }
-
-            // Optional Virtual Mouse + Audio Mute + Zoom Reset mini strip
-            HStack(spacing: 8) {
-                miniPill(
-                    icon: "computermouse.fill",
-                    title: "虚拟鼠标",
-                    active: appState.preferences.showVirtualMouseButtons
+                uuQuickTile(
+                    icon: fillScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                    title: fillScreen ? "原比例" : "全屏",
+                    active: fillScreen
                 ) {
                     StrataHaptics.selection()
-                    setVirtualMouseEnabled(!appState.preferences.showVirtualMouseButtons)
+                    fillScreen.toggle()
+                    appState.updatePerHostPreference(hostId: host.id) { $0.fillScreen = fillScreen }
                 }
 
-                miniPill(
+                uuQuickTile(
                     icon: audioMutedLocal ? "speaker.slash.fill" : "speaker.wave.2.fill",
-                    title: audioMutedLocal ? "本机已静音" : "电脑声音开",
-                    active: audioMutedLocal
+                    title: audioMutedLocal ? "已静音" : "声音",
+                    active: !audioMutedLocal
                 ) {
                     StrataHaptics.light()
                     audioMutedLocal.toggle()
                     session.setLocalAudioMuted(audioMutedLocal)
                 }
+            }
 
-                if zoomScale > 1.05 {
-                    miniPill(icon: "arrow.down.right.and.arrow.up.left", title: "还原缩放", active: true) {
-                        StrataHaptics.light()
-                        onResetZoom()
-                        isPresented = false
+            // 2. Primary Input Mode (Screen Touch vs Mouse Pointer)
+            sectionLabel("触控与操作方式")
+            HStack(spacing: 8) {
+                visualModeCard(
+                    mode: .directTouch,
+                    subtitle: "点手指下方的位置",
+                    graphic: "hand.tap.fill"
+                )
+                visualModeCard(
+                    mode: .trackpad,
+                    subtitle: "滑动移光标，轻点左键",
+                    graphic: "cursorarrow.motionlines"
+                )
+            }
+
+            // 3. Direct Toggles: Tablet Multi-Touch, Virtual Mouse, View-Only
+            VStack(spacing: 6) {
+                toggleRow("平板触控模式（原生多点）", isOn: Binding(
+                    get: { controlMode == .tabletTouch },
+                    set: { enabled in
+                        StrataHaptics.selection()
+                        controlMode = enabled ? .tabletTouch : .directTouch
+                        appState.updatePerHostPreference(hostId: host.id) { $0.controlModeRaw = controlMode.rawValue }
+                        onNotice(enabled ? "已开启平板原生多点触控（支持最多 10 指）" : "已切回屏幕触控")
                     }
+                ))
+
+                toggleRow("虚拟鼠标", isOn: Binding(
+                    get: { appState.preferences.showVirtualMouseButtons },
+                    set: setVirtualMouseEnabled
+                ))
+
+                toggleRow("仅观看（防误触锁定）", isOn: $viewOnly)
+            }
+
+            // 4. Clean UU Grouped Menu Rows
+            sectionLabel("更多设置与工具")
+            VStack(spacing: 1) {
+                uuMenuRow(icon: "sparkles.tv", title: "画质与帧率", detail: "\(Int(selectedBitrateMbps))M · \(selectedFps)Hz") {
+                    activeSubpage = .display
+                }
+                uuMenuRow(icon: "rectangle.landscape.rotate", title: "屏幕与缩放", detail: zoomScale > 1.05 ? String(format: "%.1fx", zoomScale) : (fillScreen ? "铺满" : "原比例")) {
+                    activeSubpage = .screen
+                }
+                uuMenuRow(icon: "keyboard", title: "键盘与输入法", detail: activeKeyboardMode == .hidden ? "已收起" : "已打开") {
+                    activeSubpage = .keyboard
+                }
+                uuMenuRow(icon: "gamecontroller", title: "按键映射与手柄", detail: showVirtualGamepad ? "已开启" : "未开启") {
+                    activeSubpage = .keymap
+                }
+                uuMenuRow(icon: "shield.lefthalf.filled", title: "声音与防窥安全", detail: privacyMode == "off" ? "正常" : "防窥中") {
+                    activeSubpage = .audioSecurity
+                }
+                uuMenuRow(icon: "folder.fill", title: "文件传输", detail: "收发文件") {
+                    isPresented = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { onOpenFileTransfer() }
+                }
+                uuMenuRow(icon: "wrench.and.screwdriver", title: "更多工具", detail: "小窗 / 截屏 / 终端 / 电源") {
+                    activeSubpage = .tools
                 }
             }
+            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
         }
     }
 
-    private func topQuickButton(icon: String, title: String, active: Bool, action: @escaping () -> Void) -> some View {
+    private func uuQuickTile(icon: String, title: String, active: Bool, tint: Color = LumaTheme.brandBlue, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             VStack(spacing: 5) {
                 Image(systemName: icon)
                     .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(active ? LumaTheme.brandCyan : .white)
-                    .frame(width: 44, height: 44)
-                    .background(
-                        active ? LumaTheme.brandBlue.opacity(0.32) : Color.white.opacity(0.10),
-                        in: Circle()
-                    )
-                    .overlay(
-                        Circle()
-                            .stroke(active ? LumaTheme.brandCyan.opacity(0.5) : Color.white.opacity(0.08), lineWidth: 1)
-                    )
+                    .foregroundStyle(tint == LumaTheme.dangerRed ? Color(red: 1.0, green: 0.45, blue: 0.45) : (active ? LumaTheme.brandCyan : .white))
                 Text(title)
                     .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.9))
+                    .foregroundStyle(.white.opacity(0.92))
                     .lineLimit(1)
             }
             .frame(maxWidth: .infinity)
+            .padding(.vertical, 10)
+            .background(
+                tint == LumaTheme.dangerRed
+                    ? LumaTheme.dangerRed.opacity(0.18)
+                    : (active ? LumaTheme.brandBlue.opacity(0.32) : Color.white.opacity(0.08)),
+                in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .stroke(active ? LumaTheme.brandCyan.opacity(0.45) : Color.white.opacity(0.08), lineWidth: 0.8)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func uuMenuRow(icon: String, title: String, detail: String, action: @escaping () -> Void) -> some View {
+        Button {
+            StrataHaptics.light()
+            withAnimation(.easeInOut(duration: 0.16)) { action() }
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: icon)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(LumaTheme.brandCyan)
+                    .frame(width: 22)
+                Text(title)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white)
+                Spacer()
+                Text(detail)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.white.opacity(0.58))
+                    .lineLimit(1)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.38))
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 11)
+            .background(Color.white.opacity(0.07))
         }
         .buttonStyle(.plain)
     }

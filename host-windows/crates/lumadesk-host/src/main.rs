@@ -1203,40 +1203,8 @@ fn run_app(headless: bool) -> Result<()> {
         .build(&main_window)
         .context("初始化主界面 WebView2 失败")?;
 
-    let pill_window = session_indicator::create(&event_loop, &main_window);
-
-    let mut pill_web_ctx = WebContext::new(Some(webview_data_dir("pill")));
-    let _pill_webview = if let Some(ref pw) = pill_window {
-        let shared_pill = shared.clone();
-        match WebViewBuilder::with_web_context(&mut pill_web_ctx)
-            .with_asynchronous_custom_protocol("lumadesk".into(), move |_id, req, responder| {
-                respond_custom_protocol(&shared_pill, req, responder);
-            })
-            .with_url("lumadesk://localhost/pill")
-            .with_transparent(true)
-            .build(pw)
-        {
-            Ok(wv) => {
-                unsafe {
-                    let hwnd = HWND(pw.hwnd() as *mut core::ffi::c_void);
-                    let pref = DWMWCP_ROUND;
-                    let _ = DwmSetWindowAttribute(
-                        hwnd,
-                        DWMWA_WINDOW_CORNER_PREFERENCE,
-                        &pref as *const _ as *const core::ffi::c_void,
-                        std::mem::size_of_val(&pref) as u32,
-                    );
-                }
-                Some(wv)
-            }
-            Err(e) => {
-                warn!("Status pill WebView2 init skipped: {e}");
-                None
-            }
-        }
-    } else {
-        None
-    };
+    // Never spawn a floating overlay/pill window on the Windows desktop during remote sessions.
+    // Connection state and one-click disconnect remain available in the system tray and main window.
 
     info!("LumaDesk Desktop GUI initialized and visible.");
 
@@ -1262,7 +1230,7 @@ fn run_app(headless: bool) -> Result<()> {
     let mut tray_disconnect_pending = false;
 
     event_loop.run(move |event, _, control_flow| {
-        let _ = (&tray_icon, &_main_webview, &_pill_webview, &_instance_guard);
+        let _ = (&tray_icon, &_main_webview, &_instance_guard);
         *control_flow = ControlFlow::Wait;
         let update_tray = |connected, pending, failed| {
             let (tip, label) = tray_session_text(connected, pending, failed);
@@ -1353,11 +1321,6 @@ fn run_app(headless: bool) -> Result<()> {
                 AppEvent::SyncSessionStatus => {
                     let connected = srv_ev.store.telemetry().connected;
                     update_tray(connected, tray_disconnect_pending, false);
-                    if _pill_webview.is_some() {
-                        if let Some(ref pw) = pill_window {
-                            session_indicator::set_connected(pw, connected);
-                        }
-                    }
                 }
             },
             Event::WindowEvent {

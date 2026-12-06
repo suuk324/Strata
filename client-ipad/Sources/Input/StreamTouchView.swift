@@ -594,7 +594,7 @@ final class StreamMTKContainerView: UIView, UIGestureRecognizerDelegate, UIPenci
     }
 
     @objc private func handleHover(_ gr: UIHoverGestureRecognizer) {
-        guard controlMode != .gameMouse, !viewOnly else { return }
+        guard controlMode != .gameMouse, controlMode != .tabletTouch, !viewOnly else { return }
         let pt = gr.location(in: self)
         let norm = normalizedPoint(for: pt)
         session.sendInput([.mouseMoveAbs(xNorm: norm.x, yNorm: norm.y)])
@@ -908,7 +908,7 @@ final class StreamMTKContainerView: UIView, UIGestureRecognizerDelegate, UIPenci
         switch controlMode {
         case .directTouch:
             if touchPhase == .rightClickFired { return }
-            if touchPhase == .pending && touchMovedDist > 8 {
+            if touchPhase == .pending && touchMovedDist > 5 {
                 cancelLongPressTimers()
                 touchPhase = .draggingLeft
                 let startNorm = normalizedPoint(for: activeTouchStartPt)
@@ -974,7 +974,7 @@ final class StreamMTKContainerView: UIView, UIGestureRecognizerDelegate, UIPenci
             session.sendInput([.mouseButton(button: 1, down: false)])
             lastTapEndTime = 0
         case .pending:
-            if dt < 0.35 && touchMovedDist < 12 {
+            if dt < 0.40 && touchMovedDist < 14 {
                 if controlMode == .directTouch {
                     let pt = touches.first?.location(in: self) ?? activeTouchStartPt
                     let norm = normalizedPoint(for: pt)

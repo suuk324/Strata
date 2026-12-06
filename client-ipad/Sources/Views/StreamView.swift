@@ -162,7 +162,17 @@ struct StreamView: View {
                         position: $virtualMousePosition,
                         bounds: geo.size,
                         safeInsets: safeInsets,
+                        pointerSensitivity: appState.preferences.pointerSensitivity,
+                        naturalScrolling: appState.preferences.naturalScrolling,
                         onMouseEvent: session.sendInput,
+                        onPositionCommit: { pos in
+                            guard geo.size.width > 1, geo.size.height > 1 else { return }
+                            let nx = max(0.05, min(0.95, Double(pos.x / geo.size.width)))
+                            let ny = max(0.08, min(0.92, Double(pos.y / geo.size.height)))
+                            virtualMouseNorm = CGPoint(x: nx, y: ny)
+                            UserDefaults.standard.set(nx, forKey: "strata_vmouse_nx")
+                            UserDefaults.standard.set(ny, forKey: "strata_vmouse_ny")
+                        },
                         onClose: {
                             appState.preferences.showVirtualMouseButtons = false
                             appState.savePreferences()
@@ -172,20 +182,11 @@ struct StreamView: View {
                         if !virtualMousePositioned {
                             virtualMousePositioned = true
                             virtualMousePosition = CGPoint(
-                                x: max(84, min(geo.size.width - 84, geo.size.width * virtualMouseNorm.x)),
-                                y: max(88, min(geo.size.height - (isIphonePortrait ? 156 : 96), geo.size.height * virtualMouseNorm.y))
+                                x: max(92, min(geo.size.width - 92, geo.size.width * virtualMouseNorm.x)),
+                                y: max(112, min(geo.size.height - (isIphonePortrait ? 180 : 112), geo.size.height * virtualMouseNorm.y))
                             )
                         }
                     }
-                    .onChange(of: virtualMousePosition) { pos in
-                        guard geo.size.width > 1, geo.size.height > 1 else { return }
-                        let nx = max(0.05, min(0.95, Double(pos.x / geo.size.width)))
-                        let ny = max(0.08, min(0.92, Double(pos.y / geo.size.height)))
-                        virtualMouseNorm = CGPoint(x: nx, y: ny)
-                        UserDefaults.standard.set(nx, forKey: "strata_vmouse_nx")
-                        UserDefaults.standard.set(ny, forKey: "strata_vmouse_ny")
-                    }
-                    .id(orientation.isLandscape)
                     .zIndex(12)
                 }
 
@@ -815,7 +816,7 @@ struct StreamView: View {
             } else {
                 VStack(spacing: 6) {
                     railButton(icon: "hand.point.up.left", title: "操作", active: controlMode == .tabletTouch) {
-                        openControlCenter(.operation)
+                        openControlCenter(nil)
                     }
                     railButton(icon: "keyboard", title: "键盘", active: activeKeyboardMode != .hidden) {
                         openControlCenter(.keyboard)

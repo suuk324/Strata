@@ -474,75 +474,43 @@ struct HomeView: View {
                     let filteredSaved = appState.savedHosts.filter {
                         searchText.isEmpty || $0.name.localizedCaseInsensitiveContains(searchText)
                     }
+                    let onlineHosts = filteredSaved.filter { h in
+                        discovery.discoveredHosts.contains(where: { $0.id == h.id })
+                    }
+                    let offlineHosts = filteredSaved.filter { h in
+                        !discovery.discoveredHosts.contains(where: { $0.id == h.id })
+                    }
 
                     if filteredSaved.isEmpty && unboundNearby.isEmpty {
                         emptyDeviceHero
                     } else if !filteredSaved.isEmpty {
-                        HStack {
-                            Text("我的电脑")
-                                .font(.system(size: 16, weight: .bold))
-                            Spacer()
-                            Text("\(filteredSaved.count) 台设备")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                        if !onlineHosts.isEmpty {
+                            HStack {
+                                HStack(spacing: 6) {
+                                    Circle().fill(LumaTheme.onlineGreen).frame(width: 7, height: 7)
+                                    Text("在线设备")
+                                        .font(.system(size: 15, weight: .bold))
+                                }
+                                Spacer()
+                                Text("\(onlineHosts.count) 台")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            deviceCardGrid(hosts: onlineHosts, columns: columns)
                         }
 
-                        LazyVGrid(columns: columns, spacing: 18) {
-                            ForEach(filteredSaved) { host in
-                                let liveLan = discovery.discoveredHosts.first(where: { $0.id == host.id })
-                                let effectiveHost = mergeLiveHost(saved: host, live: liveLan)
-                                let isOnline = (liveLan != nil)
-                                let badge = isOnline
-                                    ? "局域网在线"
-                                    : (effectiveHost.isIpv6 ? "公网 IPv6" : "等待唤醒")
-
-                                DeviceCardView(
-                                    title: effectiveHost.name,
-                                    subtitle: "\(effectiveHost.gpuName) · \(effectiveHost.resolutionText ?? "高清桌面")",
-                                    deviceCode: effectiveHost.deviceCode,
-                                    routeBadge: badge,
-                                    isLanOnline: isOnline,
-                                    hasMac: effectiveHost.macAddress != nil,
-                                    thumbnailB64: effectiveHost.thumbnailJpegB64,
-                                    onConnect: {
-                                        appState.upsertHost(effectiveHost)
-                                        appState.launchHost(effectiveHost, panel: .desktop)
-                                    },
-                                    onOpenDetail: {
-                                        detailHost = effectiveHost
-                                    },
-                                    onFiles: {
-                                        appState.upsertHost(effectiveHost)
-                                        appState.launchHost(effectiveHost, panel: .files)
-                                    },
-                                    onTerminal: {
-                                        appState.upsertHost(effectiveHost)
-                                        appState.launchHost(effectiveHost, panel: .terminal)
-                                    },
-                                    onWakeOnLan: {
-                                        if let mac = effectiveHost.macAddress, !mac.isEmpty {
-                                            WolSender.sendMagicPacket(macString: mac, lastKnownIp: effectiveHost.hostIp) { _, msg in
-                                                showToast(msg)
-                                            }
-                                        } else {
-                                            macText = ""
-                                            macTarget = effectiveHost
-                                        }
-                                    },
-                                    onRename: {
-                                        renameText = effectiveHost.name
-                                        renameTarget = effectiveHost
-                                    },
-                                    onEditMac: {
-                                        macText = effectiveHost.macAddress ?? ""
-                                        macTarget = effectiveHost
-                                    },
-                                    onDelete: {
-                                        appState.removeHost(id: host.id)
-                                        showToast("已移除「\(host.name)」")
-                                    }
-                                )
+                        if !offlineHosts.isEmpty {
+                            HStack {
+                                Text(onlineHosts.isEmpty ? "我的设备" : "已绑定 / 离线设备")
+                                    .font(.system(size: 15, weight: .bold))
+                                    .foregroundStyle(onlineHosts.isEmpty ? .primary : .secondary)
+                                Spacer()
+                                Text("\(offlineHosts.count) 台")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                             }
+                            .padding(.top, onlineHosts.isEmpty ? 0 : 6)
+                            deviceCardGrid(hosts: offlineHosts, columns: columns)
                         }
                     }
                 }
@@ -551,6 +519,66 @@ struct HomeView: View {
             .background(LumaTheme.canvas(scheme))
             .navigationTitle(isCompact ? "叠境" : "")
             .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+
+    private func deviceCardGrid(hosts: [SavedHost], columns: [GridItem]) -> some View {
+        LazyVGrid(columns: columns, spacing: 14) {
+            ForEach(hosts) { host in
+                let liveLan = discovery.discoveredHosts.first(where: { $0.id == host.id })
+                let effectiveHost = mergeLiveHost(saved: host, live: liveLan)
+                let isOnline = (liveLan != nil)
+                let badge = isOnline
+                    ? "局域网直连"
+                    : (effectiveHost.isIpv6 ? "公网 IPv6" : "等待唤醒")
+
+                DeviceCardView(
+                    title: effectiveHost.name,
+                    subtitle: "\(effectiveHost.gpuName) · \(effectiveHost.resolutionText ?? "高清桌面")",
+                    deviceCode: effectiveHost.deviceCode,
+                    routeBadge: badge,
+                    isLanOnline: isOnline,
+                    hasMac: effectiveHost.macAddress != nil,
+                    thumbnailB64: effectiveHost.thumbnailJpegB64,
+                    onConnect: {
+                        appState.upsertHost(effectiveHost)
+                        appState.launchHost(effectiveHost, panel: .desktop)
+                    },
+                    onOpenDetail: {
+                        detailHost = effectiveHost
+                    },
+                    onFiles: {
+                        appState.upsertHost(effectiveHost)
+                        appState.launchHost(effectiveHost, panel: .files)
+                    },
+                    onTerminal: {
+                        appState.upsertHost(effectiveHost)
+                        appState.launchHost(effectiveHost, panel: .terminal)
+                    },
+                    onWakeOnLan: {
+                        if let mac = effectiveHost.macAddress, !mac.isEmpty {
+                            WolSender.sendMagicPacket(macString: mac, lastKnownIp: effectiveHost.hostIp) { _, msg in
+                                showToast(msg)
+                            }
+                        } else {
+                            macText = ""
+                            macTarget = effectiveHost
+                        }
+                    },
+                    onRename: {
+                        renameText = effectiveHost.name
+                        renameTarget = effectiveHost
+                    },
+                    onEditMac: {
+                        macText = effectiveHost.macAddress ?? ""
+                        macTarget = effectiveHost
+                    },
+                    onDelete: {
+                        appState.removeHost(id: host.id)
+                        showToast("已移除「\(host.name)」")
+                    }
+                )
+            }
         }
     }
 
