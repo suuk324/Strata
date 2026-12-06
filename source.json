@@ -15,11 +15,20 @@
       "tintColor": "#007AFF",
       "versions": [
         {
+          "version": "2.9.0",
+          "buildVersion": "11",
+          "date": "2026-12-06T02:25:00Z",
+          "localizedDescription": "Strata 叠境 v2.9.0（弱网优化与双端体验稳定性大升级）— 新增 ARQ 动态 RTO 与 SACK 快速重传、文件传输向视频/弱网动态让带宽、TURN 中继稳健起步码率与动态 FEC、弱网 Opus 音频冗余防断音；合并 Windows 严格点透被控提示、文件下载提速近 20 倍、自检/中继开关/撤销设备/退出收尾全面修复；iOS 端首帧渲染才判定连接成功、直连卡首帧单次中继兜底、仅观看全链路拦输入、画中画返回保护、显示桌面/任务视图快捷动作、黑边防误触、虚拟鼠标跨转屏归一化记忆及外网已验证闭环。",
+          "downloadURL": "https://github.com/suuk324/Strata/releases/download/v2.9.0/Strata.ipa",
+          "size": 4385709,
+          "minOSVersion": "16.0"
+        },
+        {
           "version": "2.8.0",
           "buildVersion": "10",
           "date": "2026-12-04T09:30:00Z",
           "localizedDescription": "Strata 叠境 v2.8.0（全网必通连通性重构）— 彻底解决 Windows 代理 TUN 网卡劫持导致的外网无法直连：采用 IPv4/IPv6 双栈分离绑定并在存在 TUN 代理时自动通过 IP_UNICAST_IF 将公网 STUN 与打洞锁定物理网卡直出；新增纯 Rust UPnP-IGD 自动端口映射、3 秒高频双向打洞（含对称 NAT 生日悖论端口预测）、iOS 0.20s×18 轮极速重发与实时路线探测明细、电脑端「连通性一键自检」，以及 UDP 受限自动回落 TURN-over-TLS 443。",
-          "downloadURL": "https://github.com/suuk324/Strata/releases/latest/download/Strata.ipa",
+          "downloadURL": "https://github.com/suuk324/Strata/releases/download/v2.8.0/Strata.ipa",
           "size": 4335830,
           "minOSVersion": "16.0"
         },
