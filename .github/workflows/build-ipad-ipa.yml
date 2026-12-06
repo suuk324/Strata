@@ -61,7 +61,7 @@ jobs:
       - name: Gate 5 — Verify the arm64 executable and compiled assets
         working-directory: client-ipad
         run: |
-          xcrun lipo -verify_arch arm64 "$APP_DIR/Strata"
+          xcrun lipo "$APP_DIR/Strata" -verify_arch arm64
           test -s "$APP_DIR/default.metallib"
           test -s "$APP_DIR/Assets.car"
 
