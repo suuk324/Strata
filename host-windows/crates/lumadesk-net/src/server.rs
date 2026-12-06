@@ -27,7 +27,7 @@ use lumadesk_proto::audio_codec::encode_stereo_packet;
 use lumadesk_proto::control::{
     decode_control_payload, encode_control_payload, AudioControlMsg, AuthRequest, AuthResponse,
     ClientHello, ClipboardSync, ControlMsgType, CursorShapeMsg, FileChunkMsg, FileCompleteMsg,
-    FileDownloadReq, FileListReq, FileUploadInit, HostCapabilities, ImageClipboardSync, PingPong,
+    FileDownloadReq, FileListReq, FileUploadInit, HostCapabilities, HostStateSync, ImageClipboardSync, PingPong,
     PowerActionMsg, PrivacyModeMsg, ServerHello, StartStreamRequest, StatsReport,
     StreamStartedResponse, TerminalDataMsg, TerminalOpenMsg, TerminalResizeMsg, ThumbnailResponse,
     UpdateStreamConfig,
@@ -185,6 +185,7 @@ impl FrameRecovery {
 
 struct PendingSession {
     via_turn: bool,
+    supports_host_state_sync: bool,
     session_id: u32,
     client_id: String,
     client_name: String,
@@ -213,6 +214,7 @@ fn sha256_bytes(data: &[u8]) -> [u8; 32] {
 
 struct ActiveSession {
     via_turn: bool,
+    supports_host_state_sync: bool,
     session_id: u32,
     client_id: String,
     client_name: String,
@@ -281,6 +283,8 @@ pub struct HostServer {
     turn_shutdown: Mutex<Option<mpsc::Sender<std::sync::mpsc::Sender<bool>>>>,
     shutting_down: AtomicBool,
     session_command_tx: Mutex<Option<mpsc::Sender<SessionCommand>>>,
+    host_state_changed: Notify,
+    host_mute_failure: Mutex<Option<String>>,
     #[cfg(test)]
     input_release_observer: Mutex<Option<mpsc::UnboundedSender<()>>>,
     #[cfg(test)]
@@ -341,6 +345,8 @@ impl HostServer {
             turn_shutdown: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
             session_command_tx: Mutex::new(None),
+            host_state_changed: Notify::new(),
+            host_mute_failure: Mutex::new(None),
             #[cfg(test)]
             input_release_observer: Mutex::new(None),
             #[cfg(test)]
@@ -351,6 +357,15 @@ impl HostServer {
 
     pub fn live_turn_relay_addr(&self) -> Option<String> {
         self.turn_mgr.active_relayed_addr()
+    }
+
+    pub fn notify_host_state_changed(&self) {
+        self.host_state_changed.notify_one();
+    }
+
+    pub fn report_host_mute_failure(&self, error: String) {
+        *self.host_mute_failure.lock().unwrap() = Some(error);
+        self.notify_host_state_changed();
     }
 
     pub fn is_turn_relay_active(&self) -> bool {
@@ -625,6 +640,16 @@ impl HostServer {
 
         loop {
             tokio::select! {
+                _ = self.host_state_changed.notified() => {
+                    let failure = self.host_mute_failure.lock().unwrap().take();
+                    if let Some(sess) = active_session.as_ref() {
+                        if let Some(error) = failure {
+                            queue_host_mute_failure(sess, error);
+                        }
+                        queue_host_state(sess, &self.store);
+                        flush_active_arq(sess, &udp_socket, &self.turn_mgr).await;
+                    }
+                }
                 Some(command) = session_commands.recv() => {
                     match command {
                         SessionCommand::Disconnect(request) => {
@@ -891,6 +916,8 @@ impl HostServer {
                                     if let Some(observer) = self.paired_media_session.lock().unwrap().take() {
                                         let _ = observer.send(promoted.clone());
                                     }
+                                    queue_host_state(&promoted, &self.store);
+                                    flush_active_arq(&promoted, &udp_socket, &self.turn_mgr).await;
                                     active_session = Some(promoted);
                                 }
                             }
@@ -1047,6 +1074,7 @@ impl HostServer {
                 client_id: client_hello.client_id,
                 client_name: client_hello.client_name,
                 platform: client_hello.platform,
+                supports_host_state_sync: client_hello.supports_host_state_sync,
                 client_eph_b64: client_hello.ephemeral_pubkey_b64,
                 cached_server_hello_pkt: pkt,
                 peer,
@@ -1317,6 +1345,7 @@ impl HostServer {
         }
 
         let session = Arc::new(ActiveSession {
+            supports_host_state_sync: pend.supports_host_state_sync,
             via_turn,
             session_id,
             client_id: pend.client_id,
@@ -2025,9 +2054,12 @@ impl HostServer {
                     self.store.update_settings(st);
                     apply_privacy_mode(&pm.mode);
                 }
+                queue_host_state(sess, &self.store);
             }
             ControlMsgType::AudioControlUpdate => {
-                if let Ok(ac) = serde_json::from_slice::<AudioControlMsg>(mbody) {
+                if !self.store.settings().allow_input_control {
+                    queue_control_disabled(sess);
+                } else if let Ok(ac) = serde_json::from_slice::<AudioControlMsg>(mbody) {
                     let mut st = self.store.state().settings;
                     if let Some(stream_audio) = ac.stream_audio {
                         st.audio_enabled = stream_audio;
@@ -2037,6 +2069,9 @@ impl HostServer {
                         if mute_host {
                             if let Err(e) = lumadesk_audio::mute::enable_host_mute() {
                                 warn!("Host mute enable failed: {e}");
+                                lumadesk_audio::mute::restore_original_audio_endpoint();
+                                st.host_mute_enabled = false;
+                                queue_host_mute_failure(sess, e.to_string());
                             }
                         } else {
                             lumadesk_audio::mute::restore_original_audio_endpoint();
@@ -2044,6 +2079,7 @@ impl HostServer {
                     }
                     self.store.update_settings(st);
                 }
+                queue_host_state(sess, &self.store);
             }
             ControlMsgType::SendCtrlAltDel => {
                 if !self.store.state().settings.allow_input_control {
@@ -2391,6 +2427,36 @@ fn queue_stream_error(sess: &ActiveSession, message: &str) {
     let notice = lumadesk_proto::control::HostNoticeMsg {
         code: "ERR_STREAM".into(),
         message: message.into(),
+    };
+    if let Ok(payload) = encode_control_payload(ControlMsgType::HostNotice, &notice) {
+        sess.arq_control.lock().unwrap().queue_message(&payload);
+    }
+}
+
+fn queue_host_state(sess: &ActiveSession, store: &HostStateStore) {
+    if !sess.supports_host_state_sync {
+        return;
+    }
+    let settings = store.settings();
+    let mic = probe_virtual_mic_status(Some(&settings.mic_target_device_id));
+    let state = HostStateSync {
+        privacy_mode: settings.privacy_mode,
+        host_mute_enabled: settings.host_mute_enabled,
+        audio_enabled: settings.audio_enabled,
+        allow_input_control: settings.allow_input_control,
+        mic_passthrough: settings.mic_passthrough,
+        virtual_mic_ready: settings.mic_passthrough && mic.ready,
+        virtual_mic_name: mic.capture_device_name.or(mic.render_device_name),
+    };
+    if let Ok(payload) = encode_control_payload(ControlMsgType::HostStateSync, &state) {
+        sess.arq_control.lock().unwrap().queue_message(&payload);
+    }
+}
+
+fn queue_host_mute_failure(sess: &ActiveSession, message: String) {
+    let notice = lumadesk_proto::control::HostNoticeMsg {
+        code: "host_mute_failed".into(),
+        message,
     };
     if let Ok(payload) = encode_control_payload(ControlMsgType::HostNotice, &notice) {
         sess.arq_control.lock().unwrap().queue_message(&payload);
@@ -2887,7 +2953,15 @@ fn start_stream_pipeline(
         apply_privacy_mode(&st_settings.privacy_mode);
     }
     if st_settings.host_mute_enabled {
-        let _ = lumadesk_audio::mute::enable_host_mute();
+        if let Err(error) = lumadesk_audio::mute::enable_host_mute() {
+            warn!("Host mute enable failed: {error}");
+            lumadesk_audio::mute::restore_original_audio_endpoint();
+            let mut settings = store.settings();
+            settings.host_mute_enabled = false;
+            store.update_settings(settings);
+            queue_host_mute_failure(&sess, error.to_string());
+            queue_host_state(&sess, &store);
+        }
     }
     handle.audio_capturer = start_audio_capture();
     let audio_codec_str = if handle.audio_capturer.is_some() {

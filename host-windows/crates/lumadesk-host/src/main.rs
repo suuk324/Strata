@@ -60,7 +60,6 @@ impl SingleInstanceGuard {
 
 struct UiShared {
     server: Arc<HostServer>,
-    virtual_audio_sink: Option<String>,
     thumb_bytes: Mutex<Vec<u8>>,
     snapshot: Mutex<Option<HostRuntimeSnapshot>>,
     firewall_rule_ok: AtomicBool,
@@ -216,7 +215,7 @@ fn build_snapshot(shared: &UiShared) -> HostRuntimeSnapshot {
     let mut network_health = evaluate_network_health(
         &inv,
         server.bonjour_active.load(Ordering::Relaxed),
-        shared.virtual_audio_sink.clone(),
+        detect_virtual_audio_sink(),
         server.live_stun_public_addr(),
         server.live_nat_type(),
         server.signaling_online.load(Ordering::Relaxed),
@@ -376,7 +375,13 @@ fn handle_custom_protocol(
                     && server.store.telemetry().connected
                 {
                     if settings.host_mute_enabled {
-                        let _ = lumadesk_audio::mute::enable_host_mute();
+                        if let Err(error) = lumadesk_audio::mute::enable_host_mute() {
+                            lumadesk_audio::mute::restore_original_audio_endpoint();
+                            let mut current = server.store.settings();
+                            current.host_mute_enabled = false;
+                            server.store.update_settings(current);
+                            server.report_host_mute_failure(error.to_string());
+                        }
                     } else {
                         lumadesk_audio::mute::restore_original_audio_endpoint();
                     }
@@ -396,6 +401,7 @@ fn handle_custom_protocol(
                 }
                 let s_bg = shared.clone();
                 std::thread::spawn(move || s_bg.refresh_snapshot_now());
+                server.notify_host_state_changed();
                 build_resp(200, "application/json; charset=utf-8", b"{\"ok\":true}".to_vec())
               }
               Err(err) => {
@@ -468,6 +474,7 @@ fn handle_custom_protocol(
             }
             let next_mode = st.privacy_mode.clone();
             server.store.update_settings(st);
+            server.notify_host_state_changed();
             shared.refresh_snapshot_now();
             let body = serde_json::json!({ "ok": true, "privacy_mode": next_mode }).to_string();
             build_resp(200, "application/json; charset=utf-8", body.into_bytes())
@@ -477,6 +484,7 @@ fn handle_custom_protocol(
             st.allow_input_control = !st.allow_input_control;
             let allow = st.allow_input_control;
             server.store.update_settings(st);
+            server.notify_host_state_changed();
             shared.refresh_snapshot_now();
             let body = serde_json::json!({ "ok": true, "allow_input_control": allow }).to_string();
             build_resp(200, "application/json; charset=utf-8", body.into_bytes())
@@ -518,7 +526,7 @@ fn handle_custom_protocol(
             let health = evaluate_network_health(
                 &inv,
                 server.bonjour_active.load(Ordering::Relaxed),
-                shared.virtual_audio_sink.clone(),
+                detect_virtual_audio_sink(),
                 server.live_stun_public_addr(),
                 server.live_nat_type(),
                 server.signaling_online.load(Ordering::Relaxed),
@@ -1066,11 +1074,9 @@ fn run_app(headless: bool) -> Result<()> {
 
     let store = HostStateStore::load_or_create(config_file_path());
     let server = Arc::new(HostServer::new(store));
-    let virtual_audio_sink = detect_virtual_audio_sink();
 
     let shared = Arc::new(UiShared {
         server: server.clone(),
-        virtual_audio_sink,
         thumb_bytes: Mutex::new(Vec::new()),
         snapshot: Mutex::new(None),
         firewall_rule_ok: AtomicBool::new(true),
@@ -1467,7 +1473,6 @@ mod turn_status_tests {
         );
         let shared = Arc::new(UiShared {
             server,
-            virtual_audio_sink: None,
             thumb_bytes: Mutex::new(Vec::new()),
             snapshot: Mutex::new(None),
             firewall_rule_ok: AtomicBool::new(false),

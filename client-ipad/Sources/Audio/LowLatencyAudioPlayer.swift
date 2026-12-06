@@ -10,13 +10,15 @@ import Foundation
 /// - Adaptive 15ms–60ms Jitter Buffer with 2ms cosine fade-out on overrun drops and exponential
 ///   tail-decay PLC on underrun so packet loss never causes harsh pops/clicks.
 final class LowLatencyAudioPlayer {
-    private let engine = AVAudioEngine()
-    private let playerNode = AVAudioPlayerNode()
+    private var engine = AVAudioEngine()
+    private var playerNode = AVAudioPlayerNode()
     private let pcmFormat: AVAudioFormat
     private var opusFormat: AVAudioFormat?
     private var opusConverter: AVAudioConverter?
     private var isStarted = false
     private var shouldBePlaying = false
+    private var playbackMuted = false
+    private var interrupted = false
     private var lastAllowMic = false
     private let queue = DispatchQueue(label: "com.lumadesk.audio", qos: .userInteractive)
     private var scheduledCount = 0
@@ -31,8 +33,7 @@ final class LowLatencyAudioPlayer {
             channels: 2,
             interleaved: false
         )!
-        engine.attach(playerNode)
-        engine.connect(playerNode, to: engine.mainMixerNode, format: pcmFormat)
+        connectPlaybackNode()
         setupOpusDecoder()
         registerAudioSessionObservers()
     }
@@ -41,7 +42,9 @@ final class LowLatencyAudioPlayer {
     private var lastAudioFrameId: UInt32?
     private var lastPacketSamples: Int = 480
     private var micUplinkEnabled = false
-    private var micInputInstalled = false
+    private weak var tappedInput: AVAudioInputNode?
+    private let micLock = NSLock()
+    private var micTapGeneration: UInt64 = 0
     private var micConverter: AVAudioConverter?
     private var micSampleAccum: [Int16] = []
     private var onMicAudioChunk: ((Data, UInt16, Float) -> Void)?
@@ -80,38 +83,67 @@ final class LowLatencyAudioPlayer {
         case .began:
             queue.async { [weak self] in
                 guard let self = self else { return }
-                self.playerNode.pause()
-                self.engine.pause()
+                self.interrupted = true
+                self.removeMicTapOnQueue()
+                self.resetPlaybackQueue()
+                self.engine.stop()
                 self.isStarted = false
             }
         case .ended:
-            ensureRunningIfNeeded()
+            queue.async { [weak self] in
+                guard let self = self else { return }
+                self.interrupted = false
+                self.restartOnQueue()
+            }
         @unknown default:
             break
         }
     }
 
     @objc private func handleRouteChange(_ note: Notification) {
-        ensureRunningIfNeeded()
+        guard let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+              let reason = AVAudioSession.RouteChangeReason(rawValue: raw),
+              reason == .newDeviceAvailable || reason == .oldDeviceUnavailable
+                  || reason == .routeConfigurationChange || reason == .override else { return }
+        queue.async { [weak self] in self?.restartOnQueue() }
     }
 
     @objc private func handleMediaServicesReset() {
         queue.async { [weak self] in
             guard let self = self else { return }
-            self.isStarted = false
+            self.removeMicTapOnQueue()
             self.resetPlaybackQueue()
+            self.engine.stop()
+            self.engine = AVAudioEngine()
+            self.playerNode = AVAudioPlayerNode()
+            self.connectPlaybackNode()
+            self.isStarted = false
+            self.interrupted = false
             self.setupOpusDecoder()
+            self.restartOnQueue()
         }
-        ensureRunningIfNeeded()
+    }
+
+    private func connectPlaybackNode() {
+        engine.attach(playerNode)
+        engine.connect(playerNode, to: engine.mainMixerNode, format: pcmFormat)
+        playerNode.volume = playbackMuted ? 0 : 1
+    }
+
+    private func restartOnQueue() {
+        guard shouldBePlaying, !interrupted else { return }
+        removeMicTapOnQueue()
+        resetPlaybackQueue()
+        engine.stop()
+        isStarted = false
+        startInternalOnQueue(allowMicPassthrough: lastAllowMic)
     }
 
     func ensureRunningIfNeeded() {
         queue.async { [weak self] in
             guard let self = self, self.shouldBePlaying else { return }
             if !self.engine.isRunning || !self.playerNode.isPlaying || !self.isStarted {
-                self.isStarted = false
-                self.resetPlaybackQueue()
-                self.startInternalOnQueue(allowMicPassthrough: self.lastAllowMic)
+                self.restartOnQueue()
             }
         }
     }
@@ -152,39 +184,38 @@ final class LowLatencyAudioPlayer {
     func start(allowMicPassthrough: Bool = false) {
         queue.async { [weak self] in
             guard let self = self else { return }
+            let needsRestart = self.lastAllowMic != allowMicPassthrough || !self.isStarted || !self.engine.isRunning
             self.shouldBePlaying = true
             self.lastAllowMic = allowMicPassthrough
-            if !allowMicPassthrough {
-                self.removeMicTapOnQueue()
+            if needsRestart {
+                self.restartOnQueue()
+            } else if allowMicPassthrough && self.micUplinkEnabled {
+                self.installMicTapOnQueue()
             }
-            guard !self.isStarted || !self.engine.isRunning else {
-                if allowMicPassthrough { self.installMicTapOnQueue() }
-                return
-            }
-            self.startInternalOnQueue(allowMicPassthrough: allowMicPassthrough)
         }
     }
 
-    /// Opt-in 48kHz stereo 4:1 IMA-ADPCM voice mic capture (~10ms = 485B/pkt = 388kbps, with hardware AEC).
-    /// Automatically restores pure `.playback` A2DP 48kHz stereo when turned off.
+    func setPlaybackMuted(_ muted: Bool) {
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            self.playbackMuted = muted
+            self.playerNode.volume = muted ? 0 : 1
+            self.resetPlaybackQueue()
+            if self.isStarted { self.playerNode.play() }
+        }
+    }
+
     func setMicUplinkEnabled(_ enabled: Bool, onChunk: ((Data, UInt16, Float) -> Void)?) {
         queue.async { [weak self] in
             guard let self = self else { return }
             self.micUplinkEnabled = enabled
+            self.removeMicTapOnQueue()
+            self.micLock.lock()
             self.onMicAudioChunk = enabled ? onChunk : nil
-            self.micSampleAccum.removeAll(keepingCapacity: true)
+            self.micLock.unlock()
             self.lastAllowMic = enabled
-            if self.shouldBePlaying {
-                self.removeMicTapOnQueue()
-                self.playerNode.stop()
-                self.engine.stop()
-                self.isStarted = false
-                self.startInternalOnQueue(allowMicPassthrough: enabled)
-            } else if enabled {
-                // Allow mic uplink even if user muted remote playback audio
-                self.shouldBePlaying = true
-                self.startInternalOnQueue(allowMicPassthrough: true)
-            }
+            if enabled { self.shouldBePlaying = true }
+            self.restartOnQueue()
         }
     }
 
@@ -195,7 +226,7 @@ final class LowLatencyAudioPlayer {
             try? session.setCategory(
                 .playAndRecord,
                 mode: .voiceChat,
-                options: [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP]
+                options: [.mixWithOthers, .defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
             )
             try? engine.inputNode.setVoiceProcessingEnabled(true)
         } else {
@@ -219,7 +250,7 @@ final class LowLatencyAudioPlayer {
     }
 
     private func installMicTapOnQueue() {
-        guard !micInputInstalled else { return }
+        guard tappedInput == nil else { return }
         let input = engine.inputNode
         let hwFormat = input.outputFormat(forBus: 0)
         guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else { return }
@@ -229,11 +260,19 @@ final class LowLatencyAudioPlayer {
             channels: 2,
             interleaved: true
         ) else { return }
-        micConverter = AVAudioConverter(from: hwFormat, to: targetFmt)
+        guard let converter = AVAudioConverter(from: hwFormat, to: targetFmt) else { return }
+        micLock.lock()
+        micConverter = converter
         micSampleAccum.removeAll(keepingCapacity: true)
-        micInputInstalled = true
-        input.installTap(onBus: 0, bufferSize: 960, format: hwFormat) { [weak self] buf, _ in
-            guard let self = self, self.micUplinkEnabled, let conv = self.micConverter else { return }
+        micTapGeneration &+= 1
+        let generation = micTapGeneration
+        micLock.unlock()
+        tappedInput = input
+        input.installTap(onBus: 0, bufferSize: 960, format: nil) { [weak self] buf, _ in
+            guard let self = self, buf.format == hwFormat else { return }
+            self.micLock.lock()
+            defer { self.micLock.unlock() }
+            guard self.micTapGeneration == generation, let conv = self.micConverter else { return }
             let outFrames = max(AVAudioFrameCount(Double(buf.frameLength) * (48_000.0 / hwFormat.sampleRate)) + 16, 480)
             guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFmt, frameCapacity: outFrames) else { return }
             var supplied = false
@@ -270,11 +309,13 @@ final class LowLatencyAudioPlayer {
     }
 
     private func removeMicTapOnQueue() {
-        guard micInputInstalled else { return }
-        engine.inputNode.removeTap(onBus: 0)
-        micInputInstalled = false
+        micLock.lock()
+        micTapGeneration &+= 1
         micConverter = nil
         micSampleAccum.removeAll(keepingCapacity: true)
+        micLock.unlock()
+        tappedInput?.removeTap(onBus: 0)
+        tappedInput = nil
     }
 
     func stop() {
@@ -282,8 +323,10 @@ final class LowLatencyAudioPlayer {
             guard let self = self else { return }
             self.shouldBePlaying = false
             self.micUplinkEnabled = false
-            self.onMicAudioChunk = nil
             self.removeMicTapOnQueue()
+            self.micLock.lock()
+            self.onMicAudioChunk = nil
+            self.micLock.unlock()
             self.resetPlaybackQueue()
             self.engine.stop()
             self.isStarted = false
@@ -314,7 +357,7 @@ final class LowLatencyAudioPlayer {
 
     func enqueue(packet: AudioPacket) {
         queue.async { [weak self] in
-            guard let self = self, self.isStarted else { return }
+            guard let self = self, self.isStarted, !self.playbackMuted else { return }
 
             // Adaptive jitter ceiling: drop smoothly without latency drift
             if self.scheduledCount >= self.targetMaxQueuedPackets {

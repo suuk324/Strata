@@ -73,6 +73,39 @@ final class GoldenVectorTests: XCTestCase {
         return try JSONDecoder().decode(GoldenVectors.self, from: data)
     }
 
+    func testHostStateSyncUsesStableWireKeys() throws {
+        let original = HostStateSync(
+            privacyMode: "black", hostMuteEnabled: false, audioEnabled: true,
+            allowInputControl: false, micPassthrough: true, virtualMicReady: true, virtualMicName: "VB-Cable"
+        )
+        let encoded = try encodeControlPayload(.hostStateSync, body: original)
+        XCTAssertEqual(encoded.first, 0x38)
+        let payload = Data(encoded.dropFirst())
+        let keys = try XCTUnwrap(JSONSerialization.jsonObject(with: payload) as? [String: Any])
+        XCTAssertEqual(keys["privacy_mode"] as? String, "black")
+        XCTAssertEqual(keys["allow_input_control"] as? Bool, false)
+        XCTAssertEqual(keys["virtual_mic_name"] as? String, "VB-Cable")
+        XCTAssertEqual(try JSONDecoder().decode(HostStateSync.self, from: payload), original)
+    }
+
+    func testUnicodeInputNeverSplitsChineseEmojiOrCombiningScalars() {
+        let prefix = String(repeating: "a", count: 510)
+        for suffix in ["叠境", "🙂", "👩‍💻", "e\u{301}"] {
+            let input = prefix + suffix + String(repeating: "叠🙂", count: 130)
+            let chunks = inputTextChunks(input)
+            XCTAssertTrue(chunks.count > 1)
+            XCTAssertEqual(Array(chunks.joined().utf8), Array(input.utf8))
+            for chunk in chunks {
+                XCTAssertLessThanOrEqual(chunk.utf8.count, 512)
+                let encoded = encodeInputBatch([.unicodeText(text: chunk)])
+                XCTAssertEqual(Int(encoded.readUInt16LE(at: 2)), chunk.utf8.count)
+                XCTAssertEqual(String(data: Data(encoded.dropFirst(4)), encoding: .utf8), chunk)
+            }
+            let truncated = encodeInputBatch([.unicodeText(text: input)])
+            XCTAssertEqual(String(data: Data(truncated.dropFirst(4)), encoding: .utf8), chunks.first)
+        }
+    }
+
     func testCrossPlatformProtocolGoldenVectorsBitExact() throws {
         let v = try loadVectors()
 

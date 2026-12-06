@@ -161,28 +161,11 @@ fn is_global_ipv6(ip: Ipv6Addr) -> bool {
 }
 
 pub fn detect_virtual_audio_sink() -> Option<String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let out = std::process::Command::new("powershell")
-        .creation_flags(CREATE_NO_WINDOW)
-        .args([
-            "-NoProfile",
-            "-Command",
-            "Get-CimInstance Win32_SoundDevice | Select-Object -ExpandProperty Name",
-        ])
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.contains("Steam Streaming Speakers")
-            || trimmed.contains("VB-Audio Virtual Cable")
-            || trimmed.contains("CABLE Input")
-        {
-            return Some(trimmed.to_string());
-        }
-    }
-    None
+    lumadesk_audio::mute::enumerate_active_render_endpoints()
+        .ok()?
+        .into_iter()
+        .find(|endpoint| endpoint.is_virtual_sink)
+        .map(|endpoint| endpoint.friendly_name)
 }
 
 pub fn evaluate_network_health(
@@ -377,6 +360,9 @@ pub fn spawn_bonjour_hot_reloader(
             }
         };
         let mut last_inv = collect_host_ip_inventory();
+        let initial = store.state();
+        let mut last_name = initial.host_name;
+        let mut last_port = initial.settings.media_port;
         let ok = register_bonjour_service(&mdns, &store, &gpu_name, &last_inv);
         bonjour_active.store(ok, Ordering::Relaxed);
 
@@ -385,9 +371,12 @@ pub fn spawn_bonjour_hot_reloader(
         loop {
             ticker.tick().await;
             let cur = collect_host_ip_inventory();
+            let state = store.state();
             if cur.lan_ipv4s != last_inv.lan_ipv4s
                 || cur.stable_ipv6s != last_inv.stable_ipv6s
                 || cur.mesh_ipv4s != last_inv.mesh_ipv4s
+                || state.host_name != last_name
+                || state.settings.media_port != last_port
             {
                 info!(
                     "Network adapter change detected (LAN {:?} -> {:?}); re-registering Bonjour mDNS",
@@ -395,7 +384,11 @@ pub fn spawn_bonjour_hot_reloader(
                 );
                 let re_ok = register_bonjour_service(&mdns, &store, &gpu_name, &cur);
                 bonjour_active.store(re_ok, Ordering::Relaxed);
-                last_inv = cur;
+                if re_ok {
+                    last_inv = cur;
+                    last_name = state.host_name;
+                    last_port = state.settings.media_port;
+                }
             }
         }
     });

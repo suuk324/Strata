@@ -11,6 +11,9 @@ import UIKit
 struct QRScannerSheet: View {
     let onScanned: (PairingQrPayload) -> Void
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var cameraAuthorization = AVCaptureDevice.authorizationStatus(for: .video)
+    @State private var scanCompleted = false
 
     @State private var torchOn = false
     @State private var selectedPhotoItem: PhotosPickerItem?
@@ -19,16 +22,19 @@ struct QRScannerSheet: View {
 
     var body: some View {
         ZStack {
-            QRScannerCameraRepresentable(
-                torchOn: $torchOn,
-                resetToken: scannerResetToken,
-                onDecodedText: handleDecodedString
-            )
-            .ignoresSafeArea()
+            Color.black.ignoresSafeArea()
+            if cameraAuthorization == .authorized {
+                QRScannerCameraRepresentable(
+                    torchOn: $torchOn,
+                    resetToken: scannerResetToken,
+                    onDecodedText: handleDecodedString
+                )
+                .ignoresSafeArea()
+            }
 
             // Dark Vignette + Rounded Viewfinder Frame
             GeometryReader { geo in
-                let boxSize = min(geo.size.width * 0.68, 260)
+                let boxSize = min(geo.size.width * 0.68, geo.size.height * 0.55, 260)
                 ZStack {
                     Color.black.opacity(0.55)
                         .mask(
@@ -42,10 +48,27 @@ struct QRScannerSheet: View {
                         .compositingGroup()
                         .ignoresSafeArea()
 
-                    RoundedRectangle(cornerRadius: 22, style: .continuous)
-                        .stroke(LumaTheme.brandCyan, lineWidth: 2.5)
-                        .frame(width: boxSize, height: boxSize)
-                        .shadow(color: LumaTheme.brandCyan.opacity(0.5), radius: 12)
+                    if cameraAuthorization == .authorized {
+                        RoundedRectangle(cornerRadius: 22, style: .continuous)
+                            .stroke(LumaTheme.brandCyan, lineWidth: 2.5)
+                            .frame(width: boxSize, height: boxSize)
+                            .shadow(color: LumaTheme.brandCyan.opacity(0.5), radius: 12)
+                    } else if cameraAuthorization != .notDetermined {
+                        VStack(spacing: 12) {
+                            Text("请授予相机权限，或从相册导入二维码")
+                                .multilineTextAlignment(.center)
+                            if cameraAuthorization == .denied {
+                                Button("打开系统设置") {
+                                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                                        UIApplication.shared.open(url)
+                                    }
+                                }
+                                .buttonStyle(.borderedProminent)
+                            }
+                        }
+                        .foregroundStyle(.white)
+                        .padding(24)
+                    }
 
                     VStack {
                         HStack {
@@ -69,6 +92,7 @@ struct QRScannerSheet: View {
                                     .frame(width: 44, height: 44)
                                     .background(Color.black.opacity(0.45), in: Circle())
                             }
+                            .disabled(cameraAuthorization != .authorized || AVCaptureDevice.default(for: .video)?.hasTorch != true)
                         }
                         .padding(.horizontal, 20)
                         .padding(.top, max(16, geo.safeAreaInsets.top + 8))
@@ -83,7 +107,7 @@ struct QRScannerSheet: View {
                                     .padding(.horizontal, 14)
                                     .padding(.vertical, 8)
                                     .background(LumaTheme.dangerRed.opacity(0.88), in: Capsule())
-                            } else {
+                            } else if cameraAuthorization == .authorized {
                                 Text("将电脑端「叠境」二维码放入框内")
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(.white)
@@ -102,6 +126,17 @@ struct QRScannerSheet: View {
                         .padding(.bottom, max(32, geo.safeAreaInsets.bottom + 20))
                     }
                 }
+            }
+        }
+        .task {
+            if cameraAuthorization == .notDetermined {
+                _ = await AVCaptureDevice.requestAccess(for: .video)
+                cameraAuthorization = AVCaptureDevice.authorizationStatus(for: .video)
+            }
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active {
+                cameraAuthorization = AVCaptureDevice.authorizationStatus(for: .video)
             }
         }
         .onChange(of: selectedPhotoItem) { item in
@@ -128,11 +163,13 @@ struct QRScannerSheet: View {
     }
 
     private func handleDecodedString(_ raw: String) {
+        guard !scanCompleted else { return }
         if let data = raw.data(using: .utf8),
            let payload = try? JSONDecoder().decode(PairingQrPayload.self, from: data) {
+            scanCompleted = true
             StrataHaptics.success()
-            onScanned(payload)
             dismiss()
+            onScanned(payload)
         } else {
             StrataHaptics.warning()
             showTransientError("不是有效的叠境设备二维码，请重新扫描")
@@ -163,6 +200,9 @@ private struct QRScannerCameraRepresentable: UIViewControllerRepresentable {
 
     func updateUIViewController(_ uiViewController: QRScannerController, context: Context) {
         uiViewController.onCode = onDecodedText
+        uiViewController.onTorchChanged = { actual in
+            if torchOn != actual { torchOn = actual }
+        }
         uiViewController.setTorch(torchOn)
         uiViewController.rearmIfNeeded(resetToken: resetToken)
     }
@@ -170,6 +210,9 @@ private struct QRScannerCameraRepresentable: UIViewControllerRepresentable {
 
 final class QRScannerController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
     var onCode: ((String) -> Void)?
+    var onTorchChanged: ((Bool) -> Void)?
+    private let captureQueue = DispatchQueue(label: "com.strata.qr.capture", qos: .userInitiated)
+    private var camera: AVCaptureDevice?
     private var captureSession: AVCaptureSession?
     private var previewLayer: AVCaptureVideoPreviewLayer?
     private var delivered = false
@@ -186,6 +229,7 @@ final class QRScannerController: UIViewController, AVCaptureMetadataOutputObject
             return
         }
         session.addInput(input)
+        camera = device
 
         let output = AVCaptureMetadataOutput()
         guard session.canAddOutput(output) else { return }
@@ -200,7 +244,7 @@ final class QRScannerController: UIViewController, AVCaptureMetadataOutputObject
 
         self.captureSession = session
         self.previewLayer = preview
-        DispatchQueue.global(qos: .userInitiated).async {
+        captureQueue.async {
             session.startRunning()
         }
     }
@@ -208,27 +252,47 @@ final class QRScannerController: UIViewController, AVCaptureMetadataOutputObject
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         previewLayer?.frame = view.bounds
+        guard let interface = view.window?.windowScene?.interfaceOrientation,
+              let orientation = AVCaptureVideoOrientation(rawValue: interface.rawValue),
+              let connection = previewLayer?.connection, connection.isVideoOrientationSupported else { return }
+        connection.videoOrientation = orientation
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        captureSession?.stopRunning()
+        setTorch(false)
+        onTorchChanged?(false)
+        if let session = captureSession {
+            captureQueue.async { session.stopRunning() }
+        }
     }
 
     func setTorch(_ on: Bool) {
-        guard let device = AVCaptureDevice.default(for: .video), device.hasTorch else { return }
-        try? device.lockForConfiguration()
-        device.torchMode = on ? .on : .off
-        device.unlockForConfiguration()
+        guard let device = camera, device.hasTorch else { return }
+        let target: AVCaptureDevice.TorchMode = on ? .on : .off
+        guard device.torchMode != target else { return }
+        do {
+            try device.lockForConfiguration()
+            defer { device.unlockForConfiguration() }
+            if device.isTorchModeSupported(target) && (!on || device.isTorchAvailable) {
+                device.torchMode = target
+            }
+        } catch {
+            // Reflect the actual device state when a route change interrupts the request.
+        }
+        let actual = device.torchMode == .on
+        if actual != on {
+            DispatchQueue.main.async { [weak self] in self?.onTorchChanged?(actual) }
+        }
     }
 
     func rearmIfNeeded(resetToken: UUID) {
         guard resetToken != lastResetToken else { return }
         lastResetToken = resetToken
         delivered = false
-        if let session = captureSession, !session.isRunning {
-            DispatchQueue.global(qos: .userInitiated).async {
-                session.startRunning()
+        if let session = captureSession {
+            captureQueue.async {
+                if !session.isRunning { session.startRunning() }
             }
         }
     }
@@ -238,7 +302,6 @@ final class QRScannerController: UIViewController, AVCaptureMetadataOutputObject
               let obj = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
               let val = obj.stringValue else { return }
         delivered = true
-        captureSession?.stopRunning()
         onCode?(val)
     }
 }

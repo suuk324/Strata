@@ -182,7 +182,7 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
 
         // If Ctrl / Alt / Win sticky modifier is armed and user tapped a single ASCII key (e.g. Ctrl + C),
         // convert to real hardware scancode so Windows shortcuts work natively from the iOS keyboard!
-        if (stickyCtrl || stickyAlt || stickyWin), text.count == 1,
+        if (stickyCtrl || stickyAlt || stickyWin || stickyShift), text.count == 1,
            let ascii = text.lowercased().first,
            let sc = Self.asciiScancodeMap[ascii] {
             sendHardwareKey(scancode: sc, extended: false)
@@ -190,9 +190,10 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
             return
         }
 
-        // Split around newlines so pasted/dictated multi-line text presses real Enter between lines
-        if text.contains("\n") {
-            let parts = text.components(separatedBy: "\n")
+        // Split around newlines so pasted/dictated multi-line text presses real Enter between lines.
+        let composed = stickyShift ? text.uppercased() : text
+        if composed.contains("\n") {
+            let parts = composed.components(separatedBy: "\n")
             var events: [InputEvent] = []
             for (i, part) in parts.enumerated() {
                 if !part.isEmpty {
@@ -205,7 +206,7 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
             }
             if !events.isEmpty { sendInput?(events) }
         } else {
-            sendInput?([.unicodeText(text: text)])
+            sendInput?([.unicodeText(text: composed)])
         }
         releaseStickyAfterComboIfNeeded()
     }
@@ -219,7 +220,7 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
 
     private func sendCombo(_ keys: [(UInt16, Bool)]) {
         StrataHaptics.light()
-        var evs: [InputEvent] = []
+        var evs = takeStickyReleases()
         for k in keys { evs.append(.keyEvent(vk: 0, scancode: k.0, down: true, extended: k.1)) }
         for k in keys.reversed() { evs.append(.keyEvent(vk: 0, scancode: k.0, down: false, extended: k.1)) }
         sendInput?(evs)
@@ -245,13 +246,18 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
     }
 
     private func releaseAllStickyModifiers() {
+        let releases = takeStickyReleases()
+        if !releases.isEmpty { sendInput?(releases) }
+    }
+
+    private func takeStickyReleases() -> [InputEvent] {
         var evs: [InputEvent] = []
         if stickyCtrl { stickyCtrl = false; evs.append(.keyEvent(vk: 0, scancode: 0x1D, down: false, extended: false)) }
         if stickyAlt { stickyAlt = false; evs.append(.keyEvent(vk: 0, scancode: 0x38, down: false, extended: false)) }
         if stickyShift { stickyShift = false; evs.append(.keyEvent(vk: 0, scancode: 0x2A, down: false, extended: false)) }
         if stickyWin { stickyWin = false; evs.append(.keyEvent(vk: 0, scancode: 0x5B, down: false, extended: true)) }
-        if !evs.isEmpty { sendInput?(evs) }
         refreshStickyButtonVisuals()
+        return evs
     }
 
     private func refreshStickyButtonVisuals() {

@@ -58,6 +58,7 @@ struct StreamStatsSnapshot {
 
 private final class FrameBucket {
     let frameId: UInt32
+    let timestampUs: UInt64
     let codec: VideoCodecId
     let isKeyframe: Bool
     let isFullRange: Bool
@@ -74,6 +75,7 @@ private final class FrameBucket {
 
     init(shard: VideoShard) {
         self.frameId = shard.frameId
+        self.timestampUs = shard.timestampUs
         self.codec = shard.codec
         self.isKeyframe = shard.isKeyframe
         self.isFullRange = shard.isFullRange
@@ -160,12 +162,20 @@ final class LumaStreamSession: ObservableObject {
     @Published var quickApps: [QuickAppInfo] = []
     @Published private(set) var fileTransferConnectionGeneration: UInt64?
     @Published private(set) var canPauseFileTransfer = false
+    @Published private(set) var canCancelFileTransfer = false
+    @Published private(set) var fileTransferProgress: Double?
     @Published private(set) var fileTransferPaused = false
     private var pendingDownloadQueue: [FileEntryInfo] = []
     @Published var terminalOutput: String = ""
+    private var openTerminalId: UInt32?
     @Published private(set) var micUplinkEnabled = false
     @Published private(set) var micInputLevel: Float = 0
     @Published private(set) var micPermissionDenied = false
+    @Published private(set) var hostState: HostStateSync?
+    @Published private(set) var authenticatedHostName: String?
+    @Published private(set) var actualCodec: String?
+    @Published private(set) var actualHdr10 = false
+    @Published private(set) var actualYuv444 = false
     @Published private(set) var activePrivacyMode: String = "off"
     @Published private(set) var activeHostMute: Bool = false
 
@@ -174,8 +184,7 @@ final class LumaStreamSession: ObservableObject {
     private var hostSendsAudio = false
     private var localAudioMuted = false
     private var desiredMicEnabled = false
-    private var desiredPrivacyMode = "off"
-    private var desiredHostMute = false
+    private var micPermissionRequest: UInt64 = 0
     private var micFrameId: UInt32 = 1
     private var inputPressGeneration: UInt64 = 0
 
@@ -196,6 +205,12 @@ final class LumaStreamSession: ObservableObject {
     private var pendingKeyExchange: LumaKeyExchange?
     private var handshakeCompleted = false
     private var authenticated = false
+    private var hasAuthenticated = false
+    private var verifiedHostName: String?
+    private var hostAllowsInput = true
+    private var receivedHostState = false
+    private var disconnectCompletion: (() -> Void)?
+    private var heldInputReleases = Set<InputEvent>()
     private var localInputEnabled = false // Accessed only on netQueue.
 
     private let netQueue = DispatchQueue(label: "com.lumadesk.net", qos: .userInteractive)
@@ -266,7 +281,9 @@ final class LumaStreamSession: ObservableObject {
 
     // Frame reassembly & stats (accessed only on netQueue)
     private var buckets: [UInt32: FrameBucket] = [:]
-    private var lastDeliveredFrameId: UInt32 = 0
+    private var lastDeliveredFrameId: UInt32?
+    private var waitingForVideoKeyframe = true
+    private var typicalFrameShards = 1
     private var framesInWindow = 0
     private var bytesInWindow = 0
     private var packetsExpected = 0
@@ -283,7 +300,10 @@ final class LumaStreamSession: ObservableObject {
 
     private var arqTimer: DispatchSourceTimer?
     private var telemetryTimer: DispatchSourceTimer?
-    private var lastSentClip: String = ""
+    private var clipboardChangeCount: Int?
+    private var appliesRemoteClipboard = true
+    private var lastClipboardDigest: Data?
+    private var autoClipboardSync = true
 
     init() {
         videoDecoder.onDecodeError = { [weak self] in
@@ -307,6 +327,7 @@ final class LumaStreamSession: ObservableObject {
         netQueue.async { [weak self] in
             guard let self = self else { return }
             self.userRequestedDisconnect = false
+            self.hasAuthenticated = false
             self.reconnectAttempt = 0
             self.startupRelayFallback = StartupRelayFallback()
             self.hostIp = hostIp
@@ -329,14 +350,23 @@ final class LumaStreamSession: ObservableObject {
     }
 
     func disconnect() {
-        netQueue.async { [weak self] in
-            guard let self = self else { return }
+        netQueue.async {
+            guard !self.userRequestedDisconnect else { return }
             self.userRequestedDisconnect = true
+            let generation = self.connectionGeneration
+            let finish: () -> Void = { [weak self] in
+                guard let self = self, self.connectionGeneration == generation else { return }
+                self.teardownTransportOnNetQueue()
+                DispatchQueue.main.async { self.state = .idle }
+            }
+            guard self.authenticated else { finish(); return }
+            self.disconnectCompletion = finish
+            self.queueHeldInputReleases()
             self.sendControlMessage(.disconnect, body: [String: String]())
             self.flushArqOnNetQueue()
-            self.teardownTransportOnNetQueue()
-            DispatchQueue.main.async {
-                self.state = .idle
+            self.netQueue.asyncAfter(deadline: .now() + .milliseconds(120)) {
+                finish()
+                withExtendedLifetime(self) {}
             }
         }
     }
@@ -366,6 +396,10 @@ final class LumaStreamSession: ObservableObject {
 
     private func teardownTransportOnNetQueue() {
         connectionGeneration &+= 1
+        disconnectCompletion = nil
+        heldInputReleases.removeAll()
+        hostAllowsInput = true
+        receivedHostState = false
         startupWait = nil
         startupDeadline = 0
         firstFramePresentedAt = nil
@@ -374,6 +408,7 @@ final class LumaStreamSession: ObservableObject {
         DispatchQueue.main.async {
             self.activeRouteLabel = "未连接"
             self.fileTransferConnectionGeneration = nil
+            self.hostState = nil
         }
         lastRxPacketTime = 0
         lastKeyframeReqTime = 0
@@ -382,6 +417,13 @@ final class LumaStreamSession: ObservableObject {
         telemetryTimer?.cancel()
         telemetryTimer = nil
         hostSendsAudio = false
+        if desiredMicEnabled {
+            desiredMicEnabled = false
+            DispatchQueue.main.async {
+                self.micUplinkEnabled = false
+                self.micInputLevel = 0
+            }
+        }
         audioPlayer.stop()
         videoDecoder.invalidate()
 
@@ -407,10 +449,13 @@ final class LumaStreamSession: ObservableObject {
             updateFileTransfer("连接已断开，文件传输已结束")
         }
         pendingDownloadQueue.removeAll()
+        openTerminalId = nil
         requestedFileListPath = nil
         DispatchQueue.main.async { self.isLoadingFileList = false }
         buckets.removeAll()
-        lastDeliveredFrameId = 0
+        lastDeliveredFrameId = nil
+        waitingForVideoKeyframe = true
+        typicalFrameShards = 1
     }
 
     private func startFreshUdpHandshake(isReconnect: Bool, tryRelayFirst: Bool = false) {
@@ -439,7 +484,8 @@ final class LumaStreamSession: ObservableObject {
             clientName: clientName,
             platform: platformName,
             ephemeralPubkeyB64: kp.publicKeyBase64,
-            nonceId: UInt32.random(in: 1...UInt32.max)
+            nonceId: UInt32.random(in: 1...UInt32.max),
+            supportsHostStateSync: true
         )
         guard let payload = try? encodeControlPayload(.clientHello, body: hello) else { return }
         self.cachedHelloPacket = buildPlainUdpPacket(sessionId: 0, channel: .handshakePlain, seq: 1, payload: payload)
@@ -484,29 +530,18 @@ final class LumaStreamSession: ObservableObject {
                       let beacon = fetchedBeacon else { return }
 
                 let localPinPort = fetchedStun?.localPort
-                if !wanDirectLaunched && (localPinPort != nil || allowUnpinnedFallback) {
+                if localPinPort != nil || allowUnpinnedFallback {
                     wanDirectLaunched = true
-                    if let upnpAddr = beacon.upnpPublicAddr, !upnpAddr.isEmpty {
-                        let u = Self.parseCandidate(upnpAddr, defaultPort: beacon.mediaPort)
-                        self.appendProbeLog("正在试连 UPnP 直连候选")
-                        self.launchRacerCandidate(
-                            host: u.host,
-                            port: u.port,
-                            routeLabel: "UPnP 直连",
-                            sendPunchFirst: true,
-                            pinnedLocalPort: localPinPort
-                        )
-                    }
-                    if let stunAddr = beacon.stunPublicAddr {
-                        let p = Self.parseCandidate(stunAddr, defaultPort: beacon.mediaPort)
-                        self.appendProbeLog("正在试连 UDP 打洞候选")
-                        self.launchRacerCandidate(
-                            host: p.host,
-                            port: p.port,
-                            routeLabel: "UDP 打洞直连",
-                            sendPunchFirst: true,
-                            pinnedLocalPort: localPinPort
-                        )
+                    let candidates = [(beacon.upnpPublicAddr, "UPnP 直连"), (beacon.stunPublicAddr, "UDP 打洞直连")]
+                    for (raw, label) in candidates {
+                        guard let raw = raw, !raw.isEmpty else { continue }
+                        let endpoint = Self.parseCandidate(raw, defaultPort: beacon.mediaPort)
+                        if let pin = localPinPort, IPv4Address(endpoint.host) != nil {
+                            self.launchRacerCandidate(host: endpoint.host, port: endpoint.port,
+                                                      routeLabel: label, sendPunchFirst: true, pinnedLocalPort: pin)
+                        }
+                        self.launchRacerCandidate(host: endpoint.host, port: endpoint.port,
+                                                  routeLabel: label, sendPunchFirst: true)
                     }
                 }
                 if !punchOfferPublished, let stun = fetchedStun, !stun.mappedAddrs.isEmpty {
@@ -634,13 +669,17 @@ final class LumaStreamSession: ObservableObject {
         guard let tc = TurnRelayConnection(credentials: credentials, peerAddrRaw: peerRelayAddr, queue: netQueue) else { return }
         appendProbeLog("正在尝试 TURN 中继兜底")
         racerTurnConn = tc
-        tc.onReady = { [weak self, weak tc] _ in
+        tc.onReady = { [weak self, weak tc] relayedAddress in
             guard let self = self, let tc = tc, self.racerTurnConn === tc,
                   !self.handshakeCompleted, !self.userRequestedDisconnect else { return }
-            self.appendProbeLog("TURN 中继已分配，正在与电脑握手")
-            if let hello = self.cachedHelloPacket {
-                tc.send(payload: hello)
+            self.appendProbeLog("TURN 中继通道已绑定，正在与电脑握手")
+            if let signaling = self.wanSignaling,
+               let key = self.pinnedIdentityPubB64.flatMap({ Data(base64Encoded: $0) }),
+               let code = self.hostDeviceCode {
+                signaling.fetchHostBeaconAndSendPunch(hostEd25519Pub: key, deviceCode: code,
+                    clientId: self.clientId, clientCandidates: [relayedAddress]) { _ in }
             }
+            if let hello = self.cachedHelloPacket { tc.send(payload: hello) }
         }
         tc.onInboundPayload = { [weak self, weak tc] data in
             guard let self = self, let tc = tc else { return }
@@ -654,9 +693,13 @@ final class LumaStreamSession: ObservableObject {
             }
         }
         tc.onFailed = { [weak self, weak tc] in
-            guard let self = self, let tc = tc, self.racerTurnConn === tc else { return }
-            self.racerTurnConn = nil
-            self.appendProbeLog("TURN 中继通道连接失败")
+            guard let self = self, let tc = tc else { return }
+            if self.turnConn === tc {
+                self.scheduleReconnectOrFail(reason: "TURN 中继通道已断开")
+            } else if self.racerTurnConn === tc {
+                self.racerTurnConn = nil
+                self.appendProbeLog("TURN 中继通道连接失败")
+            }
         }
         tc.start()
     }
@@ -860,19 +903,10 @@ final class LumaStreamSession: ObservableObject {
         }
         flushArqOnNetQueue()
 
-        // Tail-loss selective NACK scan every 20ms for incomplete buckets >12ms old
-        for bucket in buckets.values where !bucket.isRecoverable && !bucket.nackSent && (now - bucket.createdAt) >= 0.012 {
-            var base = 0
-            while base < bucket.k {
-                let mask = bucket.missingDataMask(base: base)
-                if mask != 0 {
-                    let nack = NackBitmapPacket(frameId: bucket.frameId, baseShard: UInt16(base), missingMask: mask)
-                    sendEncryptedUdp(channel: .nackBitmap, plaintext: nack.encode())
-                }
-                base += 64
-            }
-            bucket.nackSent = true
+        for bucket in buckets.values {
+            sendVideoNackIfNeeded(bucket, now: now)
         }
+        drainVideoFrames(now: now)
 
         // 5-second silent reconnect watchdog if active stream goes dark
         if authenticated && (now - lastRxPacketTime) > 5.0 {
@@ -882,8 +916,7 @@ final class LumaStreamSession: ObservableObject {
 
     private func scheduleReconnectOrFail(reason: String) {
         if userRequestedDisconnect { return }
-        // Only auto-reconnect if we already had a verified token/session or transient network drop
-        if reconnectAttempt >= 5 {
+        if !hasAuthenticated || reconnectAttempt >= 5 {
             teardownTransportOnNetQueue()
             DispatchQueue.main.async {
                 self.state = .failed(reason)
@@ -1101,6 +1134,7 @@ final class LumaStreamSession: ObservableObject {
 
             let verifiedPub = serverHello.identityPubkeyB64
             let caps = serverHello.capabilities
+            verifiedHostName = serverHello.hostName
             self.pinnedIdentityPubB64 = verifiedPub
             DispatchQueue.main.async {
                 self.verifiedIdentityPubB64 = verifiedPub
@@ -1131,25 +1165,31 @@ final class LumaStreamSession: ObservableObject {
                 return
             }
             self.authenticated = true
+            self.hasAuthenticated = true
             waitForStartup(.streamReply)
             publishStartup(.startingStream, ConnectStage.startingStream.title)
             if let tok = resp.authToken {
                 self.authToken = tok
             }
             let generation = connectionGeneration
+            let hostName = verifiedHostName
+            let displayIndex = targetStreamReq?.displayIndex ?? 0
+            let primaryDisplay = resp.displays.first(where: \.primary) ?? resp.displays.first
+            let selectedDisplay = reconnectAttempt == 0 ? primaryDisplay
+                : resp.displays.first { $0.index == displayIndex } ?? primaryDisplay
+            if let display = selectedDisplay, display.index != displayIndex,
+               let req = targetStreamReq {
+                targetStreamReq = req.selectingDisplay(display.index)
+            }
             DispatchQueue.main.async {
+                self.authenticatedHostName = hostName
+                self.activeDisplayIndex = selectedDisplay?.index ?? displayIndex
                 self.displays = resp.displays
                 self.issuedAuthToken = resp.authToken
                 self.fileTransferConnectionGeneration = generation
             }
             if let req = targetStreamReq {
                 sendControlMessage(.startStream, body: req)
-                if desiredPrivacyMode != "off" {
-                    sendControlMessage(.privacyModeUpdate, body: PrivacyModeMsg(mode: desiredPrivacyMode))
-                }
-                if desiredHostMute {
-                    sendControlMessage(.audioControlUpdate, body: AudioControlMsg(streamAudio: nil, muteHost: true))
-                }
                 flushArqOnNetQueue()
             }
             startTelemetryTimer()
@@ -1157,17 +1197,21 @@ final class LumaStreamSession: ObservableObject {
         case .streamStarted:
             if authenticated, let resp = try? JSONDecoder().decode(StreamStartedResponse.self, from: body) {
                 hostSendsAudio = resp.audioCodec != "none"
-                let keepMic = desiredMicEnabled
-                audioPlayer.stop()
-                if (hostSendsAudio && !localAudioMuted) || keepMic {
-                    audioPlayer.start(allowMicPassthrough: keepMic)
+                if hostSendsAudio || desiredMicEnabled {
+                    audioPlayer.start(allowMicPassthrough: desiredMicEnabled)
                 }
                 let nativeW = CGFloat((resp.nativeWidth ?? 0) > 0 ? (resp.nativeWidth ?? resp.width) : resp.width)
                 let nativeH = CGFloat((resp.nativeHeight ?? 0) > 0 ? (resp.nativeHeight ?? resp.height) : resp.height)
                 onStreamNativeSize?(CGSize(width: nativeW, height: nativeH))
                 DispatchQueue.main.async {
                     self.stats.resolutionText = "\(resp.width)x\(resp.height)"
-                    self.stats.codecText = resp.codec.uppercased()
+                    self.actualCodec = resp.codec.lowercased()
+                    self.actualHdr10 = resp.hdr10 == true
+                    self.actualYuv444 = resp.yuv444 == true
+                    let codecLabel = resp.codec.lowercased() == "h264" ? "H.264" : resp.codec.uppercased()
+                    self.stats.codecText = ([codecLabel]
+                        + (resp.hdr10 == true ? ["HDR10"] : [])
+                        + (resp.yuv444 == true ? ["4:4:4"] : [])).joined(separator: " ? ")
                 }
                 if startupWait == .streamReply {
                     waitForStartup(.firstFrame)
@@ -1186,22 +1230,32 @@ final class LumaStreamSession: ObservableObject {
                 }
             }
 
-        case .clipboardSync:
-            if let clip = try? JSONDecoder().decode(ClipboardSyncMsg.self, from: body) {
-                lastSentClip = clip.text
-                DispatchQueue.main.async {
-                    UIPasteboard.general.string = clip.text
+        case .hostStateSync:
+            guard authenticated,
+                  let sync = try? JSONDecoder().decode(HostStateSync.self, from: body) else { return }
+            receivedHostState = true
+            hostAllowsInput = sync.allowInputControl
+            DispatchQueue.main.async {
+                self.hostState = sync
+                self.activePrivacyMode = sync.privacyMode
+                self.activeHostMute = sync.hostMuteEnabled
+                if (!sync.micPassthrough || !sync.virtualMicReady) && self.micUplinkEnabled {
+                    self.setMicUplinkEnabled(false)
                 }
             }
 
+        case .clipboardSync:
+            if authenticated, autoClipboardSync,
+               let clip = try? JSONDecoder().decode(ClipboardSyncMsg.self, from: body) {
+                applyRemoteClipboard(text: clip.text, imageData: nil)
+            }
+
         case .imageClipboardSync:
-            if let ic = try? JSONDecoder().decode(ImageClipboardSyncMsg.self, from: body),
-               let raw = Data(base64Encoded: ic.pngB64),
-               raw.count <= 4 * 1024 * 1024,
-               let img = UIImage(data: raw) {
-                DispatchQueue.main.async {
-                    UIPasteboard.general.image = img
-                }
+            if authenticated, autoClipboardSync,
+               let ic = try? JSONDecoder().decode(ImageClipboardSyncMsg.self, from: body),
+               ic.pngB64.utf8.count <= 5_592_408,
+               let raw = Data(base64Encoded: ic.pngB64), raw.count <= 4 * 1024 * 1024 {
+                applyRemoteClipboard(text: nil, imageData: raw)
             }
 
         case .cursorShape:
@@ -1232,6 +1286,7 @@ final class LumaStreamSession: ObservableObject {
                     cancelFileOnHost(ch.transferId)
                     incomingFile = nil
                     updateFileTransfer("下载失败：\(error.localizedDescription)")
+                    startNextQueuedDownloadIfNeeded()
                 }
             }
 
@@ -1262,6 +1317,7 @@ final class LumaStreamSession: ObservableObject {
                     } else {
                         updateFileTransfer(done.error ?? "上传大小或 SHA-256 校验失败")
                     }
+                    startNextQueuedDownloadIfNeeded()
                 }
             }
 
@@ -1274,6 +1330,7 @@ final class LumaStreamSession: ObservableObject {
 
         case .terminalData:
             if let td = try? JSONDecoder().decode(TerminalDataMsg.self, from: body),
+               td.termId == openTerminalId,
                let raw = Data(base64Encoded: td.dataB64),
                let str = String(data: raw, encoding: .utf8) ?? String(data: raw, encoding: .ascii) {
                 let clean = Self.stripAnsiSequences(str)
@@ -1305,8 +1362,9 @@ final class LumaStreamSession: ObservableObject {
     }
 
     private func processVideoShard(_ shard: VideoShard) {
-        if lastDeliveredFrameId > 0 && shard.frameId <= lastDeliveredFrameId && (lastDeliveredFrameId - shard.frameId) < 1000 {
-            return
+        if let delivered = lastDeliveredFrameId {
+            let distance = shard.frameId &- delivered
+            guard distance > 0, distance < 0x8000_0000 else { return }
         }
 
         let bucket: FrameBucket
@@ -1315,66 +1373,83 @@ final class LumaStreamSession: ObservableObject {
         } else {
             bucket = FrameBucket(shard: shard)
             buckets[shard.frameId] = bucket
-            packetsExpected += Int(shard.dataShards)
-        }
-
-        if bucket.add(shard) {
-            if Int(shard.shardIndex) < bucket.k {
-                packetsReceived += 1
+            packetsExpected += bucket.k
+            let generation = connectionGeneration
+            netQueue.asyncAfter(deadline: .now() + .milliseconds(6)) { [weak self, weak bucket] in
+                guard let self = self, let bucket = bucket, self.connectionGeneration == generation,
+                      self.buckets[bucket.frameId] === bucket else { return }
+                self.sendVideoNackIfNeeded(bucket, now: CFAbsoluteTimeGetCurrent())
             }
+        }
+        if bucket.add(shard) {
+            if Int(shard.shardIndex) < bucket.k { packetsReceived += 1 }
             bytesInWindow += shard.data.count
         }
+        drainVideoFrames(now: CFAbsoluteTimeGetCurrent())
+    }
 
-        if bucket.isRecoverable {
-            buckets.removeValue(forKey: shard.frameId)
-            // Update one-way inter-frame delay gradient for Windows GCC congestion controller
+    private func sendVideoNackIfNeeded(_ bucket: FrameBucket, now: CFAbsoluteTime) {
+        guard !bucket.isRecoverable, !bucket.nackSent, now - bucket.createdAt >= 0.006 else { return }
+        for base in stride(from: 0, to: bucket.k, by: 64) {
+            let mask = bucket.missingDataMask(base: base)
+            if mask != 0 {
+                let nack = NackBitmapPacket(frameId: bucket.frameId, baseShard: UInt16(base), missingMask: mask)
+                sendEncryptedUdp(channel: .nackBitmap, plaintext: nack.encode())
+            }
+        }
+        bucket.nackSent = true
+    }
+
+    private func drainVideoFrames(now: CFAbsoluteTime) {
+        let reorderWindow = min(0.12, max(0.028, lastRttMs / 1000 + 0.014))
+        if lastDeliveredFrameId == nil, let start = buckets.values
+            .filter({ $0.isKeyframe && $0.isRecoverable })
+            .min(by: { $0.createdAt < $1.createdAt }) {
+            lastDeliveredFrameId = start.frameId &- 1
+            buckets = buckets.filter { frameId, _ in (frameId &- start.frameId) < 0x8000_0000 }
+        }
+        while let bucket = buckets.values.min(by: {
+            guard let delivered = lastDeliveredFrameId else { return $0.createdAt < $1.createdAt }
+            return ($0.frameId &- delivered) < ($1.frameId &- delivered)
+        }) {
+            let distance = lastDeliveredFrameId.map { bucket.frameId &- $0 } ?? 1
+            let expired = now - bucket.createdAt >= reorderWindow || buckets.count > 24
+            if distance > 1 {
+                guard expired else { return }
+                packetsExpected += Int(min(distance - 1, 120)) * typicalFrameShards
+                waitingForVideoKeyframe = true
+                requestKeyframe()
+            }
+
+            if !expired && (!bucket.isRecoverable || (lastDeliveredFrameId == nil && !bucket.isKeyframe)) {
+                return
+            }
+            buckets.removeValue(forKey: bucket.frameId)
+            lastDeliveredFrameId = bucket.frameId
+            if !bucket.isKeyframe {
+                typicalFrameShards = max(1, (3 * typicalFrameShards + bucket.k) / 4)
+            }
+            guard bucket.isRecoverable, let frameData = bucket.assemble() else {
+                waitingForVideoKeyframe = true
+                requestKeyframe()
+                continue
+            }
+            guard !waitingForVideoKeyframe || bucket.isKeyframe else { continue }
+            waitingForVideoKeyframe = false
             let recvUs = Self.nowUs()
-            if prevFrameSendUs > 0 && shard.timestampUs > prevFrameSendUs && recvUs > prevFrameRecvUs {
-                let dSend = Double(shard.timestampUs - prevFrameSendUs) / 1000.0
+            if prevFrameSendUs > 0 && bucket.timestampUs > prevFrameSendUs && recvUs > prevFrameRecvUs {
+                let dSend = Double(bucket.timestampUs - prevFrameSendUs) / 1000.0
                 let dRecv = Double(recvUs - prevFrameRecvUs) / 1000.0
                 let grad = max(-20.0, min(50.0, dRecv - dSend))
                 smoothDelayGradMs = smoothDelayGradMs * 0.85 + grad * 0.15
             }
-            prevFrameSendUs = shard.timestampUs
+            prevFrameSendUs = bucket.timestampUs
             prevFrameRecvUs = recvUs
-
-            if let frameData = bucket.assemble() {
-                lastDeliveredFrameId = max(lastDeliveredFrameId, shard.frameId)
-                framesInWindow += 1
-                videoDecoder.decodeAnnexB(
-                    frameData,
-                    codec: shard.codec,
-                    isFullRange: bucket.isFullRange,
-                    isHdr10: bucket.isHdr10,
-                    isYuv444: bucket.isYuv444,
-                    connectionGeneration: connectionGeneration
-                )
-            } else {
-                requestKeyframe()
-            }
-            let now = CFAbsoluteTimeGetCurrent()
-            let staleIds = buckets.filter { $0.key < shard.frameId || now - $0.value.createdAt > 0.12 }.map { $0.key }
-            for id in staleIds {
-                buckets.removeValue(forKey: id)
-            }
-            if !staleIds.isEmpty {
-                requestKeyframe()
-            }
-        } else {
-            // Multi-window Selective LAN NACK across every 64-shard range when frame stalls >= 6ms
-            let now = CFAbsoluteTimeGetCurrent()
-            if !bucket.nackSent && (now - bucket.createdAt) >= 0.006 {
-                var base = 0
-                while base < bucket.k {
-                    let mask = bucket.missingDataMask(base: base)
-                    if mask != 0 {
-                        let nack = NackBitmapPacket(frameId: shard.frameId, baseShard: UInt16(base), missingMask: mask)
-                        sendEncryptedUdp(channel: .nackBitmap, plaintext: nack.encode())
-                    }
-                    base += 64
-                }
-                bucket.nackSent = true
-            }
+            framesInWindow += 1
+            videoDecoder.decodeAnnexB(
+                frameData, codec: bucket.codec, isFullRange: bucket.isFullRange,
+                isHdr10: bucket.isHdr10, isYuv444: bucket.isYuv444, connectionGeneration: connectionGeneration
+            )
         }
     }
 
@@ -1440,23 +1515,54 @@ final class LumaStreamSession: ObservableObject {
 
     func setLocalInputEnabled(_ enabled: Bool) {
         netQueue.async { [weak self] in
-            self?.localInputEnabled = enabled
+            guard let self = self else { return }
+            self.localInputEnabled = enabled
+            if !enabled && self.authenticated {
+                self.queueHeldInputReleases()
+                self.flushArqOnNetQueue()
+            }
         }
     }
 
     func sendInput(_ events: [InputEvent]) {
         guard !events.isEmpty else { return }
         netQueue.async { [weak self] in
-            guard let self = self, self.authenticated, self.startupWait == nil else { return }
+            guard let self = self, self.authenticated, !self.userRequestedDisconnect, self.startupWait == nil else { return }
             // Input can finish releasing after the controls are disabled or removed.
-            let outbound = self.localInputEnabled ? events : events.filter(\.isRelease)
+            let outbound = self.localInputEnabled && self.hostAllowsInput ? events : events.filter(\.isRelease)
             guard !outbound.isEmpty else { return }
+            for event in outbound {
+                if let release = event.trackedRelease {
+                    if event.isRelease { self.heldInputReleases.remove(release) }
+                    else { self.heldInputReleases.insert(release) }
+                }
+            }
             let hasPress = outbound.contains { !$0.isRelease }
             if hasPress {
                 self.inputPressGeneration &+= 1
             }
-            let payload = encodeInputBatch(outbound)
-            self.sendEncryptedUdp(channel: .input, plaintext: payload)
+            let containsText = outbound.contains { event in
+                if case .unicodeText = event { return true }
+                return false
+            }
+            if containsText {
+                // Preserve the ordering of text and modifiers on a lossy link.
+                let expanded = outbound.flatMap { event -> [InputEvent] in
+                    if case .unicodeText(let text) = event {
+                        return inputTextChunks(text).map { .unicodeText(text: $0) }
+                    }
+                    return [event]
+                }
+                for start in stride(from: 0, to: expanded.count, by: 64) {
+                    let end = min(start + 64, expanded.count)
+                    var frame = Data([ControlMsgType.reliableInput.rawValue])
+                    frame.append(encodeInputBatch(Array(expanded[start..<end])))
+                    self.arqControl.queueMessage(frame)
+                }
+                self.flushArqOnNetQueue()
+                return
+            }
+            self.sendEncryptedUdp(channel: .input, plaintext: encodeInputBatch(outbound))
 
             // Guard against stuck keys/buttons on lossy Wi-Fi/5G: send 1 idempotent release repeat after 18ms
             // ONLY if no newer press has occurred since (zero out-of-order clobber).
@@ -1470,6 +1576,18 @@ final class LumaStreamSession: ObservableObject {
                 }
             }
         }
+    }
+
+    private func queueHeldInputReleases() {
+        guard !heldInputReleases.isEmpty else { return }
+        let releases = Array(heldInputReleases)
+        for start in stride(from: 0, to: releases.count, by: 64) {
+            let end = min(start + 64, releases.count)
+            var frame = Data([ControlMsgType.reliableInput.rawValue])
+            frame.append(encodeInputBatch(Array(releases[start..<end])))
+            arqControl.queueMessage(frame)
+        }
+        heldInputReleases.removeAll()
     }
 
     /// Sends an ARQ-guaranteed batch of release events (used on View-Only toggle, mode switch, backgrounding).
@@ -1599,24 +1717,20 @@ final class LumaStreamSession: ObservableObject {
         netQueue.async { [weak self] in
             guard let self = self, self.localAudioMuted != muted else { return }
             self.localAudioMuted = muted
-            if self.hostSendsAudio && !muted {
-                self.audioPlayer.start()
-            } else {
-                self.audioPlayer.stop()
-            }
+            self.audioPlayer.setPlaybackMuted(muted)
         }
     }
 
     func handleForegroundResume() {
         netQueue.async { [weak self] in
             guard let self = self, !self.userRequestedDisconnect, self.authenticated, (self.udpConn != nil || self.turnConn != nil) else { return }
-            if self.hostSendsAudio && !self.localAudioMuted {
+            if self.hostSendsAudio || self.desiredMicEnabled {
                 self.audioPlayer.ensureRunningIfNeeded()
             }
             let resumeTs = CFAbsoluteTimeGetCurrent()
             let generation = self.connectionGeneration
             self.sendUdpPing()
-            self.sendEncryptedUdp(channel: .keyframeReq, plaintext: Data([1]))
+            self.requestKeyframe()
             // Fast 1.8s probe: if iOS backgrounding broke the UDP socket, silently reconnect immediately instead of waiting 5s
             self.netQueue.asyncAfter(deadline: .now() + 1.8) { [weak self] in
                 guard let self = self, !self.userRequestedDisconnect, self.authenticated,
@@ -1652,36 +1766,60 @@ final class LumaStreamSession: ObservableObject {
         }
     }
 
-    func sendClipboardFromiPad() {
-        let text = UIPasteboard.general.string
-        let img = UIPasteboard.general.image
-        guard (text != nil && !text!.isEmpty) || img != nil else { return }
-        // Perform expensive PNG encoding off the main thread to avoid UI stutters
+    func configureClipboardSync(_ enabled: Bool) {
+        appliesRemoteClipboard = enabled
+        clipboardChangeCount = UIPasteboard.general.changeCount
+        netQueue.async { [weak self] in self?.autoClipboardSync = enabled }
+    }
+
+    func sendClipboardFromiPad(automatic: Bool = false) {
+        let clipboard = UIPasteboard.general
+        let change = clipboard.changeCount
+        if automatic && clipboardChangeCount == change { return }
+        clipboardChangeCount = change
+        let text = clipboard.string.flatMap { $0.isEmpty ? nil : $0 }
+        let image = text == nil ? clipboard.image : nil
+
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let imgPng: Data? = {
-                guard let img = img, let png = img.pngData(),
-                      png.count <= 4 * 1024 * 1024 else { return nil }
-                return png
-            }()
-            guard (text != nil && !text!.isEmpty) || imgPng != nil else { return }
-            self?.netQueue.async { [weak self] in
-                guard let self = self, self.authenticated, self.localInputEnabled else { return }
-                if let text = text, !text.isEmpty {
-                    self.lastSentClip = text
-                    self.sendControlMessage(.clipboardSync, body: ClipboardSyncMsg(text: text))
+            let png = image?.pngData().flatMap { $0.count <= 4 * 1024 * 1024 ? $0 : nil }
+            guard let bytes = text.map({ Data($0.utf8) }) ?? png else { return }
+            let digest = Data(SHA256.hash(data: bytes))
+            DispatchQueue.main.async {
+                guard let self = self, self.clipboardChangeCount == change,
+                      UIPasteboard.general.changeCount == change else { return }
+                self.netQueue.async {
+                    guard self.authenticated, self.localInputEnabled, self.hostAllowsInput,
+                          !automatic || (self.autoClipboardSync && self.lastClipboardDigest != digest) else { return }
+                    self.lastClipboardDigest = digest
+                    if let text = text {
+                        self.sendControlMessage(.clipboardSync, body: ClipboardSyncMsg(text: text))
+                    } else if let png = png {
+                        self.sendControlMessage(.imageClipboardSync, body: ImageClipboardSyncMsg(pngB64: png.base64EncodedString()))
+                    }
+                    self.flushArqOnNetQueue()
                 }
-                if let png = imgPng {
-                    self.sendControlMessage(
-                        .imageClipboardSync,
-                        body: ImageClipboardSyncMsg(pngB64: png.base64EncodedString())
-                    )
-                }
-                self.flushArqOnNetQueue()
             }
         }
     }
 
+    private func applyRemoteClipboard(text: String?, imageData: Data?) {
+        guard let bytes = text.map({ Data($0.utf8) }) ?? imageData else { return }
+        lastClipboardDigest = Data(SHA256.hash(data: bytes))
+        DispatchQueue.main.async {
+            guard self.appliesRemoteClipboard else { return }
+            let clipboard = UIPasteboard.general
+            if let text = text {
+                clipboard.string = text
+            } else if let imageData = imageData, let image = UIImage(data: imageData) {
+                clipboard.image = image
+            }
+            self.clipboardChangeCount = clipboard.changeCount
+        }
+    }
+
     func setMicUplinkEnabled(_ enabled: Bool) {
+        micPermissionRequest &+= 1
+        let request = micPermissionRequest
         guard enabled else {
             netQueue.async { [weak self] in
                 self?.desiredMicEnabled = false
@@ -1695,7 +1833,7 @@ final class LumaStreamSession: ObservableObject {
         }
 
         // Check host readiness honestly before activating mic capture
-        if let caps = hostCapabilities, caps.virtualMicReady == false {
+        if (hostState?.virtualMicReady ?? hostCapabilities?.virtualMicReady) == false {
             netQueue.async { [weak self] in
                 self?.desiredMicEnabled = false
             }
@@ -1707,7 +1845,7 @@ final class LumaStreamSession: ObservableObject {
         }
 
         let startCapture = { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, self.micPermissionRequest == request, self.state == .streaming else { return }
             self.netQueue.async { [weak self] in
                 self?.desiredMicEnabled = true
             }
@@ -1721,7 +1859,7 @@ final class LumaStreamSession: ObservableObject {
                     self.micInputLevel = rms
                 }
                 self.netQueue.async { [weak self] in
-                    guard let self = self, self.authenticated else { return }
+                    guard let self = self, self.authenticated, self.desiredMicEnabled else { return }
                     let fid = self.micFrameId
                     self.micFrameId &+= 1
                     let pkt = AudioPacket(
@@ -1743,13 +1881,14 @@ final class LumaStreamSession: ObservableObject {
             startCapture()
         case .undetermined:
             AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
-                if granted {
-                    startCapture()
-                } else {
-                    DispatchQueue.main.async {
-                        self?.micPermissionDenied = true
-                        self?.micUplinkEnabled = false
-                        self?.latestHostNotice = "未获得麦克风权限，请前往系统「设置 → 叠境 → 麦克风」开启"
+                DispatchQueue.main.async {
+                    guard let self = self, self.micPermissionRequest == request else { return }
+                    if granted {
+                        startCapture()
+                    } else {
+                        self.micPermissionDenied = true
+                        self.micUplinkEnabled = false
+                        self.latestHostNotice = "未获得麦克风权限，请前往系统「设置 → 叠境 → 麦克风」开启"
                     }
                 }
             }
@@ -1770,33 +1909,29 @@ final class LumaStreamSession: ObservableObject {
 
     func sendPowerAction(_ action: String) {
         netQueue.async { [weak self] in
-            guard let self = self, self.authenticated else { return }
+            guard let self = self, self.authenticated, self.localInputEnabled, self.hostAllowsInput else { return }
             self.sendControlMessage(.powerAction, body: PowerActionMsg(action: action))
             self.flushArqOnNetQueue()
         }
     }
 
     func setPrivacyMode(_ mode: String) {
-        DispatchQueue.main.async {
-            self.activePrivacyMode = mode
-        }
         netQueue.async { [weak self] in
-            guard let self = self else { return }
-            self.desiredPrivacyMode = mode
-            guard self.authenticated else { return }
+            guard let self = self, self.authenticated, self.localInputEnabled, self.hostAllowsInput else { return }
+            if !self.receivedHostState {
+                DispatchQueue.main.async { self.activePrivacyMode = mode }
+            }
             self.sendControlMessage(.privacyModeUpdate, body: PrivacyModeMsg(mode: mode))
             self.flushArqOnNetQueue()
         }
     }
 
     func setHostMute(_ mute: Bool) {
-        DispatchQueue.main.async {
-            self.activeHostMute = mute
-        }
         netQueue.async { [weak self] in
-            guard let self = self else { return }
-            self.desiredHostMute = mute
-            guard self.authenticated else { return }
+            guard let self = self, self.authenticated, self.localInputEnabled, self.hostAllowsInput else { return }
+            if !self.receivedHostState {
+                DispatchQueue.main.async { self.activeHostMute = mute }
+            }
             self.sendControlMessage(.audioControlUpdate, body: AudioControlMsg(streamAudio: nil, muteHost: mute))
             self.flushArqOnNetQueue()
         }
@@ -2001,8 +2136,22 @@ final class LumaStreamSession: ObservableObject {
             if let file = self.incomingFile {
                 if let id = file.id { self.cancelFileOnHost(id) }
                 self.incomingFile = nil
-            } else if let file = self.outgoingFile, file.expectedHash == nil {
+            } else if let file = self.outgoingFile, !file.cancelRequested {
                 self.cancelFileOnHost(file.id)
+                if file.expectedHash != nil {
+                    file.cancelRequested = true
+                    self.updateFileTransfer("正在请求取消上传…")
+                    self.flushArqOnNetQueue()
+                    let generation = self.connectionGeneration
+                    self.netQueue.asyncAfter(deadline: .now() + 5) { [weak self, weak file] in
+                        guard let self = self, let file = file, self.outgoingFile === file,
+                              self.connectionGeneration == generation else { return }
+                        self.outgoingFile = nil
+                        self.updateFileTransfer("电脑未确认取消，请核对目标目录")
+                        self.startNextQueuedDownloadIfNeeded()
+                    }
+                    return
+                }
                 self.outgoingFile = nil
             } else {
                 return
@@ -2041,10 +2190,21 @@ final class LumaStreamSession: ObservableObject {
     private func updateFileTransfer(_ message: String) {
         let canPause = incomingFile != nil || (outgoingFile != nil && outgoingFile?.expectedHash == nil)
         let paused = (incomingFile != nil && incomingFile?.id == nil) || (outgoingFile?.paused ?? false)
+        let canCancel = incomingFile != nil || outgoingFile.map { !$0.cancelRequested } == true
+        let progress: Double?
+        if let file = incomingFile {
+            progress = min(1, Double(file.byteCount) / Double(max(1, file.entry.size)))
+        } else if let file = outgoingFile {
+            progress = file.expectedHash == nil ? min(1, Double(file.byteCount) / Double(max(1, file.totalSize))) : 1
+        } else {
+            progress = nil
+        }
         DispatchQueue.main.async {
             self.canPauseFileTransfer = canPause
+            self.canCancelFileTransfer = canCancel
             self.fileTransferPaused = paused
             self.fileTransferStatus = message
+            self.fileTransferProgress = progress
         }
     }
 
@@ -2065,14 +2225,18 @@ final class LumaStreamSession: ObservableObject {
             cancelFileOnHost(file.id)
             outgoingFile = nil
             updateFileTransfer("上传失败：\(error.localizedDescription)")
+            netQueue.async { [weak self] in self?.startNextQueuedDownloadIfNeeded() }
         }
     }
 
-    func openRemoteTerminal(termId: UInt32 = 1) {
+    func openRemoteTerminal(termId: UInt32 = 1, cols: UInt16, rows: UInt16) {
         netQueue.async { [weak self] in
             guard let self = self, self.authenticated else { return }
-            let req = TerminalOpenMsg(termId: termId, cols: 100, rows: 32, shell: "powershell")
+            guard self.openTerminalId != termId else { return }
+            let req = TerminalOpenMsg(termId: termId, cols: cols, rows: rows, shell: "powershell")
             if let p = try? encodeControlPayload(.terminalOpen, body: req) {
+                self.openTerminalId = termId
+                DispatchQueue.main.async { self.terminalOutput = "" }
                 self.arqTerminal.queueMessage(p)
                 self.flushArqOnNetQueue()
             }
@@ -2082,6 +2246,7 @@ final class LumaStreamSession: ObservableObject {
     func sendTerminalInput(termId: UInt32 = 1, text: String) {
         netQueue.async { [weak self] in
             guard let self = self, self.authenticated else { return }
+            guard self.openTerminalId == termId else { return }
             let msg = TerminalDataMsg(termId: termId, dataB64: Data(text.utf8).base64EncodedString())
             if let p = try? encodeControlPayload(.terminalData, body: msg) {
                 self.arqTerminal.queueMessage(p)
@@ -2093,6 +2258,8 @@ final class LumaStreamSession: ObservableObject {
     func closeRemoteTerminal(termId: UInt32 = 1) {
         netQueue.async { [weak self] in
             guard let self = self, self.authenticated else { return }
+            guard self.openTerminalId == termId else { return }
+            self.openTerminalId = nil
             if let p = try? encodeControlPayload(.terminalClose, body: ["term_id": termId]) {
                 self.arqTerminal.queueMessage(p)
                 self.flushArqOnNetQueue()
@@ -2103,6 +2270,7 @@ final class LumaStreamSession: ObservableObject {
     func resizeRemoteTerminal(termId: UInt32 = 1, cols: UInt16, rows: UInt16) {
         netQueue.async { [weak self] in
             guard let self = self, self.authenticated else { return }
+            guard self.openTerminalId == termId else { return }
             let msg = TerminalResizeMsg(termId: termId, cols: cols, rows: rows)
             if let p = try? encodeControlPayload(.terminalResize, body: msg) {
                 self.arqTerminal.queueMessage(p)
@@ -2139,14 +2307,20 @@ final class LumaStreamSession: ObservableObject {
         return cur
     }
 
-    private func sendEncryptedUdp(channel: UdpChannel, plaintext: Data) {
+    private func sendEncryptedUdp(channel: UdpChannel, plaintext: Data, completion: (() -> Void)? = nil) {
         guard let cipher = cipher else { return }
         let seq = nextSeq(for: channel)
         if let pkt = try? cipher.sealUdpPacket(sessionId: sessionId, channel: channel, seq: seq, plaintext: plaintext) {
             if let tc = turnConn {
-                tc.send(payload: pkt)
+                tc.send(payload: pkt, completion: completion)
             } else if let udp = udpConn {
-                udp.send(content: pkt, completion: .idempotent)
+                if let completion = completion {
+                    udp.send(content: pkt, completion: .contentProcessed { error in
+                        if error == nil { completion() }
+                    })
+                } else {
+                    udp.send(content: pkt, completion: .idempotent)
+                }
             }
         }
     }
@@ -2161,7 +2335,9 @@ final class LumaStreamSession: ObservableObject {
         pumpUpload()
         let now = CFAbsoluteTimeGetCurrent()
         for pkt in arqControl.pollTransmit(now: now) {
-            sendEncryptedUdp(channel: .reliableControl, plaintext: pkt.encode())
+            let finish = pkt.payload.first == ControlMsgType.disconnect.rawValue
+                && (pkt.arqFlags & ArqFlags.msgStart) != 0 ? disconnectCompletion : nil
+            sendEncryptedUdp(channel: .reliableControl, plaintext: pkt.encode(), completion: finish)
         }
         for pkt in arqTerminal.pollTransmit(now: now) {
             sendEncryptedUdp(channel: .reliableControl, plaintext: pkt.encode())

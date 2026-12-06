@@ -27,45 +27,56 @@ final class HardwareVideoDecoder {
     var onDecodeError: (() -> Void)?
 
     private let decodeQueue = DispatchQueue(label: "com.lumadesk.vtdecode", qos: .userInteractive)
-    private var fgObserver: NSObjectProtocol?
+    private var foregroundObserver: NSObjectProtocol?
+    private var backgroundObserver: NSObjectProtocol?
+    private var inlineDecodingSuspended = false
+    private var needsKeyframe = true
+    private var decoderGeneration: UInt64 = 0
 
     init() {
-        fgObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.willEnterForegroundNotification,
-            object: nil,
-            queue: nil
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            self?.handleForegroundRecovery()
+            self?.setInlineDecodingSuspended(false)
+        }
+        backgroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.setInlineDecodingSuspended(true)
         }
     }
 
     deinit {
-        if let obs = fgObserver {
-            NotificationCenter.default.removeObserver(obs)
-        }
-        invalidate()
+        if let observer = foregroundObserver { NotificationCenter.default.removeObserver(observer) }
+        if let observer = backgroundObserver { NotificationCenter.default.removeObserver(observer) }
+        if let decoder = session { VTDecompressionSessionInvalidate(decoder) }
     }
 
-    private func handleForegroundRecovery() {
+    private func resetInlineDecoder() {
+        decoderGeneration &+= 1
+        if let decoder = session { VTDecompressionSessionInvalidate(decoder) }
+        session = nil
+        needsKeyframe = true
+    }
+
+    private func setInlineDecodingSuspended(_ suspended: Bool) {
         decodeQueue.async { [weak self] in
-            guard let self = self else { return }
-            if let s = self.session {
-                VTDecompressionSessionInvalidate(s)
-                self.session = nil
-            }
-            if let codec = self.activeCodec {
-                self.rebuildSession(codec: codec)
-            }
-            self.onDecodeError?()
+            guard let self = self, self.inlineDecodingSuspended != suspended else { return }
+            self.inlineDecodingSuspended = suspended
+            self.resetInlineDecoder()
+            if !suspended { self.onDecodeError?() }
         }
+    }
+
+    private func recoverInlineDecoder(generation: UInt64) {
+        guard decoderGeneration == generation, !inlineDecodingSuspended else { return }
+        resetInlineDecoder()
+        onDecodeError?()
     }
 
     func invalidate() {
         decodeQueue.async { [weak self] in
-            if let s = self?.session {
-                VTDecompressionSessionInvalidate(s)
-            }
-            self?.session = nil
+            self?.resetInlineDecoder()
             self?.formatDesc = nil
             self?.cachedVps = nil
             self?.cachedSps = nil
@@ -103,8 +114,7 @@ final class HardwareVideoDecoder {
     ) {
         let t0 = CACurrentMediaTime()
         if activeCodec != codec || activeFullRange != isFullRange || activeHdr10 != isHdr10 || activeYuv444 != isYuv444 {
-            if let s = session { VTDecompressionSessionInvalidate(s) }
-            session = nil
+            resetInlineDecoder()
             formatDesc = nil
             if activeCodec != codec {
                 cachedVps = nil
@@ -147,17 +157,18 @@ final class HardwareVideoDecoder {
                 } else if naluType == 34 {
                     if cachedPps != nalu { cachedPps = nalu; paramChanged = true }
                 } else if naluType <= 21 {
-                    if naluType == 19 || naluType == 20 { isIdrFrame = true }
+                    if (16...21).contains(naluType) { isIdrFrame = true }
                     vclNalus.append(nalu)
                 }
             }
         }
 
-        if paramChanged || session == nil {
-            rebuildSession(codec: codec)
+        if paramChanged || formatDesc == nil {
+            resetInlineDecoder()
+            updateFormatDescription(codec: codec)
         }
 
-        guard let session = session, let formatDesc = formatDesc, !vclNalus.isEmpty else {
+        guard let formatDesc = formatDesc, !vclNalus.isEmpty else {
             return
         }
 
@@ -235,6 +246,14 @@ final class HardwareVideoDecoder {
             tap(sb, isIdrFrame)
         }
 
+        guard !inlineDecodingSuspended, !needsKeyframe || isIdrFrame else { return }
+        if session == nil { createInlineDecoder(formatDesc: formatDesc) }
+        guard let session = session else {
+            if isIdrFrame { onDecodeError?() }
+            return
+        }
+        needsKeyframe = false
+        let generation = decoderGeneration
         var flagsOut = VTDecodeInfoFlags()
         let fullRangeCopy = isFullRange
         let hdr10Copy = isHdr10
@@ -245,27 +264,28 @@ final class HardwareVideoDecoder {
             infoFlagsOut: &flagsOut
         ) { [weak self] status, _, imageBuffer, _, _ in
             guard let self = self else { return }
-            if status != noErr {
+            self.decodeQueue.async { [weak self] in
+                guard let self = self, self.decoderGeneration == generation, !self.inlineDecodingSuspended else { return }
                 if status == kVTInvalidSessionErr {
-                    self.handleForegroundRecovery()
-                } else {
+                    self.recoverInlineDecoder(generation: generation)
+                } else if status != noErr {
+                    self.needsKeyframe = true
                     self.onDecodeError?()
+                } else if let pb = imageBuffer {
+                    let ms = (CACurrentMediaTime() - t0) * 1000.0
+                    self.onDecodedFrame?(pb, ms, fullRangeCopy, hdr10Copy, connectionGeneration)
                 }
-                return
-            }
-            if let pb = imageBuffer {
-                let ms = (CACurrentMediaTime() - t0) * 1000.0
-                self.onDecodedFrame?(pb, ms, fullRangeCopy, hdr10Copy, connectionGeneration)
             }
         }
         if decodeStatus == kVTInvalidSessionErr {
-            handleForegroundRecovery()
+            recoverInlineDecoder(generation: generation)
         } else if decodeStatus != noErr {
+            needsKeyframe = true
             onDecodeError?()
         }
     }
 
-    private func rebuildSession(codec: VideoCodecId) {
+    private func updateFormatDescription(codec: VideoCodecId) {
         var newDesc: CMVideoFormatDescription?
         let status: OSStatus
 
@@ -316,12 +336,10 @@ final class HardwareVideoDecoder {
 
         guard status == noErr, let desc = newDesc else { return }
 
-        if let old = session {
-            VTDecompressionSessionInvalidate(old)
-            session = nil
-        }
         formatDesc = desc
+    }
 
+    private func createInlineDecoder(formatDesc: CMVideoFormatDescription) {
         let pixFmt: OSType
         if activeYuv444 {
             pixFmt = activeFullRange
@@ -344,7 +362,7 @@ final class HardwareVideoDecoder {
         var newSession: VTDecompressionSession?
         var createStatus = VTDecompressionSessionCreate(
             allocator: kCFAllocatorDefault,
-            formatDescription: desc,
+            formatDescription: formatDesc,
             decoderSpecification: nil,
             imageBufferAttributes: dstAttrs as CFDictionary,
             outputCallback: nil,
@@ -357,7 +375,7 @@ final class HardwareVideoDecoder {
             ]
             createStatus = VTDecompressionSessionCreate(
                 allocator: kCFAllocatorDefault,
-                formatDescription: desc,
+                formatDescription: formatDesc,
                 decoderSpecification: nil,
                 imageBufferAttributes: fallbackAttrs as CFDictionary,
                 outputCallback: nil,

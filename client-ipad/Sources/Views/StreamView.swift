@@ -14,7 +14,6 @@ struct StreamView: View {
     @ObservedObject var appState: AppState
     let onExit: () -> Void
 
-    @Environment(\.horizontalSizeClass) private var hSizeClass
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var session = LumaStreamSession()
     @StateObject private var profileStore = VirtualProfileStore()
@@ -35,7 +34,6 @@ struct StreamView: View {
     @State private var showControlCenter = false
     @State private var controlCenterPage: ControlSubpage? = nil
     @State private var rightRailCollapsed = false
-    @State private var showStatsOverlay = true
 
     @State private var activeKeyboardMode: ActiveKeyboardMode = .hidden
     @State private var keyboardInsetHeight: CGFloat = 0
@@ -43,18 +41,13 @@ struct StreamView: View {
     @State private var editVirtualGamepad = false
     @State private var virtualDragLocked = false
 
-    @State private var selectedBitrateMbps: Double = 30
+    @State private var selectedBitrateMbps: Double = 45
     @State private var selectedFps: UInt32 = 120
-    @State private var privacyMode: String = "off"
     @State private var audioMutedLocal = false
-    @State private var hostMuteEnabled = false
 
     @State private var sessionStartDate: Date? = nil
-    @State private var elapsedSeconds: Int = 0
     @State private var noticeToast: String? = nil
     @State private var showRouteLogs = false
-
-    private let hudClock = Timer.publish(every: 1.0, on: .main, in: .common).autoconnect()
 
     init(host: SavedHost, initialPanel: LaunchPanel = .desktop, appState: AppState, onExit: @escaping () -> Void) {
         self.host = host
@@ -64,7 +57,7 @@ struct StreamView: View {
     }
 
     private var canControl: Bool {
-        !viewOnly && scenePhase == .active && session.state == .streaming
+        !viewOnly && session.hostState?.allowInputControl != false && scenePhase == .active && session.state == .streaming
     }
 
     private var keyboardSelection: Binding<ActiveKeyboardMode> {
@@ -97,230 +90,16 @@ struct StreamView: View {
     }
 
     var body: some View {
-        GeometryReader { geo in
-            let isIphonePortrait = (hSizeClass == .compact && geo.size.height > geo.size.width)
-            let safeInsets = geo.safeAreaInsets
-
-            ZStack {
-                Color.black.ignoresSafeArea()
-
-                // System edge gesture deferral, home bar auto-hide & iPadOS FPS Pointer Lock
-                SystemGestureAndPointerLockBridge(
-                    pointerLocked: controlMode == .gameMouse
-                        && canControl
-                        && !showControlCenter
-                        && activeKeyboardMode == .hidden,
-                    onStageManagerWarning: {
-                        showToast("台前调度小窗模式下系统限制鼠标锁定，请全屏使用游戏鼠标")
-                    }
-                )
-                .frame(width: 1, height: 1)
-                .allowsHitTesting(false)
-
-                // Invisible Zero-Delay Native iOS IME Bridge (Mode A)
-                NativeKeyboardBridgeView(
-                    mode: keyboardSelection,
-                    sendInput: session.sendInput,
-                    onSendClipboard: {
-                        guard canControl else { return }
-                        session.sendClipboardFromiPad()
-                        showToast("已将本机剪贴板同步到电脑")
-                    },
-                    onSendCtrlAltDel: { if canControl { session.sendCtrlAltDel() } },
-                    onKeyboardHeightChanged: { h in
-                        withAnimation(.easeOut(duration: 0.2)) {
-                            keyboardInsetHeight = h
-                        }
-                    }
-                )
-                .frame(width: 1, height: 1)
-                .allowsHitTesting(false)
-
-                // Single persistent Metal Stream Surface across portrait <-> landscape rotations
-                StreamSurfaceView(
-                    session: session,
-                    pipManager: pipManager,
-                    bridge: surfaceBridge,
-                    controlMode: $controlMode,
-                    fillScreen: $fillScreen,
-                    zoomScale: $zoomScale,
-                    viewOnly: viewOnly || showControlCenter,
-                    virtualDragLocked: virtualDragLocked,
-                    applePencilPenEnabled: appState.preferences.applePencilPenEnabled,
-                    pointerSensitivity: appState.preferences.pointerSensitivity,
-                    cursorScale: appState.preferences.cursorScale,
-                    naturalScrolling: appState.preferences.naturalScrolling,
-                    smoothPacing: appState.preferences.framePacingMode == .smooth,
-                    keyboardInsetHeight: effectiveKeyboardAvoidanceHeight,
-                    onThreeFingerSwipeUp: {
-                        StrataHaptics.light()
-                        toggleDirectKeyboard()
-                    },
-                    onThreeFingerSwipeDown: {
-                        StrataHaptics.light()
-                        selectKeyboard(.hidden)
-                    }
-                )
-                .ignoresSafeArea()
-
-                // Far-Left Minimal Translucent Vertical HUD (matches UU screenshots 1-4)
-                if showStatsOverlay && session.state == .streaming {
-                    minimalVerticalHud
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                        .padding(.leading, max(12, safeInsets.leading + 8))
-                        .padding(.top, max(12, safeInsets.top + 8))
-                        .allowsHitTesting(false)
-                        .zIndex(5)
-                }
-
-                // Multi-Touch Game Keymap Overlay (`启用按键映射`)
-                if showVirtualGamepad && session.state == .streaming && !viewOnly {
-                    VirtualGamepadOverlayView(
-                        store: profileStore,
-                        editMode: $editVirtualGamepad,
-                        sensitivity: appState.preferences.pointerSensitivity,
-                        sendInput: session.sendInput
-                    )
-                    .zIndex(8)
-                }
-
-                // Dual Mouse Helper A: Silhouette Virtual Mouse (ONLY in `屏幕触控` mode)
-                if shouldShowSilhouetteVirtualMouse {
-                    VirtualMouseWidget(
-                        session: session,
-                        surfaceBridge: surfaceBridge,
-                        canvasSize: geo.size,
-                        onDragLockChanged: { locked in
-                            virtualDragLocked = locked
-                        }
-                    )
-                    .zIndex(10)
-                }
-
-                // Dual Mouse Helper B: Floating Circular Left/Right Buttons (ONLY in `鼠标指针` mode, UU Screenshot #3)
-                if shouldShowFloatingMouseButtons {
-                    FloatingMouseButtonsOverlay(
-                        session: session,
-                        canvasSize: geo.size,
-                        onLeftHoldChanged: { held in
-                            virtualDragLocked = held
-                        }
-                    )
-                    .zIndex(10)
-                }
-
-                // Mode B: Professional Frosted Multi-Touch PC Full Keyboard
-                if activeKeyboardMode == .pcFull {
-                    VStack {
-                        Spacer()
-                        KeyboardShortcutBarView(
-                            sendInput: session.sendInput,
-                            onSendClipboard: {
-                                guard canControl else { return }
-                                session.sendClipboardFromiPad()
-                                showToast("已同步剪贴板")
-                            },
-                            onSendCtrlAltDel: { if canControl { session.sendCtrlAltDel() } },
-                            onSwitchToNativeIme: {
-                                withAnimation(.easeInOut(duration: 0.16)) {
-                                    selectKeyboard(.nativeIme)
-                                }
-                            },
-                            onDismiss: {
-                                withAnimation(.easeInOut(duration: 0.16)) {
-                                    selectKeyboard(.hidden)
-                                }
-                            },
-                            opacity: Binding(
-                                get: { appState.preferences.pcKeyboardOpacity },
-                                set: {
-                                    appState.preferences.pcKeyboardOpacity = $0
-                                    appState.savePreferences()
-                                }
-                            )
-                        )
-                        .padding(.bottom, max(8, safeInsets.bottom + 2))
-                    }
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                    .zIndex(15)
-                }
-
-                // Non-Passthrough Backdrop Dimmer when Operation Drawer is expanded (tap closes drawer without clicking PC!)
-                if showControlCenter {
-                    Color.black.opacity(0.28)
-                        .ignoresSafeArea()
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
-                                showControlCenter = false
-                                controlCenterPage = nil
-                            }
-                        }
-                        .zIndex(18)
-                }
-
-                // Streaming Chrome: Landscape Right Rail + Drawer OR Portrait Floating Bottom Dock + Sheet
-                if session.state == .streaming {
-                    if isIphonePortrait {
-                        portraitChrome(safeInsets: safeInsets)
-                            .zIndex(20)
-                    } else {
-                        landscapeChrome(safeInsets: safeInsets)
-                            .zIndex(20)
-                    }
-                }
-
-                // Connecting / Reconnecting / Failure Diagnostics
-                if case .connecting(let msg) = session.state {
-                    connectingTransitionView(statusMessage: msg)
-                        .zIndex(30)
-                } else if case .reconnecting(_, let msg) = session.state {
-                    VStack {
-                        HStack(spacing: 8) {
-                            ProgressView().tint(.white).scaleEffect(0.8)
-                            Text(msg).font(.caption.bold()).foregroundStyle(.white)
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 9)
-                        .strataCapsuleGlass(tint: LumaTheme.brandBlue.opacity(0.65), dark: true)
-                        .padding(.top, max(16, safeInsets.top + 8))
-                        Spacer()
-                    }
-                    .transition(.move(edge: .top).combined(with: .opacity))
-                    .zIndex(30)
-                } else if case .failed(let err) = session.state {
-                    errorDiagnosticCard(message: err)
-                        .zIndex(30)
-                }
-
-                // Crisp Status Toast
-                if let notice = noticeToast {
-                    VStack {
-                        Spacer()
-                        Text(notice)
-                            .font(.caption.bold())
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 9)
-                            .strataCapsuleGlass(tint: Color.black.opacity(0.55), dark: true)
-                            .padding(.bottom, max(26, safeInsets.bottom + (isIphonePortrait ? 78 : 18)))
-                    }
-                    .transition(.opacity)
-                    .allowsHitTesting(false)
-                    .zIndex(40)
-                }
+        GeometryReader { safeArea in
+            let insets = safeArea.safeAreaInsets
+            GeometryReader { canvas in
+                streamCanvas(size: canvas.size, safeInsets: insets)
+                    .onChange(of: canvas.size) { _ in orientation.syncCurrentInterfaceOrientation() }
             }
-            .onChange(of: geo.size) { _ in
-                orientation.syncCurrentInterfaceOrientation()
-            }
+            .ignoresSafeArea()
         }
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
-        .onReceive(hudClock) { _ in
-            if session.state == .streaming, let start = sessionStartDate {
-                elapsedSeconds = max(0, Int(Date().timeIntervalSince(start)))
-            }
-        }
         .onAppear {
             setupOnAppear()
         }
@@ -334,12 +113,13 @@ struct StreamView: View {
             cleanupOnDisappear()
         }
         .onChange(of: scenePhase) { phase in
-            let inputEnabled = phase == .active && !viewOnly && session.state == .streaming
+            pipManager.setPreparingForBackground(phase != .active)
+            let inputEnabled = phase == .active && canControl
             setForegroundInputEnabled(inputEnabled)
             if phase == .active {
                 session.handleForegroundResume()
                 if inputEnabled && appState.preferences.autoClipboardSync {
-                    session.sendClipboardFromiPad()
+                    session.sendClipboardFromiPad(automatic: true)
                 }
             } else {
                 selectKeyboard(.hidden)
@@ -347,17 +127,16 @@ struct StreamView: View {
             }
         }
         .onChange(of: session.state) { newState in
-            let inputEnabled = newState == .streaming && !viewOnly && scenePhase == .active
+            let inputEnabled = newState == .streaming && !viewOnly && scenePhase == .active && session.hostState?.allowInputControl != false
             setForegroundInputEnabled(inputEnabled)
             pipManager.setStreamReady(newState == .streaming)
             if newState == .streaming {
                 if sessionStartDate == nil {
                     sessionStartDate = Date()
-                    elapsedSeconds = 0
                 }
                 StrataHaptics.success()
                 if inputEnabled && appState.preferences.autoClipboardSync {
-                    session.sendClipboardFromiPad()
+                    session.sendClipboardFromiPad(automatic: true)
                 }
                 session.requestQuickLaunchApps()
                 triggerInitialPanelIfNeeded()
@@ -367,21 +146,60 @@ struct StreamView: View {
             }
         }
         .onChange(of: viewOnly) { locked in
-            setForegroundInputEnabled(!locked && scenePhase == .active && session.state == .streaming)
+            setForegroundInputEnabled(canControl)
             if locked {
                 selectKeyboard(.hidden)
                 releaseAllControlState()
             }
         }
+        .onChange(of: showVirtualGamepad) { shown in
+            if shown { rightRailCollapsed = true }
+            else { editVirtualGamepad = false }
+        }
+        .onChange(of: editVirtualGamepad) { editing in
+            if editing {
+                showControlCenter = false
+                controlCenterPage = nil
+                selectKeyboard(.hidden)
+                releaseAllControlState()
+            }
+            updateHardwareCapture()
+        }
+        .onChange(of: rightRailCollapsed) { collapsed in
+            if collapsed {
+                showControlCenter = false
+                controlCenterPage = nil
+            }
+        }
+        .onChange(of: activeKeyboardMode) { _ in updateHardwareCapture() }
+        .onChange(of: showControlCenter) { _ in updateHardwareCapture() }
+        .onChange(of: showRemoteTerminal) { _ in updateHardwareCapture() }
+        .onChange(of: showFileTransfer) { _ in updateHardwareCapture() }
         .onChange(of: controlMode) { mode in
+            updateHardwareCapture()
             persistPerHostPreferences()
             if mode == .gameMouse {
                 session.notifyGameModeImeEnglish()
             }
         }
         .onChange(of: fillScreen) { _ in persistPerHostPreferences() }
-        .onChange(of: selectedBitrateMbps) { _ in persistPerHostPreferences() }
-        .onChange(of: selectedFps) { _ in persistPerHostPreferences() }
+        .onChange(of: appState.preferences.gyroAimEnabled) { hardwareInput?.gyroAimEnabled = $0 }
+        .onChange(of: appState.preferences.gyroSensitivity) { hardwareInput?.gyroSensitivity = $0 }
+        .onChange(of: appState.preferences.fnMapsToEsc) { hardwareInput?.fnMapsToEsc = $0 }
+        .onChange(of: appState.preferences.cmdMapsToWin) { hardwareInput?.cmdMapsToWin = $0 }
+        .onChange(of: appState.preferences.autoClipboardSync) { session.configureClipboardSync($0) }
+        .onChange(of: session.hostState?.allowInputControl) { _ in
+            setForegroundInputEnabled(canControl)
+            if !canControl {
+                selectKeyboard(.hidden)
+                releaseAllControlState()
+            }
+        }
+        .onReceive(session.$displays) { displays in
+            guard let name = session.authenticatedHostName else { return }
+            appState.updateHostDetails(id: host.id, name: name, gpuName: session.hostCapabilities?.gpuName ?? "",
+                                       primaryDisplay: displays.first(where: \.primary) ?? displays.first)
+        }
         .onReceive(session.$issuedAuthToken.compactMap { $0 }) { token in
             appState.updateAuthToken(hostId: host.id, token: token)
         }
@@ -430,7 +248,6 @@ struct StreamView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .padding(.trailing, max(2, safeInsets.trailing))
             } else {
                 VStack(spacing: 4) {
                     railActionButton(
@@ -488,7 +305,7 @@ struct StreamView: View {
                 }
                 .padding(.vertical, 10)
                 .padding(.horizontal, 5)
-                .frame(width: 64)
+                .frame(width: 62)
                 .strataLiquidGlass(cornerRadius: 18, tint: Color.black.opacity(0.32), dark: true, shadowRadius: 14)
                 .gesture(
                     DragGesture(minimumDistance: 24)
@@ -501,7 +318,6 @@ struct StreamView: View {
                             }
                         }
                 )
-                .padding(.trailing, max(8, safeInsets.trailing + 2))
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -605,16 +421,14 @@ struct StreamView: View {
             viewOnly: $viewOnly,
             fillScreen: $fillScreen,
             zoomScale: $zoomScale,
-            showStatsOverlay: $showStatsOverlay,
+            showStatsOverlay: $appState.preferences.showStatsOverlay,
             rightRailCollapsed: $rightRailCollapsed,
             activeKeyboardMode: keyboardSelection,
             showVirtualGamepad: $showVirtualGamepad,
             editVirtualGamepad: $editVirtualGamepad,
             selectedBitrateMbps: $selectedBitrateMbps,
             selectedFps: $selectedFps,
-            privacyMode: $privacyMode,
             audioMutedLocal: $audioMutedLocal,
-            hostMuteEnabled: $hostMuteEnabled,
             isPortraitSheet: isPortraitSheet,
             onDisconnect: { disconnectAndExit() },
             onOpenFileTransfer: { showFileTransfer = true },
@@ -637,41 +451,25 @@ struct StreamView: View {
     // MARK: - Far-Left Minimal Translucent Vertical HUD (Matches UU Screenshots 1-4)
 
     private var minimalVerticalHud: some View {
-        let hrs = elapsedSeconds / 3600
-        let mins = (elapsedSeconds % 3600) / 60
-        let secs = elapsedSeconds % 60
-        let clockStr = String(format: "%02d:%02d:%02d", hrs, mins, secs)
-        let routeTag = session.activeRouteLabel.contains("中继") || session.activeRouteLabel.contains("TURN")
-            ? "TURN 中继"
-            : "UDP P2P"
         let bitrateStr = session.stats.bitrateMbps >= 1.0
             ? String(format: "%.1f Mbps", session.stats.bitrateMbps)
             : String(format: "%.1f Kbps", session.stats.bitrateMbps * 1000.0)
-        let resShort: String = {
-            let parts = session.stats.resolutionText.split(separator: "x")
-            if parts.count == 2, let h = Int(parts[1]) {
-                if h >= 2100 { return "4K" }
-                if h >= 1400 { return "2K" }
-                return "\(h)P"
-            }
-            return session.stats.resolutionText
-        }()
-
         return VStack(alignment: .leading, spacing: 2) {
-            Text(clockStr)
-            Text(routeTag)
+            if let start = sessionStartDate { StreamElapsedClock(start: start) }
+            Text(session.activeRouteLabel)
             Text("\(Int(session.stats.fps.rounded())) fps")
             Text(bitrateStr)
             Text("\(Int(session.stats.rttMs.rounded())) ms")
             Text(String(format: "%.1f ms dec", session.stats.decodeMs))
             Text(String(format: "%.1f%% loss", session.stats.lossPct))
-            Text(resShort)
+            Text(session.stats.resolutionText)
+            Text(session.stats.codecText)
         }
-        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
         .foregroundStyle(.white.opacity(0.76))
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
-        .background(Color.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background(Color.black.opacity(0.20), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
     // MARK: - Connecting & Failure Recovery Cards (Figma M04a / M04b)
@@ -691,60 +489,64 @@ struct StreamView: View {
                 Color(red: 0.06, green: 0.08, blue: 0.13).ignoresSafeArea()
             }
 
-            VStack(spacing: 18) {
-                Image("LaunchIcon")
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .frame(width: 56, height: 56)
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .shadow(color: LumaTheme.brandBlue.opacity(0.45), radius: 14)
+            ScrollView {
+                VStack(spacing: 18) {
+                    Image("LaunchIcon")
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: 56, height: 56)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .shadow(color: LumaTheme.brandBlue.opacity(0.45), radius: 14)
 
-                VStack(spacing: 4) {
-                    Text("正在连接 \(host.name)")
-                        .font(.headline)
-                        .foregroundStyle(.white)
-                    Text(statusMessage)
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.72))
-                        .multilineTextAlignment(.center)
-                }
-
-                VStack(alignment: .leading, spacing: 9) {
-                    connectStepRow(stage: .routeDiscovery, title: "探测局域网 / IPv6 / 外网最佳线路")
-                    connectStepRow(stage: .handshake, title: "建立端到端加密安全通道")
-                    connectStepRow(stage: .verifying, title: "校验电脑身份指纹与授权")
-                    connectStepRow(stage: .startingStream, title: "已授权，等待电脑启动串流")
-                    connectStepRow(stage: .waitingForFirstFrame, title: "等待首帧画面")
-                }
-                .padding(14)
-                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-
-                if !session.routeProbeLog.isEmpty {
-                    VStack(alignment: .leading, spacing: 3) {
-                        ForEach(Array(session.routeProbeLog.suffix(3)), id: \.self) { line in
-                            Text(line)
-                                .font(.system(size: 10.5, design: .monospaced))
-                                .foregroundStyle(.white.opacity(0.66))
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
+                    VStack(spacing: 4) {
+                        Text("正在连接 \(host.name)")
+                            .font(.headline)
+                            .foregroundStyle(.white)
+                        Text(statusMessage)
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.72))
+                            .multilineTextAlignment(.center)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                }
 
-                Button("取消连接") {
-                    disconnectAndExit()
+                    VStack(alignment: .leading, spacing: 9) {
+                        connectStepRow(stage: .routeDiscovery, title: "探测局域网 / IPv6 / 外网最佳线路")
+                        connectStepRow(stage: .handshake, title: "建立端到端加密安全通道")
+                        connectStepRow(stage: .verifying, title: "校验电脑身份指纹与授权")
+                        connectStepRow(stage: .startingStream, title: "已授权，等待电脑启动串流")
+                        connectStepRow(stage: .waitingForFirstFrame, title: "等待首帧画面")
+                    }
+                    .padding(14)
+                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                    if !session.routeProbeLog.isEmpty {
+                        VStack(alignment: .leading, spacing: 3) {
+                            ForEach(Array(session.routeProbeLog.suffix(3)), id: \.self) { line in
+                                Text(line)
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(.white.opacity(0.66))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+
+                    Button("取消连接") {
+                        disconnectAndExit()
+                    }
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.78))
                 }
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(.white.opacity(0.78))
+                .padding(24)
+                .frame(maxWidth: 340)
+                .strataLiquidGlass(cornerRadius: 24, tint: Color.black.opacity(0.28), dark: true, shadowRadius: 24)
+                .environment(\.colorScheme, .dark)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
             }
-            .padding(24)
-            .frame(maxWidth: 340)
-            .strataLiquidGlass(cornerRadius: 24, tint: Color.black.opacity(0.28), dark: true, shadowRadius: 24)
-            .environment(\.colorScheme, .dark)
         }
     }
 
@@ -895,6 +697,7 @@ struct StreamView: View {
         orientation.onOrientationDenied = { msg in showToast(msg) }
         orientation.enterStream(preferredMode: appState.preferences.streamOrientationMode)
         restorePerHostPreferences()
+        session.configureClipboardSync(appState.preferences.autoClipboardSync)
 
         pipManager.onPiPError = { msg in showToast(msg) }
         pipManager.onRestoreInterface = {
@@ -938,6 +741,7 @@ struct StreamView: View {
     private func cleanupOnDisappear() {
         setForegroundInputEnabled(false)
         pipManager.setStreamReady(false)
+        profileStore.save()
         pipManager.onRestoreInterface = nil
         pipManager.onPiPError = nil
         pipManager.onPiPStateChanged = nil
@@ -982,6 +786,230 @@ struct StreamView: View {
         }
     }
 
+    private func streamCanvas(size: CGSize, safeInsets: EdgeInsets) -> some View {
+        let isIphonePortrait = orientation.isPhone && size.height > size.width
+        return ZStack {
+        Color.black.ignoresSafeArea()
+
+        // System edge gesture deferral, home bar auto-hide & iPadOS FPS Pointer Lock
+        SystemGestureAndPointerLockBridge(
+            pointerLocked: controlMode == .gameMouse
+                && canControl
+                && !showControlCenter
+                && activeKeyboardMode == .hidden,
+            onStageManagerWarning: {
+                showToast("台前调度小窗模式下系统限制鼠标锁定，请全屏使用游戏鼠标")
+            }
+        )
+        .frame(width: 1, height: 1)
+        .allowsHitTesting(false)
+
+        // Invisible Zero-Delay Native iOS IME Bridge (Mode A)
+        NativeKeyboardBridgeView(
+            mode: keyboardSelection,
+            sendInput: session.sendInput,
+            onSendClipboard: {
+                guard canControl else { return }
+                session.sendClipboardFromiPad()
+                showToast("已将本机剪贴板同步到电脑")
+            },
+            onSendCtrlAltDel: { if canControl { session.sendCtrlAltDel() } },
+            onKeyboardHeightChanged: { h in
+                withAnimation(.easeOut(duration: 0.2)) {
+                    keyboardInsetHeight = h
+                }
+            }
+        )
+        .frame(width: 1, height: 1)
+        .allowsHitTesting(false)
+
+        // Single persistent Metal Stream Surface across portrait <-> landscape rotations
+        StreamSurfaceView(
+            session: session,
+            pipManager: pipManager,
+            bridge: surfaceBridge,
+            controlMode: $controlMode,
+            fillScreen: $fillScreen,
+            zoomScale: $zoomScale,
+            viewOnly: !canControl || showControlCenter || editVirtualGamepad,
+            virtualDragLocked: virtualDragLocked,
+            applePencilPenEnabled: appState.preferences.applePencilPenEnabled,
+            pointerSensitivity: appState.preferences.pointerSensitivity,
+            cursorScale: appState.preferences.cursorScale,
+            naturalScrolling: appState.preferences.naturalScrolling,
+            smoothPacing: appState.preferences.framePacingMode == .smooth,
+            keyboardInsetHeight: effectiveKeyboardAvoidanceHeight,
+            onThreeFingerSwipeUp: {
+                StrataHaptics.light()
+                toggleDirectKeyboard()
+            },
+            onThreeFingerSwipeDown: {
+                StrataHaptics.light()
+                selectKeyboard(.hidden)
+            }
+        )
+        .ignoresSafeArea()
+
+        // Far-Left Minimal Translucent Vertical HUD (matches UU screenshots 1-4)
+        if appState.preferences.showStatsOverlay && session.state == .streaming {
+            minimalVerticalHud
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .padding(.leading, 10)
+                .padding(.top, 10)
+                .allowsHitTesting(false)
+                .zIndex(5)
+        }
+
+        // Multi-Touch Game Keymap Overlay (`启用按键映射`)
+        if showVirtualGamepad && canControl {
+            VirtualGamepadOverlayView(
+                store: profileStore,
+                editMode: $editVirtualGamepad,
+                sensitivity: appState.preferences.pointerSensitivity,
+                isPhoneLandscape: orientation.isPhone && !isIphonePortrait,
+                sendInput: session.sendInput
+            )
+            .zIndex(editVirtualGamepad ? 22 : 8)
+        }
+
+        // Dual Mouse Helper A: Silhouette Virtual Mouse (ONLY in `屏幕触控` mode)
+        if shouldShowSilhouetteVirtualMouse {
+            VirtualMouseWidget(
+                session: session,
+                surfaceBridge: surfaceBridge,
+                canvasSize: size,
+                onDragLockChanged: { locked in
+                    virtualDragLocked = locked
+                }
+            )
+            .zIndex(10)
+        }
+
+        // Dual Mouse Helper B: Floating Circular Left/Right Buttons (ONLY in `鼠标指针` mode, UU Screenshot #3)
+        if shouldShowFloatingMouseButtons {
+            FloatingMouseButtonsOverlay(
+                session: session,
+                canvasSize: size,
+                onLeftHoldChanged: { held in
+                    virtualDragLocked = held
+                }
+            )
+            .zIndex(10)
+        }
+
+        // Mode B: Professional Frosted Multi-Touch PC Full Keyboard
+        if activeKeyboardMode == .pcFull {
+            VStack {
+                Spacer()
+                KeyboardShortcutBarView(
+                    sendInput: session.sendInput,
+                    onSendClipboard: {
+                        guard canControl else { return }
+                        session.sendClipboardFromiPad()
+                        showToast("已同步剪贴板")
+                    },
+                    onSendCtrlAltDel: { if canControl { session.sendCtrlAltDel() } },
+                    onSwitchToNativeIme: {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            selectKeyboard(.nativeIme)
+                        }
+                    },
+                    onDismiss: {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            selectKeyboard(.hidden)
+                        }
+                    },
+                    opacity: Binding(
+                        get: { appState.preferences.pcKeyboardOpacity },
+                        set: {
+                            appState.preferences.pcKeyboardOpacity = $0
+                            appState.savePreferences()
+                        }
+                    )
+                )
+                .padding(.bottom, max(8, safeInsets.bottom + 2))
+            }
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+            .zIndex(15)
+        }
+
+        // Non-Passthrough Backdrop Dimmer when Operation Drawer is expanded (tap closes drawer without clicking PC!)
+        if showControlCenter {
+            Color.black.opacity(0.28)
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+                        showControlCenter = false
+                        controlCenterPage = nil
+                    }
+                }
+                .zIndex(18)
+        }
+
+        // Streaming Chrome: Landscape Right Rail + Drawer OR Portrait Floating Bottom Dock + Sheet
+        if session.state == .streaming && !editVirtualGamepad {
+            if isIphonePortrait {
+                portraitChrome(safeInsets: safeInsets)
+                    .zIndex(20)
+            } else {
+                landscapeChrome(safeInsets: safeInsets)
+                    .zIndex(20)
+            }
+        }
+
+        // Connecting / Reconnecting / Failure Diagnostics
+        if case .connecting(let msg) = session.state {
+            connectingTransitionView(statusMessage: msg)
+                .padding(.vertical, max(safeInsets.top, safeInsets.bottom))
+                .zIndex(30)
+        } else if case .reconnecting(_, let msg) = session.state {
+            VStack {
+                HStack(spacing: 8) {
+                    ProgressView().tint(.white).scaleEffect(0.8)
+                    Text(msg).font(.caption.bold()).foregroundStyle(.white)
+                    Button("退出", action: disconnectAndExit)
+                        .font(.caption.bold())
+                        .foregroundStyle(.white)
+                        .padding(.leading, 6)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 9)
+                .strataCapsuleGlass(tint: LumaTheme.brandBlue.opacity(0.65), dark: true)
+                .padding(.top, max(16, safeInsets.top + 8))
+                Spacer()
+            }
+            .transition(.move(edge: .top).combined(with: .opacity))
+            .zIndex(30)
+        } else if case .failed(let err) = session.state {
+            ScrollView {
+                errorDiagnosticCard(message: err)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+            }
+                .padding(.vertical, max(safeInsets.top, safeInsets.bottom))
+                .zIndex(30)
+        }
+
+        // Crisp Status Toast
+        if let notice = noticeToast {
+            VStack {
+                Spacer()
+                Text(notice)
+                    .font(.caption.bold())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 9)
+                    .strataCapsuleGlass(tint: Color.black.opacity(0.55), dark: true)
+                    .padding(.bottom, max(26, safeInsets.bottom + (isIphonePortrait ? 78 : 18)))
+            }
+            .transition(.opacity)
+            .allowsHitTesting(false)
+            .zIndex(40)
+        }
+    }
+    }
+
     private func selectKeyboard(_ next: ActiveKeyboardMode) {
         let target = canControl ? next : .hidden
         activeKeyboardMode = target
@@ -993,10 +1021,18 @@ struct StreamView: View {
     private func setForegroundInputEnabled(_ enabled: Bool) {
         session.setLocalInputEnabled(enabled)
         if enabled {
+            updateHardwareCapture()
             hardwareInput?.start()
         } else {
             hardwareInput?.stop()
         }
+    }
+
+    private func updateHardwareCapture() {
+        let localUI = activeKeyboardMode == .nativeIme || showControlCenter || editVirtualGamepad
+            || showRemoteTerminal || showFileTransfer
+        hardwareInput?.capturesKeyboard = !localUI
+        hardwareInput?.capturesMouse = !localUI && controlMode == .gameMouse
     }
 
     private func releaseAllControlState() {
@@ -1008,8 +1044,7 @@ struct StreamView: View {
     }
 
     private func restorePerHostPreferences() {
-        showStatsOverlay = appState.preferences.showStatsOverlay
-        selectedBitrateMbps = max(2, Double(appState.preferences.bitrateKbps) / 1000.0)
+        selectedBitrateMbps = min(100, max(2, Double(appState.preferences.bitrateKbps) / 1000.0))
         selectedFps = appState.preferences.fps
         if let savedDefault = TouchControlMode.fromSavedRaw(appState.preferences.defaultControlModeRaw) {
             controlMode = savedDefault
@@ -1018,8 +1053,6 @@ struct StreamView: View {
             if let raw = perHost.controlModeRaw, let m = TouchControlMode.fromSavedRaw(raw) {
                 controlMode = m
             }
-            if let br = perHost.bitrateMbps { selectedBitrateMbps = br }
-            if let fps = perHost.fps { selectedFps = fps }
             if let fill = perHost.fillScreen { fillScreen = fill }
         }
     }
@@ -1027,8 +1060,6 @@ struct StreamView: View {
     private func persistPerHostPreferences() {
         appState.updatePerHostPreference(hostId: host.id) { pref in
             pref.controlModeRaw = controlMode.rawValue
-            pref.bitrateMbps = selectedBitrateMbps
-            pref.fps = selectedFps
             pref.fillScreen = fillScreen
         }
     }
@@ -1076,11 +1107,12 @@ struct StreamView: View {
     }
 
     private func startSession() {
+        let limit = appState.preferences.qualityPreset.resolutionLimit
         let req = StartStreamRequest(
             displayIndex: 0,
             codec: appState.preferences.codec,
-            width: 0,
-            height: 0,
+            width: limit.width,
+            height: limit.height,
             fps: selectedFps,
             bitrateKbps: UInt32(selectedBitrateMbps * 1000),
             audioCodec: appState.preferences.audioCodec,
@@ -1103,5 +1135,17 @@ struct StreamView: View {
             pinnedIdentityPubB64: host.pinnedIdentityPubB64,
             streamConfig: req
         )
+    }
+}
+
+
+private struct StreamElapsedClock: View {
+    let start: Date
+
+    var body: some View {
+        TimelineView(.periodic(from: start, by: 1)) { context in
+            let seconds = max(0, Int(context.date.timeIntervalSince(start)))
+            Text(String(format: "%02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60))
+        }
     }
 }

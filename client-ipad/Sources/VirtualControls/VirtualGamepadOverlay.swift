@@ -7,6 +7,7 @@ struct VirtualGamepadOverlayView: View {
     @ObservedObject var store: VirtualProfileStore
     @Binding var editMode: Bool
     var sensitivity: Double = 1.65
+    let isPhoneLandscape: Bool
     let sendInput: ([InputEvent]) -> Void
 
     @State private var selectedItemId: UUID?
@@ -31,56 +32,75 @@ struct VirtualGamepadOverlayView: View {
                 editMode: $editMode,
                 selectedItemId: $selectedItemId,
                 sensitivity: sensitivity,
+                isPhoneLandscape: isPhoneLandscape,
                 sendInput: sendInput
             )
             .ignoresSafeArea()
 
             if editMode {
                 VStack {
-                    HStack(spacing: 10) {
-                        Text("键位编辑 · 点选微调")
-                            .font(.caption.bold())
-                            .foregroundStyle(.white)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 10) {
+                            Text("键位编辑 · 点选微调")
+                                .font(.caption.bold())
+                                .foregroundStyle(.white)
 
-                        Slider(
-                            value: Binding(
-                                get: { store.currentProfile.opacity },
-                                set: {
-                                    var p = store.currentProfile
-                                    p.opacity = $0
-                                    store.currentProfile = p
+                            Menu {
+                                Picker("键位方案", selection: $store.selectedIndex) {
+                                    ForEach(store.profiles.indices, id: \.self) { index in
+                                        Text(store.profiles[index].name).tag(index)
+                                    }
                                 }
-                            ),
-                            in: 0.2...1.0
-                        )
-                        .frame(width: 84, height: 36)
-                        .tint(LumaTheme.brandCyan)
+                                Button("重置全部内置方案", role: .destructive) {
+                                    selectedItemId = nil
+                                    store.resetToBuiltInDefaults()
+                                }
+                            } label: {
+                                Label(store.currentProfile.name, systemImage: "slider.horizontal.3")
+                                    .font(.caption.bold())
+                            }
+                            .onChange(of: store.selectedIndex) { _ in selectedItemId = nil }
 
-                        Button("添加控件") { showAddKeySheet = true }
-                            .buttonStyle(.borderedProminent)
-                            .tint(LumaTheme.brandBlue)
+                            Slider(
+                                value: Binding(
+                                    get: { store.currentProfile.opacity },
+                                    set: {
+                                        var p = store.currentProfile
+                                        p.opacity = $0
+                                        store.currentProfile = p
+                                    }
+                                ),
+                                in: 0.2...1.0
+                            )
+                            .frame(width: 84, height: 36)
+                            .tint(LumaTheme.brandCyan)
+
+                            Button("添加控件") { showAddKeySheet = true }
+                                .buttonStyle(.borderedProminent)
+                                .tint(LumaTheme.brandBlue)
+                                .font(.caption.bold())
+                                .frame(minHeight: 36)
+
+                            Button("导入/导出") {
+                                jsonDraft = store.exportCurrentProfileJSON()
+                                jsonStatus = nil
+                                showJsonSheet = true
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(.white)
                             .font(.caption.bold())
                             .frame(minHeight: 36)
 
-                        Button("导入/导出") {
-                            jsonDraft = store.exportCurrentProfileJSON()
-                            jsonStatus = nil
-                            showJsonSheet = true
+                            Button("完成") {
+                                store.save()
+                                selectedItemId = nil
+                                editMode = false
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(LumaTheme.onlineGreen)
+                            .font(.caption.bold())
+                            .frame(minHeight: 36)
                         }
-                        .buttonStyle(.bordered)
-                        .tint(.white)
-                        .font(.caption.bold())
-                        .frame(minHeight: 36)
-
-                        Button("完成") {
-                            store.save()
-                            selectedItemId = nil
-                            editMode = false
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(LumaTheme.onlineGreen)
-                        .font(.caption.bold())
-                        .frame(minHeight: 36)
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
@@ -92,69 +112,65 @@ struct VirtualGamepadOverlayView: View {
 
                     // Stage 3 Per-Button Property Inspector Bar
                     if let selId = selectedItemId,
-                       let idx = store.currentProfile.items.firstIndex(where: { $0.id == selId }) {
-                        let item = store.currentProfile.items[idx]
-                        HStack(spacing: 12) {
-                            TextField(
-                                "标签",
-                                text: Binding(
-                                    get: { store.currentProfile.items[idx].label },
-                                    set: {
-                                        var p = store.currentProfile
-                                        if idx < p.items.count { p.items[idx].label = $0; store.currentProfile = p }
-                                    }
-                                )
-                            )
-                            .textFieldStyle(.roundedBorder)
-                            .frame(width: 72)
-
-                            HStack(spacing: 6) {
-                                Text("大小 \(Int(item.size))")
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.white.opacity(0.8))
-                                Slider(
-                                    value: Binding(
-                                        get: { store.currentProfile.items[idx].size },
-                                        set: {
-                                            var p = store.currentProfile
-                                            if idx < p.items.count { p.items[idx].size = $0; store.currentProfile = p }
+                       let item = store.currentProfile.activeItems(isCompactPhone: isPhoneLandscape).first(where: { $0.id == selId }) {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 12) {
+                                TextField(
+                                    "标签",
+                                    text: Binding(
+                                        get: { item.label },
+                                        set: { value in
+                                            updateItem(selId) { $0.label = value }
                                         }
-                                    ),
-                                    in: 40...140,
-                                    step: 2
+                                    )
                                 )
-                                .frame(width: 100)
-                                .tint(LumaTheme.brandCyan)
-                            }
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 72)
 
-                            Picker(
-                                "触发",
-                                selection: Binding(
-                                    get: { store.currentProfile.items[idx].triggerMode },
-                                    set: {
-                                        var p = store.currentProfile
-                                        if idx < p.items.count { p.items[idx].triggerMode = $0; store.currentProfile = p }
-                                    }
-                                )
-                            ) {
-                                Text("按住").tag(KeyTriggerMode.hold)
-                                Text("切换").tag(KeyTriggerMode.toggle)
-                                Text("连发").tag(KeyTriggerMode.turbo)
-                            }
-                            .pickerStyle(.segmented)
-                            .frame(width: 140)
+                                HStack(spacing: 6) {
+                                    Text("大小 \(Int(item.size))")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.white.opacity(0.8))
+                                    Slider(
+                                        value: Binding(
+                                            get: { item.size },
+                                            set: { value in
+                                                updateItem(selId) { $0.size = value }
+                                            }
+                                        ),
+                                        in: 40...140,
+                                        step: 2
+                                    )
+                                    .frame(width: 100)
+                                    .tint(LumaTheme.brandCyan)
+                                }
 
-                            Button(role: .destructive) {
-                                var p = store.currentProfile
-                                p.items.removeAll { $0.id == selId }
-                                store.currentProfile = p
-                                selectedItemId = nil
-                            } label: {
-                                Image(systemName: "trash.fill")
-                                    .font(.caption.bold())
+                                Picker(
+                                    "触发",
+                                    selection: Binding(
+                                        get: { item.triggerMode },
+                                        set: { value in
+                                            updateItem(selId) { $0.triggerMode = value }
+                                        }
+                                    )
+                                ) {
+                                    Text("按住").tag(KeyTriggerMode.hold)
+                                    Text("切换").tag(KeyTriggerMode.toggle)
+                                    Text("连发").tag(KeyTriggerMode.turbo)
+                                }
+                                .pickerStyle(.segmented)
+                                .frame(width: 140)
+
+                                Button(role: .destructive) {
+                                    store.updateItems(forPhoneLandscape: isPhoneLandscape) { $0.removeAll { $0.id == selId } }
+                                    selectedItemId = nil
+                                } label: {
+                                    Image(systemName: "trash.fill")
+                                        .font(.caption.bold())
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(LumaTheme.dangerRed)
                             }
-                            .buttonStyle(.borderedProminent)
-                            .tint(LumaTheme.dangerRed)
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 9)
@@ -193,9 +209,7 @@ struct VirtualGamepadOverlayView: View {
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 68))], spacing: 10) {
                             ForEach(quickKeyLibrary, id: \.0) { entry in
                                 Button(entry.0) {
-                                    var p = store.currentProfile
-                                    p.items.append(.key(entry.0, scancode: entry.1, extended: entry.2, x: 0.5, y: 0.5))
-                                    store.currentProfile = p
+                                    store.updateItems(forPhoneLandscape: isPhoneLandscape) { $0.append(.key(entry.0, scancode: entry.1, extended: entry.2, x: 0.5, y: 0.5)) }
                                     showAddKeySheet = false
                                 }
                                 .buttonStyle(.bordered)
@@ -252,11 +266,16 @@ struct VirtualGamepadOverlayView: View {
         }
     }
 
+    private func updateItem(_ id: UUID, _ update: (inout VirtualControlItem) -> Void) {
+        store.updateItems(forPhoneLandscape: isPhoneLandscape) { items in
+            guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+            update(&items[index])
+        }
+    }
+
     private func addWidgetButton(_ title: String, builder: @escaping () -> VirtualControlItem) -> some View {
         Button(title) {
-            var p = store.currentProfile
-            p.items.append(builder())
-            store.currentProfile = p
+            store.updateItems(forPhoneLandscape: isPhoneLandscape) { $0.append(builder()) }
             showAddKeySheet = false
         }
         .font(.caption.bold())

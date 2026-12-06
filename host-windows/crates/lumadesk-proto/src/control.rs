@@ -45,6 +45,7 @@ pub enum ControlMsgType {
     AppListReq = 0x35,
     AppListResp = 0x36,
     LaunchAppReq = 0x37,
+    HostStateSync = 0x38,
 }
 
 impl TryFrom<u8> for ControlMsgType {
@@ -90,6 +91,7 @@ impl TryFrom<u8> for ControlMsgType {
             0x35 => Ok(Self::AppListReq),
             0x36 => Ok(Self::AppListResp),
             0x37 => Ok(Self::LaunchAppReq),
+            0x38 => Ok(Self::HostStateSync),
             _ => Err(anyhow!("unknown control message type: 0x{v:02x}")),
         }
     }
@@ -137,6 +139,8 @@ pub struct ClientHello {
     pub ephemeral_pubkey_b64: String,
     #[serde(default)]
     pub nonce_id: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_host_state_sync: bool,
 }
 
 fn default_min_ver() -> u32 {
@@ -288,6 +292,17 @@ pub struct CursorShapeMsg {
 pub struct HostNoticeMsg {
     pub code: String,
     pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostStateSync {
+    pub privacy_mode: String,
+    pub host_mute_enabled: bool,
+    pub audio_enabled: bool,
+    pub allow_input_control: bool,
+    pub mic_passthrough: bool,
+    pub virtual_mic_ready: bool,
+    pub virtual_mic_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

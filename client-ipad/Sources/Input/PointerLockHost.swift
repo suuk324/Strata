@@ -21,6 +21,7 @@ struct SystemGestureAndPointerLockBridge: UIViewControllerRepresentable {
 
 final class PointerLockBridgeViewController: UIViewController {
     var wantsPointerLock: Bool = false
+    private var warnedAboutWindowedMode = false
     var onStageManagerWarning: (() -> Void)?
 
     override var prefersPointerLocked: Bool {
@@ -30,6 +31,8 @@ final class PointerLockBridgeViewController: UIViewController {
     override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge {
         .all
     }
+
+    override var prefersStatusBarHidden: Bool { true }
 
     override var prefersHomeIndicatorAutoHidden: Bool {
         true
@@ -61,9 +64,12 @@ final class PointerLockBridgeViewController: UIViewController {
         if wantsPointerLock, let win = view.window, let screen = win.windowScene?.screen {
             let isFullScreen = abs(win.bounds.width - screen.bounds.width) < 4
                 && abs(win.bounds.height - screen.bounds.height) < 4
-            if !isFullScreen {
-                onStageManagerWarning?()
+            if !isFullScreen && !warnedAboutWindowedMode {
+                DispatchQueue.main.async { [weak self] in self?.onStageManagerWarning?() }
             }
+            warnedAboutWindowedMode = !isFullScreen
+        } else {
+            warnedAboutWindowedMode = false
         }
     }
 }

@@ -29,6 +29,11 @@ final class HardwareInputManager {
     var capturesKeyboard = true {
         didSet { if !capturesKeyboard { releaseKeyboard() } }
     }
+    var capturesMouse = false {
+        didSet {
+            if oldValue && !capturesMouse { releaseMouse() }
+        }
+    }
     var gyroAimEnabled: Bool = false {
         didSet {
             if gyroAimEnabled { startGyroIfAvailable() } else { stopGyro() }
@@ -40,6 +45,8 @@ final class HardwareInputManager {
     init(sendInput: @escaping ([InputEvent]) -> Void) {
         self.sendInput = sendInput
     }
+
+    deinit { stop() }
 
     func start() {
         guard !running else { return }
@@ -217,6 +224,7 @@ final class HardwareInputManager {
     }
 
     private func mouseButton(_ button: UInt8, pressed: Bool) {
+        guard running, capturesMouse else { return }
         guard running else { return }
         if pressed {
             heldMouseButtons.insert(button)
@@ -263,10 +271,11 @@ final class HardwareInputManager {
         for mouse in GCMouse.mice() {
             guard let mi = mouse.mouseInput else { continue }
             mi.mouseMovedHandler = { [weak self] _, dx, dy in
+                guard let self = self, self.running, self.capturesMouse else { return }
                 let ix = Int16(clamping: Int(dx.rounded()))
                 let iy = Int16(clamping: Int((-dy).rounded()))
                 if ix != 0 || iy != 0 {
-                    self?.sendInput([.mouseMoveRel(dx: ix, dy: iy)])
+                    self.sendInput([.mouseMoveRel(dx: ix, dy: iy)])
                 }
             }
             mi.leftButton.pressedChangedHandler = { [weak self] _, _, pressed in
@@ -279,10 +288,11 @@ final class HardwareInputManager {
                 self?.mouseButton(3, pressed: pressed)
             }
             mi.scroll.valueChangedHandler = { [weak self] _, xVal, yVal in
+                guard let self = self, self.running, self.capturesMouse else { return }
                 let dx = Int16(clamping: Int(xVal * 40))
                 let dy = Int16(clamping: Int(yVal * 40))
                 if dx != 0 || dy != 0 {
-                    self?.sendInput([.mouseWheel(dx: dx, dy: dy)])
+                    self.sendInput([.mouseWheel(dx: dx, dy: dy)])
                 }
             }
         }

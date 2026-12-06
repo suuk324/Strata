@@ -35,6 +35,9 @@ struct HomeView: View {
     @State private var deviceNavPath: [String] = [] // NavigationStack push IDs -> DeviceDetailView (M03)
     @State private var searchText = ""
     @State private var showQRScanner = false
+    @State private var scannedHost: SavedHost?
+    @FocusState private var connectNumberFocused: Bool
+    @FocusState private var manualPortFocused: Bool
     @State private var showOnboarding = false
 
     // Pin prompt for newly discovered LAN host
@@ -131,7 +134,12 @@ struct HomeView: View {
                 }
             }
         }
-        .sheet(isPresented: $showQRScanner) {
+        .sheet(isPresented: $showQRScanner, onDismiss: {
+            if let host = scannedHost {
+                scannedHost = nil
+                appState.launchHost(host, panel: .desktop)
+            }
+        }) {
             QRScannerSheet { payload in
                 let candidates = payload.ips.filter { $0 != payload.turnRelay }
                 let ip = candidates.first ?? ""
@@ -151,7 +159,7 @@ struct HomeView: View {
                     thumbnailJpegB64: nil
                 )
                 appState.upsertHost(host)
-                appState.launchHost(host, panel: .desktop)
+                scannedHost = host
             }
         }
         .alert("输入电脑端 6 位验证码", isPresented: Binding(
@@ -599,6 +607,7 @@ struct HomeView: View {
     private func mergeLiveHost(saved: SavedHost, live: DiscoveredHost?) -> SavedHost {
         guard let live = live else { return saved }
         var m = saved
+        m.name = live.name
         m.hostIp = live.ip
         var mergedIps = live.candidateIps
         for old in saved.candidateIps ?? [] where !mergedIps.contains(old) {
@@ -659,6 +668,7 @@ struct HomeView: View {
                             TextField("输入 9 位设备码（如 937 676 976）", text: $assistCode)
                                 .font(.system(size: 18, weight: .semibold, design: .monospaced))
                                 .keyboardType(.numberPad)
+                                .focused($connectNumberFocused)
                                 .padding(12)
                                 .background(LumaTheme.surfaceSecondary(scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
@@ -699,13 +709,12 @@ struct HomeView: View {
                                 TextField("端口（默认 47990）", text: $manualPort)
                                     .textFieldStyle(.roundedBorder)
                                     .keyboardType(.numberPad)
+                                    .focused($manualPortFocused)
                                 TextField("6 位验证码 / 固定密码", text: $manualPin)
                                     .textFieldStyle(.roundedBorder)
                             }
                             Button {
                                 let cleanIp = manualIp.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    .replacingOccurrences(of: "[", with: "")
-                                    .replacingOccurrences(of: "]", with: "")
                                 let port = UInt16(manualPort) ?? LumaConstants.defaultMediaPort
                                 let host = SavedHost(
                                     id: "manual-\(cleanIp)-\(port)",
@@ -746,6 +755,17 @@ struct HomeView: View {
             }
             .background(LumaTheme.canvas(scheme))
             .navigationTitle("远程协助")
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    if connectNumberFocused || manualPortFocused {
+                        Spacer()
+                        Button("完成") {
+                            connectNumberFocused = false
+                            manualPortFocused = false
+                        }
+                    }
+                }
+            }
             .navigationBarTitleDisplayMode(.inline)
         }
     }
@@ -806,11 +826,9 @@ struct HomeView: View {
                     }
 
                     Picker("帧率上限", selection: $appState.preferences.fps) {
-                        Text("144 FPS").tag(UInt32(144))
-                        Text("120 FPS（推荐）").tag(UInt32(120))
-                        Text("90 FPS").tag(UInt32(90))
-                        Text("60 FPS").tag(UInt32(60))
-                        Text("30 FPS（省流）").tag(UInt32(30))
+                        ForEach(QualityPreset.frameRates.reversed(), id: \.self) { fps in
+                            Text("\(fps) FPS").tag(fps)
+                        }
                     }
 
                     Picker("画面节奏", selection: $appState.preferences.framePacingMode) {
@@ -832,8 +850,8 @@ struct HomeView: View {
                                 get: { Double(appState.preferences.bitrateKbps) / 1000.0 },
                                 set: { appState.preferences.bitrateKbps = UInt32($0) * 1000 }
                             ),
-                            in: 4...100,
-                            step: 2
+                            in: QualityPreset.bitrateRange,
+                            step: 1
                         )
                     }
                 }

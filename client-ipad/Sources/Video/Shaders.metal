@@ -15,7 +15,7 @@ struct ColorParams {
     uint fullRange;
     uint isHdr10;
     float edrHeadroom;
-    uint reserved;
+    uint chromaFlags;
 };
 
 struct CursorUniform {
@@ -80,11 +80,18 @@ fragment float4 luma_nv12_fragment(
     VertexOut in [[stage_in]],
     texture2d<float, access::sample> yTex [[texture(0)]],
     texture2d<float, access::sample> cbcrTex [[texture(1)]],
+    texture2d<float, access::sample> crTex [[texture(2)]],
     constant ColorParams &params [[buffer(0)]]
 ) {
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    if ((params.chromaFlags & 4u) != 0u) {
+        return float4(yTex.sample(s, in.texCoord).rgb, 1.0);
+    }
     float y = yTex.sample(s, in.texCoord).r;
     float2 uv = cbcrTex.sample(s, in.texCoord).rg;
+    if ((params.chromaFlags & 2u) != 0u) {
+        uv.y = crTex.sample(s, in.texCoord).r;
+    }
 
     if (params.isHdr10 != 0u) {
         // Stage 4 True 10-bit P010 BT.2020 SMPTE ST 2084 (PQ HDR10) -> Linear -> EDR / Tone-mapped sRGB
@@ -127,7 +134,12 @@ fragment float4 luma_nv12_fragment(
     float2 cbcr = uv - float2(0.5);
     float yVal;
     float2 cVal;
-    if (params.fullRange != 0u) {
+    if ((params.chromaFlags & 1u) != 0u) {
+        float yCode = y * (65535.0 / 64.0);
+        float2 cCode = uv * (65535.0 / 64.0) - float2(512.0);
+        yVal = (params.fullRange != 0u) ? yCode / 1023.0 : (yCode - 64.0) / 876.0;
+        cVal = cCode / ((params.fullRange != 0u) ? 1023.0 : 896.0);
+    } else if (params.fullRange != 0u) {
         // Explicit BT.709 Full-Range (0..255): zero washed-out blacks or grey text
         yVal = y;
         cVal = cbcr;

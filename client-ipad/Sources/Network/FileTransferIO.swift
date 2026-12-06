@@ -98,6 +98,7 @@ final class OutgoingFileTransfer {
     let name: String
     let totalSize: UInt64
     var paused = false
+    var cancelRequested = false
     private(set) var byteCount: UInt64 = 0
     private(set) var expectedHash: String?
     private let url: URL

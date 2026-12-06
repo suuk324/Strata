@@ -3,6 +3,28 @@ import XCTest
 @testable import LumaDeskProtocol
 
 final class TouchEngineTests: XCTestCase {
+    func testVirtualMouseTipReachesEveryPhysicalCorner() {
+        let canvas = CGSize(width: 844, height: 390)
+        let geometry = VirtualMouseGeometry(canvas: canvas, tipOffset: CGPoint(x: -7, y: -67))
+        let corners = [CGPoint.zero, CGPoint(x: canvas.width, y: 0),
+                       CGPoint(x: 0, y: canvas.height), CGPoint(x: canvas.width, y: canvas.height)]
+        for corner in corners {
+            let center = geometry.center(forTip: corner)
+            XCTAssertEqual(geometry.tip(for: center), corner)
+            XCTAssertEqual(geometry.clampedCenter(center), center)
+        }
+        XCTAssertEqual(geometry.clampedCenter(CGPoint(x: 2000, y: 2000)),
+                       CGPoint(x: canvas.width + 7, y: canvas.height + 67))
+    }
+
+    func testPinchAnchorCompensatesForKeyboardShift() {
+        let anchor = PinchZoomAnchor(startZoom: 2, startPan: .zero,
+                                     startCentroidNorm: CGPoint(x: 0.5, y: 0.5), startKeyboardShift: 0.25)
+        let result = anchor.evaluate(cumulativeScale: 1, currentCentroidNorm: CGPoint(x: 0.5, y: 0.5),
+                                     baseScale: SIMD2<Float>(1, 1), keyboardShift: 0.5)
+        XCTAssertEqual(result.pan.y, -0.25, accuracy: 0.001)
+    }
+
     func test120HzCumulativePinchZoomDoesNotDeadlockAt1x() {
         let anchor = PinchZoomAnchor(
             startZoom: 1.0,

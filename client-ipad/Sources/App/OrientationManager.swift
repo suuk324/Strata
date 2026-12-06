@@ -35,7 +35,7 @@ final class OrientationManager: ObservableObject {
     @Published private(set) var activeLandscapeSide: UIInterfaceOrientationMask = .landscapeRight
     var onOrientationDenied: ((String) -> Void)?
 
-    private var inStream = false
+    private var orientationRequest: UInt64 = 0
 
     private init() {
         let isPad = UIDevice.current.userInterfaceIdiom == .pad
@@ -49,7 +49,6 @@ final class OrientationManager: ObservableObject {
 
     func enterStream(preferredMode: StreamOrientationMode) {
         DispatchQueue.main.async {
-            self.inStream = true
             self.isLocked = false
             guard self.isPhone else {
                 self.allowedMask = .all
@@ -62,9 +61,11 @@ final class OrientationManager: ObservableObject {
             case .autoLandscape:
                 self.activeLandscapeSide = .landscapeRight
                 self.allowedMask = .landscape
+                self.isLocked = true
                 self.isLandscape = true
                 self.requestOrientation(self.activeLandscapeSide)
             case .portrait:
+                self.isLocked = true
                 self.allowedMask = .portrait
                 self.isLandscape = false
                 self.requestOrientation(.portrait)
@@ -78,7 +79,6 @@ final class OrientationManager: ObservableObject {
 
     func exitStream() {
         DispatchQueue.main.async {
-            self.inStream = false
             self.isLocked = false
             if self.isPhone {
                 self.allowedMask = .portrait
@@ -101,9 +101,9 @@ final class OrientationManager: ObservableObject {
                 self.isLocked = true
                 self.requestOrientation(.portrait)
             } else {
-                self.allowedMask = .landscape
+                self.allowedMask = self.isPhone ? .landscape : .all
                 self.isLandscape = true
-                self.isLocked = false
+                self.isLocked = self.isPhone
                 self.requestOrientation(self.activeLandscapeSide)
             }
         }
@@ -112,6 +112,7 @@ final class OrientationManager: ObservableObject {
     /// 180° flip between Landscape-Left and Landscape-Right (e.g. charging cable side while lying down).
     func flipLandscape180() {
         DispatchQueue.main.async {
+            self.syncCurrentInterfaceOrientation()
             self.activeLandscapeSide = (self.activeLandscapeSide == .landscapeRight) ? .landscapeLeft : .landscapeRight
             self.allowedMask = self.activeLandscapeSide
             self.isLandscape = true
@@ -182,6 +183,7 @@ final class OrientationManager: ObservableObject {
     }
 
     private func refreshSupportedOrientations() {
+        orientationRequest &+= 1
         guard let scene = activeWindowScene() else { return }
         for window in scene.windows {
             var vc = window.rootViewController
@@ -195,15 +197,18 @@ final class OrientationManager: ObservableObject {
     private func requestOrientation(_ target: UIInterfaceOrientationMask) {
         guard let scene = activeWindowScene() else { return }
         refreshSupportedOrientations()
+        let request = orientationRequest
         let prefs = UIWindowScene.GeometryPreferences.iOS(interfaceOrientations: target)
         scene.requestGeometryUpdate(prefs) { [weak self] _ in
             DispatchQueue.main.async {
-                self?.onOrientationDenied?("当前方向受系统限制，工具仍可在现有方向正常使用")
+                guard let self = self, self.orientationRequest == request else { return }
+                self.onOrientationDenied?("当前方向受系统限制，工具仍可在现有方向正常使用")
             }
         }
         // Re-assert once after SwiftUI layout tick in case transition was still settling
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
-            guard let self = self, let s = self.activeWindowScene() else { return }
+            guard let self = self, self.orientationRequest == request,
+                  let s = self.activeWindowScene(), s === scene else { return }
             self.refreshSupportedOrientations()
             s.requestGeometryUpdate(UIWindowScene.GeometryPreferences.iOS(interfaceOrientations: target)) { _ in }
         }

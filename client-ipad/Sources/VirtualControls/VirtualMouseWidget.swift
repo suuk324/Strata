@@ -14,7 +14,8 @@ struct VirtualMouseWidget: View {
     let onDragLockChanged: (Bool) -> Void
 
     @State private var mouseCenter: CGPoint = .zero
-    @State private var didInitialize = false
+    @AppStorage("virtualMouseTipX") private var tipX: Double = 0.42
+    @AppStorage("virtualMouseTipY") private var tipY: Double = 0.56
     @State private var dragStartCenter: CGPoint = .zero
     @State private var isDraggingBody = false
     @State private var leftPressed = false
@@ -190,6 +191,7 @@ struct VirtualMouseWidget: View {
                                 }
                                 .onEnded { _ in
                                     isDraggingBody = false
+                                    persistPosition()
                                     scheduleAutoDim()
                                 }
                         )
@@ -234,50 +236,46 @@ struct VirtualMouseWidget: View {
         }
         .coordinateSpace(name: "VirtualMouseCanvas")
         .onAppear {
-            if !didInitialize && canvasSize.width > 100 && canvasSize.height > 100 {
-                didInitialize = true
-                mouseCenter = CGPoint(x: canvasSize.width * 0.42, y: canvasSize.height * 0.56)
-                sendTipMove(for: mouseCenter)
-                scheduleAutoDim()
-            }
+            restorePosition()
+            sendTipMove(for: mouseCenter)
+            scheduleAutoDim()
         }
-        .onChange(of: canvasSize) { newSize in
-            guard newSize.width > 100, newSize.height > 100 else { return }
-            if !didInitialize {
-                didInitialize = true
-                mouseCenter = CGPoint(x: newSize.width * 0.42, y: newSize.height * 0.56)
-            } else {
-                mouseCenter = clampedCenter(mouseCenter)
-            }
-        }
+        .onChange(of: canvasSize) { _ in restorePosition() }
         .onDisappear {
+            persistPosition()
             dimWorkItem?.cancel()
             releaseHeldButtons()
         }
     }
 
-    /// The exact screen point of the attached pointer arrow tip above the mouse body.
-    private func arrowTipPoint(for center: CGPoint) -> CGPoint {
-        let totalH = arrowHeadH + bodyH - 2
-        return CGPoint(x: center.x - 4, y: center.y - totalH * 0.5 + 2)
+    private var geometry: VirtualMouseGeometry {
+        VirtualMouseGeometry(
+            canvas: canvasSize,
+            tipOffset: CGPoint(x: -7, y: -(arrowHeadH + bodyH - 2) * 0.5 + 1)
+        )
+    }
+
+    private func restorePosition() {
+        let tip = CGPoint(x: canvasSize.width * CGFloat(tipX), y: canvasSize.height * CGFloat(tipY))
+        mouseCenter = geometry.clampedCenter(geometry.center(forTip: tip))
+    }
+
+    private func persistPosition() {
+        guard canvasSize.width > 1, canvasSize.height > 1 else { return }
+        let tip = geometry.tip(for: mouseCenter)
+        tipX = Double(tip.x / canvasSize.width)
+        tipY = Double(tip.y / canvasSize.height)
     }
 
     private func sendTipMove(for center: CGPoint) {
-        let tip = arrowTipPoint(for: center)
+        let tip = geometry.tip(for: center)
         if let (xNorm, yNorm) = surfaceBridge.mapContainerPointToDesktop(tip) {
             session.sendInput([.mouseMoveAbs(xNorm: xNorm, yNorm: yNorm)])
         }
     }
 
     private func clampedCenter(_ raw: CGPoint) -> CGPoint {
-        let minX: CGFloat = bodyW * 0.5 + 8
-        let maxX: CGFloat = max(minX, canvasSize.width - bodyW * 0.5 - 8)
-        let minY: CGFloat = (bodyH + arrowHeadH) * 0.5 + 6
-        let maxY: CGFloat = max(minY, canvasSize.height - bodyH * 0.5 - 8)
-        return CGPoint(
-            x: max(minX, min(maxX, raw.x)),
-            y: max(minY, min(maxY, raw.y))
-        )
+        geometry.clampedCenter(raw)
     }
 
     private func toggleDragLock() {

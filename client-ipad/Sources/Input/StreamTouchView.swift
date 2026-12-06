@@ -278,6 +278,7 @@ final class StreamMTKContainerView: UIView {
         }
         session.onCursorPos = { [weak self] shapeId, xNorm, yNorm in
             self?.renderer?.updateCursorPosition(shapeId: shapeId, xNorm: xNorm, yNorm: yNorm)
+            DispatchQueue.main.async { [weak self] in self?.updateKeyboardAvoidanceShift() }
         }
         session.onStreamNativeSize = { [weak self] size in
             self?.renderer?.updateNativeDesktopSize(size)
@@ -299,7 +300,7 @@ final class StreamMTKContainerView: UIView {
     }
 
     @objc private func handleHardwareHover(_ gr: UIHoverGestureRecognizer) {
-        guard !viewOnly, gr.state == .began || gr.state == .changed else { return }
+        guard !viewOnly, controlMode != .gameMouse, gr.state == .began || gr.state == .changed else { return }
         let pt = gr.location(in: self)
         if let (xNorm, yNorm) = mapPointToDesktop(pt) {
             session?.sendInput([.mouseMoveAbs(xNorm: xNorm, yNorm: yNorm)])
@@ -307,7 +308,7 @@ final class StreamMTKContainerView: UIView {
     }
 
     @objc private func handleIndirectScroll(_ gr: UIPanGestureRecognizer) {
-        guard !viewOnly, gr.state == .changed else {
+        guard !viewOnly, controlMode != .gameMouse, gr.state == .changed else {
             if gr.state == .ended || gr.state == .cancelled { scrollAccum.reset() }
             return
         }
@@ -363,22 +364,26 @@ final class StreamMTKContainerView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        pipManager?.updateLayout(bounds: bounds)
         updateKeyboardAvoidanceShift()
     }
 
     private func updateKeyboardAvoidanceShift() {
         guard let renderer = renderer, bounds.height > 1 else { return }
-        if keyboardInsetHeight <= 1 {
-            renderer.keyboardShiftNdcY = 0
+        guard keyboardInsetHeight > 1 else {
+            if renderer.keyboardShiftNdcY != 0 { renderer.keyboardShiftNdcY = 0 }
             return
         }
+        let rect = renderer.renderedRectNormalized
         let cursorY = CGFloat(renderer.currentCursorNormalizedY)
-        let visibleRatio = max(0.25, (bounds.height - keyboardInsetHeight) / bounds.height)
-        if cursorY > visibleRatio - 0.08 {
-            let neededShiftNdc = Float(min(1.1, (keyboardInsetHeight / bounds.height) * 1.45))
-            renderer.keyboardShiftNdcY = neededShiftNdc
-        } else {
-            renderer.keyboardShiftNdcY = Float(min(0.65, (keyboardInsetHeight / bounds.height) * 0.8))
+        let unshiftedCursorY = (rect.minY + CGFloat(renderer.renderedKeyboardShiftNdcY) * 0.5
+                              + rect.height * cursorY) * bounds.height
+        let visibleBottom = max(0, bounds.height - keyboardInsetHeight)
+        let shift = unshiftedCursorY >= visibleBottom
+            ? Float(min(2, (unshiftedCursorY - visibleBottom + 16) * 2 / bounds.height))
+            : 0
+        if abs(renderer.keyboardShiftNdcY - shift) > 0.002 {
+            renderer.keyboardShiftNdcY = shift
         }
     }
 
@@ -417,8 +422,8 @@ final class StreamMTKContainerView: UIView {
         pipManager?.onRequestKeyframe = nil
     }
 
-    /// Reliably releases every active touch contact, held mouse button, and pen contact over ARQ.
-    func releaseAllActiveInputs() {
+    /// Reliably releases active inputs over ARQ. Palm rejection can keep the pen active.
+    func releaseAllActiveInputs(includePencil: Bool = true) {
         longPressTimer?.cancel()
         longPressTimer = nil
 
@@ -433,7 +438,7 @@ final class StreamMTKContainerView: UIView {
             }
             nativeTouchIdMap.removeAll()
         }
-        if activePencilId != nil {
+        if includePencil && activePencilId != nil {
             activePencilId = nil
             releases.append(.penContact(phase: 3, xNorm: 0, yNorm: 0, pressure: 0, tiltX: 0, tiltY: 0, buttons: 0))
         }
@@ -584,7 +589,7 @@ final class StreamMTKContainerView: UIView {
             handleNativeMultiTouch(regularTouches, phase: 3)
             return
         }
-        releaseAllActiveInputs()
+        if !regularTouches.isEmpty { releaseAllActiveInputs(includePencil: false) }
     }
 
     // MARK: - Apple Pencil PT_PEN Handler
@@ -695,9 +700,10 @@ final class StreamMTKContainerView: UIView {
 
         case .directTouch:
             singlePhase = .pendingTap
+            guard !virtualDragLocked else { return }
             // 420ms stationary long-press -> Windows Right Click with crisp haptic feedback
             let work = DispatchWorkItem { [weak self] in
-                guard let self = self, self.singlePhase == .pendingTap, self.fingerTouches.count == 1,
+                guard let self = self, !self.virtualDragLocked, self.singlePhase == .pendingTap, self.fingerTouches.count == 1,
                       let t = self.fingerTouches.values.first else { return }
                 let curPt = t.location(in: self)
                 guard let (xNorm, yNorm) = self.mapPointToDesktop(curPt) else { return }
@@ -756,6 +762,12 @@ final class StreamMTKContainerView: UIView {
             }
 
         case .directTouch:
+            if virtualDragLocked {
+                if let (x, y) = mapPointToDesktop(pt) {
+                    session?.sendInput([.mouseMoveAbs(xNorm: x, yNorm: y)])
+                }
+                return
+            }
             guard singlePhase != .rightClicked else { return }
             if singlePhase == .pendingTap && distFromStart > 8.0 {
                 longPressTimer?.cancel()
@@ -807,6 +819,13 @@ final class StreamMTKContainerView: UIView {
             }
 
         case .directTouch:
+            if virtualDragLocked {
+                leftButtonHeldByTouch = false
+                if let (x, y) = mapPointToDesktop(pt) {
+                    session?.sendInput([.mouseMoveAbs(xNorm: x, yNorm: y)])
+                }
+                return
+            }
             if leftButtonHeldByTouch {
                 leftButtonHeldByTouch = false
                 if let (cx, cy) = mapPointToDesktop(pt) {
@@ -868,7 +887,8 @@ final class StreamMTKContainerView: UIView {
             pinchAnchor = PinchZoomAnchor(
                 startZoom: renderer.zoomScale,
                 startPan: renderer.panOffset,
-                startCentroidNorm: centroidNorm
+                startCentroidNorm: centroidNorm,
+                startKeyboardShift: renderer.keyboardShiftNdcY
             )
         }
     }
@@ -898,7 +918,8 @@ final class StreamMTKContainerView: UIView {
             let (nextZoom, nextPan) = anchor.evaluate(
                 cumulativeScale: cumulativeScale,
                 currentCentroidNorm: curCentroidNorm,
-                baseScale: baseScale
+                baseScale: baseScale,
+                keyboardShift: renderer.keyboardShiftNdcY
             )
             renderer.zoomScale = nextZoom
             renderer.panOffset = nextPan

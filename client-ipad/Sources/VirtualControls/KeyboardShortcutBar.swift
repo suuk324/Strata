@@ -363,7 +363,7 @@ struct KeyboardShortcutBarView: View {
     private func comboTile(_ title: String, keys: [(UInt16, Bool)]) -> some View {
         Button {
             StrataHaptics.light()
-            var evs: [InputEvent] = []
+            var evs = takeStickyReleases()
             for k in keys { evs.append(.keyEvent(vk: 0, scancode: k.0, down: true, extended: k.1)) }
             for k in keys.reversed() { evs.append(.keyEvent(vk: 0, scancode: k.0, down: false, extended: k.1)) }
             sendInput(evs)
@@ -381,12 +381,17 @@ struct KeyboardShortcutBarView: View {
     }
 
     private func releaseAllStickyModifiers() {
+        let releases = takeStickyReleases()
+        if !releases.isEmpty { sendInput(releases) }
+    }
+
+    private func takeStickyReleases() -> [InputEvent] {
         var evs: [InputEvent] = []
         if stickyCtrl { stickyCtrl = false; evs.append(.keyEvent(vk: 0, scancode: 0x1D, down: false, extended: false)) }
         if stickyAlt { stickyAlt = false; evs.append(.keyEvent(vk: 0, scancode: 0x38, down: false, extended: false)) }
         if stickyShift { stickyShift = false; evs.append(.keyEvent(vk: 0, scancode: 0x2A, down: false, extended: false)) }
         if stickyWin { stickyWin = false; evs.append(.keyEvent(vk: 0, scancode: 0x5B, down: false, extended: true)) }
-        if !evs.isEmpty { sendInput(evs) }
+        return evs
     }
 }
 
@@ -446,7 +451,6 @@ private struct HoldRepeatKeyCap: View {
                             repeatTimer?.invalidate()
                             repeatTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 15.0, repeats: true) { _ in
                                 onKeyEdge(true, true)
-                                onKeyEdge(false, true)
                             }
                         }
                         delayWork = work

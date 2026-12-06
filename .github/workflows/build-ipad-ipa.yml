@@ -8,22 +8,31 @@ on:
 jobs:
   verify-and-build-ipa:
     runs-on: macos-15-intel
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+      APP_DIR: build/DerivedData/Build/Products/Release-iphoneos/Strata.app
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Gate 1 — Run Cross-Platform Protocol Golden Vector Tests (Swift <-> Rust)
-        working-directory: client-ipad
-        run: swift test --verbose
+      - name: Gate 1 — Verify the Swift and Rust protocol and Swift client tests
+        run: |
+          cargo test --locked --manifest-path host-windows/Cargo.toml -p lumadesk-proto
+          swift test --package-path client-ipad --verbose
 
       - name: Install XcodeGen
         run: brew install xcodegen
 
-      - name: Generate Xcode Project (Strata)
+      - name: Gate 2 — Generate and verify the Xcode project
         working-directory: client-ipad
-        run: xcodegen generate
+        run: |
+          xcodebuild -version
+          xcodegen generate
+          mkdir -p build
+          xcodebuild -project Strata.xcodeproj -list -json > build/targets.json
+          python3 -c 'import json; assert json.load(open("build/targets.json"))["project"]["targets"] == ["Strata"]'
 
-      - name: Build Unsigned Release iOS/iPadOS App (Strata)
+      - name: Gate 3 — Build the unsigned iOS Release app
         working-directory: client-ipad
         run: |
           xcodebuild \
@@ -38,68 +47,65 @@ jobs:
             AD_HOC_CODE_SIGNING_ALLOWED=NO \
             build
 
-      - name: Gate 6 — Package Unsigned IPA, Verify Assets & Generate SideStore source.json
+      - name: Gate 4 — Verify bundle identity, release version and iOS deployment target
         working-directory: client-ipad
         run: |
-          APP_DIR="build/DerivedData/Build/Products/Release-iphoneos/Strata.app"
-          test -f "$APP_DIR/Strata" || (echo "ERROR: Missing Strata binary"; exit 1)
-          test -f "$APP_DIR/default.metallib" || (echo "ERROR: Missing default.metallib"; exit 1)
-          test -f "$APP_DIR/Assets.car" || (echo "ERROR: Missing compiled Assets.car (AppIcon)"; exit 1)
-          ls -la "$APP_DIR"
+          plist="$APP_DIR/Info.plist"
+          expected_version=$(awk -F'"' '/MARKETING_VERSION:/ { print $2 }' project.yml)
+          expected_build=$(awk -F'"' '/CURRENT_PROJECT_VERSION:/ { print $2 }' project.yml)
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")" = "com.strata.app"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")" = "$expected_version"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist")" = "$expected_build"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$plist")" = "16.0"
 
+      - name: Gate 5 — Verify the arm64 executable and compiled assets
+        working-directory: client-ipad
+        run: |
+          xcrun lipo -verify_arch arm64 "$APP_DIR/Strata"
+          test -s "$APP_DIR/default.metallib"
+          test -s "$APP_DIR/Assets.car"
+
+      - name: Gate 6 — Verify the IPA and generate the SideStore source
+        working-directory: client-ipad
+        run: |
           mkdir -p build/ipa/Payload
           cp -r "$APP_DIR" build/ipa/Payload/
           (cd build/ipa && zip -r -y ../Strata.ipa Payload)
 
-          # Gate 6 ZIP structure verification
-          unzip -l build/Strata.ipa | grep -E "Payload/Strata.app/(Strata|default.metallib|Assets.car)"
+          unzip -tq build/Strata.ipa
+          unzip -Z1 build/Strata.ipa > build/ipa-contents.txt
+          for entry in Strata default.metallib Assets.car Info.plist; do
+            grep -Fx "Payload/Strata.app/$entry" build/ipa-contents.txt
+          done
 
           IPA_SIZE=$(stat -f%z build/Strata.ipa)
           APP_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_DIR/Info.plist")
           APP_BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP_DIR/Info.plist")
-          BUILD_DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-          SHORT_SHA="${GITHUB_SHA::7}"
-          cat > build/source.json <<EOF
-          {
-            "name": "Strata 叠境",
-            "identifier": "com.strata.source",
-            "subtitle": "零月费超低延迟远程桌面与游戏串流 (iPad + iPhone)",
-            "description": "Strata（叠境）官方 SideStore / AltStore 订阅源 — 4K 120Hz 原画串流、单 UDP 加密协议、原生 HDR10/4:4:4 与全场景游戏键位映射。",
-            "iconURL": "https://raw.githubusercontent.com/suuk324/Strata/main/icon.png",
-            "apps": [
-              {
-                "name": "叠境",
-                "bundleIdentifier": "com.strata.app",
-                "developerName": "Strata",
-                "subtitle": "4K 120Hz 原画低延迟远程桌面与游戏串流",
-                "localizedDescription": "Strata（叠境）— 单 UDP 端口复用、Ed25519 防中间人认证、原生输入法直输、UU 手感触控与 10 指自由按键映射、真 10-bit HDR10 / 4:4:4 与抗弱网 FEC/NACK。",
-                "iconURL": "https://raw.githubusercontent.com/suuk324/Strata/main/icon.png",
-                "tintColor": "#007AFF",
-                "versions": [
-                  {
-                    "version": "${APP_VER}",
-                    "buildVersion": "${APP_BUILD}",
-                    "date": "${BUILD_DATE}",
-                    "localizedDescription": "Strata 叠境 v${APP_VER} (${SHORT_SHA}) — 自动构建验证版本。",
-                    "downloadURL": "https://github.com/suuk324/Strata/releases/latest/download/Strata.ipa",
-                    "size": ${IPA_SIZE},
-                    "minOSVersion": "16.0"
-                  }
-                ],
-                "appPermissions": {
-                  "entitlements": [],
-                  "privacy": {
-                    "NSLocalNetworkUsageDescription": "叠境 (Strata) 需要访问本地网络以发现并高速直连你的 Windows 电脑。",
-                    "NSCameraUsageDescription": "叠境 (Strata) 需要使用相机扫描电脑端二维码以一键安全配对。",
-                    "NSMicrophoneUsageDescription": "叠境 (Strata) 仅在你主动开启语音麦克风回传时使用麦克风向电脑发送语音。",
-                    "NSPhotoLibraryAddUsageDescription": "叠境 (Strata) 需要将远端无损桌面截图保存到你的相册。"
-                  }
-                }
-              }
-            ],
-            "news": []
+          python3 - "$APP_VER" "$APP_BUILD" "$IPA_SIZE" <<'PY'
+          import datetime
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          version, build, size = sys.argv[1:]
+          repository = os.environ["GITHUB_REPOSITORY"]
+          sha = os.environ["GITHUB_SHA"][:7]
+          source = json.loads(Path("../source.json").read_text(encoding="utf-8"))
+          app = next(app for app in source["apps"] if app["bundleIdentifier"] == "com.strata.app")
+          release = {
+              "version": version,
+              "buildVersion": build,
+              "date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "localizedDescription": f"Strata 叠境 v{version} ({sha})",
+              "downloadURL": f"https://github.com/{repository}/releases/download/v{version}/Strata.ipa",
+              "size": int(size),
+              "minOSVersion": "16.0",
           }
-          EOF
+          app["versions"] = [release] + [entry for entry in app["versions"] if entry["version"] != version]
+          Path("build/source.json").write_text(json.dumps(source, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          PY
+          python3 -m json.tool build/source.json > /dev/null
           ls -lh build/Strata.ipa build/source.json
           cat build/source.json
 

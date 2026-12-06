@@ -41,9 +41,9 @@ struct ControlCenterOverlay: View {
     @Binding var editVirtualGamepad: Bool
     @Binding var selectedBitrateMbps: Double
     @Binding var selectedFps: UInt32
-    @Binding var privacyMode: String
+    private var privacyMode: String { session.activePrivacyMode }
+    private var canChangeHostState: Bool { !viewOnly && session.hostState?.allowInputControl != false }
     @Binding var audioMutedLocal: Bool
-    @Binding var hostMuteEnabled: Bool
 
     let isPortraitSheet: Bool
     let onDisconnect: () -> Void
@@ -645,14 +645,15 @@ struct ControlCenterOverlay: View {
                 HStack(spacing: 6) {
                     ForEach(QualityPreset.allCases) { preset in
                         let mbps = Double(preset.defaultBitrateKbps) / 1000.0
-                        let selected = abs(selectedBitrateMbps - mbps) < 2.0
+                        let selected = appState.preferences.qualityPreset == preset
                         Button(preset.rawValue) {
                             StrataHaptics.selection()
                             selectedBitrateMbps = mbps
                             appState.preferences.qualityPreset = preset
                             appState.preferences.bitrateKbps = preset.defaultBitrateKbps
                             appState.savePreferences()
-                            session.updateQuality(bitrateKbps: preset.defaultBitrateKbps)
+                            let limit = preset.resolutionLimit
+                            session.updateQuality(width: limit.width, height: limit.height, bitrateKbps: preset.defaultBitrateKbps)
                         }
                         .font(.system(size: 11.5, weight: .semibold))
                         .frame(maxWidth: .infinity)
@@ -665,7 +666,7 @@ struct ControlCenterOverlay: View {
 
             subCard("帧率上限") {
                 HStack(spacing: 6) {
-                    ForEach([UInt32(30), 60, 90, 120], id: \.self) { fps in
+                    ForEach(QualityPreset.frameRates, id: \.self) { fps in
                         Button("\(fps)fps") {
                             StrataHaptics.selection()
                             selectedFps = fps
@@ -683,7 +684,7 @@ struct ControlCenterOverlay: View {
             }
 
             subCard("目标码率：\(Int(selectedBitrateMbps)) Mbps") {
-                Slider(value: $selectedBitrateMbps, in: 2...80, step: 2) { editing in
+                Slider(value: $selectedBitrateMbps, in: QualityPreset.bitrateRange, step: 1) { editing in
                     if !editing {
                         let kbps = UInt32(selectedBitrateMbps * 1000)
                         appState.preferences.bitrateKbps = kbps
@@ -694,10 +695,25 @@ struct ControlCenterOverlay: View {
                 .tint(Color(red: 0.16, green: 0.49, blue: 1.0))
             }
 
+            subCard("编码") {
+                Picker("编码", selection: Binding(
+                    get: { session.actualCodec ?? appState.preferences.codec },
+                    set: { codec in
+                        appState.preferences.codec = codec
+                        appState.savePreferences()
+                        session.updateQuality(codec: codec)
+                    }
+                )) {
+                    Text("HEVC").tag("hevc")
+                    Text("H.264").tag("h264")
+                }
+                .pickerStyle(.segmented)
+            }
+
             subCard("色彩与解码") {
                 VStack(spacing: 10) {
                     Toggle("HDR10 10-bit 广色域", isOn: Binding(
-                        get: { appState.preferences.hdrEnabled },
+                        get: { session.actualHdr10 },
                         set: { on in
                             appState.preferences.hdrEnabled = on
                             if on { appState.preferences.trueColor444 = false }
@@ -705,11 +721,12 @@ struct ControlCenterOverlay: View {
                             session.updateColorMode(hdr10: on, yuv444: appState.preferences.trueColor444)
                         }
                     ))
+                    .disabled(session.hostCapabilities?.supportsHdr10 != true)
                     .font(.system(size: 13.5))
                     .tint(Color(red: 0.16, green: 0.49, blue: 1.0))
 
                     Toggle("真 4:4:4 无损文字色彩", isOn: Binding(
-                        get: { appState.preferences.trueColor444 },
+                        get: { session.actualYuv444 },
                         set: { on in
                             appState.preferences.trueColor444 = on
                             if on { appState.preferences.hdrEnabled = false }
@@ -717,6 +734,7 @@ struct ControlCenterOverlay: View {
                             session.updateColorMode(hdr10: appState.preferences.hdrEnabled, yuv444: on)
                         }
                     ))
+                    .disabled(session.hostCapabilities?.supportsYuv444 != true)
                     .font(.system(size: 13.5))
                     .tint(Color(red: 0.16, green: 0.49, blue: 1.0))
 
@@ -881,8 +899,8 @@ struct ControlCenterOverlay: View {
 
             subCard("双向语音麦克风") {
                 VStack(alignment: .leading, spacing: 6) {
-                    let ready = session.hostCapabilities?.virtualMicReady ?? false
-                    let name = session.hostCapabilities?.virtualMicName
+                    let ready = session.hostState?.virtualMicReady ?? session.hostCapabilities?.virtualMicReady ?? false
+                    let name = session.hostState?.virtualMicName ?? session.hostCapabilities?.virtualMicName
                     HStack(spacing: 6) {
                         Circle()
                             .fill(ready ? Color.green : Color.orange)
@@ -916,13 +934,10 @@ struct ControlCenterOverlay: View {
             subCard("电脑端外放与锁屏") {
                 VStack(spacing: 10) {
                     Toggle("静音被控电脑外放", isOn: Binding(
-                        get: { hostMuteEnabled },
-                        set: { on in
-                            hostMuteEnabled = on
-                            session.setHostMute(on)
-                            onNotice(on ? "已请求静音电脑外放" : "已恢复电脑外放")
-                        }
+                        get: { session.activeHostMute },
+                        set: { session.setHostMute($0) }
                     ))
+                    .disabled(!canChangeHostState)
                     .font(.system(size: 13.5))
                     .tint(Color(red: 0.16, green: 0.49, blue: 1.0))
 
@@ -939,9 +954,7 @@ struct ControlCenterOverlay: View {
         let active = privacyMode == value
         return Button(label) {
             StrataHaptics.selection()
-            privacyMode = value
             session.setPrivacyMode(value)
-            onNotice(value == "off" ? "已关闭防窥隐私屏" : "已开启「\(label)」")
         }
         .font(.system(size: 12.5, weight: .semibold))
         .frame(maxWidth: .infinity)
@@ -949,6 +962,7 @@ struct ControlCenterOverlay: View {
         .background(active ? Color(red: 0.16, green: 0.49, blue: 1.0) : Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .foregroundStyle(.white)
         .buttonStyle(.plain)
+        .disabled(!canChangeHostState)
     }
 
     // MARK: - Subpage 5: 工具
@@ -1015,7 +1029,6 @@ struct ControlCenterOverlay: View {
                         get: { showStatsOverlay },
                         set: {
                             showStatsOverlay = $0
-                            appState.preferences.showStatsOverlay = $0
                             appState.savePreferences()
                         }
                     ))

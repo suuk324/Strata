@@ -11,8 +11,12 @@ enum TurnWire {
     static let msgAllocateOk: UInt16 = 0x0103
     static let msgAllocateErr: UInt16 = 0x0113
     static let msgRefreshReq: UInt16 = 0x0004
+    static let msgRefreshOk: UInt16 = 0x0104
+    static let msgRefreshErr: UInt16 = 0x0114
     static let msgCreatePermReq: UInt16 = 0x0008
     static let msgChannelBindReq: UInt16 = 0x0009
+    static let msgChannelBindOk: UInt16 = 0x0109
+    static let msgChannelBindErr: UInt16 = 0x0119
     static let msgSendInd: UInt16 = 0x0016
     static let msgDataInd: UInt16 = 0x0017
 
@@ -315,10 +319,22 @@ enum TurnWire {
         guard !s.isEmpty else { return nil }
         let transport: TurnTransport = isTlsScheme ? .tls : (query.contains("transport=tcp") ? .tcp : .udp)
         let defaultPort: UInt16 = isTlsScheme ? 5349 : 3478
-        if let colon = s.lastIndex(of: ":"), let port = UInt16(s[s.index(after: colon)...]) {
+        if s.hasPrefix("//") { s = String(s.dropFirst(2)) }
+        if s.hasPrefix("[") {
+            guard let bracket = s.firstIndex(of: "]") else { return nil }
+            let host = String(s[s.index(after: s.startIndex)..<bracket])
+            guard IPv6Address(host) != nil else { return nil }
+            let suffix = s[s.index(after: bracket)...]
+            if suffix.isEmpty { return (host, defaultPort, transport) }
+            guard suffix.first == ":", let port = UInt16(suffix.dropFirst()), port > 0 else { return nil }
+            return (host, port, transport)
+        }
+        if IPv6Address(s) != nil { return (s, defaultPort, transport) }
+        if let colon = s.firstIndex(of: ":") {
+            guard colon != s.startIndex, let port = UInt16(s[s.index(after: colon)...]), port > 0 else { return nil }
             return (String(s[..<colon]), port, transport)
         }
-        return (s, defaultPort, transport)
+        return s.isEmpty ? nil : (s, defaultPort, transport)
     }
 
     static func parseTurnHostPort(_ url: String) -> (String, UInt16)? {
@@ -371,6 +387,11 @@ final class TurnRelayConnection {
     private var realm: String?
     private var nonce: String?
     private var ha1Key: Data?
+    private enum Operation: Equatable { case allocate, refresh, bind }
+
+    private var transaction: (operation: Operation, id: Data)?
+    private var nonceRetries = 0
+    private var relayedAddress: String?
     private var channelBound = false
     private var cancelled = false
     private var refreshTimer: DispatchSourceTimer?
@@ -430,6 +451,9 @@ final class TurnRelayConnection {
         realm = nil
         nonce = nil
         ha1Key = nil
+        transaction = nil
+        nonceRetries = 0
+        relayedAddress = nil
         streamRecvBuf.removeAll(keepingCapacity: false)
         transport = .tls
         let tlsConn = Self.buildConnection(host: turnHost, port: 443, transport: .tls)
@@ -443,16 +467,9 @@ final class TurnRelayConnection {
                   activeConn === self.conn, !self.cancelled else { return }
             switch st {
             case .ready:
-                let tx = Self.randomTxId()
-                let req = TurnWire.buildAllocateRequest(txId: tx, lifetime: 600)
-                activeConn.send(content: req, completion: .idempotent)
+                self.request(.allocate)
             case .failed:
-                if self.transport == .udp && !self.didFallbackToTls && !self.channelBound {
-                    self.attemptTls443Fallback()
-                } else {
-                    self.cancel()
-                    self.onFailed?()
-                }
+                self.fail()
             default:
                 break
             }
@@ -461,14 +478,20 @@ final class TurnRelayConnection {
         receiveLoop(for: activeConn)
     }
 
-    func send(payload: Data) {
+    func send(payload: Data, completion: (() -> Void)? = nil) {
         guard !cancelled, channelBound else { return }
         let wrapped = TurnWire.wrapChannelData(
             channel: channelNum,
             payload: payload,
             padTo4: transport != .udp
         )
-        conn.send(content: wrapped, completion: .idempotent)
+        if let completion = completion {
+            conn.send(content: wrapped, completion: .contentProcessed { error in
+                if error == nil { completion() }
+            })
+        } else {
+            conn.send(content: wrapped, completion: .idempotent)
+        }
     }
 
     func cancel() {
@@ -478,7 +501,18 @@ final class TurnRelayConnection {
         udpFallbackTimer = nil
         refreshTimer?.cancel()
         refreshTimer = nil
+        transaction = nil
         conn.cancel()
+    }
+
+    private func fail() {
+        guard !cancelled else { return }
+        if transport == .udp && !didFallbackToTls && !channelBound {
+            attemptTls443Fallback()
+        } else {
+            cancel()
+            onFailed?()
+        }
     }
 
     private func receiveLoop(for activeConn: NWConnection) {
@@ -492,6 +526,8 @@ final class TurnRelayConnection {
                 }
                 if error == nil && !self.cancelled && activeConn === self.conn {
                     self.receiveLoop(for: activeConn)
+                } else if error != nil && activeConn === self.conn {
+                    self.fail()
                 }
             }
         } else {
@@ -506,72 +542,99 @@ final class TurnRelayConnection {
                 }
                 if !isComplete && error == nil && !self.cancelled && activeConn === self.conn {
                     self.receiveLoop(for: activeConn)
-                } else if (isComplete || error != nil) && !self.channelBound && activeConn === self.conn && !self.cancelled {
-                    self.cancel()
-                    self.onFailed?()
+                } else if (isComplete || error != nil) && activeConn === self.conn {
+                    self.fail()
                 }
             }
         }
     }
 
     private func handleDatagram(_ data: Data) {
-        if let (ch, inner) = TurnWire.parseChannelData(data), ch == channelNum {
+        if channelBound, let (ch, inner) = TurnWire.parseChannelData(data), ch == channelNum {
             onInboundPayload?(inner)
             return
         }
-        if let (_, payload) = TurnWire.parseDataIndication(data) {
+        if channelBound, let (peer, payload) = TurnWire.parseDataIndication(data),
+           peer == "\(peerIp):\(peerPort)" {
             onInboundPayload?(payload)
             return
         }
-        guard let resp = TurnWire.parseResponse(data) else { return }
-        switch resp.msgType {
-        case TurnWire.msgAllocateErr where resp.errorCode == 401 || resp.errorCode == 438:
-            if let r = resp.realm, let n = resp.nonce {
-                self.realm = r
-                self.nonce = n
-                self.ha1Key = TurnWire.computeHa1(username: credentials.username, realm: r, password: credentials.credential)
-                let req = TurnWire.buildAllocateRequest(
-                    txId: Self.randomTxId(),
-                    lifetime: 600,
-                    username: credentials.username,
-                    realm: r,
-                    nonce: n,
-                    ha1Key: self.ha1Key
-                )
-                conn.send(content: req, completion: .idempotent)
+        guard let pending = transaction, let response = TurnWire.parseResponse(data),
+              data.subdata(in: 8..<20) == pending.id else { return }
+        let codes: (success: UInt16, failure: UInt16)
+        switch pending.operation {
+        case .allocate: codes = (TurnWire.msgAllocateOk, TurnWire.msgAllocateErr)
+        case .refresh: codes = (TurnWire.msgRefreshOk, TurnWire.msgRefreshErr)
+        case .bind: codes = (TurnWire.msgChannelBindOk, TurnWire.msgChannelBindErr)
+        }
+        if response.msgType == codes.failure {
+            let newRealm = response.realm ?? realm
+            let challenged = response.errorCode == 438 || (response.errorCode == 401 && nonce == nil)
+            guard challenged, nonceRetries < 2, let r = newRealm, let n = response.nonce, n != nonce else {
+                fail()
+                return
             }
-        case TurnWire.msgAllocateOk:
-            self.udpFallbackTimer?.cancel()
-            self.udpFallbackTimer = nil
-            let relayed = resp.relayedIpv4 ?? "\(peerIp):\(peerPort)"
-            guard let r = realm, let n = nonce, let key = ha1Key else { return }
-            if let perm = TurnWire.buildCreatePermissionRequest(
-                txId: Self.randomTxId(),
-                peerIpv4: peerIp,
-                username: credentials.username,
-                realm: r,
-                nonce: n,
-                ha1Key: key
-            ) {
-                conn.send(content: perm, completion: .idempotent)
+            nonceRetries += 1
+            realm = r
+            nonce = n
+            ha1Key = TurnWire.computeHa1(username: credentials.username, realm: r, password: credentials.credential)
+            request(pending.operation)
+            return
+        }
+        guard response.msgType == codes.success else { return }
+        transaction = nil
+        nonceRetries = 0
+        switch pending.operation {
+        case .allocate:
+            guard let address = response.relayedIpv4 else { fail(); return }
+            relayedAddress = address
+            request(.bind)
+        case .refresh:
+            request(.bind)
+        case .bind:
+            if !channelBound, let address = relayedAddress {
+                channelBound = true
+                udpFallbackTimer?.cancel()
+                udpFallbackTimer = nil
+                startRefreshTimer()
+                onReady?(address)
             }
-            if let bind = TurnWire.buildChannelBindRequest(
-                txId: Self.randomTxId(),
-                channelNumber: channelNum,
-                peerIpv4: peerIp,
-                peerPort: peerPort,
-                username: credentials.username,
-                realm: r,
-                nonce: n,
-                ha1Key: key
-            ) {
-                conn.send(content: bind, completion: .idempotent)
+        }
+    }
+
+    private func request(_ operation: Operation) {
+        let id = Self.randomTxId()
+        let packet: Data?
+        switch operation {
+        case .allocate:
+            packet = TurnWire.buildAllocateRequest(txId: id, lifetime: 600, username: credentials.username,
+                                                   realm: realm, nonce: nonce, ha1Key: ha1Key)
+        case .refresh, .bind:
+            guard let r = realm, let n = nonce, let key = ha1Key else { fail(); return }
+            if operation == .refresh {
+                packet = TurnWire.buildRefreshRequest(txId: id, lifetime: 600,
+                    username: credentials.username, realm: r, nonce: n, ha1Key: key)
+            } else {
+                // A successful ChannelBind creates or renews permission for this peer.
+                packet = TurnWire.buildChannelBindRequest(txId: id, channelNumber: channelNum,
+                    peerIpv4: peerIp, peerPort: peerPort,
+                    username: credentials.username, realm: r, nonce: n, ha1Key: key)
             }
-            channelBound = true
-            startRefreshTimer()
-            onReady?(relayed)
-        default:
-            break
+        }
+        guard let packet = packet else { fail(); return }
+        transaction = (operation, id)
+        conn.send(content: packet, completion: .idempotent)
+        if transport == .udp {
+            for delay in [0.35, 0.90] {
+                queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    guard let self = self, self.transaction?.id == id else { return }
+                    self.conn.send(content: packet, completion: .idempotent)
+                }
+            }
+        }
+        queue.asyncAfter(deadline: .now() + 3) { [weak self] in
+            guard let self = self, self.transaction?.id == id else { return }
+            self.fail()
         }
     }
 
@@ -580,26 +643,8 @@ final class TurnRelayConnection {
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + 200, repeating: 200)
         timer.setEventHandler { [weak self] in
-            guard let self = self, !self.cancelled,
-                  let r = self.realm, let n = self.nonce, let key = self.ha1Key else { return }
-            let ref = TurnWire.buildRefreshRequest(
-                txId: Self.randomTxId(), lifetime: 600,
-                username: self.credentials.username, realm: r, nonce: n, ha1Key: key
-            )
-            self.conn.send(content: ref, completion: .idempotent)
-            if let perm = TurnWire.buildCreatePermissionRequest(
-                txId: Self.randomTxId(), peerIpv4: self.peerIp,
-                username: self.credentials.username, realm: r, nonce: n, ha1Key: key
-            ) {
-                self.conn.send(content: perm, completion: .idempotent)
-            }
-            if let bind = TurnWire.buildChannelBindRequest(
-                txId: Self.randomTxId(), channelNumber: self.channelNum,
-                peerIpv4: self.peerIp, peerPort: self.peerPort,
-                username: self.credentials.username, realm: r, nonce: n, ha1Key: key
-            ) {
-                self.conn.send(content: bind, completion: .idempotent)
-            }
+            guard let self = self, !self.cancelled, self.transaction == nil else { return }
+            self.request(.refresh)
         }
         timer.resume()
         refreshTimer = timer

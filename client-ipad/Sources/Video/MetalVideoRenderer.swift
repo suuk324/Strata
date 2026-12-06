@@ -15,7 +15,7 @@ struct MetalColorParams {
     var fullRange: UInt32
     var isHdr10: UInt32
     var edrHeadroom: Float
-    var reserved: UInt32 = 0
+    var chromaFlags: UInt32
 }
 
 struct MetalCursorUniform {
@@ -49,6 +49,7 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
     private let videoPipelineState: MTLRenderPipelineState
     private let cursorPipelineState: MTLRenderPipelineState?
     private let ciContext: CIContext
+    private var fallbackRGBTexture: MTLTexture?
     private var textureCache: CVMetalTextureCache?
     private weak var mtkView: MTKView?
     private var displayLink: CADisplayLink?
@@ -89,6 +90,7 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         }
     }
     var panOffset: SIMD2<Float> = .zero { didSet { markDirty() } }
+    private(set) var renderedKeyboardShiftNdcY: Float = 0
     var keyboardShiftNdcY: Float = 0.0 { didSet { markDirty() } }
     var fillScreen: Bool = false { didSet { markDirty() } }
     var smoothPacing: Bool = false
@@ -132,7 +134,7 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         if UIScreen.main.potentialEDRHeadroom > 1.08,
            let metalLayer = mtkView.layer as? CAMetalLayer {
             mtkView.colorPixelFormat = .rgba16Float
-            metalLayer.wantsExtendedDynamicRangeContent = true
+            metalLayer.wantsExtendedDynamicRangeContent = false
             metalLayer.colorspace = CGColorSpace(name: CGColorSpace.extendedSRGB)
         }
 
@@ -306,16 +308,12 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
             hotspotY: hotspotY
         )
         lock.lock()
-        if cursorCache[shapeId] == nil {
-            cursorLruOrder.append(shapeId)
-            while cursorLruOrder.count > 64 {
-                let evicted = cursorLruOrder.removeFirst()
-                if evicted != activeCursorShapeId {
-                    cursorCache.removeValue(forKey: evicted)
-                }
-            }
-        }
+        cursorLruOrder.removeAll { $0 == shapeId }
+        cursorLruOrder.append(shapeId)
         cursorCache[shapeId] = entry
+        if cursorLruOrder.count > 64 {
+            cursorCache.removeValue(forKey: cursorLruOrder.removeFirst())
+        }
         if shapeId == activeCursorShapeId || lastValidCursorEntry == nil {
             lastValidCursorEntry = entry
         }
@@ -330,6 +328,10 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         let ny = Float(yNorm) / 65535.0
 
         lock.lock()
+        if activeCursorShapeId != shapeId, cursorCache[shapeId] != nil {
+            cursorLruOrder.removeAll { $0 == shapeId }
+            cursorLruOrder.append(shapeId)
+        }
         activeCursorShapeId = shapeId
         cursorVisible = (shapeId != 0)
         cursorNormX = nx
@@ -353,7 +355,7 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         let sy = lastBaseScale.y * zoomScale
         var offset = panOffset
         let cursorNdcX = -sx + offset.x + nx * (2.0 * sx)
-        let cursorNdcY = sy + offset.y - ny * (2.0 * sy)
+        let cursorNdcY = sy + offset.y + keyboardShiftNdcY - ny * (2.0 * sy)
         let edge: Float = 0.76 // outer 12% zone
         var changed = false
 
@@ -416,6 +418,23 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         markDirty()
     }
 
+    private func convertedVideoTexture(_ pixelBuffer: CVPixelBuffer, commandBuffer: MTLCommandBuffer) -> MTLTexture? {
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        if fallbackRGBTexture?.width != width || fallbackRGBTexture?.height != height {
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .rgba8Unorm, width: width, height: height, mipmapped: false
+            )
+            descriptor.usage = [.shaderRead, .shaderWrite, .renderTarget]
+            descriptor.storageMode = .private
+            fallbackRGBTexture = device.makeTexture(descriptor: descriptor)
+        }
+        guard let texture = fallbackRGBTexture, let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        let image = CIImage(cvPixelBuffer: pixelBuffer)
+        ciContext.render(image, to: texture, commandBuffer: commandBuffer, bounds: image.extent, colorSpace: colorSpace)
+        return texture
+    }
+
     func draw(in view: MTKView) {
         lock.lock()
         let pb = latestPixelBuffer
@@ -444,7 +463,8 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         guard let pb = pb,
               let cache = textureCache,
               let drawable = view.currentDrawable,
-              let rpd = view.currentRenderPassDescriptor else {
+              let rpd = view.currentRenderPassDescriptor,
+              let cmdBuf = commandQueue.makeCommandBuffer() else {
             return
         }
 
@@ -453,32 +473,43 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
             CVMetalTextureCacheFlush(cache, 0)
         }
 
-        let width = CVPixelBufferGetWidth(pb)
-        let height = CVPixelBufferGetHeight(pb)
         let pixFmt = CVPixelBufferGetPixelFormatType(pb)
         let is10Bit = (pixFmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
             || pixFmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
             || pixFmt == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange
             || pixFmt == kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange)
         let yFormat: MTLPixelFormat = is10Bit ? .r16Unorm : .r8Unorm
-        let uvFormat: MTLPixelFormat = is10Bit ? .rg16Unorm : .rg8Unorm
-
         let planeCount = CVPixelBufferGetPlaneCount(pb)
-        let uvW = planeCount >= 2 ? max(CVPixelBufferGetWidthOfPlane(pb, 1), 1) : max(width / 2, 1)
-        let uvH = planeCount >= 2 ? max(CVPixelBufferGetHeightOfPlane(pb, 1), 1) : max(height / 2, 1)
+        let planar = planeCount == 3
+        let uvFormat: MTLPixelFormat = planar ? yFormat : (is10Bit ? .rg16Unorm : .rg8Unorm)
 
-        var yCvTex: CVMetalTexture?
-        var uvCvTex: CVMetalTexture?
-        let stY = CVMetalTextureCacheCreateTextureFromImage(
-            kCFAllocatorDefault, cache, pb, nil, yFormat, width, height, 0, &yCvTex
-        )
-        let stUV = CVMetalTextureCacheCreateTextureFromImage(
-            kCFAllocatorDefault, cache, pb, nil, uvFormat, uvW, uvH, 1, &uvCvTex
-        )
-        guard stY == kCVReturnSuccess, stUV == kCVReturnSuccess,
-              let yTex = yCvTex.flatMap({ CVMetalTextureGetTexture($0) }),
-              let uvTex = uvCvTex.flatMap({ CVMetalTextureGetTexture($0) }) else {
-            return
+        func makeTexture(plane: Int, format: MTLPixelFormat) -> CVMetalTexture? {
+            var texture: CVMetalTexture?
+            let status = CVMetalTextureCacheCreateTextureFromImage(
+                kCFAllocatorDefault, cache, pb, nil, format,
+                CVPixelBufferGetWidthOfPlane(pb, plane), CVPixelBufferGetHeightOfPlane(pb, plane),
+                plane, &texture
+            )
+            return status == kCVReturnSuccess ? texture : nil
+        }
+
+        let videoTextures: (y: MTLTexture, uv: MTLTexture, cr: MTLTexture)
+        let useRGB: Bool
+        if (planeCount == 2 || planar),
+           let yCvTex = makeTexture(plane: 0, format: yFormat),
+           let uvCvTex = makeTexture(plane: 1, format: uvFormat),
+           let crCvTex = planar ? makeTexture(plane: 2, format: yFormat) : yCvTex,
+           let yTex = CVMetalTextureGetTexture(yCvTex),
+           let uvTex = CVMetalTextureGetTexture(uvCvTex),
+           let crTex = CVMetalTextureGetTexture(crCvTex) {
+            videoTextures = (yTex, uvTex, crTex)
+            useRGB = false
+            // The wrappers own the IOSurface-backed textures until the GPU is done.
+            cmdBuf.addCompletedHandler { _ in withExtendedLifetime((yCvTex, uvCvTex, crCvTex)) {} }
+        } else {
+            guard let rgb = convertedVideoTexture(pb, commandBuffer: cmdBuf) else { return }
+            videoTextures = (rgb, rgb, rgb)
+            useRGB = true
         }
 
         let viewW = max(Float(view.drawableSize.width), 1)
@@ -512,33 +543,36 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         let rectH = CGFloat(sy)
         let rectX = CGFloat(0.5 - sx * 0.5 + finalOffset.x * 0.5)
         let rectY = CGFloat(0.5 - sy * 0.5 - finalOffset.y * 0.5)
+        renderedKeyboardShiftNdcY = keyboardShiftNdcY
         renderedRectNormalized = CGRect(x: rectX, y: rectY, width: rectW, height: rectH)
 
         var xf = MetalViewTransform(scale: SIMD2<Float>(sx, sy), offset: finalOffset)
         var edrHeadroom: Float = 1.0
-        if (hdr10 || is10Bit), let metalLayer = view.layer as? CAMetalLayer {
-            let potential = Float(view.window?.screen.potentialEDRHeadroom ?? UIScreen.main.potentialEDRHeadroom)
-            if potential > 1.08 && view.colorPixelFormat == .rgba16Float {
-                metalLayer.wantsExtendedDynamicRangeContent = true
-                edrHeadroom = Float(view.window?.screen.currentEDRHeadroom ?? UIScreen.main.currentEDRHeadroom)
+        if let metalLayer = view.layer as? CAMetalLayer {
+            let screen = view.window?.screen ?? UIScreen.main
+            let enableEDR = hdr10 && !useRGB && screen.potentialEDRHeadroom > 1.08 && view.colorPixelFormat == .rgba16Float
+            if metalLayer.wantsExtendedDynamicRangeContent != enableEDR {
+                metalLayer.wantsExtendedDynamicRangeContent = enableEDR
             }
+            if enableEDR { edrHeadroom = Float(screen.currentEDRHeadroom) }
         }
         var colorParams = MetalColorParams(
             fullRange: fullRange ? 1 : 0,
-            isHdr10: (hdr10 || is10Bit) ? 1 : 0,
-            edrHeadroom: edrHeadroom
+            isHdr10: hdr10 ? 1 : 0,
+            edrHeadroom: edrHeadroom,
+            chromaFlags: (is10Bit ? 1 : 0) | (planar ? 2 : 0) | (useRGB ? 4 : 0)
         )
 
-        guard let cmdBuf = commandQueue.makeCommandBuffer(),
-              let enc = cmdBuf.makeRenderCommandEncoder(descriptor: rpd) else {
+        guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: rpd) else {
             return
         }
 
         // Pass 1: Video Frame
         enc.setRenderPipelineState(videoPipelineState)
         enc.setVertexBytes(&xf, length: MemoryLayout<MetalViewTransform>.stride, index: 0)
-        enc.setFragmentTexture(yTex, index: 0)
-        enc.setFragmentTexture(uvTex, index: 1)
+        enc.setFragmentTexture(videoTextures.y, index: 0)
+        enc.setFragmentTexture(videoTextures.uv, index: 1)
+        enc.setFragmentTexture(videoTextures.cr, index: 2)
         enc.setFragmentBytes(&colorParams, length: MemoryLayout<MetalColorParams>.stride, index: 0)
         enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
 

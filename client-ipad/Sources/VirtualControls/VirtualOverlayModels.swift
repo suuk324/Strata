@@ -366,9 +366,13 @@ struct VirtualControlProfile: Identifiable, Codable, Equatable {
 
 final class VirtualProfileStore: ObservableObject {
     @Published var profiles: [VirtualControlProfile]
-    @Published var selectedIndex: Int = 0
+    @Published var selectedIndex: Int = 0 {
+        didSet { UserDefaults.standard.set(selectedIndex, forKey: selectionKey) }
+    }
 
     private let key = "lumadesk.virtual_profiles.v2"
+    private let selectionKey = "lumadesk.virtual_profiles.selection"
+    private var scheduledSave: DispatchWorkItem?
 
     init() {
         if let data = UserDefaults.standard.data(forKey: key),
@@ -378,6 +382,7 @@ final class VirtualProfileStore: ObservableObject {
         } else {
             self.profiles = VirtualControlProfile.allBuiltInPresets
         }
+        selectedIndex = min(max(0, UserDefaults.standard.integer(forKey: selectionKey)), profiles.count - 1)
     }
 
     var currentProfile: VirtualControlProfile {
@@ -385,11 +390,31 @@ final class VirtualProfileStore: ObservableObject {
         set {
             guard selectedIndex < profiles.count else { return }
             profiles[selectedIndex] = newValue
-            save()
+            scheduleSave()
         }
     }
 
+    func updateItems(forPhoneLandscape: Bool, _ update: (inout [VirtualControlItem]) -> Void) {
+        var profile = currentProfile
+        if forPhoneLandscape, var items = profile.iphoneLandscapeItems {
+            update(&items)
+            profile.iphoneLandscapeItems = items
+        } else {
+            update(&profile.items)
+        }
+        currentProfile = profile
+    }
+
+    private func scheduleSave() {
+        guard scheduledSave == nil else { return }
+        let work = DispatchWorkItem { [weak self] in self?.save() }
+        scheduledSave = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.20, execute: work)
+    }
+
     func save() {
+        scheduledSave?.cancel()
+        scheduledSave = nil
         if let data = try? JSONEncoder().encode(profiles) {
             UserDefaults.standard.set(data, forKey: key)
         }

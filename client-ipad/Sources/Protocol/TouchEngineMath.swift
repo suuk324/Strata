@@ -88,16 +88,38 @@ struct SubpixelScrollAccumulator {
 /// Deterministic 120Hz-safe anchored pinch-zoom & pan solver.
 /// Uses total cumulative `pinchScale` against `anchorScale` (NEVER resets recognizer.scale = 1.0 per frame),
 /// completely eliminating the 120Hz zoom-stuck-at-1.0x bug.
+struct VirtualMouseGeometry {
+    let canvas: CGSize
+    let tipOffset: CGPoint
+
+    func tip(for center: CGPoint) -> CGPoint {
+        CGPoint(
+            x: max(0, min(canvas.width, center.x + tipOffset.x)),
+            y: max(0, min(canvas.height, center.y + tipOffset.y))
+        )
+    }
+
+    func center(forTip tip: CGPoint) -> CGPoint {
+        CGPoint(x: tip.x - tipOffset.x, y: tip.y - tipOffset.y)
+    }
+
+    func clampedCenter(_ center: CGPoint) -> CGPoint {
+        self.center(forTip: tip(for: center))
+    }
+}
+
 struct PinchZoomAnchor {
     let startZoom: Float
     let startPan: SIMD2<Float>
     let startCentroidNorm: CGPoint // [0, 1] in view bounds
+    var startKeyboardShift: Float = 0
 
     /// Computes new `(zoom, panOffset)` keeping the desktop pixel under `startCentroidNorm` pinned to `currentCentroidNorm`.
     func evaluate(
         cumulativeScale: CGFloat,
         currentCentroidNorm: CGPoint,
         baseScale: SIMD2<Float>,
+        keyboardShift: Float = 0,
         minZoom: Float = 1.0,
         maxZoom: Float = 5.0
     ) -> (zoom: Float, pan: SIMD2<Float>) {
@@ -118,7 +140,8 @@ struct PinchZoomAnchor {
         )
 
         let ratio = nextZoom / max(startZoom, 0.01)
-        let nextPan = curNdc - (startNdc - startPan) * ratio
+        let startOffset = startPan + SIMD2<Float>(0, startKeyboardShift)
+        let nextPan = curNdc - (startNdc - startOffset) * ratio - SIMD2<Float>(0, keyboardShift)
         return (nextZoom, Self.clampPan(nextPan, zoom: nextZoom, baseScale: baseScale))
     }
 

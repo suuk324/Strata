@@ -39,6 +39,14 @@ pub struct TestUdpClient {
 
 impl TestUdpClient {
     pub async fn handshake(host_addr: SocketAddr, client_id: &str) -> (Self, ServerHello) {
+        Self::handshake_with_host_state(host_addr, client_id, false).await
+    }
+
+    pub async fn handshake_with_host_state(
+        host_addr: SocketAddr,
+        client_id: &str,
+        supports_host_state_sync: bool,
+    ) -> (Self, ServerHello) {
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let client_kp = EphemeralKeyPair::generate();
         let hello = ClientHello {
@@ -50,6 +58,7 @@ impl TestUdpClient {
             ephemeral_pubkey_b64: base64::engine::general_purpose::STANDARD
                 .encode(client_kp.public),
             nonce_id: 1,
+            supports_host_state_sync,
         };
         let hello_bytes = encode_control_payload(ControlMsgType::ClientHello, &hello).unwrap();
         let pkt = build_plain_udp_packet(0, UdpChannel::HandshakePlain, 1, &hello_bytes);

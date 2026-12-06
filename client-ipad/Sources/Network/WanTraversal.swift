@@ -170,106 +170,113 @@ final class WanSignalingClient {
         let isSymmetricNat: Bool
     }
 
+    private static let stunProbeQueue = DispatchQueue(
+        label: "com.lumadesk.stun", qos: .utility, attributes: .concurrent
+    )
+
     static func probeStunMultiEndpoint(
         queue: DispatchQueue,
         completion: @escaping (StunProbeResult) -> Void
     ) {
-        queue.async {
-            let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
-            guard fd >= 0 else {
-                completion(StunProbeResult(mappedAddrs: [], primaryMappedAddr: nil, localPort: nil, isSymmetricNat: false))
-                return
-            }
-            defer { Darwin.close(fd) }
-
-            var bindAddr = sockaddr_in()
-            bindAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-            bindAddr.sin_family = sa_family_t(AF_INET)
-            bindAddr.sin_port = 0
-            bindAddr.sin_addr = in_addr(s_addr: INADDR_ANY.bigEndian)
-
-            let bindOk = withUnsafePointer(to: &bindAddr) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                    Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
-                }
-            }
-            guard bindOk == 0 else {
-                completion(StunProbeResult(mappedAddrs: [], primaryMappedAddr: nil, localPort: nil, isSymmetricNat: false))
-                return
-            }
-
-            var assigned = sockaddr_in()
-            var assignedLen = socklen_t(MemoryLayout<sockaddr_in>.size)
-            _ = withUnsafeMutablePointer(to: &assigned) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                    Darwin.getsockname(fd, sa, &assignedLen)
-                }
-            }
-            let localPort = UInt16(bigEndian: assigned.sin_port)
-
-            let flags = Darwin.fcntl(fd, F_GETFL, 0)
-            if flags >= 0 {
-                _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK)
-            }
-
-            // Send parallel RFC 5389 Binding Requests to up to 4 independent STUN servers on the SAME localPort
-            var txIds: [Data] = []
-            for (host, port) in defaultStunHosts.prefix(4) {
-                var hints = addrinfo(
-                    ai_flags: 0,
-                    ai_family: AF_INET,
-                    ai_socktype: SOCK_DGRAM,
-                    ai_protocol: IPPROTO_UDP,
-                    ai_addrlen: 0,
-                    ai_canonname: nil,
-                    ai_addr: nil,
-                    ai_next: nil
-                )
-                var res: UnsafeMutablePointer<addrinfo>?
-                if Darwin.getaddrinfo(host, String(port), &hints, &res) == 0, let first = res {
-                    defer { Darwin.freeaddrinfo(res) }
-                    var req = Data(count: 20)
-                    req[0] = 0x00; req[1] = 0x01
-                    req[4] = 0x21; req[5] = 0x12; req[6] = 0xA4; req[7] = 0x42
-                    for i in 8..<20 { req[i] = UInt8.random(in: 0...255) }
-                    txIds.append(req.subdata(in: 8..<20))
-                    _ = req.withUnsafeBytes { rawPtr in
-                        Darwin.sendto(fd, rawPtr.baseAddress, req.count, 0, first.pointee.ai_addr, first.pointee.ai_addrlen)
-                    }
-                }
-            }
-
-            var mapped: [String] = []
-            let deadline = CFAbsoluteTimeGetCurrent() + 0.85
-            var recvBuf = [UInt8](repeating: 0, count: 512)
-            while mapped.count < 4 {
-                let remMs = Int32((deadline - CFAbsoluteTimeGetCurrent()) * 1000.0)
-                if remMs <= 0 { break }
-                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-                let rc = Darwin.poll(&pfd, 1, remMs)
-                if rc <= 0 { break }
-                while true {
-                    let n = Darwin.recvfrom(fd, &recvBuf, recvBuf.count, 0, nil, nil)
-                    if n <= 0 { break }
-                    let pkt = Data(recvBuf[0..<n])
-                    guard pkt.count >= 28 else { continue }
-                    let rxTx = pkt.subdata(in: 8..<20)
-                    guard let txIdx = txIds.firstIndex(of: rxTx) else { continue }
-                    txIds.remove(at: txIdx)
-                    if let addr = Self.parseStunXorMappedIpv4(pkt) {
-                        mapped.append(addr)
-                    }
-                }
-            }
-
-            let isSym = mapped.count >= 2 && Set(mapped).count > 1
-            completion(StunProbeResult(
-                mappedAddrs: mapped,
-                primaryMappedAddr: mapped.first,
-                localPort: localPort > 0 ? localPort : nil,
-                isSymmetricNat: isSym
-            ))
+        stunProbeQueue.async {
+            let result = runStunProbe()
+            queue.async { completion(result) }
         }
+    }
+
+    private static func runStunProbe() -> StunProbeResult {
+        let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else {
+            return StunProbeResult(mappedAddrs: [], primaryMappedAddr: nil, localPort: nil, isSymmetricNat: false)
+        }
+        defer { Darwin.close(fd) }
+
+        var bindAddr = sockaddr_in()
+        bindAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        bindAddr.sin_family = sa_family_t(AF_INET)
+        bindAddr.sin_port = 0
+        bindAddr.sin_addr = in_addr(s_addr: INADDR_ANY.bigEndian)
+
+        let bindOk = withUnsafePointer(to: &bindAddr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindOk == 0 else {
+            return StunProbeResult(mappedAddrs: [], primaryMappedAddr: nil, localPort: nil, isSymmetricNat: false)
+        }
+
+        var assigned = sockaddr_in()
+        var assignedLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &assigned) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.getsockname(fd, sa, &assignedLen)
+            }
+        }
+        let localPort = UInt16(bigEndian: assigned.sin_port)
+
+        let flags = Darwin.fcntl(fd, F_GETFL, 0)
+        if flags >= 0 {
+            _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        }
+
+        // Send parallel RFC 5389 Binding Requests to up to 4 independent STUN servers on the SAME localPort
+        var txIds: [Data] = []
+        for (host, port) in defaultStunHosts.prefix(4) {
+            var hints = addrinfo(
+                ai_flags: 0,
+                ai_family: AF_INET,
+                ai_socktype: SOCK_DGRAM,
+                ai_protocol: IPPROTO_UDP,
+                ai_addrlen: 0,
+                ai_canonname: nil,
+                ai_addr: nil,
+                ai_next: nil
+            )
+            var res: UnsafeMutablePointer<addrinfo>?
+            if Darwin.getaddrinfo(host, String(port), &hints, &res) == 0, let first = res {
+                defer { Darwin.freeaddrinfo(res) }
+                var req = Data(count: 20)
+                req[0] = 0x00; req[1] = 0x01
+                req[4] = 0x21; req[5] = 0x12; req[6] = 0xA4; req[7] = 0x42
+                for i in 8..<20 { req[i] = UInt8.random(in: 0...255) }
+                txIds.append(req.subdata(in: 8..<20))
+                _ = req.withUnsafeBytes { rawPtr in
+                    Darwin.sendto(fd, rawPtr.baseAddress, req.count, 0, first.pointee.ai_addr, first.pointee.ai_addrlen)
+                }
+            }
+        }
+
+        var mapped: [String] = []
+        let deadline = CFAbsoluteTimeGetCurrent() + 0.85
+        var recvBuf = [UInt8](repeating: 0, count: 512)
+        while mapped.count < 4 {
+            let remMs = Int32((deadline - CFAbsoluteTimeGetCurrent()) * 1000.0)
+            if remMs <= 0 { break }
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let rc = Darwin.poll(&pfd, 1, remMs)
+            if rc <= 0 { break }
+            while true {
+                let n = Darwin.recvfrom(fd, &recvBuf, recvBuf.count, 0, nil, nil)
+                if n <= 0 { break }
+                let pkt = Data(recvBuf[0..<n])
+                guard pkt.count >= 28 else { continue }
+                let rxTx = pkt.subdata(in: 8..<20)
+                guard let txIdx = txIds.firstIndex(of: rxTx) else { continue }
+                txIds.remove(at: txIdx)
+                if let addr = Self.parseStunXorMappedIpv4(pkt) {
+                    mapped.append(addr)
+                }
+            }
+        }
+
+        let isSym = mapped.count >= 2 && Set(mapped).count > 1
+        return StunProbeResult(
+            mappedAddrs: mapped,
+            primaryMappedAddr: mapped.first,
+            localPort: !mapped.isEmpty && localPort > 0 ? localPort : nil,
+            isSymmetricNat: isSym
+        )
     }
 
     static func probeStunPublicEndpoint(
@@ -308,7 +315,6 @@ final class WanSignalingClient {
 
     // MARK: - Pure Swift MQTT 3.1.1 over URLSessionWebSocketTask
 
-    private var wsTask: URLSessionWebSocketTask?
     private let session = URLSession(configuration: .ephemeral)
 
     func fetchHostBeaconAndSendPunch(
@@ -330,28 +336,28 @@ final class WanSignalingClient {
         req.setValue("mqtt", forHTTPHeaderField: "Sec-WebSocket-Protocol")
 
         let task = session.webSocketTask(with: req)
-        self.wsTask = task
         task.resume()
 
+        let completionLock = NSLock()
         var completed = false
         let finishOnce: (SignalEndpointBeacon?) -> Void = { beacon in
-            guard !completed else { return }
+            completionLock.lock()
+            let shouldComplete = !completed
             completed = true
+            completionLock.unlock()
+            guard shouldComplete else { return }
+            task.cancel(with: .normalClosure, reason: nil)
             completion(beacon)
         }
 
-        // Timeout cleanly after 3.0s so racing never hangs
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3.0) { [weak self] in
-            if !completed {
-                self?.cancel()
-                finishOnce(nil)
-            }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3.0) {
+            finishOnce(nil)
         }
 
         let connectPkt = Self.buildMqttConnect(clientId: "strata-ios-\(UInt32.random(in: 10000...99999))")
         let subPkt = Self.buildMqttSubscribe(packetId: 1, topic: topic)
 
-        task.send(.data(connectPkt)) { [weak self] err in
+        task.send(.data(connectPkt)) { err in
             if err != nil { finishOnce(nil); return }
             task.send(.data(subPkt)) { err2 in
                 if err2 != nil { finishOnce(nil); return }
@@ -369,10 +375,17 @@ final class WanSignalingClient {
                         offer: offer
                     ), let json = try? JSONEncoder().encode(env) {
                         let pubPkt = Self.buildMqttPublish(topic: punchTopic, payload: json, retain: false)
-                        task.send(.data(pubPkt)) { _ in }
+                        task.send(.data(pubPkt)) { error in
+                            if error == nil {
+                                Self.readLoop(task: task, hostPub: hostEd25519Pub, deviceCode: deviceCode, completion: finishOnce)
+                            } else {
+                                finishOnce(nil)
+                            }
+                        }
+                        return
                     }
                 }
-                self?.readLoop(task: task, hostPub: hostEd25519Pub, deviceCode: deviceCode, completion: finishOnce)
+                Self.readLoop(task: task, hostPub: hostEd25519Pub, deviceCode: deviceCode, completion: finishOnce)
             }
         }
     }
@@ -394,17 +407,18 @@ final class WanSignalingClient {
     }
 
     func cancel() {
-        wsTask?.cancel(with: .normalClosure, reason: nil)
-        wsTask = nil
+        session.invalidateAndCancel()
     }
 
-    private func readLoop(
+    deinit { session.invalidateAndCancel() }
+
+    private static func readLoop(
         task: URLSessionWebSocketTask,
         hostPub: Data,
         deviceCode: String,
         completion: @escaping (SignalEndpointBeacon?) -> Void
     ) {
-        task.receive { [weak self] result in
+        task.receive { result in
             switch result {
             case .failure:
                 completion(nil)
@@ -413,11 +427,10 @@ final class WanSignalingClient {
                    let payload = Self.extractMqttPublishPayload(raw),
                    let env = try? JSONDecoder().decode(EncryptedSignalEnvelope.self, from: payload),
                    let beacon = Self.openBeacon(hostEd25519Pub: hostPub, deviceCode: deviceCode, envelope: env) {
-                    self?.cancel()
                     completion(beacon)
                     return
                 }
-                self?.readLoop(task: task, hostPub: hostPub, deviceCode: deviceCode, completion: completion)
+                Self.readLoop(task: task, hostPub: hostPub, deviceCode: deviceCode, completion: completion)
             }
         }
     }

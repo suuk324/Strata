@@ -59,67 +59,50 @@ enum WolSender {
         }
 
         let queue = DispatchQueue(label: "com.strata.wol", qos: .userInitiated)
-        let lock = NSLock()
+        var connections: [NWConnection] = []
         var succeeded = false
         var lastError: String?
-        var completedOnce = false
-
-        let finish: () -> Void = {
-            lock.lock()
-            let already = completedOnce
-            completedOnce = true
-            let ok = succeeded
-            let err = lastError
-            lock.unlock()
-            guard !already else { return }
-            DispatchQueue.main.async {
-                if ok {
-                    completion(true, "已向 \(macString.uppercased()) 发送局域网唤醒包（WOL），请等待电脑开机")
-                } else {
-                    completion(false, "发送唤醒包失败（\(err ?? "网络未就绪或缺少本地网络权限")）")
-                }
-            }
-        }
 
         for host in targets {
             for port: UInt16 in [9, 7] {
-                let ep = NWEndpoint.hostPort(
-                    host: NWEndpoint.Host(host),
-                    port: NWEndpoint.Port(rawValue: port) ?? 9
+                let endpoint = NWEndpoint.hostPort(
+                    host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port) ?? 9
                 )
-                let conn = NWConnection(to: ep, using: .udp)
-                conn.stateUpdateHandler = { st in
-                    switch st {
+                let connection = NWConnection(to: endpoint, using: .udp)
+                connections.append(connection)
+                connection.stateUpdateHandler = { [weak connection] state in
+                    switch state {
                     case .ready:
-                        for i in 0..<3 {
-                            conn.send(content: magic, completion: .contentProcessed { sendErr in
-                                lock.lock()
-                                if let sendErr = sendErr {
-                                    lastError = sendErr.localizedDescription
-                                } else {
-                                    succeeded = true
-                                }
-                                lock.unlock()
-                                if i == 2 {
-                                    conn.cancel()
-                                }
+                        for _ in 0..<3 {
+                            connection?.send(content: magic, completion: .contentProcessed { error in
+                                if let error = error { lastError = error.localizedDescription }
+                                else { succeeded = true }
                             })
                         }
-                    case .failed(let err):
-                        lock.lock()
-                        lastError = err.localizedDescription
-                        lock.unlock()
-                        conn.cancel()
+                    case .failed(let error):
+                        lastError = error.localizedDescription
                     default:
                         break
                     }
                 }
-                conn.start(queue: queue)
+                connection.start(queue: queue)
             }
         }
 
         queue.asyncAfter(deadline: .now() + 0.65) {
-            finish()
+            for connection in connections {
+                connection.stateUpdateHandler = nil
+                connection.cancel()
+            }
+            let ok = succeeded
+            let error = lastError ?? "网络未就绪或缺少本地网络权限"
+            DispatchQueue.main.async {
+                if ok {
+                    completion(true, "已向 \(macString.uppercased()) 发送局域网唤醒包（WOL），请等待电脑开机")
+                } else {
+                    completion(false, "发送唤醒包失败（\(error)）")
+                }
+            }
         }
     }
 }

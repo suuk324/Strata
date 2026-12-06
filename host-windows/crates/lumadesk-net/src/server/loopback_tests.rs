@@ -48,6 +48,50 @@ async fn authenticate(
     serde_json::from_slice(&body).unwrap()
 }
 
+#[tokio::test]
+async fn host_state_sync_reports_authorized_settings_and_live_changes() {
+    let directory = TestDirectory::new();
+    let store = HostStateStore::load_or_create(&directory.0.join("host_config.json"));
+    let mut settings = store.settings();
+    settings.allow_input_control = true;
+    settings.allow_clipboard = false;
+    settings.audio_enabled = true;
+    settings.privacy_mode = "off".into();
+    store.update_settings(settings);
+
+    let server = Arc::new(HostServer::new(store.clone()));
+    let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let addr = udp.local_addr().unwrap();
+    let socket = DualUdpSocket::from_v4(udp);
+    let (stun_tx, _stun_rx) = mpsc::channel(1);
+    let (turn_tx, _turn_rx) = mpsc::channel(1);
+    let task = tokio::spawn({
+        let server = server.clone();
+        async move { server.run_udp_loop(socket, stun_tx, Arc::default(), turn_tx).await }
+    });
+
+    let (mut client, _) = TestUdpClient::handshake_with_host_state(addr, "host-state-test", true).await;
+    let auth = authenticate(&mut client, Some(store.state().pin), None).await;
+    assert!(auth.ok);
+    let (kind, bytes) = client.recv_control().await;
+    assert_eq!(kind, ControlMsgType::HostStateSync);
+    let initial: HostStateSync = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(initial.privacy_mode, "off");
+    assert!(initial.allow_input_control && initial.audio_enabled);
+
+    let patch = serde_json::json!({"allow_input_control": false, "audio_enabled": false});
+    store.save_settings_patch(patch.as_object().unwrap().clone()).unwrap();
+    server.notify_host_state_changed();
+    let (kind, bytes) = client.recv_control().await;
+    assert_eq!(kind, ControlMsgType::HostStateSync);
+    let changed: HostStateSync = serde_json::from_slice(&bytes).unwrap();
+    assert!(!changed.allow_input_control && !changed.audio_enabled);
+    assert_eq!(changed.privacy_mode, initial.privacy_mode);
+
+    task.abort();
+    let _ = task.await;
+}
+
 async fn start_upload(client: &mut TestUdpClient, id: &str, name: &str, size: u64) {
     client
         .send_file(

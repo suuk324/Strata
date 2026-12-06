@@ -54,6 +54,7 @@ enum ControlMsgType: UInt8 {
     case appListReq = 0x35
     case appListResp = 0x36
     case launchAppReq = 0x37
+    case hostStateSync = 0x38
 }
 
 struct QuickAppInfo: Codable, Identifiable, Equatable, Hashable {
@@ -160,6 +161,7 @@ struct ClientHello: Codable {
     let platform: String
     let ephemeralPubkeyB64: String
     let nonceId: UInt32
+    let supportsHostStateSync: Bool
 
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol_version"
@@ -169,6 +171,7 @@ struct ClientHello: Codable {
         case platform
         case ephemeralPubkeyB64 = "ephemeral_pubkey_b64"
         case nonceId = "nonce_id"
+        case supportsHostStateSync = "supports_host_state_sync"
     }
 }
 
@@ -249,6 +252,12 @@ struct StartStreamRequest: Codable {
     let hdr10: Bool
     let yuv444: Bool
     let hardwareCursor: Bool
+
+    func selectingDisplay(_ index: UInt32) -> Self {
+        Self(displayIndex: index, codec: codec, width: width, height: height,
+             fps: fps, bitrateKbps: bitrateKbps, audioCodec: audioCodec, fecEnabled: fecEnabled,
+             fullRangeSdr: fullRangeSdr, hdr10: hdr10, yuv444: yuv444, hardwareCursor: hardwareCursor)
+    }
 
     enum CodingKeys: String, CodingKey {
         case codec, width, height, fps, hdr10, yuv444
@@ -357,6 +366,26 @@ struct CursorShapeMsg: Codable {
 struct HostNoticeMsg: Codable {
     let code: String
     let message: String
+}
+
+struct HostStateSync: Codable, Equatable {
+    let privacyMode: String
+    let hostMuteEnabled: Bool
+    let audioEnabled: Bool
+    let allowInputControl: Bool
+    let micPassthrough: Bool
+    let virtualMicReady: Bool
+    let virtualMicName: String?
+
+    enum CodingKeys: String, CodingKey {
+        case privacyMode = "privacy_mode"
+        case hostMuteEnabled = "host_mute_enabled"
+        case audioEnabled = "audio_enabled"
+        case allowInputControl = "allow_input_control"
+        case micPassthrough = "mic_passthrough"
+        case virtualMicReady = "virtual_mic_ready"
+        case virtualMicName = "virtual_mic_name"
+    }
 }
 
 struct DiscoveryAnnouncement: Codable {
@@ -708,7 +737,7 @@ struct GamepadHapticsPacket: Equatable {
     }
 }
 
-enum InputEvent: Equatable {
+enum InputEvent: Hashable {
     case mouseMoveAbs(xNorm: UInt16, yNorm: UInt16)
     case mouseMoveRel(dx: Int16, dy: Int16)
     case mouseButton(button: UInt8, down: Bool)
@@ -719,6 +748,18 @@ enum InputEvent: Equatable {
     case lockStateSync(capsLock: Bool, numLock: Bool)
     case touchContact(id: UInt32, phase: UInt8, xNorm: UInt16, yNorm: UInt16)
     case penContact(phase: UInt8, xNorm: UInt16, yNorm: UInt16, pressure: UInt16, tiltX: Int8, tiltY: Int8, buttons: UInt8)
+
+    /// The release corresponding to a tracked key or button edge.
+    var trackedRelease: InputEvent? {
+        switch self {
+        case .keyEvent(let vk, let scancode, _, let extended):
+            return .keyEvent(vk: vk, scancode: scancode, down: false, extended: extended)
+        case .mouseButton(let button, _):
+            return .mouseButton(button: button, down: false)
+        default:
+            return nil
+        }
+    }
 
     var isRelease: Bool {
         switch self {
@@ -732,6 +773,27 @@ enum InputEvent: Equatable {
             return false
         }
     }
+}
+
+/// Splits Unicode text into valid UTF-8 wire events without splitting a scalar.
+func inputTextChunks(_ text: String) -> [String] {
+    let bytes = text.utf8
+    var next = bytes.startIndex
+    var chunks: [String] = []
+    while next < bytes.endIndex {
+        let end = inputTextChunkEnd(bytes, from: next)
+        chunks.append(String(decoding: bytes[next..<end], as: UTF8.self))
+        next = end
+    }
+    return chunks
+}
+
+private func inputTextChunkEnd(_ bytes: String.UTF8View, from start: String.Index) -> String.Index {
+    var end = bytes.index(start, offsetBy: 512, limitedBy: bytes.endIndex) ?? bytes.endIndex
+    while end < bytes.endIndex && (bytes[end] & 0xc0) == 0x80 {
+        bytes.formIndex(before: &end)
+    }
+    return end
 }
 
 func encodeInputBatch(_ events: [InputEvent]) -> Data {
@@ -772,10 +834,11 @@ func encodeInputBatch(_ events: [InputEvent]) -> Data {
             out.appendLE(rx)
             out.appendLE(ry)
         case .unicodeText(let text):
-            let utf8 = Data(text.utf8.prefix(512))
+            let bytes = text.utf8
+            let utf8 = bytes[..<inputTextChunkEnd(bytes, from: bytes.startIndex)]
             out.append(7)
             out.appendLE(UInt16(utf8.count))
-            out.append(utf8)
+            out.append(contentsOf: utf8)
         case .lockStateSync(let caps, let num):
             out.append(8)
             out.append((caps ? 1 : 0) | (num ? 2 : 0))

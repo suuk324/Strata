@@ -19,40 +19,35 @@ struct MultiTouchGameOverlayRepresentable: UIViewRepresentable {
     @Binding var editMode: Bool
     @Binding var selectedItemId: UUID?
     var sensitivity: Double
+    let isPhoneLandscape: Bool
     let sendInput: ([InputEvent]) -> Void
 
     func makeUIView(context: Context) -> MultiTouchGameOverlayUIView {
         let view = MultiTouchGameOverlayUIView(sendInput: sendInput)
-        view.onItemMoved = { id, nx, ny in
-            var profile = store.currentProfile
-            if let idx = profile.items.firstIndex(where: { $0.id == id }) {
-                profile.items[idx].x = nx
-                profile.items[idx].y = ny
-                store.currentProfile = profile
-            }
-        }
         view.onItemSelected = { id in
             DispatchQueue.main.async {
                 selectedItemId = id
-            }
-        }
-        view.onItemDeleteRequested = { id in
-            var profile = store.currentProfile
-            profile.items.removeAll { $0.id == id }
-            store.currentProfile = profile
-            if selectedItemId == id {
-                selectedItemId = nil
             }
         }
         return view
     }
 
     func updateUIView(_ uiView: MultiTouchGameOverlayUIView, context: Context) {
-        let isPhone = UIDevice.current.userInterfaceIdiom == .phone
+        uiView.onItemMoved = { id, x, y in
+            store.updateItems(forPhoneLandscape: isPhoneLandscape) { items in
+                guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+                items[index].x = x
+                items[index].y = y
+            }
+        }
+        uiView.onItemDeleteRequested = { id in
+            store.updateItems(forPhoneLandscape: isPhoneLandscape) { $0.removeAll { $0.id == id } }
+            if selectedItemId == id { selectedItemId = nil }
+        }
         uiView.sensitivity = CGFloat(sensitivity)
         uiView.editMode = editMode
         uiView.selectedEditItemId = selectedItemId
-        uiView.applyProfile(store.currentProfile, isCompactPhone: isPhone)
+        uiView.applyProfile(store.currentProfile, isCompactPhone: isPhoneLandscape)
     }
 
     static func dismantleUIView(_ uiView: MultiTouchGameOverlayUIView, coordinator: ()) {
@@ -124,6 +119,9 @@ final class MultiTouchGameOverlayUIView: UIView {
         let nextItems = profile.activeItems(isCompactPhone: isCompactPhone)
         let nextOp = CGFloat(profile.opacity)
         if nextItems != items || abs(nextOp - overlayOpacity) > 0.01 {
+            if nextItems != items, !editMode {
+                releaseAllActiveTouches()
+            }
             items = nextItems
             overlayOpacity = nextOp
             setNeedsDisplay()
@@ -178,6 +176,7 @@ final class MultiTouchGameOverlayUIView: UIView {
                 for item in items.reversed() {
                     let badge = deleteBadgeCenter(for: item)
                     if hypot(pt.x - badge.x, pt.y - badge.y) <= 18 {
+                        releaseAllActiveTouches()
                         onItemDeleteRequested?(item.id)
                         return
                     }

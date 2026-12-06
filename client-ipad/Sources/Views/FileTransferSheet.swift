@@ -64,15 +64,17 @@ struct FileTransferSheet: View {
                                     statusBanner = "已取消相册读取"
                                 }
                                 .font(.caption.bold())
-                            } else if session.canPauseFileTransfer {
-                                Button(session.fileTransferPaused ? "继续" : "暂停") {
-                                    session.toggleFileTransferPause()
+                            } else {
+                                if session.canPauseFileTransfer {
+                                    Button(session.fileTransferPaused ? "继续" : "暂停") {
+                                        session.toggleFileTransferPause()
+                                    }
+                                    .font(.caption.bold())
                                 }
-                                .font(.caption.bold())
-                                Button("取消", role: .cancel) {
-                                    session.cancelFileTransfer()
+                                if session.canCancelFileTransfer {
+                                    Button("取消", role: .cancel) { session.cancelFileTransfer() }
+                                        .font(.caption.bold())
                                 }
-                                .font(.caption.bold())
                             }
                         }
                         .padding(14)
@@ -351,6 +353,21 @@ private struct RemoteFilePickerView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 9)
             .background(Color.secondary.opacity(0.08))
+
+            if let progress = session.fileTransferProgress, let status = session.fileTransferStatus {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text(status).font(.caption).lineLimit(2)
+                        Spacer()
+                        if session.canCancelFileTransfer {
+                            Button("取消", role: .cancel) { session.cancelFileTransfer() }
+                                .font(.caption.bold())
+                        }
+                    }
+                    ProgressView(value: progress)
+                }
+                .padding(12)
+            }
 
             List {
                 if session.isLoadingFileList && session.remoteFileEntries.isEmpty {

@@ -41,8 +41,6 @@ enum StrataHaptics {
 struct PerHostPreference: Codable, Equatable {
     var controlModeRaw: String?
     var keymapProfileName: String?
-    var bitrateMbps: Double?
-    var fps: UInt32?
     var fillScreen: Bool?
 }
 
@@ -80,7 +78,7 @@ struct ClientPreferences: Codable {
     var qualityPreset: QualityPreset = .original
     var codec: String = "hevc" // "hevc" | "h264"
     var fps: UInt32 = 120
-    var bitrateKbps: UInt32 = 30_000
+    var bitrateKbps: UInt32 = QualityPreset.original.defaultBitrateKbps
     var fullRangeSdr: Bool = true
     var hardwareCursor: Bool = true
     var trueColor444: Bool = false
@@ -116,7 +114,7 @@ struct ClientPreferences: Codable {
         qualityPreset = (try? c.decode(QualityPreset.self, forKey: .qualityPreset)) ?? .original
         codec = (try? c.decode(String.self, forKey: .codec)) ?? "hevc"
         fps = (try? c.decode(UInt32.self, forKey: .fps)) ?? 120
-        bitrateKbps = (try? c.decode(UInt32.self, forKey: .bitrateKbps)) ?? 30_000
+        bitrateKbps = (try? c.decode(UInt32.self, forKey: .bitrateKbps)) ?? qualityPreset.defaultBitrateKbps
         fullRangeSdr = (try? c.decode(Bool.self, forKey: .fullRangeSdr)) ?? true
         hardwareCursor = (try? c.decode(Bool.self, forKey: .hardwareCursor)) ?? true
         trueColor444 = (try? c.decode(Bool.self, forKey: .trueColor444)) ?? false
@@ -210,6 +208,19 @@ final class AppState: ObservableObject {
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let idx = savedHosts.firstIndex(where: { $0.id == id }) else { return }
         savedHosts[idx].name = trimmed
+        saveHosts()
+    }
+
+    func updateHostDetails(id: String, name: String, gpuName: String, primaryDisplay: DisplayInfo?) {
+        guard let idx = savedHosts.firstIndex(where: { $0.id == id }) else { return }
+        var updated = savedHosts[idx]
+        if !name.isEmpty { updated.name = name }
+        if !gpuName.isEmpty { updated.gpuName = gpuName }
+        if let display = primaryDisplay {
+            updated.resolutionText = "\(display.width)x\(display.height)@\(display.refreshHz)Hz"
+        }
+        guard updated != savedHosts[idx] else { return }
+        savedHosts[idx] = updated
         saveHosts()
     }
 

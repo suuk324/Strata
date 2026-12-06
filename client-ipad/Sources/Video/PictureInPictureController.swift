@@ -16,7 +16,13 @@ final class LumaPictureInPictureManager: NSObject, AVPictureInPictureControllerD
     private weak var hostView: UIView?
     private var hasEnqueuedFrame = false
     private var isStartingPiP = false
+    // All AVKit and display-layer state stays on the main queue.
     private var streamReady = false
+    private var preparingForBackground = false
+
+    func setPreparingForBackground(_ preparing: Bool) {
+        preparingForBackground = preparing
+    }
 
     var onRestoreInterface: (() -> Bool)?
     var onPiPStateChanged: ((Bool) -> Void)?
@@ -69,8 +75,8 @@ final class LumaPictureInPictureManager: NSObject, AVPictureInPictureControllerD
     }
 
     func updateLayout(bounds: CGRect) {
-        let w = max(bounds.width, 320)
-        let h = max(bounds.height, 180)
+        let w = max(bounds.width, 1)
+        let h = max(bounds.height, 1)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         displayLayer.frame = CGRect(x: 0, y: 0, width: w, height: h)
@@ -92,19 +98,18 @@ final class LumaPictureInPictureManager: NSObject, AVPictureInPictureControllerD
     }
 
     func enqueueSampleBuffer(_ sampleBuffer: CMSampleBuffer, isIdr: Bool = false) {
-        // Feed AVSampleBufferDisplayLayer on demand (always accept initial/keyframe IDRs so PiP stays armed,
-        // and stream full P/B frames while PiP is actively starting or running).
-        let pipEngaged = isStartingPiP || isActive || !hasEnqueuedFrame || isIdr
-        guard pipEngaged else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self = self, self.streamReady else { return }
+            let engaged = self.isStartingPiP || self.isActive || self.preparingForBackground
+            guard engaged || isIdr else { return }
             if self.displayLayer.status == .failed {
                 self.displayLayer.flush()
+                self.hasEnqueuedFrame = false
+                if !isIdr { self.onRequestKeyframe?() }
             }
-            if self.displayLayer.isReadyForMoreMediaData {
-                self.displayLayer.enqueue(sampleBuffer)
-                self.hasEnqueuedFrame = true
-            }
+            guard self.hasEnqueuedFrame || isIdr, self.displayLayer.isReadyForMoreMediaData else { return }
+            self.displayLayer.enqueue(sampleBuffer)
+            self.hasEnqueuedFrame = true
         }
     }
 
@@ -129,7 +134,9 @@ final class LumaPictureInPictureManager: NSObject, AVPictureInPictureControllerD
             }
             // Activate playback audio session so iOS permits PiP even when stream audio is muted
             let session = AVAudioSession.sharedInstance()
-            try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            if session.category != .playAndRecord {
+                try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            }
             try? session.setActive(true)
             if let v = self.hostView {
                 self.updateLayout(bounds: v.bounds)
@@ -162,6 +169,14 @@ final class LumaPictureInPictureManager: NSObject, AVPictureInPictureControllerD
     }
 
     // MARK: - AVPictureInPictureControllerDelegate
+
+    func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.pipController === pictureInPictureController, self.streamReady else { return }
+            self.isStartingPiP = true
+            self.onRequestKeyframe?()
+        }
+    }
 
     func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         DispatchQueue.main.async { [weak self] in
