@@ -89,22 +89,37 @@ enum ImaAdpcmDecoder {
         return out
     }
 
+    /// Selects the optimal initial IMA-ADPCM step index from the opening slope so the very first
+    /// encoded nibble tracks loud voice transients without slew-rate distortion or 100 Hz packet clicks.
+    private static func initialStepIndex(s0: Int16, s1: Int16) -> Int32 {
+        let delta = abs(Int32(s1) - Int32(s0))
+        let target = max(7, (delta * 2) / 3)
+        for idx in 0..<stepTable.count {
+            if stepTable[idx] >= target {
+                return Int32(idx)
+            }
+        }
+        return Int32(stepTable.count - 1)
+    }
+
     /// Bit-exact mirror of Rust `lumadesk_proto::audio_codec::encode_stereo_packet` (4:1 zero-delay).
     static func encodeStereoPacket(_ samples: [Int16]) -> Data {
         let frames = samples.count / 2
         guard frames > 0 else { return Data() }
-        var left = State(predictor: Int32(samples[0]), stepIndex: 0)
-        var right = State(predictor: Int32(samples[1]), stepIndex: 0)
+        let lIdx = frames > 1 ? initialStepIndex(s0: samples[0], s1: samples[2]) : 0
+        let rIdx = frames > 1 ? initialStepIndex(s0: samples[1], s1: samples[3]) : 0
+        var left = State(predictor: Int32(samples[0]), stepIndex: lIdx)
+        var right = State(predictor: Int32(samples[1]), stepIndex: rIdx)
 
         var out = Data(capacity: 6 + frames)
         let l0 = UInt16(bitPattern: samples[0])
         let r0 = UInt16(bitPattern: samples[1])
         out.append(UInt8(l0 & 0xFF))
         out.append(UInt8(l0 >> 8))
-        out.append(0)
+        out.append(UInt8(lIdx))
         out.append(UInt8(r0 & 0xFF))
         out.append(UInt8(r0 >> 8))
-        out.append(0)
+        out.append(UInt8(rIdx))
 
         if frames > 1 {
             for i in 1..<frames {
