@@ -69,7 +69,7 @@ struct StrataGlassModifier<S: Shape>: ViewModifier {
                 }
             )
             .overlay(
-                shape.strokeBorder(
+                shape.stroke(
                     LinearGradient(
                         colors: [
                             Color.white.opacity(isDarkOverlay ? 0.38 : 0.85),

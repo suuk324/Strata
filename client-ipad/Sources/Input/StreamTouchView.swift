@@ -261,12 +261,17 @@ final class StreamMTKContainerView: UIView {
 
     private func bindSessionCallbacks(_ session: LumaStreamSession) {
         renderer?.onFirstPresentedFrame = { [weak session] generation, presentedTime in
-            session?.markFirstFramePresented(generation: generation, presentedTime: presentedTime)
+            session?.recordFirstPresentation(generation: generation, at: presentedTime)
         }
-        session.videoDecoder.onDecodedFrame = { [weak self, weak session] pb, fullRange, hdr10, generation in
-            self?.renderer?.enqueue(pixelBuffer: pb, isFullRange: fullRange, isHdr10: hdr10, generation: generation)
-            self?.pipManager?.enqueue(pixelBuffer: pb)
-            _ = session
+        session.videoDecoder.onDecodedFrame = { [weak self, weak session] pb, decodeMs, fullRange, hdr10, generation in
+            self?.renderer?.enqueue(pb, isFullRange: fullRange, isHdr10: hdr10, connectionGeneration: generation)
+            session?.recordDecodeLatency(decodeMs)
+        }
+        session.videoDecoder.onSampleBuffer = { [weak self] sampleBuffer, isIdr in
+            self?.pipManager?.enqueueSampleBuffer(sampleBuffer, isIdr: isIdr)
+        }
+        pipManager?.onRequestKeyframe = { [weak session] in
+            session?.requestKeyframe()
         }
         session.onCursorShape = { [weak self] shapeId, w, h, hx, hy, rgba in
             self?.renderer?.updateCursorShape(shapeId: shapeId, width: w, height: h, hotspotX: hx, hotspotY: hy, rgbaData: rgba)
@@ -403,7 +408,13 @@ final class StreamMTKContainerView: UIView {
     func teardown() {
         longPressTimer?.cancel()
         longPressTimer = nil
-        renderer?.stop()
+        mtkView.isPaused = true
+        session?.videoDecoder.onDecodedFrame = nil
+        session?.videoDecoder.onSampleBuffer = nil
+        session?.onCursorShape = nil
+        session?.onCursorPos = nil
+        session?.onStreamNativeSize = nil
+        pipManager?.onRequestKeyframe = nil
     }
 
     /// Reliably releases every active touch contact, held mouse button, and pen contact over ARQ.
