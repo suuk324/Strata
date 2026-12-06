@@ -5,11 +5,11 @@
 
 pub mod gamepad;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, Result};
 use lumadesk_proto::media::InputEvent;
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
@@ -25,10 +25,21 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY, VK_CAPITAL,
     VK_NUMLOCK,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetSystemMetrics, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_IME_CONTROL,
+use windows::Win32::UI::Input::Pointer::{
+    InitializeTouchInjection, InjectTouchInput, POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN,
+    POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE, POINTER_FLAG_UP, POINTER_FLAG_UPDATE,
+    POINTER_INFO, POINTER_TOUCH_INFO,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetSystemMetrics, PostMessageW, PT_TOUCH, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_IME_CONTROL,
+};
+
+const TOUCH_FEEDBACK_DEFAULT: u32 = 0x1;
+const TOUCH_FLAG_NONE: u32 = 0x0;
+const TOUCH_MASK_CONTACTAREA: u32 = 0x1;
+const TOUCH_MASK_ORIENTATION: u32 = 0x2;
+const TOUCH_MASK_PRESSURE: u32 = 0x4;
 
 const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
@@ -38,6 +49,8 @@ pub struct InputInjector {
     display_rect: RECT,
     held_keys: HashSet<(u16, u16, bool)>,
     held_buttons: HashSet<u8>,
+    touch_initialized: bool,
+    active_touches: HashMap<u32, (i32, i32)>,
 }
 
 impl InputInjector {
@@ -46,6 +59,8 @@ impl InputInjector {
             display_rect,
             held_keys: HashSet::new(),
             held_buttons: HashSet::new(),
+            touch_initialized: false,
+            active_touches: HashMap::new(),
         }
     }
 
@@ -105,10 +120,18 @@ impl InputInjector {
             InputEvent::GamepadState { .. } => {
                 // Handled by optional ViGEmBus bridge in M7
             }
+            InputEvent::TouchContact {
+                id,
+                phase,
+                x_norm,
+                y_norm,
+            } => {
+                self.inject_touch_contact(*id, *phase, *x_norm, *y_norm);
+            }
         }
     }
 
-    /// Safely releases all held keys & mouse buttons when client disconnects or times out.
+    /// Safely releases all held keys, mouse buttons & multi-touch contacts when client disconnects or times out.
     pub fn release_all(&mut self) {
         let keys: Vec<_> = self.held_keys.drain().collect();
         for (vk, sc, ext) in keys {
@@ -117,6 +140,130 @@ impl InputInjector {
         let buttons: Vec<_> = self.held_buttons.drain().collect();
         for b in buttons {
             self.inject_mouse_button(b, false);
+        }
+        if !self.active_touches.is_empty() {
+            let mut contacts = Vec::with_capacity(self.active_touches.len());
+            for (id, (px, py)) in self.active_touches.drain() {
+                contacts.push(Self::make_touch_info(id, px, py, POINTER_FLAG_UP | POINTER_FLAG_CANCELED));
+            }
+            unsafe {
+                let _ = InjectTouchInput(&contacts);
+            }
+        }
+    }
+
+    fn make_touch_info(
+        id: u32,
+        px: i32,
+        py: i32,
+        flags: windows::Win32::UI::Input::Pointer::POINTER_FLAGS,
+    ) -> POINTER_TOUCH_INFO {
+        let mut info = POINTER_TOUCH_INFO::default();
+        info.pointerInfo = POINTER_INFO {
+            pointerType: PT_TOUCH,
+            pointerId: id,
+            pointerFlags: flags,
+            ptPixelLocation: POINT { x: px, y: py },
+            ..Default::default()
+        };
+        info.touchFlags = TOUCH_FLAG_NONE;
+        info.touchMask = TOUCH_MASK_CONTACTAREA | TOUCH_MASK_ORIENTATION | TOUCH_MASK_PRESSURE;
+        info.rcContact = RECT {
+            left: px - 2,
+            top: py - 2,
+            right: px + 2,
+            bottom: py + 2,
+        };
+        info.orientation = 90;
+        info.pressure = 32000;
+        info
+    }
+
+    fn inject_touch_contact(&mut self, id: u32, phase: u8, x_norm: u16, y_norm: u16) {
+        if !self.touch_initialized {
+            unsafe {
+                if InitializeTouchInjection(
+                    10,
+                    windows::Win32::UI::Input::Pointer::TOUCH_FEEDBACK_MODE(TOUCH_FEEDBACK_DEFAULT),
+                )
+                .is_ok()
+                {
+                    self.touch_initialized = true;
+                } else {
+                    return;
+                }
+            }
+        }
+        let mon_w = (self.display_rect.right - self.display_rect.left - 1).max(1) as f64;
+        let mon_h = (self.display_rect.bottom - self.display_rect.top - 1).max(1) as f64;
+        let px = (self.display_rect.left as f64 + (x_norm as f64 / 65535.0) * mon_w).round() as i32;
+        let py = (self.display_rect.top as f64 + (y_norm as f64 / 65535.0) * mon_h).round() as i32;
+
+        let mut frame = Vec::with_capacity(self.active_touches.len() + 1);
+        for (&other_id, &(ox, oy)) in &self.active_touches {
+            if other_id != id {
+                frame.push(Self::make_touch_info(
+                    other_id,
+                    ox,
+                    oy,
+                    POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+                ));
+            }
+        }
+
+        match phase {
+            0 => {
+                if self.active_touches.len() >= 10 && !self.active_touches.contains_key(&id) {
+                    return;
+                }
+                let flags = if self.active_touches.contains_key(&id) {
+                    POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
+                } else {
+                    POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
+                };
+                self.active_touches.insert(id, (px, py));
+                frame.push(Self::make_touch_info(id, px, py, flags));
+            }
+            1 => {
+                if !self.active_touches.contains_key(&id) {
+                    if self.active_touches.len() >= 10 {
+                        return;
+                    }
+                    self.active_touches.insert(id, (px, py));
+                    frame.push(Self::make_touch_info(
+                        id,
+                        px,
+                        py,
+                        POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+                    ));
+                } else {
+                    self.active_touches.insert(id, (px, py));
+                    frame.push(Self::make_touch_info(
+                        id,
+                        px,
+                        py,
+                        POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+                    ));
+                }
+            }
+            2 | 3 => {
+                if self.active_touches.remove(&id).is_none() {
+                    return;
+                }
+                let flags = if phase == 3 {
+                    POINTER_FLAG_UP | POINTER_FLAG_CANCELED
+                } else {
+                    POINTER_FLAG_UP
+                };
+                frame.push(Self::make_touch_info(id, px, py, flags));
+            }
+            _ => return,
+        }
+
+        if !frame.is_empty() {
+            unsafe {
+                let _ = InjectTouchInput(&frame);
+            }
         }
     }
 

@@ -474,6 +474,13 @@ pub enum InputEvent {
         caps_lock: bool,
         num_lock: bool,
     },
+    /// Native Windows Multi-Touch contact (`phase`: 0=down, 1=move, 2=up, 3=cancel)
+    TouchContact {
+        id: u32,
+        phase: u8,
+        x_norm: u16,
+        y_norm: u16,
+    },
 }
 
 pub fn encode_input_batch(events: &[InputEvent]) -> Vec<u8> {
@@ -546,6 +553,18 @@ pub fn encode_input_batch(events: &[InputEvent]) -> Vec<u8> {
                 out.push(8);
                 let flags = (*caps_lock as u8) | ((*num_lock as u8) << 1);
                 out.push(flags);
+            }
+            InputEvent::TouchContact {
+                id,
+                phase,
+                x_norm,
+                y_norm,
+            } => {
+                out.push(9);
+                out.extend_from_slice(&id.to_le_bytes());
+                out.push(*phase);
+                out.extend_from_slice(&x_norm.to_le_bytes());
+                out.extend_from_slice(&y_norm.to_le_bytes());
             }
         }
     }
@@ -633,6 +652,15 @@ pub fn decode_input_batch(bytes: &[u8]) -> Result<Vec<InputEvent>> {
                     caps_lock: (flags & 0x01) != 0,
                     num_lock: (flags & 0x02) != 0,
                 });
+            }
+            9 => {
+                if pos + 9 > bytes.len() { return Err(anyhow!("truncated TouchContact")); }
+                let id = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
+                let phase = bytes[pos + 4];
+                let x_norm = u16::from_le_bytes(bytes[pos + 5..pos + 7].try_into().unwrap());
+                let y_norm = u16::from_le_bytes(bytes[pos + 7..pos + 9].try_into().unwrap());
+                pos += 9;
+                out.push(InputEvent::TouchContact { id, phase, x_norm, y_norm });
             }
             other => return Err(anyhow!("unknown input event kind {other}")),
         }

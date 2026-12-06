@@ -481,7 +481,7 @@
       </div>
       <div>
         <div class="brand-name">Strata</div>
-        <div class="brand-sub">叠境 · 2.9</div>
+        <div class="brand-sub">叠境 · 2.10</div>
       </div>
     </div>
 
@@ -860,92 +860,100 @@
                 <label class="sw"><input type="checkbox" id="sUpnp" onchange="saveSettingPatch({upnp_enabled: this.checked})"><span class="sw-track"></span></label>
               </div>
               <div class="row">
-                <div><div class="row-title">本机安全身份指纹（防伪装连接）</div><div class="row-desc" id="idFpDesc" style="font-family:Consolas,monospace">加载中...</div></div>
-                <span class="tag tag-green">硬件加密保护</span>
-              </div>
-              <div class="row">
                 <div>
-                  <div class="row-title">单 UDP 端口复用与网络体检</div>
+                  <div class="row-title">网络连通性体检</div>
                   <div class="row-desc" id="netDiagDesc">检测中...</div>
                 </div>
                 <div style="display:flex; gap:6px; flex-wrap:wrap; justify-content:flex-end;">
                   <button class="btn btn-primary" id="btnNetSelfTest" onclick="runNetSelfTest()">连通性一键自检</button>
-                  <button class="btn" onclick="enableIpv6()">一键开 IPv6</button>
                   <button class="btn" onclick="setupFirewall()">放行防火墙</button>
                   <button class="btn" onclick="exportDiagnostics()">导出诊断包</button>
                 </div>
               </div>
               <div class="health-box" id="netSelfTestBox" style="display:none; margin:4px 0 12px 0; line-height:1.75; font-size:12.5px;"></div>
-              <div class="row">
-                <div><div class="row-title">网卡 MAC 地址（局域网 WOL 远程开机）</div><div class="row-desc" id="macAddrDesc" style="font-family:Consolas,monospace">检测中...</div></div>
-                <span class="tag tag-blue">自动同步给 iPad</span>
-              </div>
 
-              <!-- Stage 4 Route 3A (BYOR): User-owned free 1TB/mo Cloudflare TURN or self-hosted coturn -->
-              <div id="turnConfigForm" style="margin-top:16px; padding-top:14px; border-top:1px solid var(--border);">
-                <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:8px;">
-                  <div>
-                    <div class="row-title">外网中继（BYOR 可选 · 兜底极端双对称 NAT）</div>
-                    <div class="row-desc">默认优先局域网 / IPv6 / STUN 直连；仅在双对称 NAT 阻断直连时自动走你自己的中继（全程 AES-256-GCM 端到端加密，扫码自动同步至平板/手机）</div>
-                  </div>
+              <details id="advancedNetDetails" style="margin-top:14px; border:1px solid var(--border); border-radius:12px; padding:10px 14px; background:var(--surface-2);">
+                <summary style="cursor:pointer; font-weight:700; font-size:13.5px; color:var(--text-1); display:flex; align-items:center; justify-content:space-between; list-style:none;">
+                  <span>高级网络、安全指纹与外网中继（BYOR TURN）</span>
                   <span class="tag tag-amber" id="turnStatusTag">未启用</span>
-                </div>
-
-                <div class="row" style="padding:10px 0;">
-                  <div class="row-title" style="font-size:13px;">中继模式</div>
-                  <select id="sTurnMode">
-                    <option value="off">关闭（仅直连，默认）</option>
-                    <option value="cloudflare">Cloudflare Realtime TURN（免费 1TB/月，推荐）</option>
-                    <option value="custom">自建 TURN / coturn 服务器</option>
-                  </select>
-                </div>
-
-                <div id="turnCfFields" style="display:none; padding:10px 12px; border-radius:10px; background:var(--surface-2); border:1px solid var(--border); margin-bottom:10px;">
-                  <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
-                    <div>
-                      <div class="code-label">Cloudflare TURN Key ID</div>
-                      <input class="text-input" id="sCfKeyId" style="width:100%" placeholder="粘贴 32 位 Key ID" />
-                    </div>
-                    <div>
-                      <div class="code-label">Cloudflare API Token（DPAPI 加密保存）</div>
-                      <input class="text-input" id="sCfApiToken" type="password" style="width:100%" placeholder="粘贴 API Token" />
+                </summary>
+                <div style="margin-top:10px;">
+                  <div class="row">
+                    <div><div class="row-title">本机安全身份指纹（防伪装连接）</div><div class="row-desc" id="idFpDesc" style="font-family:Consolas,monospace">加载中...</div></div>
+                    <span class="tag tag-green">硬件加密保护</span>
+                  </div>
+                  <div class="row">
+                    <div><div class="row-title">网卡 MAC 地址（局域网 WOL 远程开机）</div><div class="row-desc" id="macAddrDesc" style="font-family:Consolas,monospace">检测中...</div></div>
+                    <div style="display:flex; gap:6px; align-items:center;">
+                      <button class="btn" onclick="enableIpv6()">一键开 IPv6</button>
+                      <span class="tag tag-blue">自动同步给 iPad</span>
                     </div>
                   </div>
-                </div>
 
-                <div id="turnCustomFields" style="display:none; padding:10px 12px; border-radius:10px; background:var(--surface-2); border:1px solid var(--border); margin-bottom:10px;">
-                  <div style="display:grid; grid-template-columns:1.4fr 1fr 1fr; gap:8px;">
-                    <div>
-                      <div class="code-label">TURN 地址（UDP）</div>
-                      <input class="text-input" id="sTurnUrl" style="width:100%" placeholder="turn:your-server:3478" />
+                  <!-- Stage 4 Route 3A (BYOR): User-owned free 1TB/mo Cloudflare TURN or self-hosted coturn -->
+                  <div id="turnConfigForm" style="margin-top:12px; padding-top:12px; border-top:1px solid var(--border);">
+                    <div style="margin-bottom:8px;">
+                      <div class="row-title">外网中继（BYOR 可选 · 兜底极端双对称 NAT）</div>
+                      <div class="row-desc">默认优先局域网 / IPv6 / STUN 直连；仅在双对称 NAT 阻断直连时自动走你自己的中继（全程 AES-256-GCM 端到端加密，扫码自动同步至平板/手机）</div>
                     </div>
-                    <div>
-                      <div class="code-label">用户名</div>
-                      <input class="text-input" id="sTurnUser" style="width:100%" placeholder="username" />
+
+                    <div class="row" style="padding:10px 0;">
+                      <div class="row-title" style="font-size:13px;">中继模式</div>
+                      <select id="sTurnMode">
+                        <option value="off">关闭（仅直连，默认）</option>
+                        <option value="cloudflare">Cloudflare Realtime TURN（免费 1TB/月，推荐）</option>
+                        <option value="custom">自建 TURN / coturn 服务器</option>
+                      </select>
                     </div>
-                    <div>
-                      <div class="code-label">密码（DPAPI 加密）</div>
-                      <input class="text-input" id="sTurnPass" type="password" style="width:100%" placeholder="credential" />
+
+                    <div id="turnCfFields" style="display:none; padding:10px 12px; border-radius:10px; background:var(--surface); border:1px solid var(--border); margin-bottom:10px;">
+                      <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
+                        <div>
+                          <div class="code-label">Cloudflare TURN Key ID</div>
+                          <input class="text-input" id="sCfKeyId" style="width:100%" placeholder="粘贴 32 位 Key ID" />
+                        </div>
+                        <div>
+                          <div class="code-label">Cloudflare API Token（DPAPI 加密保存）</div>
+                          <input class="text-input" id="sCfApiToken" type="password" style="width:100%" placeholder="粘贴 API Token" />
+                        </div>
+                      </div>
                     </div>
+
+                    <div id="turnCustomFields" style="display:none; padding:10px 12px; border-radius:10px; background:var(--surface); border:1px solid var(--border); margin-bottom:10px;">
+                      <div style="display:grid; grid-template-columns:1.4fr 1fr 1fr; gap:8px;">
+                        <div>
+                          <div class="code-label">TURN 地址（UDP）</div>
+                          <input class="text-input" id="sTurnUrl" style="width:100%" placeholder="turn:your-server:3478" />
+                        </div>
+                        <div>
+                          <div class="code-label">用户名</div>
+                          <input class="text-input" id="sTurnUser" style="width:100%" placeholder="username" />
+                        </div>
+                        <div>
+                          <div class="code-label">密码（DPAPI 加密）</div>
+                          <input class="text-input" id="sTurnPass" type="password" style="width:100%" placeholder="credential" />
+                        </div>
+                      </div>
+                    </div>
+
+                    <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:6px;">
+                      <button class="btn btn-primary" id="btnTurnSave" onclick="saveTurnConfig()">保存中继配置</button>
+                      <button class="btn" id="btnTurnTest" onclick="testTurnConnectivity()">一键测试连通性</button>
+                    </div>
+                    <div class="health-box" id="turnTestResultBox" style="display:none; margin-top:10px;"></div>
+
+                    <details style="margin-top:10px; font-size:12px; color:var(--text-2); background:var(--surface); border:1px solid var(--border); border-radius:10px; padding:9px 12px;">
+                      <summary style="cursor:pointer; font-weight:600; color:var(--brand);">1 分钟免费领取 1TB/月 Cloudflare TURN 图文向导（0 元/月，永久防盗刷）</summary>
+                      <ol style="margin:8px 0 2px 18px; line-height:1.7;">
+                        <li>免费登录 <a href="#" style="color:var(--brand); font-weight:700; text-decoration:underline;" onclick="openExternalUrl('https://dash.cloudflare.com'); return false;">dash.cloudflare.com ↗</a>，左侧进入 <b>Realtime → TURN Keys</b>；</li>
+                        <li>点击 <b>Create TURN Key</b>，输入名称（如 <code>Strata</code>）后确认创建；</li>
+                        <li>复制页面显示的 <b>TURN Token ID (Key ID)</b> 与 <b>API Token</b>，粘贴到上方输入框并点击「保存中继配置」；</li>
+                        <li>点击「一键测试连通性」看到绿色延迟提示后即就绪！之后电脑会自动通过端到端加密信令将中继同步给你的 iPad / iPhone，每月独享 1,000 GB 免费高速流量。</li>
+                      </ol>
+                    </details>
                   </div>
                 </div>
-
-                <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:6px;">
-                  <button class="btn btn-primary" id="btnTurnSave" onclick="saveTurnConfig()">保存中继配置</button>
-                  <button class="btn" id="btnTurnTest" onclick="testTurnConnectivity()">一键测试连通性</button>
-                </div>
-                <div class="health-box" id="turnTestResultBox" style="display:none; margin-top:10px;"></div>
-
-                <details style="margin-top:10px; font-size:12px; color:var(--text-2); background:var(--surface-2); border:1px solid var(--border); border-radius:10px; padding:9px 12px;">
-                  <summary style="cursor:pointer; font-weight:600; color:var(--brand);">1 分钟免费领取 1TB/月 Cloudflare TURN 图文向导（0 元/月，永久防盗刷）</summary>
-                  <ol style="margin:8px 0 2px 18px; line-height:1.7;">
-                    <li>免费登录 <a href="#" style="color:var(--brand); font-weight:700; text-decoration:underline;" onclick="openExternalUrl('https://dash.cloudflare.com'); return false;">dash.cloudflare.com ↗</a>，左侧进入 <b>Realtime → TURN Keys</b>；</li>
-                    <li>点击 <b>Create TURN Key</b>，输入名称（如 <code>Strata</code>）后确认创建；</li>
-                    <li>复制页面显示的 <b>TURN Token ID (Key ID)</b> 与 <b>API Token</b>，粘贴到上方输入框并点击「保存中继配置」；</li>
-                    <li>点击「一键测试连通性」看到绿色延迟提示后即就绪！之后电脑会自动通过端到端加密信令将中继同步给你的 iPad / iPhone，每月独享 1,000 GB 免费高速流量。</li>
-                  </ol>
-                </details>
-              </div>
+              </details>
             </div>
           </div>
         </div>

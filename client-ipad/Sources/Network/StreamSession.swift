@@ -32,6 +32,18 @@ enum StreamConnectionState: Equatable {
     case failed(String)
 }
 
+struct FileTransferRecord: Identifiable, Equatable {
+    enum Direction: String {
+        case received = "已收"
+        case sent = "已发"
+    }
+    let id = UUID()
+    let name: String
+    let sizeBytes: UInt64
+    let direction: Direction
+    let timestamp: Date
+}
+
 struct StreamStatsSnapshot {
     var rttMs: Double = 0
     var fps: Double = 0
@@ -143,9 +155,12 @@ final class LumaStreamSession: ObservableObject {
     @Published var remoteFileEntries: [FileEntryInfo] = []
     @Published var isLoadingFileList: Bool = false
     @Published var fileTransferStatus: String?
+    @Published var recentFileTransfers: [FileTransferRecord] = []
+    @Published var quickApps: [QuickAppInfo] = []
     @Published private(set) var fileTransferConnectionGeneration: UInt64?
     @Published private(set) var canPauseFileTransfer = false
     @Published private(set) var fileTransferPaused = false
+    private var pendingDownloadQueue: [FileEntryInfo] = []
     @Published var terminalOutput: String = ""
     @Published private(set) var micUplinkEnabled = false
 
@@ -1206,6 +1221,8 @@ final class LumaStreamSession: ObservableObject {
                     if done.ok {
                         do {
                             try file.publish(done)
+                            let rec = FileTransferRecord(name: file.entry.name, sizeBytes: done.totalSize, direction: .received, timestamp: Date())
+                            DispatchQueue.main.async { self.recentFileTransfers.insert(rec, at: 0) }
                             updateFileTransfer("已校验并保存「\(file.entry.name)」到“文件” App")
                         } catch {
                             updateFileTransfer("下载失败：\(error.localizedDescription)")
@@ -1213,14 +1230,24 @@ final class LumaStreamSession: ObservableObject {
                     } else {
                         updateFileTransfer(done.error ?? "文件下载失败")
                     }
+                    startNextQueuedDownloadIfNeeded()
                 } else if let file = outgoingFile, file.id == done.transferId {
                     outgoingFile = nil
                     if done.ok, let expected = file.expectedHash, done.totalSize == file.totalSize,
                        expected.caseInsensitiveCompare(done.sha256Hex) == .orderedSame {
+                        let rec = FileTransferRecord(name: file.name, sizeBytes: file.totalSize, direction: .sent, timestamp: Date())
+                        DispatchQueue.main.async { self.recentFileTransfers.insert(rec, at: 0) }
                         updateFileTransfer("已校验并上传「\(file.name)」")
                     } else {
                         updateFileTransfer(done.error ?? "上传大小或 SHA-256 校验失败")
                     }
+                }
+            }
+
+        case .appListResp:
+            if let resp = try? JSONDecoder().decode(AppListResp.self, from: body) {
+                DispatchQueue.main.async {
+                    self.quickApps = resp.apps
                 }
             }
 
@@ -1677,6 +1704,52 @@ final class LumaStreamSession: ObservableObject {
             } catch {
                 self.updateFileTransfer("无法开始下载：\(error.localizedDescription)")
             }
+            self.flushArqOnNetQueue()
+        }
+    }
+
+    func downloadRemoteFiles(_ entries: [FileEntryInfo]) {
+        let filesOnly = entries.filter { !$0.isDir }
+        guard !filesOnly.isEmpty else { return }
+        netQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.pendingDownloadQueue.append(contentsOf: filesOnly)
+            self.startNextQueuedDownloadIfNeeded()
+        }
+    }
+
+    private func startNextQueuedDownloadIfNeeded() {
+        guard incomingFile == nil, outgoingFile == nil, !pendingDownloadQueue.isEmpty else { return }
+        guard authenticated else {
+            pendingDownloadQueue.removeAll()
+            return
+        }
+        let next = pendingDownloadQueue.removeFirst()
+        do {
+            let file = try IncomingFileTransfer(entry: next)
+            try queueDownload(file)
+            incomingFile = file
+            let rem = pendingDownloadQueue.count
+            updateFileTransfer(rem > 0 ? "正在下载「\(next.name)」（队列剩余 \(rem) 个）" : "正在下载「\(next.name)」")
+            flushArqOnNetQueue()
+        } catch {
+            updateFileTransfer("无法开始下载「\(next.name)」：\(error.localizedDescription)")
+            startNextQueuedDownloadIfNeeded()
+        }
+    }
+
+    func requestQuickLaunchApps() {
+        netQueue.async { [weak self] in
+            guard let self = self, self.authenticated else { return }
+            self.sendControlMessage(.appListReq, body: [String: String]())
+            self.flushArqOnNetQueue()
+        }
+    }
+
+    func launchQuickApp(_ app: QuickAppInfo) {
+        netQueue.async { [weak self] in
+            guard let self = self, self.authenticated, self.localInputEnabled else { return }
+            self.sendControlMessage(.launchAppReq, body: LaunchAppReq(id: app.id, path: app.path))
             self.flushArqOnNetQueue()
         }
     }

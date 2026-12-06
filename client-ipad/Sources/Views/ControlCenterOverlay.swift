@@ -72,6 +72,7 @@ struct ControlCenterOverlay: View {
             ZStack(alignment: alignment) {
                 Color.black.opacity(0.32)
                     .ignoresSafeArea()
+                    .contentShape(Rectangle())
                     .onTapGesture { closePanel() }
 
                 floatingCard(geo: geo, isPortrait: isPortrait)
@@ -466,6 +467,23 @@ struct ControlCenterOverlay: View {
                     subtitle: "点手指下方的位置",
                     graphic: "hand.tap.fill"
                 )
+            }
+
+            // Module D2: Windows Native Multi-Touch (Tablet Touch Mode)
+            VStack(alignment: .leading, spacing: 5) {
+                toggleRow("平板触控模式（原生多点）", isOn: Binding(
+                    get: { controlMode == .tabletTouch },
+                    set: { enabled in
+                        StrataHaptics.selection()
+                        controlMode = enabled ? .tabletTouch : .directTouch
+                        appState.updatePerHostPreference(hostId: host.id) { $0.controlModeRaw = controlMode.rawValue }
+                        onNotice(enabled ? "已开启平板原生多点触控（支持最多 10 指）" : "已切回屏幕触控")
+                    }
+                ))
+                Text("原生多指透传（绘图/触屏游戏）；管理员窗口需电脑端以管理员运行")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.white.opacity(0.55))
+                    .padding(.horizontal, 4)
             }
 
             toggleRow("虚拟鼠标", isOn: Binding(

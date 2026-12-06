@@ -1947,6 +1947,31 @@ impl HostServer {
                     }
                 }
             }
+            ControlMsgType::AppListReq => {
+                let apps = crate::apps::enumerate_quick_launch_apps();
+                let resp = lumadesk_proto::control::AppListResp { apps };
+                if let Ok(p) = encode_control_payload(ControlMsgType::AppListResp, &resp) {
+                    sess.arq_control.lock().unwrap().queue_message(&p);
+                }
+            }
+            ControlMsgType::LaunchAppReq => {
+                if self.store.settings().allow_input_control {
+                    if let Ok(req) = serde_json::from_slice::<lumadesk_proto::control::LaunchAppReq>(mbody) {
+                        if let Err(e) = crate::apps::launch_quick_app(&req.path) {
+                            warn!("LaunchAppReq rejected for '{}': {e}", req.path);
+                            let notice = lumadesk_proto::control::HostNoticeMsg {
+                                code: "ERR_LAUNCH_APP".into(),
+                                message: format!("无法启动应用：{e}"),
+                            };
+                            if let Ok(p) = encode_control_payload(ControlMsgType::HostNotice, &notice) {
+                                sess.arq_control.lock().unwrap().queue_message(&p);
+                            }
+                        } else {
+                            info!("Client '{}' quick-launched app '{}'", sess.client_name, req.path);
+                        }
+                    }
+                }
+            }
             ControlMsgType::Disconnect => {
                 info!("Client '{}' sent Disconnect", sess.client_name);
                 return true;

@@ -41,6 +41,10 @@ pub enum ControlMsgType {
     TerminalResize = 0x32,
     TerminalClose = 0x33,
     ImageClipboardSync = 0x34,
+    // V2.10 Quick Launch Applications (user-mode Start Menu / Desktop launcher)
+    AppListReq = 0x35,
+    AppListResp = 0x36,
+    LaunchAppReq = 0x37,
 }
 
 impl TryFrom<u8> for ControlMsgType {
@@ -83,6 +87,9 @@ impl TryFrom<u8> for ControlMsgType {
             0x32 => Ok(Self::TerminalResize),
             0x33 => Ok(Self::TerminalClose),
             0x34 => Ok(Self::ImageClipboardSync),
+            0x35 => Ok(Self::AppListReq),
+            0x36 => Ok(Self::AppListResp),
+            0x37 => Ok(Self::LaunchAppReq),
             _ => Err(anyhow!("unknown control message type: 0x{v:02x}")),
         }
     }
@@ -404,6 +411,26 @@ pub struct TerminalResizeMsg {
     pub term_id: u32,
     pub cols: u16,
     pub rows: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuickAppInfo {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    #[serde(default)]
+    pub icon_png_b64: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppListResp {
+    pub apps: Vec<QuickAppInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LaunchAppReq {
+    pub id: String,
+    pub path: String,
 }
 
 pub fn encode_control_payload<T: Serialize>(msg_type: ControlMsgType, body: &T) -> Result<Vec<u8>> {

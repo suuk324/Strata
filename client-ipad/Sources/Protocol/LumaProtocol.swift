@@ -51,6 +51,30 @@ enum ControlMsgType: UInt8 {
     case terminalResize = 0x32
     case terminalClose = 0x33
     case imageClipboardSync = 0x34
+    case appListReq = 0x35
+    case appListResp = 0x36
+    case launchAppReq = 0x37
+}
+
+struct QuickAppInfo: Codable, Identifiable, Equatable, Hashable {
+    let id: String
+    let name: String
+    let path: String
+    let iconPngB64: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, path
+        case iconPngB64 = "icon_png_b64"
+    }
+}
+
+struct AppListResp: Codable {
+    let apps: [QuickAppInfo]
+}
+
+struct LaunchAppReq: Codable {
+    let id: String
+    let path: String
 }
 
 enum UdpChannel: UInt8, CaseIterable {
@@ -685,10 +709,13 @@ enum InputEvent: Equatable {
     case gamepadState(buttons: UInt16, lt: UInt8, rt: UInt8, lx: Int16, ly: Int16, rx: Int16, ry: Int16)
     case unicodeText(text: String)
     case lockStateSync(capsLock: Bool, numLock: Bool)
+    case touchContact(id: UInt32, phase: UInt8, xNorm: UInt16, yNorm: UInt16)
 
     var isRelease: Bool {
         switch self {
         case .mouseButton(_, false), .keyEvent(_, _, false, _), .gamepadState(0, 0, 0, 0, 0, 0, 0):
+            return true
+        case .touchContact(_, let phase, _, _) where phase == 2 || phase == 3:
             return true
         default:
             return false
@@ -741,6 +768,12 @@ func encodeInputBatch(_ events: [InputEvent]) -> Data {
         case .lockStateSync(let caps, let num):
             out.append(8)
             out.append((caps ? 1 : 0) | (num ? 2 : 0))
+        case .touchContact(let id, let phase, let x, let y):
+            out.append(9)
+            out.appendLE(id)
+            out.append(phase)
+            out.appendLE(x)
+            out.appendLE(y)
         }
     }
     return out

@@ -41,7 +41,8 @@ struct HomeView: View {
     @State private var pendingLaunchPanel: LaunchPanel = .desktop
     @State private var pinInput = ""
 
-    // Rename & MAC editing sheets
+    // Rename, MAC & Device Detail sheets
+    @State private var detailHost: SavedHost?
     @State private var renameTarget: SavedHost?
     @State private var renameText = ""
     @State private var macTarget: SavedHost?
@@ -131,6 +132,60 @@ struct HomeView: View {
                     showQRScanner = true
                 }
             }
+        }
+        .sheet(item: $detailHost) { target in
+            let liveLan = discovery.discoveredHosts.first(where: { $0.id == target.id })
+            let effective = mergeLiveHost(saved: appState.savedHosts.first(where: { $0.id == target.id }) ?? target, live: liveLan)
+            DeviceDetailSheet(
+                host: effective,
+                isLanOnline: liveLan != nil,
+                onEnterDesktop: {
+                    detailHost = nil
+                    appState.upsertHost(effective)
+                    appState.launchHost(effective, panel: .desktop)
+                },
+                onViewOnly: {
+                    detailHost = nil
+                    appState.upsertHost(effective)
+                    appState.launchHost(effective, panel: .viewOnly)
+                },
+                onFiles: {
+                    detailHost = nil
+                    appState.upsertHost(effective)
+                    appState.launchHost(effective, panel: .files)
+                },
+                onTerminal: {
+                    detailHost = nil
+                    appState.upsertHost(effective)
+                    appState.launchHost(effective, panel: .terminal)
+                },
+                onLaunchApp: { app in
+                    detailHost = nil
+                    appState.upsertHost(effective)
+                    appState.launchHost(effective, panel: .launchApp(app))
+                },
+                onWakeOnLan: {
+                    if let mac = effective.macAddress, !mac.isEmpty {
+                        WolSender.sendMagicPacket(macString: mac, lastKnownIp: effective.hostIp) { _, msg in
+                            showToast(msg)
+                        }
+                    } else {
+                        detailHost = nil
+                        macText = ""
+                        macTarget = effective
+                    }
+                },
+                onRename: {
+                    detailHost = nil
+                    renameText = effective.name
+                    renameTarget = effective
+                },
+                onDelete: {
+                    detailHost = nil
+                    appState.removeHost(id: effective.id)
+                    showToast("已移除「\(effective.name)」")
+                }
+            )
         }
         .sheet(isPresented: $showQRScanner) {
             QRScannerSheet { payload in
@@ -452,6 +507,9 @@ struct HomeView: View {
                                     onConnect: {
                                         appState.upsertHost(effectiveHost)
                                         appState.launchHost(effectiveHost, panel: .desktop)
+                                    },
+                                    onOpenDetail: {
+                                        detailHost = effectiveHost
                                     },
                                     onFiles: {
                                         appState.upsertHost(effectiveHost)
@@ -930,5 +988,243 @@ private struct OnboardingWelcomeSheet: View {
                 Text(desc).font(.caption).foregroundStyle(.secondary)
             }
         }
+    }
+}
+
+/// Module C1 + D1 (M03): Clean UU-Style Device Detail Sheet
+/// Desktop preview + centered「进入桌面」+「文件传输 / 仅观看 / 更多」+ Quick Launch Apps Grid
+private struct DeviceDetailSheet: View {
+    let host: SavedHost
+    let isLanOnline: Bool
+    let onEnterDesktop: () -> Void
+    let onViewOnly: () -> Void
+    let onFiles: () -> Void
+    let onTerminal: () -> Void
+    let onLaunchApp: (QuickAppInfo) -> Void
+    let onWakeOnLan: () -> Void
+    let onRename: () -> Void
+    let onDelete: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var scheme
+
+    private var quickApps: [QuickAppInfo] {
+        host.cachedQuickApps ?? []
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    // Hero 16:9 Desktop Preview with centered primary CTA
+                    ZStack {
+                        previewBackdrop
+                        Color.black.opacity(0.32)
+
+                        VStack(spacing: 12) {
+                            HStack {
+                                HStack(spacing: 6) {
+                                    Circle()
+                                        .fill(isLanOnline ? LumaTheme.onlineGreen : Color.white.opacity(0.5))
+                                        .frame(width: 7, height: 7)
+                                    Text(isLanOnline ? "局域网在线" : "已绑定设备")
+                                        .font(.caption.bold())
+                                        .foregroundStyle(.white)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(.ultraThinMaterial, in: Capsule())
+                                .environment(\.colorScheme, .dark)
+                                Spacer()
+                            }
+
+                            Spacer()
+
+                            Button {
+                                StrataHaptics.medium()
+                                onEnterDesktop()
+                            } label: {
+                                Label("进入桌面", systemImage: "play.fill")
+                                    .font(.system(size: 15, weight: .bold))
+                                    .padding(.horizontal, 26)
+                                    .padding(.vertical, 12)
+                                    .background(LumaTheme.brandBlue, in: Capsule())
+                                    .foregroundStyle(.white)
+                                    .shadow(color: LumaTheme.brandBlue.opacity(0.45), radius: 12, y: 4)
+                            }
+                            .buttonStyle(.plain)
+
+                            Spacer()
+
+                            HStack {
+                                Text("\(host.gpuName) · \(host.resolutionText ?? "高清桌面")")
+                                    .font(.caption)
+                                    .foregroundStyle(.white.opacity(0.88))
+                                    .lineLimit(1)
+                                Spacer()
+                            }
+                        }
+                        .padding(14)
+                    }
+                    .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+
+                    // Primary Action Strip: 文件传输 / 仅观看 / 更多
+                    HStack(spacing: 10) {
+                        detailActionTile(icon: "folder.fill", title: "文件传输", tint: LumaTheme.brandBlue, action: onFiles)
+                        detailActionTile(icon: "eye.fill", title: "仅观看", tint: .teal, action: onViewOnly)
+
+                        Menu {
+                            Button("远程终端", systemImage: "terminal", action: onTerminal)
+                            Button("远程开机 (WOL)", systemImage: "power.circle", action: onWakeOnLan)
+                            Divider()
+                            Button("修改备注名称", systemImage: "pencil", action: onRename)
+                            Divider()
+                            Button("解绑此设备", systemImage: "trash", role: .destructive, action: onDelete)
+                        } label: {
+                            VStack(spacing: 6) {
+                                Image(systemName: "ellipsis.circle.fill")
+                                    .font(.system(size: 20, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                Text("更多")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(.primary)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 13)
+                            .background(LumaTheme.card(scheme), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        }
+                    }
+
+                    // Module D1: Quick Launch Apps Section
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Label("快速启动应用", systemImage: "app.badge.checkmark")
+                                .font(.subheadline.bold())
+                            Spacer()
+                            if !quickApps.isEmpty {
+                                Text("\(quickApps.count) 个应用")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        if quickApps.isEmpty {
+                            HStack(spacing: 10) {
+                                Image(systemName: "sparkles")
+                                    .foregroundStyle(LumaTheme.brandBlue)
+                                Text("进入桌面一次后将自动同步此电脑常用应用，下次点击即可一键启动。")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(14)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(LumaTheme.card(scheme), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        } else {
+                            let cols = [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
+                            LazyVGrid(columns: cols, spacing: 10) {
+                                ForEach(quickApps) { app in
+                                    Button {
+                                        StrataHaptics.light()
+                                        onLaunchApp(app)
+                                    } label: {
+                                        HStack(spacing: 10) {
+                                            Image(systemName: iconForApp(app.name))
+                                                .font(.system(size: 16, weight: .semibold))
+                                                .foregroundStyle(.white)
+                                                .frame(width: 34, height: 34)
+                                                .background(tintForApp(app.name), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                            Text(app.name)
+                                                .font(.subheadline.weight(.medium))
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(1)
+                                            Spacer()
+                                        }
+                                        .padding(10)
+                                        .background(LumaTheme.card(scheme), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(16)
+            }
+            .background(LumaTheme.canvas(scheme))
+            .navigationTitle(host.name)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var previewBackdrop: some View {
+        if let b64 = host.thumbnailJpegB64,
+           let data = Data(base64Encoded: b64),
+           let uiImg = UIImage(data: data) {
+            Image(uiImage: uiImg)
+                .resizable()
+                .aspectRatio(contentMode: .fill)
+        } else {
+            LinearGradient(
+                colors: [Color(red: 0.11, green: 0.16, blue: 0.28), Color(red: 0.06, green: 0.09, blue: 0.16)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        }
+    }
+
+    private func detailActionTile(icon: String, title: String, tint: Color, action: @escaping () -> Void) -> some View {
+        Button {
+            StrataHaptics.light()
+            action()
+        } label: {
+            VStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(tint)
+                Text(title)
+                    .font(.caption.bold())
+                    .foregroundStyle(.primary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 13)
+            .background(LumaTheme.card(scheme), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func iconForApp(_ name: String) -> String {
+        let lower = name.lowercased()
+        if lower.contains("steam") || lower.contains("game") || lower.contains("wegame") || lower.contains("epic") {
+            return "gamecontroller.fill"
+        }
+        if lower.contains("chrome") || lower.contains("edge") || lower.contains("firefox") || lower.contains("浏览器") {
+            return "globe"
+        }
+        if lower.contains("code") || lower.contains("studio") || lower.contains("idea") || lower.contains("cursor") {
+            return "chevron.left.forwardslash.chevron.right"
+        }
+        if lower.contains("wechat") || lower.contains("微信") || lower.contains("qq") || lower.contains("discord") {
+            return "message.fill"
+        }
+        if lower.contains("word") || lower.contains("excel") || lower.contains("powerpoint") || lower.contains("wps") {
+            return "doc.text.fill"
+        }
+        if lower.contains("music") || lower.contains("音乐") || lower.contains("potplayer") || lower.contains("vlc") {
+            return "play.rectangle.fill"
+        }
+        return "app.fill"
+    }
+
+    private func tintForApp(_ name: String) -> Color {
+        let palette: [Color] = [LumaTheme.brandBlue, .indigo, .teal, .orange, .purple, .mint]
+        let hash = name.unicodeScalars.reduce(0) { ($0 &* 31) &+ Int($1.value) }
+        return palette[abs(hash) % palette.count]
     }
 }

@@ -5,6 +5,7 @@ import UIKit
 enum TouchControlMode: String, CaseIterable, Identifiable {
     case trackpad = "指针模式"
     case directTouch = "屏幕直触"
+    case tabletTouch = "平板触控"
     case gameMouse = "游戏视角"
 
     var id: String { rawValue }
@@ -12,6 +13,7 @@ enum TouchControlMode: String, CaseIterable, Identifiable {
         switch self {
         case .trackpad: return "鼠标指针"
         case .directTouch: return "屏幕触控"
+        case .tabletTouch: return "平板多点"
         case .gameMouse: return rawValue
         }
     }
@@ -19,6 +21,7 @@ enum TouchControlMode: String, CaseIterable, Identifiable {
         switch self {
         case .trackpad: return "cursorarrow.motionlines"
         case .directTouch: return "hand.tap.fill"
+        case .tabletTouch: return "hand.draw.fill"
         case .gameMouse: return "scope"
         }
     }
@@ -27,6 +30,7 @@ enum TouchControlMode: String, CaseIterable, Identifiable {
         switch self {
         case .trackpad: return "指针"
         case .directTouch: return "直触"
+        case .tabletTouch: return "多点"
         case .gameMouse: return "视角"
         }
     }
@@ -250,6 +254,10 @@ final class StreamMTKContainerView: UIView, UIGestureRecognizerDelegate, UIPenci
     private var scrollVelocityY: CGFloat = 0
     private var inertiaTimer: Timer?
 
+    // Module D2: Windows native multi-touch contact tracking (up to 10 simultaneous fingers)
+    private var nativeTouchIds: [ObjectIdentifier: (id: UInt32, xNorm: UInt16, yNorm: UInt16)] = [:]
+    private var nextNativeTouchId: UInt32 = 1
+
     init(session: LumaStreamSession, pipManager: LumaPictureInPictureManager) {
         self.session = session
         self.pipManager = pipManager
@@ -358,6 +366,18 @@ final class StreamMTKContainerView: UIView, UIGestureRecognizerDelegate, UIPenci
 
         let hover = UIHoverGestureRecognizer(target: self, action: #selector(handleHover(_:)))
         addGestureRecognizer(hover)
+    }
+
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if controlMode == .tabletTouch {
+            if gestureRecognizer is UITapGestureRecognizer
+                || gestureRecognizer is UIPanGestureRecognizer
+                || gestureRecognizer is UIPinchGestureRecognizer
+                || gestureRecognizer is UISwipeGestureRecognizer {
+                return false
+            }
+        }
+        return true
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
@@ -707,6 +727,13 @@ final class StreamMTKContainerView: UIView, UIGestureRecognizerDelegate, UIPenci
         if touchPhase == .draggingLeft {
             session.sendInput([.mouseButton(button: 1, down: false)])
         }
+        if !nativeTouchIds.isEmpty {
+            let cancelEvents = nativeTouchIds.values.map {
+                InputEvent.touchContact(id: $0.id, phase: 3, xNorm: $0.xNorm, yNorm: $0.yNorm)
+            }
+            nativeTouchIds.removeAll()
+            session.sendInput(cancelEvents)
+        }
         touchPhase = .idle
         lastTapEndTime = 0
     }
@@ -714,6 +741,26 @@ final class StreamMTKContainerView: UIView, UIGestureRecognizerDelegate, UIPenci
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         inertiaTimer?.invalidate()
         inertiaTimer = nil
+
+        if controlMode == .tabletTouch {
+            guard !viewOnly else { return }
+            var events: [InputEvent] = []
+            for t in touches {
+                let pt = t.location(in: self)
+                guard isInsideVideoRect(pt) else { continue }
+                guard nativeTouchIds.count < 10 else { continue }
+                let id = nextNativeTouchId
+                nextNativeTouchId &+= 1
+                if nextNativeTouchId == 0 { nextNativeTouchId = 1 }
+                let norm = normalizedPoint(for: pt)
+                nativeTouchIds[ObjectIdentifier(t)] = (id, norm.x, norm.y)
+                events.append(.touchContact(id: id, phase: 0, xNorm: norm.x, yNorm: norm.y))
+            }
+            if !events.isEmpty {
+                session.sendInput(events)
+            }
+            return
+        }
 
         let totalTouches = event?.allTouches?.filter { $0.phase != .ended && $0.phase != .cancelled }.count ?? touches.count
         if totalTouches > 1 {
@@ -817,12 +864,30 @@ final class StreamMTKContainerView: UIView, UIGestureRecognizerDelegate, UIPenci
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.42, execute: dragLockWork)
             }
 
+        case .tabletTouch:
+            break
+
         case .gameMouse:
             touchPhase = .moving
         }
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if controlMode == .tabletTouch {
+            guard !viewOnly else { return }
+            var events: [InputEvent] = []
+            for t in touches {
+                let key = ObjectIdentifier(t)
+                guard let info = nativeTouchIds[key] else { continue }
+                let norm = normalizedPoint(for: t.location(in: self))
+                nativeTouchIds[key] = (info.id, norm.x, norm.y)
+                events.append(.touchContact(id: info.id, phase: 1, xNorm: norm.x, yNorm: norm.y))
+            }
+            if !events.isEmpty {
+                session.sendInput(events)
+            }
+            return
+        }
         let totalTouches = event?.allTouches?.filter { $0.phase != .ended && $0.phase != .cancelled }.count ?? touches.count
         guard !viewOnly, totalTouches == 1, let t = touches.first else { return }
         let pt = t.location(in: self)
@@ -870,6 +935,9 @@ final class StreamMTKContainerView: UIView, UIGestureRecognizerDelegate, UIPenci
                 }
             }
 
+        case .tabletTouch:
+            break
+
         case .gameMouse:
             let s = pointerSensitivity * 1.35
             let ix = Int16(clamping: Int((dx * s).rounded()))
@@ -881,6 +949,19 @@ final class StreamMTKContainerView: UIView, UIGestureRecognizerDelegate, UIPenci
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if controlMode == .tabletTouch {
+            var events: [InputEvent] = []
+            for t in touches {
+                let key = ObjectIdentifier(t)
+                guard let info = nativeTouchIds.removeValue(forKey: key) else { continue }
+                let norm = normalizedPoint(for: t.location(in: self))
+                events.append(.touchContact(id: info.id, phase: 2, xNorm: norm.x, yNorm: norm.y))
+            }
+            if !events.isEmpty {
+                session.sendInput(events)
+            }
+            return
+        }
         cancelLongPressTimers()
         guard !viewOnly else {
             touchPhase = .idle
@@ -925,6 +1006,18 @@ final class StreamMTKContainerView: UIView, UIGestureRecognizerDelegate, UIPenci
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if controlMode == .tabletTouch {
+            var events: [InputEvent] = []
+            for t in touches {
+                let key = ObjectIdentifier(t)
+                guard let info = nativeTouchIds.removeValue(forKey: key) else { continue }
+                events.append(.touchContact(id: info.id, phase: 3, xNorm: info.xNorm, yNorm: info.yNorm))
+            }
+            if !events.isEmpty {
+                session.sendInput(events)
+            }
+            return
+        }
         cancelActiveTouch()
     }
 }

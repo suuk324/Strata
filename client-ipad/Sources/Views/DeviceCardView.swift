@@ -15,6 +15,7 @@ struct DeviceCardView: View {
     let hasMac: Bool
     let thumbnailB64: String?
     let onConnect: () -> Void
+    var onOpenDetail: (() -> Void)? = nil
     let onFiles: () -> Void
     let onTerminal: () -> Void
     let onWakeOnLan: (() -> Void)?
@@ -81,7 +82,7 @@ struct DeviceCardView: View {
             .contentShape(Rectangle())
             .onTapGesture {
                 StrataHaptics.light()
-                onConnect()
+                (onOpenDetail ?? onConnect)()
             }
 
             // Card Body & Action Strip

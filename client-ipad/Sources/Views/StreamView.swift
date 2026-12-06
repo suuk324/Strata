@@ -27,6 +27,7 @@ struct StreamView: View {
 
     @State private var showControlCenter = false
     @State private var controlCenterPage: ControlSubpage?
+    @State private var rightRailCollapsed = false
     @State private var showStatsOverlay = true
     @State private var showExpandedMetrics = false
     @State private var hideBallInFullscreen = false
@@ -77,6 +78,7 @@ struct StreamView: View {
     private var virtualMouseUnavailableReason: String? {
         if viewOnly { return "退出仅观看后显示虚拟鼠标" }
         if controlMode == .gameMouse { return "切换到屏幕触控或鼠标指针后显示虚拟鼠标" }
+        if controlMode == .tabletTouch { return "退出平板触控模式后显示虚拟鼠标" }
         if activeKeyboardMode != .hidden { return "收起键盘后显示虚拟鼠标" }
         if showPortraitTrackpadDrawer { return "收起竖屏触控板后显示虚拟鼠标" }
         if session.state != .streaming || scenePhase != .active { return "返回远程桌面后显示虚拟鼠标" }
@@ -233,7 +235,7 @@ struct StreamView: View {
                         privacyMode: $privacyMode,
                         audioMutedLocal: $audioMutedLocal,
                         hostMuteEnabled: $hostMuteEnabled,
-                        anchorOnRight: clampedBall.x > geo.size.width * 0.5,
+                        anchorOnRight: (geo.size.width >= geo.size.height) || clampedBall.x > geo.size.width * 0.5,
                         isIphonePortrait: isIphonePortrait,
                         virtualMouseUnavailableReason: virtualMouseUnavailableReason,
                         onDisconnect: { disconnectAndExit() },
@@ -329,6 +331,9 @@ struct StreamView: View {
             pipManager.onPiPStateChanged = { active in
                 if active { showToast("已进入系统画中画小窗") }
             }
+            if initialPanel == .viewOnly {
+                viewOnly = true
+            }
             startSession()
             scheduleBallAutoDim()
             let hw = HardwareInputManager { [weak session] events in
@@ -388,12 +393,23 @@ struct StreamView: View {
                 if inputEnabled && appState.preferences.autoClipboardSync {
                     session.sendClipboardFromiPad()
                 }
+                session.requestQuickLaunchApps()
                 if !initialPanelTriggered {
                     initialPanelTriggered = true
-                    if initialPanel == .files {
+                    switch initialPanel {
+                    case .files:
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { showFileTransfer = true }
-                    } else if initialPanel == .terminal {
+                    case .terminal:
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { showRemoteTerminal = true }
+                    case .launchApp(let app):
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                            session.launchQuickApp(app)
+                            showToast("正在启动「\(app.name)」")
+                        }
+                    case .viewOnly:
+                        showToast("已进入仅观看防误触模式")
+                    case .desktop:
+                        break
                     }
                 }
             } else {
@@ -421,6 +437,11 @@ struct StreamView: View {
         .onChange(of: session.verifiedIdentityPubB64) { pubB64 in
             if let pubB64 = pubB64 {
                 appState.updatePinnedIdentity(hostId: host.id, pubB64: pubB64)
+            }
+        }
+        .onChange(of: session.quickApps) { apps in
+            if !apps.isEmpty {
+                appState.updateQuickApps(hostId: host.id, apps: apps)
             }
         }
         .onChange(of: session.latestHostNotice) { msg in
@@ -662,7 +683,11 @@ struct StreamView: View {
                         }
                     }
 
-                    floatingControlBall(geo: geo, clampedPos: clampedBall)
+                    if isPortrait {
+                        floatingControlBall(geo: geo, clampedPos: clampedBall)
+                    } else if !showControlCenter {
+                        landscapeRightRail(safe: safe)
+                    }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -761,6 +786,106 @@ struct StreamView: View {
             }
         }
         .ignoresSafeArea(edges: isPortrait ? .bottom : .all)
+    }
+
+    private func landscapeRightRail(safe: EdgeInsets) -> some View {
+        HStack {
+            Spacer()
+            if rightRailCollapsed {
+                Button {
+                    StrataHaptics.light()
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                        rightRailCollapsed = false
+                    }
+                } label: {
+                    Image(systemName: "chevron.compact.left")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.85))
+                        .frame(width: 18, height: 60)
+                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .environment(\.colorScheme, .dark)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .stroke(Color.white.opacity(0.18), lineWidth: 0.8)
+                        )
+                }
+                .buttonStyle(.plain)
+                .padding(.trailing, max(2, safe.trailing))
+                .transition(.move(edge: .trailing).combined(with: .opacity))
+            } else {
+                VStack(spacing: 6) {
+                    railButton(icon: "hand.point.up.left", title: "操作", active: controlMode == .tabletTouch) {
+                        openControlCenter(.operation)
+                    }
+                    railButton(icon: "keyboard", title: "键盘", active: activeKeyboardMode != .hidden) {
+                        openControlCenter(.keyboard)
+                    }
+                    railButton(icon: "macwindow.on.rectangle", title: "桌面", active: false) {
+                        StrataHaptics.light()
+                        session.sendDesktopShortcut()
+                        showToast("已显示桌面 (Win+D)")
+                    }
+                    railButton(icon: "rectangle.3.group", title: "窗口", active: false) {
+                        StrataHaptics.light()
+                        session.sendTaskViewShortcut()
+                        showToast("已展示所有窗口 (Win+Tab)")
+                    }
+                    railButton(icon: "square.grid.2x2", title: "更多", active: false) {
+                        openControlCenter(nil)
+                    }
+
+                    Divider()
+                        .frame(width: 26)
+                        .overlay(Color.white.opacity(0.16))
+                        .padding(.vertical, 1)
+
+                    Button {
+                        StrataHaptics.light()
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                            rightRailCollapsed = true
+                        }
+                    } label: {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.65))
+                            .frame(width: 38, height: 22)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.vertical, 8)
+                .padding(.horizontal, 5)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .environment(\.colorScheme, .dark)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .stroke(Color.white.opacity(0.16), lineWidth: 0.8)
+                )
+                .shadow(color: .black.opacity(0.4), radius: 14, y: 6)
+                .padding(.trailing, max(8, safe.trailing + 4))
+                .transition(.move(edge: .trailing).combined(with: .opacity))
+            }
+        }
+    }
+
+    private func railButton(icon: String, title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button {
+            StrataHaptics.light()
+            action()
+        } label: {
+            VStack(spacing: 3) {
+                Image(systemName: icon)
+                    .font(.system(size: 14, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 9.5, weight: .semibold))
+            }
+            .foregroundStyle(active ? LumaTheme.brandCyan : .white.opacity(0.9))
+            .frame(width: 42, height: 40)
+            .background(
+                active ? LumaTheme.brandBlue.opacity(0.32) : Color.white.opacity(0.05),
+                in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+            )
+        }
+        .buttonStyle(.plain)
     }
 
     private func floatingControlBall(geo: GeometryProxy, clampedPos: CGPoint) -> some View {

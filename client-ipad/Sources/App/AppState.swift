@@ -3,8 +3,10 @@ import UIKit
 
 enum LaunchPanel: Equatable {
     case desktop
+    case viewOnly
     case files
     case terminal
+    case launchApp(QuickAppInfo)
 }
 
 enum FramePacingMode: String, Codable, CaseIterable, Identifiable {
@@ -59,6 +61,7 @@ struct SavedHost: Identifiable, Codable, Equatable {
     var gpuName: String
     var resolutionText: String?
     var thumbnailJpegB64: String?
+    var cachedQuickApps: [QuickAppInfo]? = nil
 
     var isIpv6: Bool { hostIp.contains(":") }
 
@@ -185,6 +188,7 @@ final class AppState: ObservableObject {
         if let idx = savedHosts.firstIndex(where: { $0.id == host.id }) {
             var merged = host
             if merged.thumbnailJpegB64 == nil { merged.thumbnailJpegB64 = savedHosts[idx].thumbnailJpegB64 }
+            if merged.cachedQuickApps == nil { merged.cachedQuickApps = savedHosts[idx].cachedQuickApps }
             if merged.authToken == nil { merged.authToken = savedHosts[idx].authToken }
             if merged.pinnedIdentityPubB64 == nil { merged.pinnedIdentityPubB64 = savedHosts[idx].pinnedIdentityPubB64 }
             if merged.macAddress == nil { merged.macAddress = savedHosts[idx].macAddress }
@@ -230,6 +234,13 @@ final class AppState: ObservableObject {
     func updateThumbnail(hostId: String, jpegB64: String) {
         if let idx = savedHosts.firstIndex(where: { $0.id == hostId }) {
             savedHosts[idx].thumbnailJpegB64 = jpegB64
+            saveHosts()
+        }
+    }
+
+    func updateQuickApps(hostId: String, apps: [QuickAppInfo]) {
+        if let idx = savedHosts.firstIndex(where: { $0.id == hostId }) {
+            savedHosts[idx].cachedQuickApps = apps
             saveHosts()
         }
     }

@@ -17,5 +17,6 @@ windows = { version = "0.58", features = [
     "Win32_System_Shutdown",
     "Win32_UI_Input_Ime",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_Pointer",
     "Win32_UI_WindowsAndMessaging",
 ] }

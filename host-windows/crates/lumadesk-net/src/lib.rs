@@ -1,3 +1,4 @@
+pub mod apps;
 pub mod discovery;
 pub mod dpapi;
 pub mod file_transfer;
