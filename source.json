@@ -15,6 +15,15 @@
       "tintColor": "#007AFF",
       "versions": [
         {
+          "version": "3.0.0",
+          "buildVersion": "14",
+          "date": "2026-12-06T12:02:00Z",
+          "localizedDescription": "Strata 叠境 v3.0.0（全栈重构大版本）— iOS 26 液态玻璃界面与 UU 级可滑动操作抽屉（纯 4 项右侧窄栏、单点键盘直出、竖屏悬浮底栏）；屏幕触控隐藏桌面指针（鼠标轮廓虚拟鼠标）与鼠标指针显示桌面指针（双圆悬浮左右键）自动联动；Win11 原生 10 指合成触控 + Apple Pencil 压感倾斜透传；新增真双向虚拟麦克风（4:1 IMA-ADPCM + Apple AEC + Win10/11 进程级回声隔离与崩溃安全还原）；64×64 真实 Windows 应用图标快捷启动；修复 120Hz 捏合缩放死锁、慢滚丢步、光标热点偏移；Windows 宿主托盘零占用休眠与顶部水平设置页升级。",
+          "downloadURL": "https://github.com/suuk324/Strata/releases/download/v3.0.0/Strata.ipa",
+          "size": 4502689,
+          "minOSVersion": "16.0"
+        },
+        {
           "version": "2.11.0",
           "buildVersion": "13",
           "date": "2026-12-06T03:27:00Z",
