@@ -15,6 +15,15 @@
       "tintColor": "#007AFF",
       "versions": [
         {
+          "version": "2.11.0",
+          "buildVersion": "13",
+          "date": "2026-12-06T03:27:00Z",
+          "localizedDescription": "Strata 叠境 v2.11.0（全面对齐 UU 布局与核心修复）— 彻底移除 Windows 桌面远控悬浮小窗；修复 Win32 原生多点触控 pressure 越界致命 Bug 与直触/指针门槛手感；全面重做 UU 风格虚拟鼠标（内置底部掌托触控移标区 + 宽大防误触左右键 + 14pt 精准滚轮 + 松手持久化）；全面重排 iOS 首页在线/已绑定分组横排卡片与远控内层面板（顶部 4 快捷瓷砖 + 触控双卡 + 平板多点/虚拟鼠标/仅观看直达开关 + 清晰分组列表）。",
+          "downloadURL": "https://github.com/suuk324/Strata/releases/download/v2.11.0/Strata.ipa",
+          "size": 4516833,
+          "minOSVersion": "16.0"
+        },
+        {
           "version": "2.10.0",
           "buildVersion": "12",
           "date": "2026-12-06T02:52:00Z",
