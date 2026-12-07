@@ -144,6 +144,9 @@ async fn run_emqx_session(
             .unwrap()
             .clone()
             .or_else(|| upnp_addr.clone());
+        let (turn_relay_addr, turn_ice) = turn_mgr.advertised_allocation()
+            .map(|(addr, ice)| (Some(addr), Some(ice)))
+            .unwrap_or_default();
         let beacon = SignalEndpointBeacon {
             device_code: cur_st.device_code.clone(),
             host_name: cur_st.host_name.clone(),
@@ -153,8 +156,8 @@ async fn run_emqx_session(
             lan_ipv4s: inv.lan_ipv4s,
             mesh_ipv4s: inv.mesh_ipv4s,
             mac_addr: inv.primary_mac,
-            turn_relay_addr: turn_mgr.active_relayed_addr(),
-            turn_ice: turn_mgr.active_ice_credentials(),
+            turn_relay_addr,
+            turn_ice,
             upnp_public_addr: upnp_addr,
             timestamp_unix: now_unix(),
         };
@@ -162,6 +165,8 @@ async fn run_emqx_session(
         let json = serde_json::to_vec(&env)?;
         Ok(mqtt311::build_publish(&hidden_topic, &json, true))
     };
+
+    let mut allocation_changed = turn_mgr.watch_allocation();
 
     // Immediate initial retained beacon publish
     ws_tx.send(WsMessage::Binary(build_beacon_pkt()?)).await?;
@@ -177,6 +182,9 @@ async fn run_emqx_session(
 
     loop {
         tokio::select! {
+            _ = allocation_changed.changed() => {
+                ws_tx.send(WsMessage::Binary(build_beacon_pkt()?)).await?;
+            }
             _ = relay_enabled.changed() => {
                 ws_tx.send(WsMessage::Binary(build_beacon_pkt()?)).await?;
             }
