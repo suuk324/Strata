@@ -3,6 +3,8 @@ name: Build & Verify Strata iOS/iPadOS IPA
 on:
   push:
     branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
@@ -17,7 +19,7 @@ jobs:
 
       - name: Gate 1 — Verify the Swift and Rust protocol and Swift client tests
         run: |
-          cargo test --locked --manifest-path host-windows/Cargo.toml -p lumadesk-proto
+          cargo test --locked --manifest-path host-windows/Cargo.toml -p lumadesk-proto --features controller-wan
           swift test --package-path client-ipad --verbose
 
       - name: Install XcodeGen
@@ -65,7 +67,7 @@ jobs:
           test -s "$APP_DIR/default.metallib"
           test -s "$APP_DIR/Assets.car"
 
-      - name: Gate 6 — Verify the IPA and generate the SideStore source
+      - name: Gate 6 — Verify the IPA, build manifest and SideStore source
         working-directory: client-ipad
         run: |
           mkdir -p build/ipa/Payload
@@ -79,41 +81,142 @@ jobs:
           done
 
           IPA_SIZE=$(stat -f%z build/Strata.ipa)
+          IPA_SHA256=$(shasum -a 256 build/Strata.ipa | awk '{print $1}')
           APP_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_DIR/Info.plist")
           APP_BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP_DIR/Info.plist")
-          python3 - "$APP_VER" "$APP_BUILD" "$IPA_SIZE" <<'PY'
+          XCODE_VER=$(xcodebuild -version | tr '\n' ' ' | xargs)
+          SDK_VER=$(xcrun --sdk iphoneos --show-sdk-version)
+          python3 - "$APP_VER" "$APP_BUILD" "$IPA_SIZE" "$IPA_SHA256" "$XCODE_VER" "$SDK_VER" <<'PY'
           import datetime
           import json
           import os
           import sys
           from pathlib import Path
 
-          version, build, size = sys.argv[1:]
+          version, build, size, sha256, xcode_ver, sdk_ver = sys.argv[1:]
           repository = os.environ["GITHUB_REPOSITORY"]
-          sha = os.environ["GITHUB_SHA"][:7]
+          sha = os.environ["GITHUB_SHA"]
           source = json.loads(Path("../source.json").read_text(encoding="utf-8"))
           app = next(app for app in source["apps"] if app["bundleIdentifier"] == "com.strata.app")
           release = {
               "version": version,
               "buildVersion": build,
               "date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-              "localizedDescription": f"Strata 叠境 v{version} ({sha})",
+              "localizedDescription": f"Strata 叠境 v{version} ({sha[:7]})",
               "downloadURL": f"https://github.com/{repository}/releases/download/v{version}/Strata.ipa",
               "size": int(size),
               "minOSVersion": "16.0",
           }
           app["versions"] = [release] + [entry for entry in app["versions"] if entry["version"] != version]
           Path("build/source.json").write_text(json.dumps(source, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          manifest = {
+              "git_sha": sha,
+              "version": version,
+              "build": build,
+              "min_ios_version": "16.0",
+              "xcode": xcode_ver,
+              "iphoneos_sdk": sdk_ver,
+              "ipa_sha256": sha256,
+              "ipa_size": int(size),
+          }
+          Path("build/ios-build-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
           PY
           python3 -m json.tool build/source.json > /dev/null
-          ls -lh build/Strata.ipa build/source.json
-          cat build/source.json
+          cat build/ios-build-manifest.json
 
-      - name: Upload Strata IPA & SideStore source.json
+      - name: Upload Strata IPA, manifest & SideStore source.json
         uses: actions/upload-artifact@v4
         with:
           name: Strata-iOS-Release
           path: |
             client-ipad/build/Strata.ipa
             client-ipad/build/source.json
+            client-ipad/build/ios-build-manifest.json
           retention-days: 30
+
+  verify-ios-sharing-extension:
+    runs-on: macos-15
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+      APP_DIR: build/DerivedDataSharing/Build/Products/Release-iphoneos/Strata.app
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust iOS target and run Apple assist ABI tests
+        run: |
+          rustup target add aarch64-apple-ios
+          cargo test --locked --manifest-path client-ipad/native-assist/Cargo.toml
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate and verify sharing Xcode project
+        working-directory: client-ipad
+        run: |
+          xcodebuild -version
+          xcodegen generate --spec project-sharing.yml
+          mkdir -p build
+          xcodebuild -project Strata.xcodeproj -list -json > build/sharing-targets.json
+          python3 -c 'import json; targets = set(json.load(open("build/sharing-targets.json"))["project"]["targets"]); assert targets == {"Strata", "StrataShareBroadcast"}, targets'
+
+      - name: Build unsigned iOS Release app with ReplayKit sharing extension
+        working-directory: client-ipad
+        run: |
+          xcodebuild \
+            -project Strata.xcodeproj \
+            -scheme Strata \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/DerivedDataSharing \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Verify embedded Broadcast extension, arm64 arch and deployment target
+        working-directory: client-ipad
+        run: |
+          appex="$APP_DIR/PlugIns/StrataShareBroadcast.appex"
+          test -d "$appex"
+          xcrun lipo "$APP_DIR/Strata" -verify_arch arm64
+          xcrun lipo "$appex/StrataShareBroadcast" -verify_arch arm64
+          test "$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP_DIR/Info.plist")" = "16.0"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :NSExtension:NSExtensionPointIdentifier' "$appex/Info.plist")" = "com.apple.broadcast-services-upload"
+
+  verify-ios-xcode26-liquid-glass:
+    runs-on: macos-26
+    env:
+      APP_DIR: build/DerivedDataXcode26/Build/Products/Release-iphoneos/Strata.app
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Xcode 26 toolchain and Swift protocol tests
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          swift --version
+          swift test --package-path client-ipad --verbose
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Build unsigned iOS Release with Xcode 26 (native Liquid Glass + iOS 16 fallback)
+        working-directory: client-ipad
+        run: |
+          xcodegen generate
+          xcodebuild \
+            -project Strata.xcodeproj \
+            -scheme Strata \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/DerivedDataXcode26 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            build
+          test "$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP_DIR/Info.plist")" = "16.0"
+          xcrun lipo "$APP_DIR/Strata" -verify_arch arm64

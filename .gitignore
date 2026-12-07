@@ -24,3 +24,7 @@ xcuserdata/
 # Node / Cloudflare Worker artifacts
 workers/**/node_modules/
 workers/**/.wrangler/
+
+# Python bytecode
+**/__pycache__/
+*.pyc
