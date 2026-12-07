@@ -2,6 +2,7 @@ import CoreHaptics
 import CoreMotion
 import Foundation
 import GameController
+import QuartzCore
 import UIKit
 
 /// Captures physical Magic Keyboard / Bluetooth Keyboard, Bluetooth Mouse (FPS relative delta!),
@@ -19,13 +20,40 @@ final class HardwareInputManager {
     private var hapticEngines: [GCHapticsLocality: CHHapticEngine] = [:]
     private var hapticPlayers: [GCHapticsLocality: CHHapticPatternPlayer] = [:]
     private let motionManager = CMMotionManager()
-    private var heldKeys: [GCKeyCode: (scancode: UInt16, extended: Bool)] = [:]
+    private struct WindowsKey {
+        let scancode: UInt16
+        let extended: Bool
+        var vk: UInt16 = 0
+
+        func event(down: Bool) -> InputEvent {
+            .keyEvent(vk: vk, scancode: scancode, down: down, extended: extended)
+        }
+    }
+
+    private var heldKeys: [GCKeyCode: WindowsKey] = [:]
+    private var physicalModifiers = Set<GCKeyCode>()
+    private var deferredGuiKeys = Set<GCKeyCode>()
+    private var suppressedModifiers = Set<GCKeyCode>()
+    private var lockKeysDown = Set<GCKeyCode>()
+    private var capsLock = false
+    private var numLock = true
     private var heldMouseButtons = Set<UInt8>()
     private var running = false
     private var lastComboTriggered = false
+    private var chordDownSince: [UInt16: TimeInterval] = [:]
+    private var forwardedChordButtons: UInt16 = 0
 
     var cmdMapsToWin: Bool = true
     var fnMapsToEsc: Bool = true
+    var naturalScrolling = true
+    var capturesGamepad = true {
+        didSet {
+            guard oldValue && !capturesGamepad else { return }
+            chordDownSince.removeAll()
+            forwardedChordButtons = 0
+            if activeController != nil { sendNeutralGamepad() }
+        }
+    }
     var capturesKeyboard = true {
         didSet { if !capturesKeyboard { releaseKeyboard() } }
     }
@@ -97,6 +125,7 @@ final class HardwareInputManager {
             m.mouseInput?.leftButton.pressedChangedHandler = nil
             m.mouseInput?.rightButton?.pressedChangedHandler = nil
             m.mouseInput?.middleButton?.pressedChangedHandler = nil
+            m.mouseInput?.auxiliaryButtons?.forEach { $0.pressedChangedHandler = nil }
             m.mouseInput?.scroll.valueChangedHandler = nil
         }
     }
@@ -107,6 +136,8 @@ final class HardwareInputManager {
             if activeController != nil || gamepadTimer != nil { sendNeutralGamepad() }
             stopRumble()
             lastComboTriggered = false
+            chordDownSince.removeAll()
+            forwardedChordButtons = 0
             activeController = next
         }
         if next == nil {
@@ -212,8 +243,12 @@ final class HardwareInputManager {
     }
 
     private func releaseKeyboard() {
-        let events = heldKeys.values.map { InputEvent.keyEvent(vk: 0, scancode: $0.scancode, down: false, extended: $0.extended) }
+        let events = heldKeys.values.map { $0.event(down: false) }
         heldKeys.removeAll()
+        physicalModifiers.removeAll()
+        deferredGuiKeys.removeAll()
+        suppressedModifiers.removeAll()
+        lockKeysDown.removeAll()
         if !events.isEmpty { sendInput(events) }
     }
 
@@ -225,7 +260,6 @@ final class HardwareInputManager {
 
     private func mouseButton(_ button: UInt8, pressed: Bool) {
         guard running, capturesMouse else { return }
-        guard running else { return }
         if pressed {
             heldMouseButtons.insert(button)
         } else {
@@ -236,35 +270,84 @@ final class HardwareInputManager {
 
     private func attachKeyboard() {
         guard let kb = GCKeyboard.coalesced?.keyboardInput else { return }
-        kb.keyChangedHandler = { [weak self] _, _, keyCode, pressed in
-            guard let self = self, self.running, self.capturesKeyboard else { return }
-            if !pressed {
-                if let mapped = self.heldKeys.removeValue(forKey: keyCode) {
-                    self.sendInput([.keyEvent(vk: 0, scancode: mapped.scancode, down: false, extended: mapped.extended)])
-                }
-                return
-            }
-
-            let cmdDown = self.heldKeys[.leftGUI] != nil || self.heldKeys[.rightGUI] != nil
-            let ctrlDown = self.heldKeys[.leftControl] != nil || self.heldKeys[.rightControl] != nil
-            let mapped: (scancode: UInt16, extended: Bool)
-            if let previous = self.heldKeys[keyCode] {
-                mapped = previous
-            } else if self.fnMapsToEsc && ((cmdDown && keyCode == .period)
-                        || (ctrlDown && keyCode == .openBracket) || keyCode.rawValue == 0x29D) {
-                mapped = (0x01, false)
-            } else if !self.cmdMapsToWin && (keyCode == .leftGUI || keyCode == .rightGUI) {
-                mapped = (0x1D, keyCode == .rightGUI)
-            } else if let scancode = Self.hidToWindowsScancode(keyCode) {
-                mapped = scancode
-            } else {
-                return
-            }
-            self.heldKeys[keyCode] = mapped
-            self.sendInput([
-                .keyEvent(vk: 0, scancode: mapped.scancode, down: true, extended: mapped.extended)
-            ])
+        kb.keyChangedHandler = { [weak self] _, _, code, pressed in
+            DispatchQueue.main.async { self?.handleKeyboard(code, pressed: pressed) }
         }
+    }
+
+    private func handleKeyboard(_ code: GCKeyCode, pressed: Bool) {
+        guard running, capturesKeyboard else { return }
+        let gui = code == .leftGUI || code == .rightGUI
+        let control = code == .leftControl || code == .rightControl
+        if !pressed {
+            physicalModifiers.remove(code)
+            suppressedModifiers.remove(code)
+            lockKeysDown.remove(code)
+            if let held = heldKeys.removeValue(forKey: code) {
+                sendInput([held.event(down: false)])
+            } else if deferredGuiKeys.remove(code) != nil, let key = windowsKey(code) {
+                sendInput([key.event(down: true), key.event(down: false)])
+            }
+            return
+        }
+
+        if gui || control { physicalModifiers.insert(code) }
+        if suppressedModifiers.contains(code) { return }
+        let cmdDown = physicalModifiers.contains(.leftGUI) || physicalModifiers.contains(.rightGUI)
+        let ctrlDown = physicalModifiers.contains(.leftControl) || physicalModifiers.contains(.rightControl)
+        if fnMapsToEsc && ((cmdDown && code == .period) || (ctrlDown && code == .openBracket)) {
+            let modifiers: [GCKeyCode] = [.leftGUI, .rightGUI, .leftControl, .rightControl]
+            var batch: [InputEvent] = []
+            for modifier in modifiers where physicalModifiers.contains(modifier) {
+                deferredGuiKeys.remove(modifier)
+                suppressedModifiers.insert(modifier)
+                if let key = heldKeys.removeValue(forKey: modifier) { batch.append(key.event(down: false)) }
+            }
+            let escape = WindowsKey(scancode: 0x01, extended: false)
+            batch.append(escape.event(down: true))
+            batch.append(escape.event(down: false))
+            suppressedModifiers.insert(code)
+            sendInput(batch)
+            return
+        }
+        if gui && fnMapsToEsc && cmdMapsToWin && heldKeys[code] == nil {
+            // An isolated Win down/up opens Start. Wait for the second key before emitting Win.
+            deferredGuiKeys.insert(code)
+            return
+        }
+        if code == .capsLock || code.rawValue == 0x53 {
+            guard lockKeysDown.insert(code).inserted else { return }
+            if code == .capsLock { capsLock.toggle() } else { numLock.toggle() }
+            sendInput([.lockStateSync(capsLock: capsLock, numLock: numLock)])
+            return
+        }
+        guard let key = heldKeys[code] ?? windowsKey(code) else { return }
+        var batch: [InputEvent] = []
+        for modifier in deferredGuiKeys.sorted(by: { $0.rawValue < $1.rawValue }) {
+            if let mapped = windowsKey(modifier) {
+                heldKeys[modifier] = mapped
+                batch.append(mapped.event(down: true))
+            }
+        }
+        deferredGuiKeys.removeAll()
+        heldKeys[code] = key
+        batch.append(key.event(down: true))
+        sendInput(batch)
+    }
+
+    private func windowsKey(_ code: GCKeyCode) -> WindowsKey? {
+        if fnMapsToEsc && code.rawValue == 0x29D { return WindowsKey(scancode: 0x01, extended: false) }
+        if !cmdMapsToWin && (code == .leftGUI || code == .rightGUI) {
+            return WindowsKey(scancode: 0x1D, extended: code == .rightGUI)
+        }
+        switch code.rawValue {
+        case 0x48: return WindowsKey(scancode: 0, extended: false, vk: 0x13) // Pause
+        case 0x67: return WindowsKey(scancode: 0, extended: false, vk: 0x92) // Keypad =
+        case 0x85: return WindowsKey(scancode: 0, extended: false, vk: 0x6C) // Keypad comma
+        default: break
+        }
+        guard let (scan, extended) = Self.hidToWindowsScancode(code) else { return nil }
+        return WindowsKey(scancode: scan, extended: extended)
     }
 
     private func attachMice() {
@@ -287,10 +370,16 @@ final class HardwareInputManager {
             mi.middleButton?.pressedChangedHandler = { [weak self] _, _, pressed in
                 self?.mouseButton(3, pressed: pressed)
             }
+            for (index, button) in (mi.auxiliaryButtons ?? []).prefix(2).enumerated() {
+                button.pressedChangedHandler = { [weak self] _, _, pressed in
+                    self?.mouseButton(UInt8(index + 4), pressed: pressed)
+                }
+            }
             mi.scroll.valueChangedHandler = { [weak self] _, xVal, yVal in
                 guard let self = self, self.running, self.capturesMouse else { return }
-                let dx = Int16(clamping: Int(xVal * 40))
-                let dy = Int16(clamping: Int(yVal * 40))
+                let gain: Float = self.naturalScrolling ? 40 : -40
+                let dx = Int16(clamping: Int(xVal * gain))
+                let dy = Int16(clamping: Int(yVal * gain))
                 if dx != 0 || dy != 0 {
                     self.sendInput([.mouseWheel(dx: dx, dy: dy)])
                 }
@@ -307,20 +396,39 @@ final class HardwareInputManager {
             if gp.dpad.down.isPressed { buttons |= 0x0002 }
             if gp.dpad.left.isPressed { buttons |= 0x0004 }
             if gp.dpad.right.isPressed { buttons |= 0x0008 }
-            if gp.buttonMenu.isPressed { buttons |= 0x0010 }
             if gp.buttonOptions?.isPressed == true { buttons |= 0x0020 }
             if gp.leftThumbstickButton?.isPressed == true { buttons |= 0x0040 }
             if gp.rightThumbstickButton?.isPressed == true { buttons |= 0x0080 }
-            if gp.leftShoulder.isPressed { buttons |= 0x0100 }
-            if gp.rightShoulder.isPressed { buttons |= 0x0200 }
+            if gp.buttonHome?.isPressed == true { buttons |= 0x0400 }
 
-            // Couch-gaming hotkey: L1 + R1 + Menu toggles Control Center without touching iPad screen!
-            let comboDown = gp.leftShoulder.isPressed && gp.rightShoulder.isPressed && gp.buttonMenu.isPressed
-            if comboDown && !self.lastComboTriggered {
+            let chord: [(UInt16, Bool)] = [(0x0100, gp.leftShoulder.isPressed),
+                                         (0x0200, gp.rightShoulder.isPressed),
+                                         (0x0010, gp.buttonMenu.isPressed)]
+            if chord.allSatisfy({ $0.1 }) && !self.lastComboTriggered {
                 self.lastComboTriggered = true
-                DispatchQueue.main.async { self.onToggleControlCenter?() }
-            } else if !comboDown {
-                self.lastComboTriggered = false
+                self.chordDownSince.removeAll()
+                self.forwardedChordButtons = 0
+                if self.capturesGamepad { self.sendNeutralGamepad() }
+                self.onToggleControlCenter?()
+            }
+            if self.lastComboTriggered {
+                if !chord.contains(where: { $0.1 }) { self.lastComboTriggered = false }
+                return
+            }
+            guard self.capturesGamepad else { return }
+            let now = CACurrentMediaTime()
+            for (mask, pressed) in chord {
+                if pressed {
+                    let downSince = self.chordDownSince[mask] ?? now
+                    self.chordDownSince[mask] = downSince
+                    if now - downSince >= 0.09 {
+                        buttons |= mask
+                        self.forwardedChordButtons |= mask
+                    }
+                } else if self.chordDownSince.removeValue(forKey: mask) != nil {
+                    if (self.forwardedChordButtons & mask) == 0 { buttons |= mask }
+                    self.forwardedChordButtons &= ~mask
+                }
             }
             if gp.buttonA.isPressed { buttons |= 0x1000 }
             if gp.buttonB.isPressed { buttons |= 0x2000 }
@@ -424,7 +532,31 @@ final class HardwareInputManager {
         case .rightShift: return (0x36, false)
         case .rightAlt: return (0x38, true)
         case .rightGUI: return (0x5C, true)
-        default: return nil
+        default:
+            // USB keyboard usage page entries unavailable as names in some SDKs.
+            switch code.rawValue {
+            case 0x46: return (0x37, true)  // Print Screen
+            case 0x47: return (0x46, false) // Scroll Lock
+            case 0x53: return (0x45, false) // Num Lock
+            case 0x54: return (0x35, true)  // Keypad /
+            case 0x55: return (0x37, false) // Keypad *
+            case 0x56: return (0x4A, false) // Keypad -
+            case 0x57: return (0x4E, false) // Keypad +
+            case 0x58: return (0x1C, true)  // Keypad Enter
+            case 0x59: return (0x4F, false)
+            case 0x5A: return (0x50, false)
+            case 0x5B: return (0x51, false)
+            case 0x5C: return (0x4B, false)
+            case 0x5D: return (0x4C, false)
+            case 0x5E: return (0x4D, false)
+            case 0x5F: return (0x47, false)
+            case 0x60: return (0x48, false)
+            case 0x61: return (0x49, false)
+            case 0x62: return (0x52, false)
+            case 0x63: return (0x53, false)
+            case 0x65, 0x76: return (0x5D, true) // Application / Menu
+            default: return nil
+            }
         }
     }
 }

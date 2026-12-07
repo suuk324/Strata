@@ -205,6 +205,7 @@ struct StreamView: View {
         .onChange(of: appState.preferences.gyroSensitivity) { hardwareInput?.gyroSensitivity = $0 }
         .onChange(of: appState.preferences.fnMapsToEsc) { hardwareInput?.fnMapsToEsc = $0 }
         .onChange(of: appState.preferences.cmdMapsToWin) { hardwareInput?.cmdMapsToWin = $0 }
+        .onChange(of: appState.preferences.naturalScrolling) { hardwareInput?.naturalScrolling = $0 }
         .onChange(of: appState.preferences.autoClipboardSync) { session.configureClipboardSync($0) }
         .onChange(of: session.hostState?.allowInputControl) { _ in
             setForegroundInputEnabled(canControl)
@@ -755,6 +756,7 @@ struct StreamView: View {
         }
         hw.fnMapsToEsc = appState.preferences.fnMapsToEsc
         hw.cmdMapsToWin = appState.preferences.cmdMapsToWin
+        hw.naturalScrolling = appState.preferences.naturalScrolling
         hw.gyroAimEnabled = appState.preferences.gyroAimEnabled
         hw.gyroSensitivity = appState.preferences.gyroSensitivity
         hw.onToggleControlCenter = {
@@ -1101,6 +1103,7 @@ struct StreamView: View {
             || showRemoteTerminal || showFileTransfer
         hardwareInput?.capturesKeyboard = !localUI
         hardwareInput?.capturesMouse = !localUI && controlMode == .gameMouse
+        hardwareInput?.capturesGamepad = !localUI
     }
 
     private func releaseAllControlState() {

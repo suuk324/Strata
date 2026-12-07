@@ -946,6 +946,20 @@ struct ControlCenterOverlay: View {
                 }
             }
 
+            subCard("妙控键盘") {
+                VStack(spacing: 10) {
+                    Toggle("fn 映射为 Esc", isOn: Binding(
+                        get: { appState.preferences.fnMapsToEsc },
+                        set: { appState.preferences.fnMapsToEsc = $0; appState.savePreferences() }
+                    ))
+                    Toggle("Command 映射为 Windows 键", isOn: Binding(
+                        get: { appState.preferences.cmdMapsToWin },
+                        set: { appState.preferences.cmdMapsToWin = $0; appState.savePreferences() }
+                    ))
+                }
+                .font(.system(size: 13.5))
+            }
+
             subCard("触控笔与游戏外设") {
                 VStack(spacing: 10) {
                     Toggle("Apple Pencil 原生压感/倾斜", isOn: Binding(

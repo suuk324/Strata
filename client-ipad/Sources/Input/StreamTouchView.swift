@@ -160,7 +160,7 @@ struct StreamSurfaceView: UIViewRepresentable {
 /// - Anchored cumulative pinch-zoom (120Hz ProMotion smooth 1.0x–5.0x, zero 1.0x deadlock).
 /// - Sub-pixel fractional two-finger scrolling + smart pinch/scroll cosine arbiter.
 /// - Instant UU cursor visibility sync (`屏幕触控` hides remote cursor; `鼠标指针` shows remote cursor).
-final class StreamMTKContainerView: UIView {
+final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPencilInteractionDelegate {
     let mtkView: MTKView
     let renderer: MetalVideoRenderer?
     private weak var session: LumaStreamSession?
@@ -193,6 +193,8 @@ final class StreamMTKContainerView: UIView {
 
     // Apple Pencil PT_PEN state
     private var activePencilId: ObjectIdentifier?
+    private var lastPencilPosition: (UInt16, UInt16)?
+    private var pencilEraser = false
 
     // Single-finger state (DirectTouch & Trackpad)
     private enum SingleFingerPhase {
@@ -228,6 +230,9 @@ final class StreamMTKContainerView: UIView {
 
     // External mouse/trackpad hover & scroll gestures (iPadOS Magic Keyboard / BT mouse)
     private var hoverRecognizer: UIHoverGestureRecognizer?
+    private var usingIndirectPointer = false
+    private var indirectButtons = Set<UInt8>()
+    private var pointerStyleInteraction: UIPointerInteraction?
     private var indirectScrollRecognizer: UIPanGestureRecognizer?
 
     init(session: LumaStreamSession, pipManager: LumaPictureInPictureManager) {
@@ -253,6 +258,9 @@ final class StreamMTKContainerView: UIView {
 
         bindSessionCallbacks(session)
         installIndirectPointerRecognizers()
+        let pencil = UIPencilInteraction()
+        pencil.delegate = self
+        addInteraction(pencil)
     }
 
     required init?(coder: NSCoder) {
@@ -286,7 +294,17 @@ final class StreamMTKContainerView: UIView {
     }
 
     private func installIndirectPointerRecognizers() {
+        let pointer = UIPointerInteraction(delegate: self)
+        addInteraction(pointer)
+        pointerStyleInteraction = pointer
+
+        if #available(iOS 16.1, *) {
+            let pencilHover = UIHoverGestureRecognizer(target: self, action: #selector(handlePencilHover(_:)))
+            pencilHover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
+            addGestureRecognizer(pencilHover)
+        }
         let hover = UIHoverGestureRecognizer(target: self, action: #selector(handleHardwareHover(_:)))
+        hover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
         addGestureRecognizer(hover)
         self.hoverRecognizer = hover
 
@@ -299,12 +317,47 @@ final class StreamMTKContainerView: UIView {
         }
     }
 
+    func pointerInteraction(_ interaction: UIPointerInteraction, styleFor region: UIPointerRegion) -> UIPointerStyle? {
+        viewOnly ? nil : .hidden()
+    }
+
     @objc private func handleHardwareHover(_ gr: UIHoverGestureRecognizer) {
-        guard !viewOnly, controlMode != .gameMouse, gr.state == .began || gr.state == .changed else { return }
-        let pt = gr.location(in: self)
-        if let (xNorm, yNorm) = mapPointToDesktop(pt) {
+        guard !viewOnly, controlMode != .gameMouse else { return }
+        usingIndirectPointer = gr.state == .began || gr.state == .changed
+        updateRemoteCursorVisibility()
+        if usingIndirectPointer, let (xNorm, yNorm) = mapPointToDesktop(gr.location(in: self)) {
             session?.sendInput([.mouseMoveAbs(xNorm: xNorm, yNorm: yNorm)])
         }
+    }
+
+    private func updateRemoteCursorVisibility() {
+        renderer?.showRemoteCursor = controlMode.showsRemoteDesktopCursor || usingIndirectPointer
+    }
+
+    private func handleIndirectPointer(_ touches: Set<UITouch>, event: UIEvent?, phase: UITouch.Phase) {
+        guard !viewOnly, controlMode != .gameMouse,
+              let pointer = touches.first(where: { $0.type == .indirectPointer }) else { return }
+        usingIndirectPointer = true
+        updateRemoteCursorVisibility()
+        let position = mapPointToDesktop(pointer.location(in: self))
+        let mask = event?.buttonMask ?? []
+        let mappedButtons: [(UIEvent.ButtonMask, UInt8)] = [
+            (.primary, 1), (.secondary, 2), (.button(3), 3), (.button(4), 4), (.button(5), 5),
+        ]
+        var next = Set(mappedButtons.compactMap { mask.contains($0.0) ? $0.1 : nil })
+        if phase == .cancelled || (phase == .ended && pointer.phase == .ended && event == nil) {
+            next.removeAll()
+        } else if phase == .moved && event == nil {
+            next = indirectButtons
+        }
+        if position == nil && indirectButtons.isEmpty { return }
+
+        var batch: [InputEvent] = []
+        if let (x, y) = position { batch.append(.mouseMoveAbs(xNorm: x, yNorm: y)) }
+        batch += indirectButtons.subtracting(next).sorted().map { .mouseButton(button: $0, down: false) }
+        batch += next.subtracting(indirectButtons).sorted().map { .mouseButton(button: $0, down: true) }
+        indirectButtons = next
+        if !batch.isEmpty { session?.sendInput(batch) }
     }
 
     @objc private func handleIndirectScroll(_ gr: UIPanGestureRecognizer) {
@@ -335,7 +388,9 @@ final class StreamMTKContainerView: UIView {
         onThreeFingerSwipeDown: (() -> Void)?
     ) {
         let modeChanged = (self.controlMode != controlMode)
-        let viewOnlyTurnedOn = (!self.viewOnly && viewOnly)
+        let viewOnlyChanged = self.viewOnly != viewOnly
+        let viewOnlyTurnedOn = viewOnlyChanged && viewOnly
+        let penTurnedOff = self.applePencilPenEnabled && !applePencilPenEnabled
 
         self.controlMode = controlMode
         self.viewOnly = viewOnly
@@ -347,7 +402,7 @@ final class StreamMTKContainerView: UIView {
         self.onThreeFingerSwipeDown = onThreeFingerSwipeDown
 
         // UU Mode Rule: instant 0ms cursor hide/show synced to mode!
-        renderer?.showRemoteCursor = controlMode.showsRemoteDesktopCursor
+        updateRemoteCursorVisibility()
         renderer?.fillScreen = fillScreen
         renderer?.cursorScale = cursorScale
         renderer?.smoothPacing = smoothPacing
@@ -357,7 +412,10 @@ final class StreamMTKContainerView: UIView {
             updateKeyboardAvoidanceShift()
         }
 
-        if modeChanged || viewOnlyTurnedOn {
+        if viewOnlyChanged { pointerStyleInteraction?.invalidate() }
+        if modeChanged || viewOnlyTurnedOn || penTurnedOff {
+            usingIndirectPointer = false
+            updateRemoteCursorVisibility()
             releaseAllActiveInputs()
         }
     }
@@ -427,7 +485,8 @@ final class StreamMTKContainerView: UIView {
         longPressTimer?.cancel()
         longPressTimer = nil
 
-        var releases: [InputEvent] = []
+        var releases: [InputEvent] = indirectButtons.map { .mouseButton(button: $0, down: false) }
+        indirectButtons.removeAll()
         if leftButtonHeldByTouch {
             leftButtonHeldByTouch = false
             releases.append(.mouseButton(button: 1, down: false))
@@ -440,7 +499,9 @@ final class StreamMTKContainerView: UIView {
         }
         if includePencil && activePencilId != nil {
             activePencilId = nil
-            releases.append(.penContact(phase: 3, xNorm: 0, yNorm: 0, pressure: 0, tiltX: 0, tiltY: 0, buttons: 0))
+            let (x, y) = lastPencilPosition ?? (0, 0)
+            lastPencilPosition = nil
+            releases.append(.penContact(phase: 3, xNorm: x, yNorm: y, pressure: 0, tiltX: 0, tiltY: 0, buttons: 0))
         }
         if !releases.isEmpty {
             session?.sendReliableReleases(releases)
@@ -462,12 +523,13 @@ final class StreamMTKContainerView: UIView {
     // MARK: - Unified 120Hz Touch & Apple Pencil Pipeline
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        handleIndirectPointer(touches, event: event, phase: .began)
         // 1. Apple Pencil PT_PEN fast path (independent of finger touch mode)
         let pencilTouches = touches.filter { $0.type == .pencil && applePencilPenEnabled }
         if !pencilTouches.isEmpty {
-            handlePencilTouches(pencilTouches, phase: 0)
+            handlePencilTouches(pencilTouches, event: event, phase: 0)
         }
-        let regularTouches = touches.filter { !($0.type == .pencil && applePencilPenEnabled) }
+        let regularTouches = touches.filter { $0.type != .indirectPointer && !($0.type == .pencil && applePencilPenEnabled) }
         guard !regularTouches.isEmpty else { return }
 
         // 2. Native 10-finger Windows multi-touch mode (`平板触控模式`)
@@ -503,11 +565,12 @@ final class StreamMTKContainerView: UIView {
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        handleIndirectPointer(touches, event: event, phase: .moved)
         let pencilTouches = touches.filter { $0.type == .pencil && applePencilPenEnabled }
         if !pencilTouches.isEmpty {
-            handlePencilTouches(pencilTouches, phase: 1)
+            handlePencilTouches(pencilTouches, event: event, phase: 1)
         }
-        let regularTouches = touches.filter { !($0.type == .pencil && applePencilPenEnabled) }
+        let regularTouches = touches.filter { $0.type != .indirectPointer && !($0.type == .pencil && applePencilPenEnabled) }
         guard !regularTouches.isEmpty else { return }
 
         if controlMode == .tabletTouch && !viewOnly {
@@ -536,11 +599,12 @@ final class StreamMTKContainerView: UIView {
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        handleIndirectPointer(touches, event: event, phase: .ended)
         let pencilTouches = touches.filter { $0.type == .pencil && applePencilPenEnabled }
         if !pencilTouches.isEmpty {
-            handlePencilTouches(pencilTouches, phase: 2)
+            handlePencilTouches(pencilTouches, event: event, phase: 2)
         }
-        let regularTouches = touches.filter { !($0.type == .pencil && applePencilPenEnabled) }
+        let regularTouches = touches.filter { $0.type != .indirectPointer && !($0.type == .pencil && applePencilPenEnabled) }
         guard !regularTouches.isEmpty else { return }
 
         if controlMode == .tabletTouch && !viewOnly {
@@ -580,11 +644,12 @@ final class StreamMTKContainerView: UIView {
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        handleIndirectPointer(touches, event: event, phase: .cancelled)
         let pencilTouches = touches.filter { $0.type == .pencil && applePencilPenEnabled }
         if !pencilTouches.isEmpty {
-            handlePencilTouches(pencilTouches, phase: 3)
+            handlePencilTouches(pencilTouches, event: event, phase: 3)
         }
-        let regularTouches = touches.filter { !($0.type == .pencil && applePencilPenEnabled) }
+        let regularTouches = touches.filter { $0.type != .indirectPointer && !($0.type == .pencil && applePencilPenEnabled) }
         if controlMode == .tabletTouch && !regularTouches.isEmpty {
             handleNativeMultiTouch(regularTouches, phase: 3)
             return
@@ -594,35 +659,60 @@ final class StreamMTKContainerView: UIView {
 
     // MARK: - Apple Pencil PT_PEN Handler
 
-    private func handlePencilTouches(_ touches: Set<UITouch>, phase: UInt8) {
+    private func handlePencilTouches(_ touches: Set<UITouch>, event: UIEvent?, phase: UInt8) {
         guard !viewOnly else { return }
         var batch: [InputEvent] = []
-        for t in touches {
-            let key = ObjectIdentifier(t)
-            if phase == 0 {
-                activePencilId = key
-            } else if phase == 2 || phase == 3 {
-                if activePencilId == key { activePencilId = nil }
+        for touch in touches {
+            let key = ObjectIdentifier(touch)
+            if phase == 2 || phase == 3 {
+                guard activePencilId == key else { continue }
+                activePencilId = nil
+                let (x, y) = mapPointToDesktop(touch.location(in: self)) ?? lastPencilPosition ?? (0, 0)
+                lastPencilPosition = nil
+                batch.append(.penContact(phase: phase, xNorm: x, yNorm: y, pressure: 0,
+                                         tiltX: 0, tiltY: 0, buttons: pencilEraser ? 0x02 : 0))
+                continue
             }
-            guard let (xNorm, yNorm) = mapPointToDesktop(t.location(in: self)) else { continue }
-            let pressure: UInt16 = (phase == 2 || phase == 3)
-                ? 0
-                : ApplePencilMath.mapPressure(force: t.force, maxForce: t.maximumPossibleForce)
-            let az = t.azimuthUnitVector(in: self)
-            let (tiltX, tiltY) = ApplePencilMath.mapTiltDegrees(altitudeRad: t.altitudeAngle, azimuthUnitVector: az)
-            batch.append(.penContact(
-                phase: phase,
-                xNorm: xNorm,
-                yNorm: yNorm,
-                pressure: pressure,
-                tiltX: tiltX,
-                tiltY: tiltY,
-                buttons: 0
-            ))
+            let samples = phase == 1 ? (event?.coalescedTouches(for: touch) ?? [touch]) : [touch]
+            for sample in samples {
+                guard let (x, y) = mapPointToDesktop(sample.preciseLocation(in: self)) else { continue }
+                let nextPhase: UInt8 = activePencilId == key ? 1 : 0
+                activePencilId = key
+                lastPencilPosition = (x, y)
+                let pressure = ApplePencilMath.mapPressure(force: sample.force, maxForce: sample.maximumPossibleForce)
+                let azimuth = sample.azimuthUnitVector(in: self)
+                let (tiltX, tiltY) = ApplePencilMath.mapTiltDegrees(altitudeRad: sample.altitudeAngle, azimuthUnitVector: azimuth)
+                batch.append(.penContact(phase: nextPhase, xNorm: x, yNorm: y, pressure: pressure,
+                                         tiltX: tiltX, tiltY: tiltY, buttons: pencilEraser ? 0x02 : 0))
+            }
         }
-        if !batch.isEmpty {
-            session?.sendInput(batch)
+        if !batch.isEmpty { session?.sendInput(batch) }
+    }
+
+    @available(iOS 16.1, *)
+    @objc private func handlePencilHover(_ gesture: UIHoverGestureRecognizer) {
+        guard !viewOnly, applePencilPenEnabled, activePencilId == nil,
+              gesture.state == .began || gesture.state == .changed,
+              let (x, y) = mapPointToDesktop(gesture.location(in: self)) else { return }
+        var tiltX: Int8 = 0
+        var tiltY: Int8 = 0
+        if #available(iOS 16.4, *) {
+            (tiltX, tiltY) = ApplePencilMath.mapTiltDegrees(
+                altitudeRad: gesture.altitudeAngle,
+                azimuthUnitVector: gesture.azimuthUnitVector(in: self)
+            )
         }
+        session?.sendInput([.penContact(phase: 4, xNorm: x, yNorm: y, pressure: 0,
+                                        tiltX: tiltX, tiltY: tiltY, buttons: pencilEraser ? 0x02 : 0)])
+    }
+
+    func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {
+        if !viewOnly && applePencilPenEnabled { pencilEraser.toggle() }
+    }
+
+    @available(iOS 17.5, *)
+    func pencilInteraction(_ interaction: UIPencilInteraction, didReceiveSqueeze squeeze: UIPencilInteraction.Squeeze) {
+        if !viewOnly && applePencilPenEnabled && squeeze.phase == .ended { pencilEraser.toggle() }
     }
 
     // MARK: - Native 10-Finger Multi-Touch Handler (`平板触控模式`)
