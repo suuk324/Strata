@@ -9,7 +9,18 @@ import UIKit
 /// - Flashlight toggle + Photo Library QR import (`PHPickerViewController` + `CIDetector`)
 /// - Graceful invalid-QR toast & auto re-arm (never gets stuck permanently after a bad QR)
 struct QRScannerSheet: View {
-    let onScanned: (PairingQrPayload) -> Void
+    private let onScanned: ((PairingQrPayload) -> Void)?
+    private let onGroupCode: ((String) -> Void)?
+
+    init(onScanned: @escaping (PairingQrPayload) -> Void) {
+        self.onScanned = onScanned
+        onGroupCode = nil
+    }
+
+    init(onGroupCode: @escaping (String) -> Void) {
+        onScanned = nil
+        self.onGroupCode = onGroupCode
+    }
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @State private var cameraAuthorization = AVCaptureDevice.authorizationStatus(for: .video)
@@ -164,7 +175,12 @@ struct QRScannerSheet: View {
 
     private func handleDecodedString(_ raw: String) {
         guard !scanCompleted else { return }
-        if let data = raw.data(using: .utf8),
+        if let onGroupCode, let code = StrataCoreBridge.validatedCode(raw) {
+            scanCompleted = true
+            StrataHaptics.success()
+            dismiss()
+            onGroupCode(code)
+        } else if let onScanned, let data = raw.data(using: .utf8),
            let payload = try? JSONDecoder().decode(PairingQrPayload.self, from: data) {
             scanCompleted = true
             StrataHaptics.success()

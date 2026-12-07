@@ -95,7 +95,7 @@ fn insert_card(devices: &mut BTreeMap<String, Device>, secret: &GroupSecret, rec
 }
 
 enum Command {
-    Connect(String),
+    Connect { target: String, hevc: bool },
     Disconnect,
     Restart,
     Send { control: bool, bytes: Vec<u8> },
@@ -231,6 +231,16 @@ pub extern "C" fn strata_group_destroy(handle: u64) {
 
 #[no_mangle]
 pub unsafe extern "C" fn strata_rtc_connect(handle: u64, target: *const u8, len: usize) -> u8 {
+    unsafe { strata_rtc_connect_with_codec(handle, target, len, 0) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn strata_rtc_connect_with_codec(
+    handle: u64,
+    target: *const u8,
+    len: usize,
+    prefer_hevc: u8,
+) -> u8 {
     let Some(target) = (unsafe { string(target, len) }).filter(|target| {
         (1..=128).contains(&target.len())
             && target
@@ -239,7 +249,13 @@ pub unsafe extern "C" fn strata_rtc_connect(handle: u64, target: *const u8, len:
     }) else {
         return 0;
     };
-    submit(handle, Command::Connect(target.into()))
+    submit(
+        handle,
+        Command::Connect {
+            target: target.into(),
+            hevc: prefer_hevc != 0,
+        },
+    )
 }
 
 #[no_mangle]

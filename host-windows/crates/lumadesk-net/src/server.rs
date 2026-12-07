@@ -3060,7 +3060,7 @@ struct VideoInitMeta {
 }
 
 /// Fit the full desktop inside the stream bounds without changing the monitor or input mapping.
-fn fit_stream_resolution(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> Result<(u32, u32)> {
+pub fn fit_stream_resolution(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> Result<(u32, u32)> {
     let w = if max_w == 0 { src_w } else { max_w.min(src_w) };
     let h = if max_h == 0 { src_h } else { max_h.min(src_h) };
     if w == 0 || h == 0 {
@@ -3956,7 +3956,7 @@ where
     Ok(())
 }
 
-fn send_sas_via_service_pipe() -> bool {
+pub fn send_sas_via_service_pipe() -> bool {
     use std::io::Write;
     match std::fs::OpenOptions::new()
         .read(true)

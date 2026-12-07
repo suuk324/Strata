@@ -208,3 +208,33 @@ struct DeviceCardView: View {
         }
     }
 }
+
+struct StrataGroupDeviceCard: View {
+    let device: StrataGroupDevice
+    let lanOnline: Bool
+    let canUseSavedRoute: Bool
+    let connect: () -> Void
+
+    var body: some View {
+        Button(action: connect) {
+            HStack(spacing: 12) {
+                Image(systemName: "desktopcomputer")
+                    .font(.title2)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(device.hostName).font(.headline)
+                    Text([device.os, device.gpuName, device.resolution].filter { !$0.isEmpty }.joined(separator: " · "))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Label(lanOnline ? "局域网在线" : device.online ? "在线" : "离线", systemImage: "circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(lanOnline || device.online ? Color.green : Color.secondary)
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 13))
+        }
+        .buttonStyle(.plain)
+        .disabled(!(device.online && device.allowDirect) && !canUseSavedRoute)
+    }
+}

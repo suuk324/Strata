@@ -46,18 +46,45 @@ pub struct HostSession {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Control {
-    Auth { proof: String },
+    Auth {
+        proof: String,
+        codec: Option<String>,
+    },
     Keyframe,
-    Display { index: u32 },
-    Window { hwnd: String },
+    Display {
+        index: u32,
+    },
+    Window {
+        hwnd: String,
+    },
     Sources,
-    Input { events: Vec<InputEvent> },
+    Input {
+        events: Vec<InputEvent>,
+    },
     ReleaseInput,
     InputKeepalive,
-    SetClipboard { text: String },
+    SetClipboard {
+        text: String,
+    },
     GetClipboard,
-    Quality { bitrate_kbps: u32 },
+    Quality {
+        bitrate_kbps: u32,
+        full_range: Option<bool>,
+        hdr10: Option<bool>,
+        yuv444: Option<bool>,
+        width: Option<u32>,
+        height: Option<u32>,
+        fps: Option<u32>,
+        codec: Option<String>,
+    },
+    Privacy {
+        mode: String,
+    },
     Lock,
+    SendCtrlAltDel,
+    HostMute {
+        mute: bool,
+    },
 }
 
 impl HostSession {
@@ -370,7 +397,7 @@ impl HostSession {
         local: &str,
     ) -> Result<()> {
         if !self.authenticated {
-            let Control::Auth { proof } = command else {
+            let Control::Auth { proof, codec } = command else {
                 return Ok(());
             };
             let proof = URL_SAFE_NO_PAD.decode(proof)?;
@@ -380,7 +407,10 @@ impl HostSession {
                 "设备组认证失败"
             );
             let &mid = self.media.get(&MediaKind::Video).context("未协商视频轨")?;
-            let codec = if self.peer.supports_codec(mid, Codec::H264) {
+            let prefers_hevc = codec.as_deref() == Some("hevc");
+            let codec = if prefers_hevc && self.peer.supports_codec(mid, Codec::H265) {
+                Codec::H265
+            } else if self.peer.supports_codec(mid, Codec::H264) {
                 Codec::H264
             } else {
                 Codec::H265
@@ -408,11 +438,50 @@ impl HostSession {
                 self.capture_command(CaptureCommand::SetClipboard(text))
             }
             Control::GetClipboard => self.capture_command(CaptureCommand::GetClipboard),
-            Control::Quality { bitrate_kbps } => {
+            Control::Quality {
+                bitrate_kbps,
+                full_range,
+                hdr10,
+                yuv444,
+                width,
+                height,
+                fps,
+                codec,
+            } => {
                 self.bitrate_limit = bitrate_kbps.clamp(500, 50_000);
                 self.update_bitrate();
+                if let (Some(full_range), Some(hdr10), Some(yuv444)) = (full_range, hdr10, yuv444) {
+                    let codec = match codec.as_deref() {
+                        Some("hevc") => Some(Codec::H265),
+                        Some("h264") => Some(Codec::H264),
+                        _ => None,
+                    }
+                    .filter(|&codec| {
+                        self.media
+                            .get(&MediaKind::Video)
+                            .is_some_and(|&mid| self.peer.supports_codec(mid, codec))
+                    });
+                    self.capture_command(CaptureCommand::Format {
+                        full_range,
+                        hdr10,
+                        yuv444,
+                        width: width.unwrap_or_default(),
+                        height: height.unwrap_or_default(),
+                        fps,
+                        codec,
+                    });
+                }
+            }
+            Control::Privacy { mode } if matches!(mode.as_str(), "off" | "black" | "wallpaper") => {
+                self.capture_command(CaptureCommand::Privacy(mode));
             }
             Control::Lock => self.capture_command(CaptureCommand::Lock),
+            Control::HostMute { mute } => self.capture_command(CaptureCommand::HostMute(mute)),
+            Control::SendCtrlAltDel if server.store.settings().allow_input_control => {
+                if !lumadesk_net::server::send_sas_via_service_pipe() {
+                    self.send_control(json!({"type":"notice","message":"发送 Ctrl+Alt+Del 需要安装 Strata 系统服务"}))?;
+                }
+            }
             _ => {}
         }
         Ok(())

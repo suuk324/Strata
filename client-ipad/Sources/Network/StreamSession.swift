@@ -194,6 +194,13 @@ final class LumaStreamSession: ObservableObject {
     @Published private(set) var activeHostMute: Bool = false
 
     let videoDecoder = HardwareVideoDecoder()
+    private var groupRTC: StrataCoreBridge?
+    private var groupAudioFrame: UInt32 = 0
+    private var groupVideoFrames = 0
+    private var groupVideoCodec: UInt32?
+    private var groupHasVideo = false
+    private var groupFormat = (fullRange: false, hdr10: false, yuv444: false)
+    private var groupKeepalive: DispatchSourceTimer?
     private let audioPlayer = LowLatencyAudioPlayer()
     private var hostSendsAudio = false
     private var localAudioMuted = false
@@ -338,8 +345,12 @@ final class LumaStreamSession: ObservableObject {
             guard let self = self else { return }
             let previous = self.networkPath
             self.networkPath = path
-            guard let previous = previous, !self.userRequestedDisconnect,
-                  self.arqTimer != nil, self.closeAttempt == nil else { return }
+            guard let previous, !self.userRequestedDisconnect, self.closeAttempt == nil else { return }
+            if let groupRTC = self.groupRTC {
+                if path.status == .satisfied && path != previous { groupRTC.networkChanged() }
+                return
+            }
+            guard self.arqTimer != nil else { return }
             if path.status != previous.status
                 || path.usesInterfaceType(.wifi) != previous.usesInterfaceType(.wifi)
                 || path.usesInterfaceType(.cellular) != previous.usesInterfaceType(.cellular) {
@@ -351,6 +362,163 @@ final class LumaStreamSession: ObservableObject {
 
     deinit {
         pathMonitor.cancel()
+    }
+
+    func connectGroup(configuration: StrataGroupConfiguration, host: SavedHost, request: StartStreamRequest) {
+        netQueue.async { [weak self] in
+            guard let self, let target = host.groupDeviceId else { return }
+            self.teardownTransportOnNetQueue()
+            self.userRequestedDisconnect = false
+            self.targetStreamReq = request
+            self.groupAudioFrame = 0
+            self.groupVideoFrames = 0
+            self.groupVideoCodec = nil
+            self.groupHasVideo = false
+            self.groupFormat = (false, false, false)
+            let generation = self.connectionGeneration
+            let bridge = StrataCoreBridge(configuration: configuration, id: UUID().uuidString, queue: self.netQueue) { [weak self] message in
+                guard let self, self.connectionGeneration == generation else { return }
+                self.receiveGroupMessage(message)
+            }
+            self.groupRTC = bridge
+            guard bridge?.connect(to: target, preferHEVC: request.codec == "hevc") == true else {
+                self.groupRTC = nil
+                DispatchQueue.main.async { self.state = .failed("无法启动设备组连接") }
+                return
+            }
+            DispatchQueue.main.async {
+                self.authenticatedHostName = host.name
+                self.activeRouteLabel = "WebRTC 正在连接"
+                self.stats.resolutionText = host.resolutionText ?? "--"
+                self.state = .connecting(host.name)
+                self.connectStage = .handshake
+            }
+        }
+    }
+
+    private func receiveGroupMessage(_ message: StrataCoreBridge.Message) {
+        switch message {
+        case let .video(data, codec, keyframe):
+            guard authenticated, groupVideoCodec == codec || keyframe else { return }
+            let formatChanged = groupVideoCodec != codec
+            groupVideoCodec = codec
+            groupHasVideo = true
+            groupVideoFrames += 1
+            videoDecoder.decodeAnnexB(data, codec: codec == 264 ? .h264 : .hevc, isFullRange: groupFormat.fullRange,
+                                      isHdr10: groupFormat.hdr10, isYuv444: groupFormat.yuv444,
+                                      connectionGeneration: connectionGeneration)
+            if formatChanged {
+                DispatchQueue.main.async {
+                    self.actualCodec = codec == 264 ? "h264" : "hevc"
+                    self.stats.codecText = codec == 264 ? "H.264" : "HEVC"
+                    self.state = .streaming
+                }
+            }
+        case let .audio(data):
+            guard authenticated, targetStreamReq?.audioCodec != "none" else { return }
+            groupAudioFrame &+= 1
+            audioPlayer.enqueue(packet: AudioPacket(frameId: groupAudioFrame, timestampUs: Self.nowUs(),
+                codec: .opus, channels: 2, sampleRate: 48_000, sampleCount: 480, data: data))
+        case let .event(kind, data):
+            guard let value = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
+            switch kind {
+            case 2:
+                switch value["state"] as? String {
+                case "authenticating":
+                    DispatchQueue.main.async { self.connectStage = .verifying }
+                case "connected":
+                    if !authenticated {
+                        authenticated = true
+                        if targetStreamReq?.audioCodec != "none" { audioPlayer.start() }
+                        groupRTC?.send(["type": "sources"], control: true)
+                        sendGroupQuality()
+                        let timer = DispatchSource.makeTimerSource(queue: netQueue)
+                        timer.schedule(deadline: .now() + 1, repeating: 1)
+                        timer.setEventHandler { [weak self] in
+                            guard let self else { return }
+                            let frames = self.groupVideoFrames
+                            self.groupVideoFrames = 0
+                            DispatchQueue.main.async { self.stats.fps = Double(frames) }
+                            if self.localInputEnabled { self.groupRTC?.send(["type": "input_keepalive"], control: true) }
+                        }
+                        groupKeepalive = timer
+                        timer.resume()
+                    }
+                    let streaming = groupHasVideo
+                    DispatchQueue.main.async {
+                        self.connectStage = .waitingForFirstFrame
+                        self.state = streaming ? .streaming : .connecting("WebRTC")
+                    }
+                case "reconnecting":
+                    DispatchQueue.main.async { self.state = .reconnecting(1, "WebRTC ICE") }
+                case "failed":
+                    teardownTransportOnNetQueue()
+                    let error = value["error"] as? String ?? "设备组连接失败"
+                    DispatchQueue.main.async { self.state = .failed(error) }
+                default: break
+                }
+            case 3:
+                guard let route = try? JSONDecoder().decode(StrataRouteSnapshot.self, from: data) else { return }
+                DispatchQueue.main.async {
+                    self.activeRouteLabel = route.label
+                    if let rtt = route.rttMs { self.stats.rttMs = rtt }
+                }
+            case 4:
+                switch value["type"] as? String {
+                case "sources":
+                    let displays = (try? JSONSerialization.data(withJSONObject: value["displays"] ?? []))
+                        .flatMap { try? JSONDecoder().decode([DisplayInfo].self, from: $0) } ?? []
+                    let windows = (value["windows"] as? [[String: String]] ?? []).compactMap { value -> CaptureWindowInfo? in
+                        guard let raw = value["hwnd"], let hwnd = UInt64(raw), let title = value["title"] else { return nil }
+                        return CaptureWindowInfo(hwnd: hwnd, title: title, processName: "", width: 0, height: 0)
+                    }
+                    DispatchQueue.main.async {
+                        self.displays = displays
+                        self.captureWindows = windows
+                        self.isLoadingCaptureWindows = false
+                    }
+                case "format":
+                    groupFormat = (value["full_range"] as? Bool ?? false,
+                                   value["hdr10"] as? Bool ?? false, value["yuv444"] as? Bool ?? false)
+                    let format = groupFormat
+                    let width = value["width"] as? Int
+                    let height = value["height"] as? Int
+                    DispatchQueue.main.async {
+                        self.actualFullRange = format.fullRange
+                        self.actualHdr10 = format.hdr10
+                        self.actualYuv444 = format.yuv444
+                        if let width, let height { self.stats.resolutionText = "\(width)x\(height)" }
+                    }
+                case "notice":
+                    if let message = value["message"] as? String {
+                        DispatchQueue.main.async { self.latestHostNotice = message }
+                    }
+                case "host_mute":
+                    let muted = value["muted"] as? Bool ?? false
+                    DispatchQueue.main.async { self.activeHostMute = muted }
+                case "privacy":
+                    let mode = value["mode"] as? String ?? "off"
+                    DispatchQueue.main.async { self.activePrivacyMode = mode }
+                case "clipboard":
+                    if autoClipboardSync, let text = value["text"] as? String {
+                        DispatchQueue.main.async { UIPasteboard.general.string = text }
+                    }
+                default: break
+                }
+            case 5:
+                let bitrate = value["kbps"] as? Double
+                let loss = value["loss"] as? Double
+                DispatchQueue.main.async {
+                    if let bitrate { self.stats.bitrateMbps = bitrate / 1000 }
+                    if let loss { self.stats.lossPct = loss * 100 }
+                }
+            case 7:
+                if let message = value["message"] as? String {
+                    DispatchQueue.main.async { self.latestHostNotice = message }
+                }
+            default: break
+            }
+        }
     }
 
     func connect(
@@ -403,6 +571,11 @@ final class LumaStreamSession: ObservableObject {
             }
             self.userRequestedDisconnect = true
             self.disconnectCompletion = completion
+            if let groupRTC = self.groupRTC {
+                groupRTC.disconnect()
+                self.finishDisconnect(.unconfirmed)
+                return
+            }
             guard self.authenticated else {
                 let mayHaveSession = self.hasAuthenticated || self.startupWait == .authorization
                     || self.startupWait == .assistOwner
@@ -485,6 +658,9 @@ final class LumaStreamSession: ObservableObject {
     }
 
     private func teardownTransportOnNetQueue() {
+        groupKeepalive?.cancel()
+        groupKeepalive = nil
+        groupRTC = nil
         connectionGeneration &+= 1
         disconnectCompletion = nil
         closeAttempt = nil
@@ -1799,6 +1975,10 @@ final class LumaStreamSession: ObservableObject {
             guard let self = self else { return }
             self.localInputEnabled = enabled
             if !enabled && self.authenticated {
+                if let groupRTC = self.groupRTC {
+                    groupRTC.send(["type": "release_input"], control: true)
+                    return
+                }
                 self.queueHeldInputReleases()
                 self.flushArqOnNetQueue()
             }
@@ -1812,6 +1992,21 @@ final class LumaStreamSession: ObservableObject {
             // Input can finish releasing after the controls are disabled or removed.
             let outbound = self.localInputEnabled && self.hostAllowsInput ? events : events.filter(\.isRelease)
             guard !outbound.isEmpty else { return }
+            if let groupRTC = self.groupRTC {
+                let reliable = outbound.contains {
+                    switch $0 {
+                    case .mouseButton, .keyEvent, .unicodeText, .lockStateSync: return true
+                    case let .touchContact(_, phase, _, _), let .penContact(phase, _, _, _, _, _, _): return phase != 1
+                    default: return false
+                    }
+                }
+                for start in stride(from: 0, to: outbound.count, by: 16) {
+                    let wire = outbound[start..<min(start + 16, outbound.count)].map(\.strataJSON)
+                    if reliable { groupRTC.send(["type": "input", "events": wire], control: true) }
+                    else { groupRTC.send(wire, control: false) }
+                }
+                return
+            }
             for event in outbound {
                 if let release = event.trackedRelease {
                     if event.isRelease { self.heldInputReleases.remove(release) }
@@ -1877,6 +2072,10 @@ final class LumaStreamSession: ObservableObject {
         guard !releases.isEmpty else { return }
         netQueue.async { [weak self] in
             guard let self = self, self.authenticated else { return }
+            if let groupRTC = self.groupRTC {
+                groupRTC.send(["type": "release_input"], control: true)
+                return
+            }
             var frame = Data([ControlMsgType.reliableInput.rawValue])
             frame.append(encodeInputBatch(releases))
             self.arqControl.queueMessage(frame)
@@ -1891,6 +2090,10 @@ final class LumaStreamSession: ObservableObject {
             let interval = self.usesStreamRelay ? 0.75 : 0.25
             guard now - self.lastKeyframeReqTime > interval else { return }
             self.lastKeyframeReqTime = now
+            if let groupRTC = self.groupRTC {
+                groupRTC.send(["type": "keyframe"], control: true)
+                return
+            }
             self.sendEncryptedUdp(channel: .keyframeReq, plaintext: Data([1]))
         }
     }
@@ -2012,6 +2215,11 @@ final class LumaStreamSession: ObservableObject {
         }
         netQueue.async { [weak self] in
             guard let self = self, !self.userRequestedDisconnect else { return }
+            if let groupRTC = self.groupRTC {
+                if self.targetStreamReq?.audioCodec != "none" { self.audioPlayer.ensureRunningIfNeeded() }
+                groupRTC.networkChanged()
+                return
+            }
             if resumingStartup {
                 self.startFreshUdpHandshake(isReconnect: self.reconnectAttempt > 0)
                 return
@@ -2038,6 +2246,10 @@ final class LumaStreamSession: ObservableObject {
     func requestCaptureWindows() {
         netQueue.async { [weak self] in
             guard let self = self, self.authenticated, !self.waitingForCaptureWindows else { return }
+            if let groupRTC = self.groupRTC {
+                groupRTC.send(["type": "sources"], control: true)
+                return
+            }
             self.waitingForCaptureWindows = true
             self.captureWindowRequest &+= 1
             let request = self.captureWindowRequest
@@ -2295,7 +2507,7 @@ func setMicUplinkEnabled(_ enabled: Bool) {
     func setPrivacyMode(_ mode: String) {
         netQueue.async { [weak self] in
             guard let self = self, self.authenticated, self.localInputEnabled, self.hostAllowsInput else { return }
-            if !self.receivedHostState {
+            if self.groupRTC == nil && !self.receivedHostState {
                 DispatchQueue.main.async { self.activePrivacyMode = mode }
             }
             self.sendControlMessage(.privacyModeUpdate, body: PrivacyModeMsg(mode: mode))
@@ -2306,7 +2518,7 @@ func setMicUplinkEnabled(_ enabled: Bool) {
     func setHostMute(_ mute: Bool) {
         netQueue.async { [weak self] in
             guard let self = self, self.authenticated, self.localInputEnabled, self.hostAllowsInput else { return }
-            if !self.receivedHostState {
+            if self.groupRTC == nil && !self.receivedHostState {
                 DispatchQueue.main.async { self.activeHostMute = mute }
             }
             self.sendControlMessage(.audioControlUpdate, body: AudioControlMsg(streamAudio: nil, muteHost: mute))
@@ -2730,7 +2942,54 @@ func setMicUplinkEnabled(_ enabled: Bool) {
         }
     }
 
+    private func sendGroupQuality() {
+        guard let request = targetStreamReq else { return }
+        groupRTC?.send(["type": "quality", "bitrate_kbps": request.bitrateKbps,
+                        "full_range": request.fullRangeSdr, "hdr10": request.hdr10,
+                        "yuv444": request.yuv444, "width": request.width, "height": request.height,
+                        "fps": request.fps, "codec": request.codec], control: true)
+    }
+
     private func sendControlMessage<T: Encodable>(_ type: ControlMsgType, body: T) {
+        if let groupRTC {
+            switch type {
+            case .startStream:
+                if let request = body as? StartStreamRequest {
+                    groupRTC.send(["type": "display", "index": request.displayIndex], control: true)
+                    sendGroupQuality()
+                }
+            case .updateStreamConfig:
+                sendGroupQuality()
+            case .windowListReq:
+                groupRTC.send(["type": "sources"], control: true)
+            case .selectCaptureWindow:
+                if let request = body as? SelectCaptureWindow, let hwnd = request.hwnd {
+                    groupRTC.send(["type": "window", "hwnd": String(hwnd)], control: true)
+                } else {
+                    groupRTC.send(["type": "display", "index": activeDisplayIndex], control: true)
+                }
+            case .sendCtrlAltDel:
+                groupRTC.send(["type": "send_ctrl_alt_del"], control: true)
+            case .audioControlUpdate:
+                if let audio = body as? AudioControlMsg, let mute = audio.muteHost {
+                    groupRTC.send(["type": "host_mute", "mute": mute], control: true)
+                }
+            case .privacyModeUpdate:
+                if let privacy = body as? PrivacyModeMsg {
+                    groupRTC.send(["type": "privacy", "mode": privacy.mode], control: true)
+                }
+            case .powerAction:
+                if let power = body as? PowerActionMsg, power.action == "lock" {
+                    groupRTC.send(["type": "lock"], control: true)
+                }
+            case .clipboardSync:
+                if let clipboard = body as? ClipboardSyncMsg {
+                    groupRTC.send(["type": "set_clipboard", "text": clipboard.text], control: true)
+                }
+            default: break
+            }
+            return
+        }
         guard let payload = try? encodeControlPayload(type, body: body) else { return }
         arqControl.queueMessage(payload)
     }

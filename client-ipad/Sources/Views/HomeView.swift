@@ -64,6 +64,11 @@ struct HomeView: View {
     @State private var deviceNavPath: [String] = [] // NavigationStack push IDs -> DeviceDetailView (M03)
     @State private var searchText = ""
     @State private var showQRScanner = false
+    @State private var showGroupScanner = false
+    @State private var groupCodeInput = ""
+    @State private var groupWorkerInput = ""
+    @State private var revealGroupCode = false
+    @State private var groupError = false
     @State private var scannedHost: SavedHost?
     @FocusState private var connectNumberFocused: Bool
     @FocusState private var manualPortFocused: Bool
@@ -245,6 +250,14 @@ struct HomeView: View {
                 appState.upsertHost(host)
                 scannedHost = host
             }
+        }
+        .sheet(isPresented: $showGroupScanner) {
+            QRScannerSheet(onGroupCode: { joinGroup($0) })
+        }
+        .alert("无法更新叠境设备组", isPresented: $groupError) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text("请检查同步码、Worker 地址和设备的钥匙串访问状态。")
         }
         .alert("输入电脑端 6 位验证码", isPresented: Binding(
             get: { pendingDiscoveredHost != nil },
@@ -464,16 +477,37 @@ struct HomeView: View {
                         .background(LumaTheme.warnAmber.opacity(0.14), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
                     }
 
+                    let group = appState.groupDevices.filter {
+                        searchText.isEmpty || $0.hostName.localizedCaseInsensitiveContains(searchText)
+                            || $0.gpuName.localizedCaseInsensitiveContains(searchText)
+                    }
+                    let groupIDs = Set(appState.groupDevices.map(\.id))
                     let filteredSaved = appState.savedHosts.filter { h in
-                        searchText.isEmpty || h.name.localizedCaseInsensitiveContains(searchText) || h.gpuName.localizedCaseInsensitiveContains(searchText)
+                        !groupIDs.contains(h.id) && (searchText.isEmpty || h.name.localizedCaseInsensitiveContains(searchText)
+                            || h.gpuName.localizedCaseInsensitiveContains(searchText))
+                    }
+                    if !group.isEmpty {
+                        Text("叠境设备组").font(.subheadline.bold()).foregroundStyle(.secondary)
+                        ForEach(group) { device in
+                            let saved = appState.savedHosts.first { $0.id == device.id }
+                            let live = discovery.discoveredHosts.first { $0.id == device.id }
+                            StrataGroupDeviceCard(device: device, lanOnline: live != nil,
+                                                  canUseSavedRoute: saved != nil) {
+                                if device.online && device.allowDirect {
+                                    appState.launchGroupDevice(device)
+                                } else if let saved {
+                                    appState.launchHost(mergeLiveHost(saved: saved, live: live))
+                                }
+                            }
+                        }
                     }
                     let discoveredUnpaired = discovery.discoveredHosts.filter { d in
-                        !appState.savedHosts.contains(where: { $0.id == d.id })
+                        !groupIDs.contains(d.id) && !appState.savedHosts.contains(where: { $0.id == d.id })
                             && (searchText.isEmpty || d.name.localizedCaseInsensitiveContains(searchText))
                     }
 
                     if filteredSaved.isEmpty && discoveredUnpaired.isEmpty {
-                        emptyDeviceHero
+                        if group.isEmpty { emptyDeviceHero }
                     } else {
                         if !filteredSaved.isEmpty {
                             HStack {
@@ -1066,9 +1100,43 @@ struct HomeView: View {
 
     // MARK: - Page 3: 设置 (Figma M06 — Clean Real Controls, Zero Dead Switches)
 
+    private func joinGroup(_ code: String) {
+        groupError = !appState.joinGroup(code: code, worker: groupWorkerInput)
+        if !groupError { groupCodeInput = ""; revealGroupCode = false }
+    }
+
+    private var groupSettings: some View {
+        Section("叠境设备组") {
+            TextField("Cloudflare Worker 地址（可选）", text: $groupWorkerInput)
+                .keyboardType(.URL)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .onAppear { groupWorkerInput = appState.groupConfiguration?.worker ?? "" }
+            if let configuration = appState.groupConfiguration {
+                Button("保存 Worker 地址") { joinGroup(configuration.code) }
+                Button(revealGroupCode ? "隐藏同步码" : "查看同步码") { revealGroupCode.toggle() }
+                if revealGroupCode { Text(configuration.code).font(.footnote.monospaced()).textSelection(.enabled) }
+                Button("复制同步码") { UIPasteboard.general.string = configuration.code }
+                Button("退出设备组", role: .destructive) {
+                    groupError = !appState.leaveGroup()
+                    if !groupError { revealGroupCode = false }
+                }
+            } else {
+                Button("创建设备组") { joinGroup(StrataCoreBridge.generateCode()) }
+                Button("扫描设备组二维码") { showGroupScanner = true }
+                SecureField("粘贴设备组同步码", text: $groupCodeInput)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                Button("加入设备组") { joinGroup(groupCodeInput) }
+                    .disabled(groupCodeInput.isEmpty)
+            }
+        }
+    }
+
     private var settingsPage: some View {
         NavigationStack {
             Form {
+                groupSettings
                 Section("画质与流畅度") {
                     Picker("默认画质", selection: $appState.preferences.qualityPreset) {
                         ForEach(QualityPreset.allCases) { q in

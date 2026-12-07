@@ -143,25 +143,27 @@ def run(exe, report):
                 assert page is not None, "Independent WebRTC native window did not open"
                 assert page.evaluate("isSecureContext && typeof RTCPeerConnection === 'function'")
                 expect(page.locator("#keyframe")).to_be_enabled(timeout=24000)
-                page.wait_for_function("""async () => {
-                    if (document.querySelector('video').videoWidth <= 0) return false;
-                    const stats = await pc.getStats();
-                    return [...stats.values()].some(r => r.type === 'inbound-rtp' &&
-                        r.kind === 'video' && r.framesDecoded > 0);
-                }""", timeout=15000)
+                end = monotonic() + 15
+                rtc = None
+                while rtc is None and monotonic() < end:
+                    rtc = page.evaluate(r"""async () => {
+                        if (document.querySelector('video').videoWidth <= 0) return null;
+                        const stats = await pc.getStats();
+                        const video = [...stats.values()].find(r => r.type === 'inbound-rtp' &&
+                            r.kind === 'video' && r.framesDecoded > 0);
+                        if (!video) return null;
+                        return {codec:stats.get(video.codecId)?.mimeType,
+                            audio:pc.getReceivers().some(receiver => receiver.track.kind === 'audio') &&
+                                /opus\/48000\/2/i.test(pc.remoteDescription.sdp),
+                            h264:/H264\/90000/i.test(pc.remoteDescription.sdp)};
+                    }""")
+                    if rtc is None:
+                        page.wait_for_timeout(100)
+                assert rtc is not None, "WebView2 did not decode an inbound video frame"
+                assert rtc["codec"] in (None, "video/H264") and rtc["h264"] and rtc["audio"], rtc
                 expect(page.locator("#status")).to_contain_text("P2P ", timeout=5000)
                 page.locator("#keyframe").click()
                 expect(page.locator("#sources option")).not_to_have_count(1, timeout=5000)
-                rtc = page.evaluate(r"""async () => {
-                    const stats = await pc.getStats();
-                    const video = [...stats.values()].find(r => r.type === 'inbound-rtp' && r.kind === 'video');
-                    return {codec:stats.get(video.codecId)?.mimeType,
-                        audio:pc.getReceivers().some(receiver => receiver.track.kind === 'audio') &&
-                            /opus\/48000\/2/i.test(pc.remoteDescription.sdp),
-                        h264:/H264\/90000/i.test(pc.remoteDescription.sdp),
-                        route:document.getElementById('status').textContent};
-                }""")
-                assert rtc["codec"] in (None, "video/H264") and rtc["h264"] and rtc["audio"], rtc
                 page.evaluate("async () => { restarting = true; await offer(true); }")
                 page.wait_for_function("() => !restarting && ['connected','completed'].includes(pc.iceConnectionState)", timeout=10000)
                 print("PASS native WebView2 secure origin, authenticated DTLS/SCTP, H.264 media, Opus track, ICE restart and control")

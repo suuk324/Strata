@@ -1199,6 +1199,10 @@ struct StreamView: View {
             yuv444: appState.preferences.trueColor444 && !appState.preferences.hdrEnabled,
             hardwareCursor: appState.preferences.hardwareCursor
         )
+        if host.groupDeviceId != nil, let configuration = appState.groupConfiguration {
+            session.connectGroup(configuration: configuration, host: host, request: req)
+            return
+        }
         session.connect(
             hostIp: host.hostIp,
             port: host.mediaPort,

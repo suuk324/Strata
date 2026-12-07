@@ -31,6 +31,7 @@ void strata_group_destroy(uint64_t handle);
 
 // One RTC connection per group handle. Return values indicate queue acceptance.
 uint8_t strata_rtc_connect(uint64_t handle, const uint8_t *target, size_t len);
+uint8_t strata_rtc_connect_with_codec(uint64_t handle, const uint8_t *target, size_t len, uint8_t prefer_hevc);
 uint8_t strata_rtc_disconnect(uint64_t handle);
 uint8_t strata_rtc_network_changed(uint64_t handle);
 uint8_t strata_rtc_send_input(uint64_t handle, const uint8_t *data, size_t len);

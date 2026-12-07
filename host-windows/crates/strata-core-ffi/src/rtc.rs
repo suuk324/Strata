@@ -54,6 +54,9 @@ struct IceServer {
 
 struct Session {
     target: String,
+    hevc: bool,
+    width: u32,
+    height: u32,
     id: String,
     peer: Peer,
     bases: Vec<SocketAddr>,
@@ -71,9 +74,12 @@ struct Session {
 }
 
 impl Session {
-    fn new(target: String) -> Self {
+    fn new(target: String, hevc: bool) -> Self {
         Self {
             target,
+            hevc,
+            width: 0,
+            height: 0,
             id: Uuid::new_v4().to_string(),
             peer: Peer::new(Instant::now(), true),
             bases: Vec::new(),
@@ -313,6 +319,18 @@ impl Session {
             }
             Event::ChannelData(data) if self.control == Some(data.id) => {
                 if self.authenticated {
+                    if let Ok(value) = serde_json::from_slice::<Value>(&data.data) {
+                        if value["type"] == "format" {
+                            self.width = value["width"]
+                                .as_u64()
+                                .and_then(|w| u32::try_from(w).ok())
+                                .unwrap_or(0);
+                            self.height = value["height"]
+                                .as_u64()
+                                .and_then(|h| u32::try_from(h).ok())
+                                .unwrap_or(0);
+                        }
+                    }
                     sink.event(4, &data.data);
                 } else {
                     let value: Value = serde_json::from_slice(&data.data)?;
@@ -333,7 +351,7 @@ impl Session {
                             self.challenge = Some(challenge);
                             self.send(
                                 true,
-                                json!({"type":"auth","proof":URL_SAFE_NO_PAD.encode(proof)})
+                                json!({"type":"auth","proof":URL_SAFE_NO_PAD.encode(proof),"codec":if self.hevc {"hevc"} else {"h264"}})
                                     .to_string()
                                     .as_bytes(),
                             )?;
@@ -379,8 +397,8 @@ impl Session {
                             codec,
                             data.is_keyframe().into(),
                             data.time.as_micros(),
-                            0,
-                            0,
+                            self.width,
+                            self.height,
                         );
                     }
                 }
@@ -567,12 +585,12 @@ pub(super) async fn run(
             _ = &mut stop => break,
             command = commands.recv() => match command {
                 None => break,
-                Some(Command::Connect(target)) => {
+                Some(Command::Connect { target, hevc }) => {
                     if let Some(old) = active.take() {
                         let _ = link.send(&old, Signal::Close);
                     }
                     sink.state("connecting", None);
-                    let mut session = Session::new(target);
+                    let mut session = Session::new(target, hevc);
                     let result = session.peer.offer(Direction::RecvOnly)
                         .and_then(|sdp| link.send(&session, Signal::Offer { sdp }))
                         .and_then(|()| session.gather(port, &link))
@@ -591,7 +609,7 @@ pub(super) async fn run(
                 Some(Command::Send { control, bytes }) => {
                     if let Some(session) = active.as_mut().filter(|s| s.authenticated) {
                         if let Err(error) = session.send(control, &bytes) {
-                            if control { sink.event(7, error.to_string().as_bytes()); }
+                            if control { sink.event(7, json!({"message":error.to_string()}).to_string().as_bytes()); }
                         }
                     }
                     Ok(())

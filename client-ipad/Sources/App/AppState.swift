@@ -62,6 +62,8 @@ struct SavedHost: Identifiable, Codable, Equatable {
     var thumbnailJpegB64: String?
     var cachedQuickApps: [QuickAppInfo]? = nil
 
+    var groupDeviceId: String? = nil
+
     var isIpv6: Bool { hostIp.contains(":") }
 
     var allCandidateEndpoints: [String] {
@@ -150,6 +152,11 @@ final class AppState: ObservableObject {
     @Published var activeHost: SavedHost?
     @Published var activeLaunchPanel: LaunchPanel = .desktop
 
+    @Published private(set) var groupConfiguration: StrataGroupConfiguration?
+    @Published private(set) var groupDevices: [StrataGroupDevice] = []
+    private var groupBridge: StrataCoreBridge?
+    private var groupGeneration = UUID()
+
     let clientId: String
     let clientName: String
     let platformName: String
@@ -177,12 +184,61 @@ final class AppState: ObservableObject {
            let decoded = try? JSONDecoder().decode(ClientPreferences.self, from: data) {
             self.preferences = decoded
         }
+        if let configuration = StrataGroupConfiguration.load() {
+            _ = openGroup(configuration, persist: false)
+        }
+    }
+
+    @discardableResult
+    func joinGroup(code: String, worker: String) -> Bool {
+        guard let code = StrataCoreBridge.validatedCode(code) else { return false }
+        return openGroup(.init(code: code, worker: worker.trimmingCharacters(in: .whitespacesAndNewlines)), persist: true)
+    }
+
+    private func openGroup(_ configuration: StrataGroupConfiguration, persist: Bool) -> Bool {
+        let generation = UUID()
+        guard let bridge = StrataCoreBridge(configuration: configuration, id: clientId, queue: .main, receive: { [weak self] message in
+            guard let self, self.groupGeneration == generation,
+                  case let .event(1, data) = message,
+                  let devices = try? JSONDecoder().decode([StrataGroupDevice].self, from: data) else { return }
+            self.groupDevices = devices
+        }) else { return false }
+        guard !persist || configuration.store() else { return false }
+        groupGeneration = generation
+        groupBridge = bridge
+        groupConfiguration = configuration
+        groupDevices = []
+        return true
+    }
+
+    func leaveGroup() -> Bool {
+        guard StrataGroupConfiguration.remove() else { return false }
+        groupGeneration = UUID()
+        groupBridge = nil
+        groupConfiguration = nil
+        groupDevices = []
+        return true
+    }
+
+    func launchGroupDevice(_ device: StrataGroupDevice) {
+        guard groupConfiguration != nil, device.online, device.allowDirect else { return }
+        var host = savedHosts.first { $0.id == device.id } ?? SavedHost(
+            id: device.id, deviceCode: device.deviceCode, name: device.hostName,
+            hostIp: "", mediaPort: 47990, gpuName: device.gpuName,
+            resolutionText: device.resolution
+        )
+        host.groupDeviceId = device.id
+        launchHost(host)
     }
 
     func launchHost(_ host: SavedHost, panel: LaunchPanel = .desktop) {
         StrataHaptics.light()
         activeLaunchPanel = panel
-        activeHost = host
+        var selected = host
+        if panel == .desktop, groupConfiguration != nil, selected.groupDeviceId == nil {
+            selected.groupDeviceId = groupDevices.first { $0.id == host.id && $0.online && $0.allowDirect }?.id
+        }
+        activeHost = selected
     }
 
     func upsertHost(_ host: SavedHost) {
