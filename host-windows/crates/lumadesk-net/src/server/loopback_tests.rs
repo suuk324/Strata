@@ -2475,3 +2475,47 @@ async fn run_impaired_loopback(
     }
     counts
 }
+
+#[tokio::test]
+async fn send_webrtc_datagram_skips_private_targets_when_relayed() {
+    let directory = TestDirectory::new();
+    let store = HostStateStore::load_or_create(directory.0.join("host.json"));
+    let server = HostServer::new(store);
+    let host_v4 = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let dual = DualUdpSocket::from_v4(host_v4);
+    *server.udp_socket_ref.lock().unwrap() = Some(dual);
+
+    let turn_server: SocketAddr = "162.159.0.1:443".parse().unwrap();
+    let relay_addr: SocketAddr = "198.51.100.20:50000".parse().unwrap();
+    server.turn_mgr.set_enabled(true);
+    server.turn_mgr.install_allocation(
+        turn_server,
+        relay_addr,
+        crate::turn::TurnIceCredentials {
+            turn_url: "turns:turn.cloudflare.com:443?transport=tcp".into(),
+            username: "u".into(),
+            credential: "p".into(),
+        },
+        "realm".into(),
+        "nonce".into(),
+        [0; 16],
+        600,
+    );
+
+    for blocked in [
+        "192.168.1.25:47990",
+        "10.0.0.8:47990",
+        "172.16.10.2:47990",
+        "127.0.0.1:47990",
+        "169.254.2.3:47990",
+        "[fe80::1]:47990",
+        "[fd00::1]:47990",
+        "[2001:db8::1]:47990",
+    ] {
+        server
+            .send_webrtc_datagram(relay_addr, blocked.parse().unwrap(), b"stun-check")
+            .await
+            .unwrap();
+        assert!(server.turn_mgr.build_permission_packet(blocked.parse::<SocketAddr>().unwrap().ip()).is_none());
+    }
+}

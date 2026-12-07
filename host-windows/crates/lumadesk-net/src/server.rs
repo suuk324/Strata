@@ -548,6 +548,9 @@ impl HostServer {
         let socket = self.shared_udp_socket().context("media UDP socket unavailable")?;
         let relay = self.live_turn_relay_addr().and_then(|addr| addr.parse::<SocketAddr>().ok());
         if relay == Some(source) {
+            if !self.turn_mgr.allows_relay_target(target.ip()) {
+                return Ok(());
+            }
             if let Some((server, packet)) = self.turn_mgr.build_permission_packet(target.ip()) {
                 self.turn_mgr.send_relay(&socket, server, &packet).await?;
             }

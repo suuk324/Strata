@@ -206,6 +206,28 @@ pub struct TurnIceCredentials {
     pub credential: String,
 }
 
+/// Returns `true` only for globally routable unicast IPv4 addresses that public TURN relays (e.g. Cloudflare) can forward.
+pub fn is_turn_relayable_ip(ip: IpAddr) -> bool {
+    let v4 = match ip {
+        IpAddr::V4(v4) => v4,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4,
+            None => return false,
+        },
+    };
+    let oct = v4.octets();
+    !v4.is_private()
+        && !v4.is_loopback()
+        && !v4.is_link_local()
+        && !v4.is_unspecified()
+        && !v4.is_broadcast()
+        && !v4.is_multicast()
+        && oct[0] != 0
+        && oct[0] < 240
+        && !(oct[0] == 100 && (64..=127).contains(&oct[1]))
+        && !(oct[0] == 198 && (oct[1] == 18 || oct[1] == 19))
+}
+
 /// Parses `turn:host:port?transport=udp` or `host:port` into `(host, port)`.
 pub fn parse_turn_udp_host_port(url: &str) -> Result<(String, u16)> {
     let trimmed = url.trim();
@@ -738,5 +760,35 @@ mod tests {
         assert_eq!(u16::from_be_bytes([pkt[mi_offset + 2], pkt[mi_offset + 3]]), 20);
         let expected_mac = hmac_sha1(&ha1, &pkt[..mi_offset]);
         assert_eq!(&pkt[mi_offset + 4..], &expected_mac);
+    }
+
+    #[test]
+    fn turn_relayable_ip_filters_non_public_and_ipv6_targets() {
+        for blocked in [
+            "10.0.0.1",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.1.50",
+            "127.0.0.1",
+            "169.254.10.20",
+            "100.64.0.1",
+            "198.18.0.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "fe80::1",
+            "fc00::1",
+            "fd12:3456:789a::1",
+            "2001:db8::1",
+            "::ffff:192.168.1.5",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(!is_turn_relayable_ip(ip), "{blocked} must not be relayed via TURN");
+        }
+        for allowed in ["8.8.8.8", "203.0.113.5", "192.0.2.1", "::ffff:203.0.113.5"] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(is_turn_relayable_ip(ip), "{allowed} should be relayable via TURN");
+        }
     }
 }

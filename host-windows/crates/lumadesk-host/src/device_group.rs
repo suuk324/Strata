@@ -440,7 +440,9 @@ impl DeviceGroup {
                             }
                             let same_session = active.as_ref().is_some_and(|host| host.matches(&device_id, &session_id));
                             if same_session && matches!(signal, Signal::Close) {
-                                active.take();
+                                if let Some(host) = active.take() {
+                                    tracing::info!("WebRTC session closed by peer ({})", host.diagnostics_summary());
+                                }
                                 self.state.lock().unwrap().host_active = false;
                             } else if same_session {
                                 let host = active.as_mut().unwrap();
@@ -448,12 +450,30 @@ impl DeviceGroup {
                                     let _ = commands.try_send(encrypted_signal(&secret, &local, &device_id, &session_id, &reply)?);
                                 }
                             } else if let Signal::Offer { sdp } = signal {
+                                if let Some(prev) = active.as_ref() {
+                                    if should_replace_webrtc_session(prev, &device_id) {
+                                        tracing::info!(
+                                            "Replacing previous WebRTC session ({}) with new offer from {} ({})",
+                                            prev.diagnostics_summary(), device_id, session_id
+                                        );
+                                        active.take();
+                                        self.state.lock().unwrap().host_active = false;
+                                    }
+                                }
                                 let reply = if active.is_some() {
                                     Signal::Reject { message: "宿主已有 WebRTC 会话".into() }
                                 } else {
                                     match HostSession::new(&self.server, device_id.clone(), session_id.clone(), &sdp) {
-                                        Ok((session, response)) => { active = Some(session); self.state.lock().unwrap().host_active = true; response }
-                                        Err(error) => Signal::Reject { message: format!("无法建立 WebRTC 会话：{error}") },
+                                        Ok((session, response)) => {
+                                            tracing::info!("Accepted WebRTC offer from {} (session={})", device_id, session_id);
+                                            active = Some(session);
+                                            self.state.lock().unwrap().host_active = true;
+                                            response
+                                        }
+                                        Err(error) => {
+                                            tracing::warn!("Failed to start WebRTC session for {}: {error:#}", device_id);
+                                            Signal::Reject { message: format!("无法建立 WebRTC 会话：{error}") }
+                                        }
                                     }
                                 };
                                 let _ = commands.try_send(encrypted_signal(&secret, &local, &device_id, &session_id, &reply)?);
@@ -470,7 +490,7 @@ impl DeviceGroup {
                             }
                         }
                         Err(error) => {
-                            tracing::debug!("WebRTC host session ended: {error:#}");
+                            tracing::info!("WebRTC host session ended ({}): {error:#}", host.diagnostics_summary());
                             let signal = Signal::Reject { message: error.to_string() };
                             if let Ok(command) = encrypted_signal(&secret, &local, &host.remote, &host.id, &signal) {
                                 let _ = commands.try_send(command);
@@ -490,6 +510,10 @@ impl DeviceGroup {
         hub_task.abort();
         Ok(())
     }
+}
+
+fn should_replace_webrtc_session(prev: &HostSession, new_remote: &str) -> bool {
+    !prev.is_authenticated() || prev.remote == new_remote
 }
 
 fn encrypted_signal(
@@ -631,5 +655,38 @@ mod tests {
             session: "different",
         };
         assert!(secret.open::<Signal>(&wrong, &ciphertext).is_err());
+    }
+
+    #[test]
+    fn same_device_or_unauthenticated_webrtc_offer_replaces_active_session() {
+        let directory = std::env::temp_dir().join(format!("strata-offer-replace-{}", Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("host_config.json");
+        let store = HostStateStore::load_or_create(&path);
+        let server = Arc::new(HostServer::new(store));
+
+        let mut peer_a = strata_core::rtc::Peer::new(Instant::now(), false);
+        let offer_a = peer_a.offer(strata_core::rtc::Direction::RecvOnly).unwrap();
+        let (mut host, answer) =
+            HostSession::new(&server, "device-a".into(), "sess-1".into(), &offer_a).unwrap();
+        assert!(matches!(answer, Signal::Answer { .. }));
+        assert!(!host.is_authenticated());
+        // Unauthenticated session is replaced even when a different device sends an offer.
+        assert!(should_replace_webrtc_session(&host, "device-b"));
+
+        // Once authenticated for device-a, only device-a may replace it; device-b must be rejected.
+        host.mark_authenticated_for_test();
+        assert!(should_replace_webrtc_session(&host, "device-a"));
+        assert!(!should_replace_webrtc_session(&host, "device-b"));
+
+        let mut peer_a2 = strata_core::rtc::Peer::new(Instant::now(), false);
+        let offer_a2 = peer_a2.offer(strata_core::rtc::Direction::RecvOnly).unwrap();
+        let (replacement, answer2) =
+            HostSession::new(&server, "device-a".into(), "sess-2".into(), &offer_a2).unwrap();
+        assert!(matches!(answer2, Signal::Answer { .. }));
+        assert_eq!(replacement.id, "sess-2");
+
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
     }
 }

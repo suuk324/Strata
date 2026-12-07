@@ -47,6 +47,9 @@ impl Relay {
     }
 
     pub fn send(&self, peer: SocketAddr, data: &[u8]) {
+        if !is_turn_relayable_ip(peer.ip()) {
+            return;
+        }
         let _ = self.outbound.try_send((peer, data.to_vec()));
     }
 }
@@ -169,7 +172,8 @@ async fn relay(
         }
     };
     let send = async {
-        let interval = Duration::from_secs(u64::from(lifetime).div_ceil(2).clamp(1, 120));
+        // Keepalive every <=90s to avoid Cloudflare TURN-TLS443 ~2-minute idle early eof.
+        let interval = Duration::from_secs(u64::from(lifetime).div_ceil(2).clamp(1, 90));
         let mut refresh =
             tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
         let mut permissions: HashMap<IpAddr, Instant> = HashMap::new();
@@ -180,6 +184,9 @@ async fn relay(
                 }
                 packet = outbound.recv() => {
                     let Some((peer, data)) = packet else { return Ok(()); };
+                    if !is_turn_relayable_ip(peer.ip()) {
+                        continue;
+                    }
                     let now = Instant::now();
                     if permissions.get(&peer.ip()).is_none_or(|expiry| *expiry <= now) {
                         writer.write_all(&build_create_permission_request(&new_tx_id(), peer.ip(), &auth.auth())).await?;
@@ -191,4 +198,37 @@ async fn relay(
         }
     };
     tokio::select! { result = receive => result, result = send => result }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn client_relay_filters_non_relayable_targets() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let test_relay = Relay {
+            address: Some("198.51.100.10:50000".parse().unwrap()),
+            outbound: tx,
+            incoming: mpsc::channel(1).1,
+            task: tokio::spawn(async {}),
+        };
+        for blocked in [
+            "192.168.1.20:47990",
+            "10.0.0.5:47990",
+            "172.16.8.9:47990",
+            "127.0.0.1:47990",
+            "169.254.1.2:47990",
+            "[fe80::1]:47990",
+            "[fd00::1]:47990",
+            "[2001:db8::1]:47990",
+        ] {
+            test_relay.send(blocked.parse().unwrap(), b"blocked");
+        }
+        test_relay.send("203.0.113.42:47990".parse().unwrap(), b"public");
+        let (peer, data) = rx.recv().await.unwrap();
+        assert_eq!(peer, "203.0.113.42:47990".parse::<SocketAddr>().unwrap());
+        assert_eq!(data, b"public");
+        assert!(rx.try_recv().is_err());
+    }
 }

@@ -26,6 +26,7 @@ pub use lumadesk_proto::turn::*;
 pub(crate) type StreamFrames = tokio::sync::mpsc::Sender<(SocketAddr, Vec<u8>)>;
 const STREAM_VIDEO_CAPACITY: usize = 64;
 const STREAM_WRITE_STALL: Duration = Duration::from_secs(10);
+const STREAM_REFRESH_INTERVAL: Duration = Duration::from_secs(90);
 
 struct StreamSender {
     high_tx: mpsc::UnboundedSender<Vec<u8>>,
@@ -609,6 +610,7 @@ struct LiveAllocation {
     nonce: String,
     ha1: [u8; 16],
     expires_at: Instant,
+    last_refresh_at: Instant,
     next_channel: u16,
     next_keepalive_bind: Instant,
     peer_to_chan: HashMap<SocketAddr, (u16, bool)>, // (channel_num, bound_confirmed)
@@ -779,14 +781,18 @@ impl TurnRelayManager {
     }
 
     fn build_keepalive_packets(&self, refresh: bool) -> Vec<RelayPacket> {
+        self.build_keepalive_packets_at(refresh, Instant::now())
+    }
+
+    fn build_keepalive_packets_at(&self, refresh: bool, now: Instant) -> Vec<RelayPacket> {
         let mut g = self.inner.lock().unwrap();
         let Some(a) = g.as_mut() else { return Vec::new() };
         let retries: Vec<_> = a.pending.iter_mut()
             .filter_map(|(&request, (tx, sent))| {
-                if sent.elapsed() < Duration::from_secs(2) {
+                if now.saturating_duration_since(*sent) < Duration::from_secs(2) {
                     return None;
                 }
-                *sent = Instant::now();
+                *sent = now;
                 Some((request, *tx))
             })
             .collect();
@@ -795,15 +801,18 @@ impl TurnRelayManager {
             .collect();
         let mut requests = Vec::new();
         requests.extend(a.permitted_ips.iter()
-            .filter(|(_, confirmed)| confirmed.elapsed() >= Duration::from_secs(180))
+            .filter(|(_, confirmed)| now.saturating_duration_since(**confirmed) >= Duration::from_secs(180))
             .map(|(&ip, _)| RelayRequest::Permission(ip))
             .filter(|request| !a.pending.contains_key(request)));
-        if a.next_keepalive_bind.elapsed() >= Duration::from_secs(420) {
-            a.next_keepalive_bind = Instant::now();
+        if now.saturating_duration_since(a.next_keepalive_bind) >= Duration::from_secs(420) {
+            a.next_keepalive_bind = now;
             requests.extend(a.peer_to_chan.keys().copied().map(RelayRequest::Bind)
                 .filter(|request| !a.pending.contains_key(request)));
         }
-        if refresh && !a.pending.contains_key(&RelayRequest::Refresh) {
+        let stream_refresh_due = a.stream.is_some()
+            && now.saturating_duration_since(a.last_refresh_at) >= STREAM_REFRESH_INTERVAL;
+        if (refresh || stream_refresh_due) && !a.pending.contains_key(&RelayRequest::Refresh) {
+            a.last_refresh_at = now;
             requests.push(RelayRequest::Refresh);
         }
         packets.extend(requests.into_iter().map(|request| a.send_request(request)));
@@ -845,17 +854,30 @@ impl TurnRelayManager {
                 }
             }
             (RelayRequest::Refresh, TurnMessage::RefreshSuccess { lifetime_secs, .. }) => {
-                a.expires_at = Instant::now() + Duration::from_secs(lifetime_secs as u64);
+                let now = Instant::now();
+                a.expires_at = now + Duration::from_secs(lifetime_secs as u64);
+                a.last_refresh_at = now;
             }
             (_, TurnMessage::ErrorResponse { code: 438, nonce: Some(nonce), .. }) => {
                 a.nonce = nonce;
                 let pending: Vec<_> = a.pending.keys().copied().collect();
                 return (false, pending.into_iter().map(|request| a.send_request(request)).collect());
             }
-            (_, TurnMessage::ErrorResponse { code: 401 | 437, .. }) => {
+            (RelayRequest::Refresh, TurnMessage::ErrorResponse { code: 401 | 437, .. }) => {
                 *g = None;
                 self.allocation_changed.send_replace(());
                 return (true, Vec::new());
+            }
+            (RelayRequest::Permission(ip), TurnMessage::ErrorResponse { code, reason, .. }) => {
+                warn!("TURN CreatePermission failed for {ip} ({code} {reason}); preserving allocation");
+            }
+            (RelayRequest::Bind(peer), TurnMessage::ErrorResponse { code, reason, .. }) => {
+                warn!("TURN ChannelBind failed for {peer} ({code} {reason}); preserving allocation");
+                if code == 440 {
+                    if let Some((ch, _)) = a.peer_to_chan.remove(&peer) {
+                        a.chan_to_peer.remove(&ch);
+                    }
+                }
             }
             _ => {}
         }
@@ -888,6 +910,7 @@ impl TurnRelayManager {
         stream: Option<StreamSender>, transport: &'static str,
     ) {
         let mut g = self.inner.lock().unwrap();
+        let now = Instant::now();
         *g = Some(LiveAllocation {
             server_addr: canonical_socket_addr(server_addr),
             relayed_addr: canonical_socket_addr(relayed_addr),
@@ -895,18 +918,35 @@ impl TurnRelayManager {
             realm,
             nonce,
             ha1,
-            expires_at: Instant::now() + Duration::from_secs(lifetime_secs.max(60) as u64),
+            expires_at: now + Duration::from_secs(lifetime_secs.max(60) as u64),
+            last_refresh_at: now,
             next_channel: 0x4000,
-            next_keepalive_bind: Instant::now(),
+            next_keepalive_bind: now,
             peer_to_chan: HashMap::new(),
             chan_to_peer: HashMap::new(),
             permitted_ips: HashMap::new(),
             pending: HashMap::new(),
-            ice_issued_at: Instant::now(),
+            ice_issued_at: now,
             stream,
             transport,
         });
         self.allocation_changed.send_replace(());
+    }
+
+    fn permits_target(server_addr: SocketAddr, ip: IpAddr) -> bool {
+        let ip = match ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+            v4 => v4,
+        };
+        is_turn_relayable_ip(ip) || (server_addr.ip().is_loopback() && ip.is_loopback())
+    }
+
+    pub fn allows_relay_target(&self, peer_ip: IpAddr) -> bool {
+        let g = self.inner.lock().unwrap();
+        let Some(a) = g.as_ref().filter(|a| self.is_enabled() && a.is_live()) else {
+            return false;
+        };
+        Self::permits_target(a.server_addr, peer_ip)
     }
 
     /// Builds a `Refresh` packet if an active allocation exists.
@@ -932,6 +972,9 @@ impl TurnRelayManager {
         }
         let mut g = self.inner.lock().unwrap();
         let a = g.as_mut()?;
+        if !Self::permits_target(a.server_addr, peer_ip) {
+            return None;
+        }
         if let Some(ts) = a.permitted_ips.get(&peer_ip) {
             if ts.elapsed() < Duration::from_secs(180) {
                 return None;
@@ -950,6 +993,9 @@ impl TurnRelayManager {
         let peer_addr = canonical_socket_addr(raw_peer);
         let mut g = self.inner.lock().unwrap();
         let a = g.as_mut()?;
+        if !Self::permits_target(a.server_addr, peer_addr.ip()) {
+            return None;
+        }
         let request = RelayRequest::Bind(peer_addr);
         if a.pending.contains_key(&request) {
             return None;
@@ -999,6 +1045,9 @@ impl TurnRelayManager {
         let peer_addr = canonical_socket_addr(raw_peer);
         let g = self.inner.lock().unwrap();
         let a = g.as_ref()?;
+        if !Self::permits_target(a.server_addr, peer_addr.ip()) {
+            return None;
+        }
         let &(ch, bound) = a.peer_to_chan.get(&peer_addr)?;
         if bound {
             Some((a.server_addr, wrap_channel_data(ch, payload)))
@@ -1218,6 +1267,10 @@ async fn install_cloudflare_stream(
         let attempt = async {
             let tcp = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect((host.as_str(), port))).await??;
             tcp.set_nodelay(true)?;
+            let keepalive = socket2::TcpKeepalive::new()
+                .with_time(Duration::from_secs(30))
+                .with_interval(Duration::from_secs(10));
+            let _ = socket2::SockRef::from(&tcp).set_tcp_keepalive(&keepalive);
             let server = canonical_socket_addr(tcp.peer_addr()?);
             let mut io: Box<dyn TurnStream> = if tls {
                 let connector = tokio_native_tls::TlsConnector::from(native_tls::TlsConnector::new()?);
@@ -1258,6 +1311,49 @@ const UDP_FAILURE_MEMORY: Duration = Duration::from_secs(30 * 60);
 
 fn prefer_tls_turn(until: Option<Instant>, now: Instant) -> bool {
     until.is_some_and(|until| now < until)
+}
+
+fn remember_tls_after_437(until: &mut Option<Instant>, now: Instant, stream_installed: bool) {
+    if stream_installed {
+        *until = Some(now + UDP_FAILURE_MEMORY);
+    }
+}
+
+enum StreamFallbackOutcome {
+    Installed,
+    Unavailable,
+    RelayChanged,
+    Shutdown(Option<std::sync::mpsc::Sender<bool>>),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_cloudflare_stream_fallback(
+    ice: TurnIceCredentials,
+    turn_mgr: &TurnRelayManager,
+    stream_frames: &StreamFrames,
+    shutdown_rx: &mut tokio::sync::mpsc::Receiver<std::sync::mpsc::Sender<bool>>,
+    relay_enabled: &mut tokio::sync::watch::Receiver<bool>,
+    prefer_tls_turn_until: &mut Option<Instant>,
+    refresh_timer: &mut tokio::time::Interval,
+    remember_tls: bool,
+    reason: &str,
+) -> StreamFallbackOutcome {
+    let fallback = tokio::select! {
+        request = shutdown_rx.recv() => return StreamFallbackOutcome::Shutdown(request),
+        _ = relay_enabled.changed() => return StreamFallbackOutcome::RelayChanged,
+        result = install_cloudflare_stream(ice, turn_mgr, stream_frames.clone()) => result,
+    };
+    match fallback {
+        Ok(()) => {
+            remember_tls_after_437(prefer_tls_turn_until, Instant::now(), remember_tls);
+            refresh_timer.reset();
+            StreamFallbackOutcome::Installed
+        }
+        Err(error) => {
+            warn!("BYOR TURN stream fallback ({reason}) unavailable: {error:#}");
+            StreamFallbackOutcome::Unavailable
+        }
+    }
 }
 
 /// Spawns the shared-socket BYOR TURN lifecycle manager:
@@ -1388,16 +1484,23 @@ pub(crate) fn spawn_turn_relay_daemon(
             if matches!(spec, TurnProviderSpec::Cloudflare { .. })
                 && prefer_tls_turn(prefer_tls_turn_until, Instant::now())
             {
-                let fallback = tokio::select! {
-                    request = shutdown_rx.recv() => break 'relay request,
-                    _ = relay_enabled.changed() => continue 'relay,
-                    result = install_cloudflare_stream(ice, &turn_mgr, stream_frames.clone()) => result,
-                };
-                match fallback {
-                    Ok(()) => refresh_timer.reset(),
-                    Err(error) => warn!("BYOR TURN stream fallback unavailable: {error:#}"),
+                match try_cloudflare_stream_fallback(
+                    ice,
+                    &turn_mgr,
+                    &stream_frames,
+                    &mut shutdown_rx,
+                    &mut relay_enabled,
+                    &mut prefer_tls_turn_until,
+                    &mut refresh_timer,
+                    false,
+                    "prefer_tls",
+                )
+                .await
+                {
+                    StreamFallbackOutcome::Shutdown(req) => break 'relay req,
+                    StreamFallbackOutcome::RelayChanged => continue 'relay,
+                    StreamFallbackOutcome::Installed | StreamFallbackOutcome::Unavailable => continue,
                 }
-                continue;
             }
 
             let Ok(server_addr) = resolve_turn_server_addr(&ice.turn_url) else {
@@ -1424,14 +1527,22 @@ pub(crate) fn spawn_turn_relay_daemon(
                         if matches!(failure, Ok(None)) {
                             prefer_tls_turn_until = Some(Instant::now() + UDP_FAILURE_MEMORY);
                         }
-                        let fallback = tokio::select! {
-                            request = shutdown_rx.recv() => break 'relay request,
-                            _ = relay_enabled.changed() => continue 'relay,
-                            result = install_cloudflare_stream(ice, &turn_mgr, stream_frames.clone()) => result,
-                        };
-                        match fallback {
-                            Ok(()) => refresh_timer.reset(),
-                            Err(error) => warn!("BYOR TURN stream fallback unavailable: {error:#}"),
+                        match try_cloudflare_stream_fallback(
+                            ice,
+                            &turn_mgr,
+                            &stream_frames,
+                            &mut shutdown_rx,
+                            &mut relay_enabled,
+                            &mut prefer_tls_turn_until,
+                            &mut refresh_timer,
+                            false,
+                            "udp_step1_timeout",
+                        )
+                        .await
+                        {
+                            StreamFallbackOutcome::Shutdown(req) => break 'relay req,
+                            StreamFallbackOutcome::RelayChanged => continue 'relay,
+                            StreamFallbackOutcome::Installed | StreamFallbackOutcome::Unavailable => {}
                         }
                     }
                     continue;
@@ -1464,7 +1575,27 @@ pub(crate) fn spawn_turn_relay_daemon(
                     ..
                 } => (r, n),
                 TurnMessage::ErrorResponse { code: 437, .. } => {
-                    warn!("TURN Allocate conflict (437); waiting before retrying the shared port");
+                    warn!("TURN Allocate conflict (437) on shared UDP port; trying stream fallback");
+                    if matches!(spec, TurnProviderSpec::Cloudflare { .. }) {
+                        match try_cloudflare_stream_fallback(
+                            ice,
+                            &turn_mgr,
+                            &stream_frames,
+                            &mut shutdown_rx,
+                            &mut relay_enabled,
+                            &mut prefer_tls_turn_until,
+                            &mut refresh_timer,
+                            true,
+                            "437_step1",
+                        )
+                        .await
+                        {
+                            StreamFallbackOutcome::Shutdown(req) => break 'relay req,
+                            StreamFallbackOutcome::RelayChanged => continue 'relay,
+                            StreamFallbackOutcome::Installed => continue,
+                            StreamFallbackOutcome::Unavailable => {}
+                        }
+                    }
                     next_attempt = Instant::now() + conflict_backoff;
                     allocation_conflict = Some((server_addr, next_attempt));
                     continue;
@@ -1508,9 +1639,33 @@ pub(crate) fn spawn_turn_relay_daemon(
                     );
                 }
                 Ok(Some(TurnMessage::ErrorResponse { code: 437, .. })) => {
-                    warn!("TURN Allocate conflict (437); waiting before retrying the shared port");
-                    next_attempt = Instant::now() + conflict_backoff;
-                    allocation_conflict = Some((server_addr, next_attempt));
+                    warn!("TURN Allocate auth conflict (437) on shared UDP port; trying stream fallback");
+                    if matches!(spec, TurnProviderSpec::Cloudflare { .. }) {
+                        match try_cloudflare_stream_fallback(
+                            ice,
+                            &turn_mgr,
+                            &stream_frames,
+                            &mut shutdown_rx,
+                            &mut relay_enabled,
+                            &mut prefer_tls_turn_until,
+                            &mut refresh_timer,
+                            true,
+                            "437_auth",
+                        )
+                        .await
+                        {
+                            StreamFallbackOutcome::Shutdown(req) => break 'relay req,
+                            StreamFallbackOutcome::RelayChanged => continue 'relay,
+                            StreamFallbackOutcome::Installed => {}
+                            StreamFallbackOutcome::Unavailable => {
+                                next_attempt = Instant::now() + conflict_backoff;
+                                allocation_conflict = Some((server_addr, next_attempt));
+                            }
+                        }
+                    } else {
+                        next_attempt = Instant::now() + conflict_backoff;
+                        allocation_conflict = Some((server_addr, next_attempt));
+                    }
                 }
                 Ok(Some(TurnMessage::ErrorResponse { code, .. })) => {
                     warn!("BYOR TURN Allocate auth failed ({code})");
@@ -1526,14 +1681,22 @@ pub(crate) fn spawn_turn_relay_daemon(
                         if matches!(failure, Ok(None)) {
                             prefer_tls_turn_until = Some(Instant::now() + UDP_FAILURE_MEMORY);
                         }
-                        let fallback = tokio::select! {
-                            request = shutdown_rx.recv() => break 'relay request,
-                            _ = relay_enabled.changed() => continue 'relay,
-                            result = install_cloudflare_stream(ice, &turn_mgr, stream_frames.clone()) => result,
-                        };
-                        match fallback {
-                            Ok(()) => refresh_timer.reset(),
-                            Err(error) => warn!("BYOR TURN stream fallback unavailable: {error:#}"),
+                        match try_cloudflare_stream_fallback(
+                            ice,
+                            &turn_mgr,
+                            &stream_frames,
+                            &mut shutdown_rx,
+                            &mut relay_enabled,
+                            &mut prefer_tls_turn_until,
+                            &mut refresh_timer,
+                            false,
+                            "udp_auth_timeout",
+                        )
+                        .await
+                        {
+                            StreamFallbackOutcome::Shutdown(req) => break 'relay req,
+                            StreamFallbackOutcome::RelayChanged => continue 'relay,
+                            StreamFallbackOutcome::Installed | StreamFallbackOutcome::Unavailable => {}
                         }
                     }
                 }
@@ -1969,5 +2132,155 @@ mod tests {
         let (p2, c2) = extract_turn_tcp_frame(&combined[c1..]).unwrap();
         assert_eq!(p2, req);
         assert_eq!(c1 + c2, combined.len());
+    }
+
+    #[test]
+    fn turn_filters_private_loopback_link_local_and_ipv6_targets() {
+        let manager = TurnRelayManager::new();
+        let server = "162.159.0.1:443".parse().unwrap();
+        manager.install_allocation(
+            server,
+            "198.51.100.10:50000".parse().unwrap(),
+            TurnIceCredentials {
+                turn_url: "turns:turn.cloudflare.com:443?transport=tcp".into(),
+                username: "test".into(),
+                credential: "secret".into(),
+            },
+            "realm".into(),
+            "nonce".into(),
+            [0; 16],
+            600,
+        );
+        for blocked in [
+            "10.0.0.5:47990",
+            "172.16.0.5:47990",
+            "192.168.1.50:47990",
+            "127.0.0.1:47990",
+            "169.254.1.2:47990",
+            "[fe80::1]:47990",
+            "[fd00::1]:47990",
+            "[2001:db8::1]:47990",
+        ] {
+            let addr: SocketAddr = blocked.parse().unwrap();
+            assert!(!manager.allows_relay_target(addr.ip()), "must reject {blocked}");
+            assert!(manager.build_permission_packet(addr.ip()).is_none());
+            assert!(manager.register_relayed_peer(addr).is_none());
+            assert!(manager.wrap_outbound_if_relayed(addr, b"data").is_none());
+        }
+        let public_peer: SocketAddr = "203.0.113.5:47990".parse().unwrap();
+        assert!(manager.allows_relay_target(public_peer.ip()));
+        assert!(manager.build_permission_packet(public_peer.ip()).is_some());
+        assert!(manager.register_relayed_peer(public_peer).is_some());
+        assert!(manager.wrap_outbound_if_relayed(public_peer, b"data").is_some());
+    }
+
+    #[test]
+    fn single_target_permission_or_bind_error_preserves_main_allocation() {
+        let (manager, server) = live_relay();
+        let peer: SocketAddr = "203.0.113.20:47990".parse().unwrap();
+        let other: SocketAddr = "203.0.113.21:47990".parse().unwrap();
+
+        let (_, perm_pkt) = manager.build_permission_packet(peer.ip()).unwrap();
+        let perm_tx: [u8; 12] = perm_pkt[8..20].try_into().unwrap();
+        let (invalidated, retry) = manager.handle_response(
+            server,
+            TurnMessage::ErrorResponse {
+                msg_type: MSG_CREATE_PERM_ERR,
+                tx_id: perm_tx,
+                code: 403,
+                reason: "rejected".into(),
+                realm: None,
+                nonce: None,
+            },
+        );
+        assert!(!invalidated, "CreatePermission 403 must not destroy allocation");
+        assert!(retry.is_empty());
+        assert!(manager.is_active());
+
+        for code in [440, 437, 401] {
+            let (_, retry_pkt) = manager.build_permission_packet(other.ip()).unwrap();
+            let tx_id: [u8; 12] = retry_pkt[8..20].try_into().unwrap();
+            let (invalidated, retry) = manager.handle_response(
+                server,
+                TurnMessage::ErrorResponse {
+                    msg_type: MSG_CREATE_PERM_ERR,
+                    tx_id,
+                    code,
+                    reason: "rejected".into(),
+                    realm: None,
+                    nonce: None,
+                },
+            );
+            assert!(!invalidated, "CreatePermission {code} must not destroy allocation");
+            assert!(retry.is_empty());
+            assert!(manager.is_active());
+        }
+        {
+            let guard = manager.inner.lock().unwrap();
+            let alloc = guard.as_ref().unwrap();
+            assert!(!alloc.pending.contains_key(&RelayRequest::Permission(peer.ip())));
+            assert!(!alloc.pending.contains_key(&RelayRequest::Permission(other.ip())));
+        }
+
+        for code in [403, 440, 437] {
+            let (_, bind_pkt) = manager.register_relayed_peer(peer).unwrap();
+            let bind_tx: [u8; 12] = bind_pkt[8..20].try_into().unwrap();
+            let (invalidated, _) = manager.handle_response(
+                server,
+                TurnMessage::ErrorResponse {
+                    msg_type: MSG_CHANNEL_BIND_ERR,
+                    tx_id: bind_tx,
+                    code,
+                    reason: "rejected".into(),
+                    realm: None,
+                    nonce: None,
+                },
+            );
+            assert!(!invalidated, "ChannelBind {code} must not destroy allocation");
+            assert!(manager.is_active());
+            let guard = manager.inner.lock().unwrap();
+            assert!(!guard.as_ref().unwrap().pending.contains_key(&RelayRequest::Bind(peer)));
+        }
+    }
+
+    #[test]
+    fn udp_437_fallback_remembers_prefer_tls_turn_until() {
+        let now = Instant::now();
+        let mut until = None;
+        remember_tls_after_437(&mut until, now, false);
+        assert!(!prefer_tls_turn(until, now + Duration::from_secs(1)));
+
+        remember_tls_after_437(&mut until, now, true);
+        assert!(prefer_tls_turn(until, now + Duration::from_secs(2)));
+        assert!(prefer_tls_turn(until, now + Duration::from_secs(29 * 60)));
+        assert!(!prefer_tls_turn(until, now + UDP_FAILURE_MEMORY));
+    }
+
+    #[test]
+    fn stream_allocation_emits_keepalive_refresh_at_90_seconds() {
+        let manager = TurnRelayManager::new();
+        let server = "162.159.0.1:443".parse().unwrap();
+        let (high_tx, _high_rx) = mpsc::unbounded_channel();
+        let (video_tx, _video_rx) = mpsc::channel(1);
+        manager.install_with_transport(
+            server,
+            "198.51.100.10:50000".parse().unwrap(),
+            TurnIceCredentials {
+                turn_url: "turns:turn.cloudflare.com:443?transport=tcp".into(),
+                username: "test".into(),
+                credential: "secret".into(),
+            },
+            "realm".into(),
+            "nonce".into(),
+            [0; 16],
+            600,
+            Some(StreamSender { high_tx, video_tx }),
+            "TURN-TLS443",
+        );
+        let start = manager.inner.lock().unwrap().as_ref().unwrap().last_refresh_at;
+        assert!(manager.build_keepalive_packets_at(false, start + Duration::from_secs(89)).is_empty());
+        let packets = manager.build_keepalive_packets_at(false, start + Duration::from_secs(90));
+        assert_eq!(packets.len(), 1);
+        assert_eq!(&packets[0].1[..2], &MSG_REFRESH_REQ.to_be_bytes());
     }
 }

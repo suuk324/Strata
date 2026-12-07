@@ -41,6 +41,8 @@ pub struct HostSession {
     next_gather: Instant,
     bitrate_limit: u32,
     estimate_kbps: Option<u32>,
+    remote_candidates_count: usize,
+    selected_route: Option<(CandidateKind, CandidateKind)>,
 }
 
 #[derive(Deserialize)]
@@ -121,14 +123,47 @@ impl HostSession {
             next_gather: now,
             bitrate_limit: settings.default_bitrate_kbps,
             estimate_kbps: None,
+            remote_candidates_count: 0,
+            selected_route: None,
         };
         host.gather(server, now);
         let answer = host.peer.answer(offer)?;
+        tracing::info!(
+            "WebRTC session initialized (session={}, remote={}, local_candidates={})",
+            host.id,
+            host.remote,
+            host.candidates.len()
+        );
         Ok((host, Signal::Answer { sdp: answer }))
     }
 
     pub fn matches(&self, peer: &str, session: &str) -> bool {
         self.remote == peer && self.id == session
+    }
+
+    pub fn is_authenticated(&self) -> bool {
+        self.authenticated
+    }
+
+    #[cfg(test)]
+    pub fn mark_authenticated_for_test(&mut self) {
+        self.authenticated = true;
+    }
+
+    pub fn diagnostics_summary(&self) -> String {
+        let route = match self.selected_route {
+            Some((local, remote)) => format!("{local:?}->{remote:?}"),
+            None => "none".into(),
+        };
+        format!(
+            "session={}, remote={}, dtls={}, auth={}, remote_candidates={}, route={}",
+            self.id,
+            self.remote,
+            self.connected,
+            self.authenticated,
+            self.remote_candidates_count,
+            route
+        )
     }
 
     pub fn signal(&mut self, message: Signal) -> Result<Option<Signal>> {
@@ -142,6 +177,14 @@ impl HostSession {
                     if let Some(ufrag) = username_fragment {
                         candidate.set_ufrag(&ufrag);
                     }
+                    self.remote_candidates_count += 1;
+                    tracing::info!(
+                        "WebRTC remote candidate #{} injected (session={}, kind={:?}, addr={})",
+                        self.remote_candidates_count,
+                        self.id,
+                        candidate.kind(),
+                        candidate.addr()
+                    );
                     self.peer.add_remote(candidate);
                 }
             }
@@ -149,6 +192,8 @@ impl HostSession {
                 let sdp = self.peer.answer(&sdp)?;
                 self.next_gather = Instant::now();
                 self.candidates.clear();
+                self.selected_route = None;
+                tracing::info!("WebRTC ICE restart accepted (session={}, remote={})", self.id, self.remote);
                 return Ok(Some(Signal::Answer { sdp }));
             }
             _ => {}
@@ -208,13 +253,13 @@ impl HostSession {
                 }
             }
         }
-        if let (Some(base), Some(relay)) = (
-            self.base_v4.or(self.base_v6),
-            server
-                .live_turn_relay_addr()
-                .and_then(|addr| addr.parse().ok()),
-        ) {
-            found.extend(sockets.relayed(base.ip(), relay));
+        if let Some(relay) = server
+            .live_turn_relay_addr()
+            .and_then(|addr| addr.parse::<SocketAddr>().ok())
+        {
+            if let Some(base) = if relay.is_ipv4() { self.base_v4 } else { self.base_v6 } {
+                found.extend(sockets.relayed(base.ip(), relay));
+            }
         }
         let mut signals = Vec::new();
         for candidate in found {
@@ -334,20 +379,40 @@ impl HostSession {
                     CandidateKind::PeerReflexive => "prflx",
                     CandidateKind::Relayed => "relay",
                 };
+                if self.selected_route != Some((route.local, route.remote)) {
+                    self.selected_route = Some((route.local, route.remote));
+                    tracing::info!(
+                        "WebRTC ICE selected pair: local={}, remote={}, rtt_ms={:?} (session={})",
+                        describe(route.local),
+                        describe(route.remote),
+                        route.rtt.map(|rtt| rtt.as_millis() as u64),
+                        self.id
+                    );
+                }
                 let _ = self.send_control(json!({"type":"route","local":describe(route.local),
                     "remote":describe(route.remote),"rtt_ms":route.rtt.map(|rtt| rtt.as_millis() as u64)}));
             }
         }
         match event {
-            Event::Connected => self.connected = true,
+            Event::Connected => {
+                self.connected = true;
+                tracing::info!(
+                    "WebRTC DTLS connected (session={}, remote={}, remote_candidates={})",
+                    self.id,
+                    self.remote,
+                    self.remote_candidates_count
+                );
+            }
             Event::IceConnectionStateChange(state) if state.is_disconnected() => {
                 self.disconnected_since = Some(Instant::now());
+                tracing::warn!("WebRTC ICE disconnected, waiting for recovery (session={})", self.id);
                 if let Some(capture) = &self.capture {
                     capture.command(CaptureCommand::Release);
                 }
             }
             Event::IceConnectionStateChange(state) if state.is_connected() => {
-                self.disconnected_since = None
+                self.disconnected_since = None;
+                tracing::info!("WebRTC ICE connected/recovered (session={})", self.id);
             }
             Event::MediaAdded(media) => {
                 self.media.insert(media.kind, media.mid);
@@ -419,6 +484,13 @@ impl HostSession {
             self.send_control(json!({"type":"authenticated","proof":URL_SAFE_NO_PAD.encode(secret.proof(local, &self.remote, &self.id, &self.challenge))}))?;
             self.capture = Some(CaptureWorker::start(server.clone(), codec)?);
             self.authenticated = true;
+            tracing::info!(
+                "WebRTC group authentication succeeded (session={}, remote={}, codec={:?}, remote_candidates={})",
+                self.id,
+                self.remote,
+                codec,
+                self.remote_candidates_count
+            );
             return Ok(());
         }
         match command {
