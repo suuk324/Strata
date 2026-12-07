@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use lumadesk_proto::arq::{ArqPacket, ArqStreamEngine, STREAM_CONTROL, STREAM_FILE};
+use lumadesk_proto::arq::{ArqPacket, ArqStreamEngine, STREAM_CONTROL, STREAM_FILE, STREAM_TERMINAL};
 use lumadesk_proto::control::{
     decode_control_payload, encode_control_payload, ClientHello, ControlMsgType, ServerHello,
 };
@@ -30,6 +30,7 @@ pub struct TestUdpClient {
     rx_buffer: Vec<u8>,
     arq: ArqStreamEngine,
     arq_file: ArqStreamEngine,
+    arq_terminal: ArqStreamEngine,
     received: VecDeque<(u8, ControlMsgType, Vec<u8>)>,
     c2s_ctrl_seq: u64,
     pub c2s_ping_seq: u64,
@@ -108,6 +109,7 @@ impl TestUdpClient {
             rx_buffer: buf,
             arq: ArqStreamEngine::new(STREAM_CONTROL),
             arq_file: ArqStreamEngine::new(STREAM_FILE),
+            arq_terminal: ArqStreamEngine::new(STREAM_TERMINAL),
             received: VecDeque::new(),
             c2s_ctrl_seq: 1,
             c2s_ping_seq: 1,
@@ -137,6 +139,7 @@ impl TestUdpClient {
             .poll_transmit(now)
             .into_iter()
             .chain(self.arq_file.poll_transmit(now))
+            .chain(self.arq_terminal.poll_transmit(now))
         {
             let seq = self.c2s_ctrl_seq;
             self.c2s_ctrl_seq += 1;
@@ -155,6 +158,18 @@ impl TestUdpClient {
 
     pub async fn recv_control(&mut self) -> (ControlMsgType, Vec<u8>) {
         self.recv_stream(STREAM_CONTROL).await
+    }
+
+    #[allow(dead_code)]
+    pub async fn send_terminal<T: serde::Serialize>(&mut self, msg_type: ControlMsgType, body: &T) {
+        let payload = encode_control_payload(msg_type, body).unwrap();
+        self.arq_terminal.queue_message(&payload);
+        self.flush_arq().await;
+    }
+
+    #[allow(dead_code)]
+    pub async fn recv_terminal(&mut self) -> (ControlMsgType, Vec<u8>) {
+        self.recv_stream(STREAM_TERMINAL).await
     }
 
     #[allow(dead_code)]
@@ -221,6 +236,7 @@ impl TestUdpClient {
         let messages = match stream {
             STREAM_CONTROL => self.arq.on_receive(arq),
             STREAM_FILE => self.arq_file.on_receive(arq),
+            STREAM_TERMINAL => self.arq_terminal.on_receive(arq),
             _ => return,
         };
         self.flush_arq().await;

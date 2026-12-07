@@ -260,7 +260,7 @@ pub fn enable_virtual_mic_default(capture_device_id: &str) -> Result<()> {
 }
 
 /// Restores the user's original physical microphone (safe on mic-off, disconnect, or crash recovery).
-pub fn restore_original_mic_endpoint() {
+pub fn restore_original_mic_endpoint() -> bool {
     let saved = {
         let mut g = SAVED_ORIGINAL_MIC_ID.lock().unwrap();
         g.take().or_else(|| {
@@ -271,19 +271,23 @@ pub fn restore_original_mic_endpoint() {
         })
     };
 
-    if let Some(orig_id) = saved {
-        match set_default_render_endpoint(&orig_id) {
-            Ok(()) => {
-                info!("Restored original physical Windows microphone endpoint");
-                let _ = std::fs::remove_file(saved_mic_backup_path());
-            }
-            Err(e) => warn!("Failed to restore original microphone endpoint: {e}"),
+    let Some(orig_id) = saved else { return true };
+    match set_default_render_endpoint(&orig_id) {
+        Ok(()) => {
+            info!("Restored original physical Windows microphone endpoint");
+            let _ = std::fs::remove_file(saved_mic_backup_path());
+            true
+        }
+        Err(e) => {
+            warn!("Failed to restore original microphone endpoint: {e}");
+            SAVED_ORIGINAL_MIC_ID.lock().unwrap().get_or_insert(orig_id);
+            false
         }
     }
 }
 
 /// Restores the user's original physical speakers (safe to call on disconnect, Panic Hook, or startup).
-pub fn restore_original_audio_endpoint() {
+pub fn restore_original_audio_endpoint() -> bool {
     let saved = {
         let mut g = SAVED_ORIGINAL_ID.lock().unwrap();
         g.take().or_else(|| {
@@ -294,13 +298,17 @@ pub fn restore_original_audio_endpoint() {
         })
     };
 
-    if let Some(orig_id) = saved {
-        match set_default_render_endpoint(&orig_id) {
-            Ok(()) => {
-                info!("Restored original physical Windows audio output endpoint");
-                let _ = std::fs::remove_file(saved_audio_backup_path());
-            }
-            Err(e) => warn!("Failed to restore audio endpoint: {e}"),
+    let Some(orig_id) = saved else { return true };
+    match set_default_render_endpoint(&orig_id) {
+        Ok(()) => {
+            info!("Restored original physical Windows audio output endpoint");
+            let _ = std::fs::remove_file(saved_audio_backup_path());
+            true
+        }
+        Err(e) => {
+            warn!("Failed to restore audio endpoint: {e}");
+            SAVED_ORIGINAL_ID.lock().unwrap().get_or_insert(orig_id);
+            false
         }
     }
 }

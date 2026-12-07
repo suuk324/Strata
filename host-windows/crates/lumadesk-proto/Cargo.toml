@@ -19,3 +19,9 @@ flate2.workspace = true
 hex.workspace = true
 rand.workspace = true
 base64.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "tls12"], optional = true }
+tungstenite = { version = "0.24", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"], optional = true }
+webpki-roots = { version = "0.26", optional = true }
+
+[features]
+controller-wan = ["dep:rustls", "dep:tungstenite", "dep:webpki-roots"]

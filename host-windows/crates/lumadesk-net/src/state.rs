@@ -347,6 +347,7 @@ pub struct HostStateStore {
     identity: Arc<HostIdentity>,
     telemetry: Arc<RwLock<StreamTelemetry>>,
     input_revocations: Arc<watch::Sender<u64>>,
+    terminal_revocations: Arc<watch::Sender<u64>>,
     audit_log: Arc<RwLock<VecDeque<AuditEvent>>>,
 }
 
@@ -400,6 +401,7 @@ impl HostStateStore {
             identity: Arc::new(identity),
             telemetry: Arc::new(RwLock::new(StreamTelemetry::default())),
             input_revocations: Arc::new(watch::Sender::new(0)),
+            terminal_revocations: Arc::new(watch::Sender::new(0)),
             audit_log: Arc::new(RwLock::new(VecDeque::with_capacity(200))),
         };
         let _ = store.save();
@@ -448,9 +450,17 @@ impl HostStateStore {
         self.input_revocations.subscribe()
     }
 
-    fn record_input_revocation(&self, was_allowed: bool, is_allowed: bool) {
-        if was_allowed && !is_allowed {
+    pub(crate) fn terminal_epoch_if_allowed(&self) -> Option<u64> {
+        let state = self.inner.read().unwrap();
+        state.settings.allow_terminal.then(|| *self.terminal_revocations.borrow())
+    }
+
+    fn record_permission_revocations(&self, previous: &HostSettings, settings: &HostSettings) {
+        if previous.allow_input_control && !settings.allow_input_control {
             self.input_revocations.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+        }
+        if previous.allow_terminal && !settings.allow_terminal {
+            self.terminal_revocations.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
         }
     }
 
@@ -514,7 +524,7 @@ impl HostStateStore {
             if settings.turn_credential_dpapi_b64.is_empty() {
                 settings.turn_credential_dpapi_b64 = g.settings.turn_credential_dpapi_b64.clone();
             }
-            self.record_input_revocation(g.settings.allow_input_control, settings.allow_input_control);
+            self.record_permission_revocations(&g.settings, &settings);
             g.settings = settings;
         }
         let _ = self.save();
@@ -541,7 +551,7 @@ impl HostStateStore {
         let mut persisted = guard.clone();
         persisted.settings = settings.clone();
         self.write_state(&persisted)?;
-        self.record_input_revocation(previous.allow_input_control, settings.allow_input_control);
+        self.record_permission_revocations(&previous, &settings);
         guard.settings = settings.clone();
         Ok((previous, settings))
     }

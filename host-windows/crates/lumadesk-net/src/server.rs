@@ -28,8 +28,10 @@ use lumadesk_proto::control::{
     decode_control_payload, encode_control_payload, AudioControlMsg, AuthRequest, AuthResponse,
     ClientHello, ClipboardSync, ControlMsgType, CursorShapeMsg, FileChunkMsg, FileCompleteMsg,
     FileDownloadReq, FileListReq, FileUploadInit, HostCapabilities, HostStateSync, ImageClipboardSync, PingPong,
-    PowerActionMsg, PrivacyModeMsg, ServerHello, StartStreamRequest, StatsReport,
-    StreamStartedResponse, TerminalDataMsg, TerminalOpenMsg, TerminalResizeMsg, ThumbnailResponse,
+    MicReceiverState, MicUplinkStatus, MicUplinkStop, PowerActionMsg, PrivacyModeMsg,
+    ServerHello, StartStreamRequest, StatsReport,
+    StreamStartedResponse, TerminalDataMsg, TerminalOpenMsg, TerminalResizeMsg,
+    TerminalStatusKind, TerminalStatusMsg, ThumbnailResponse,
     UpdateStreamConfig,
 };
 use lumadesk_proto::crypto::{
@@ -38,13 +40,14 @@ use lumadesk_proto::crypto::{
 use lumadesk_proto::media::{
     build_plain_udp_packet, decode_input_batch, open_udp_packet, packetize_video_frame,
     seal_udp_packet, AudioCodecId, AudioPacket, CursorPosPacket, InputEvent, NackBitmapPacket,
-    UdpChannel, UdpEnvelopeHeader, VideoCodecId, VideoShard, UDP_HEADER_LEN, VIDEO_FLAG_FULL_RANGE,
+    UdpChannel, UdpEnvelopeHeader, VideoCodecId, VideoShard, SESSION_CLOSE_AUDIO_RESTORE_FAILED, SESSION_CLOSE_CONFIRMED,
+    SESSION_CLOSE_REQUEST, UDP_HEADER_LEN, VIDEO_FLAG_FULL_RANGE,
     VIDEO_FLAG_HDR10, VIDEO_FLAG_YUV444,
 };
 use lumadesk_proto::ratelimit::AuthRateLimiter;
 use lumadesk_proto::{MIN_SUPPORTED_VERSION, PROTOCOL_VERSION};
 use rand::Rng;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, watch, Notify, Semaphore};
 use tracing::{debug, error, info, warn};
 use windows::Win32::System::Power::{
     SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
@@ -57,12 +60,12 @@ use crate::file_transfer::{file_failure, list_directory, ActiveDownload, FileTra
 use crate::pacer::{compress_raw_deflate, GccRateController, HighResFrameTimer};
 use crate::privacy::{apply_privacy_mode, disable_privacy_curtain};
 use crate::signaling::spawn_emqx_signaling_daemon;
-use crate::state::{HostStateStore, SessionTransport};
+use crate::state::{HostSettings, HostStateStore, SessionTransport};
 use crate::stun::{
     classify_nat, is_stun_packet, parse_stun_binding_response, send_stun_probes_on_socket,
     DualUdpSocket,
 };
-use crate::terminal::RemoteTerminalSession;
+use crate::terminal::{TerminalCommand, TerminalEvent, TerminalWorker};
 use crate::turn::{
     canonical_socket_addr, is_turn_control_or_indication, parse_channel_data, parse_turn_message,
     send_normalized, spawn_turn_relay_daemon, try_send_normalized, TurnMessage, TurnRelayManager,
@@ -233,9 +236,7 @@ struct ActiveSession {
     network_feedback: Mutex<Option<NetworkFeedback>>,
     cursor_seq: AtomicU32,
     last_rx_unix_ms: AtomicU64,
-    last_mic_uplink_ms: AtomicU64,
-    last_mic_notice_ms: AtomicU64,
-    mic_renderer: Mutex<Option<MicRenderer>>,
+    microphone: Mutex<MicrophoneUplink>,
     input_idle_released: AtomicBool,
     input_tx: mpsc::Sender<InputTaskCmd>,
     input_worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -248,10 +249,117 @@ struct ActiveSession {
     thumbnail_inflight: AtomicBool,
     file_manager: Mutex<FileTransferManager>,
     file_download: Mutex<Option<ActiveDownload>>,
-    terminals: Mutex<HashMap<u32, RemoteTerminalSession>>,
+    terminals: Mutex<HashMap<u32, TerminalWorker>>,
+    closing_terminals: Mutex<Vec<watch::Receiver<()>>>,
     clip_stop: Arc<AtomicBool>,
     last_remote_clip: Arc<Mutex<String>>,
     last_remote_img_hash: Arc<Mutex<[u8; 32]>>,
+}
+
+#[derive(Default)]
+struct MicrophoneUplink {
+    generation: u32,
+    stopped: bool,
+    reported: Option<MicReceiverState>,
+    last_legacy_notice: Option<Instant>,
+    renderer: Option<MicRenderer>,
+}
+
+impl MicrophoneUplink {
+    fn accept_generation(&mut self, generation: u32) -> bool {
+        if generation < self.generation {
+            return false;
+        }
+        if generation != self.generation {
+            self.renderer.take();
+            self.generation = generation;
+            self.stopped = false;
+            self.reported = None;
+        }
+        !self.stopped
+    }
+
+    fn stop_generation(&mut self, generation: u32) {
+        if generation >= self.generation {
+            self.renderer.take();
+            self.generation = generation;
+            self.stopped = true;
+        }
+    }
+
+    fn report(&mut self, sess: &ActiveSession, state: MicReceiverState, message: Option<String>) {
+        let frame = if self.generation != 0 {
+            if self.reported == Some(state) {
+                return;
+            }
+            self.reported = Some(state);
+            encode_control_payload(
+                ControlMsgType::MicUplinkStatus,
+                &MicUplinkStatus { generation: self.generation, state, message },
+            )
+        } else {
+            let Some(message) = message else { return };
+            if self.last_legacy_notice.is_some_and(|last| last.elapsed() < Duration::from_secs(10)) {
+                return;
+            }
+            self.last_legacy_notice = Some(Instant::now());
+            let code = match state {
+                MicReceiverState::Disabled => "ERR_MIC_DISABLED",
+                MicReceiverState::NoDevice => "ERR_MIC_NO_DRIVER",
+                _ => "ERR_MIC_UNAVAILABLE",
+            };
+            encode_control_payload(
+                ControlMsgType::HostNotice,
+                &lumadesk_proto::control::HostNoticeMsg { code: code.into(), message },
+            )
+        };
+        if let Ok(frame) = frame {
+            sess.arq_control.lock().unwrap().queue_message(&frame);
+        }
+    }
+}
+
+// Retain only the information needed to answer a lost receipt. A completed
+// session can never accept input or affect a replacement session.
+struct ClosedSession {
+    session_id: u32,
+    peer: SocketAddr,
+    via_turn: bool,
+    cipher: SessionCipher,
+    request_replay: ReplayWindow,
+    next_reply_seq: u64,
+    expires_at: Instant,
+    cleanup: SessionCleanup,
+}
+
+struct SessionCleanup {
+    closing_terminals: Vec<watch::Receiver<()>>,
+    audio_restored: bool,
+}
+
+impl ClosedSession {
+    async fn confirm(&mut self, udp_socket: &DualUdpSocket, turn_mgr: &TurnRelayManager) {
+        if self.cleanup.closing_terminals.iter().any(|completion| completion.has_changed().is_ok()) {
+            return;
+        }
+        let receipt = if self.cleanup.audio_restored {
+            SESSION_CLOSE_CONFIRMED
+        } else {
+            SESSION_CLOSE_AUDIO_RESTORE_FAILED
+        };
+        let seq = self.next_reply_seq;
+        self.next_reply_seq += 1;
+        if let Ok(packet) = seal_udp_packet(
+            &self.cipher,
+            DIRECTION_S2C,
+            self.session_id,
+            UdpChannel::SessionClose,
+            seq,
+            &receipt,
+        ) {
+            send_udp_or_turn(udp_socket, turn_mgr, self.peer, self.via_turn, &packet).await;
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -285,10 +393,13 @@ pub struct HostServer {
     session_command_tx: Mutex<Option<mpsc::Sender<SessionCommand>>>,
     host_state_changed: Notify,
     host_mute_failure: Mutex<Option<String>>,
+    terminal_slots: Arc<Semaphore>,
     #[cfg(test)]
     input_release_observer: Mutex<Option<mpsc::UnboundedSender<()>>>,
     #[cfg(test)]
     paired_media_session: Mutex<Option<tokio::sync::oneshot::Sender<Arc<ActiveSession>>>>,
+    #[cfg(test)]
+    native_controller_fixture: Option<native_controller_loopback::SyntheticDesktop>,
     udp_socket_ref: Arc<Mutex<Option<Arc<DualUdpSocket>>>>,
 }
 
@@ -347,10 +458,13 @@ impl HostServer {
             session_command_tx: Mutex::new(None),
             host_state_changed: Notify::new(),
             host_mute_failure: Mutex::new(None),
+            terminal_slots: Arc::new(Semaphore::new(4)),
             #[cfg(test)]
             input_release_observer: Mutex::new(None),
             #[cfg(test)]
             paired_media_session: Mutex::new(None),
+            #[cfg(test)]
+            native_controller_fixture: None,
             udp_socket_ref: Arc::new(Mutex::new(None)),
         }
     }
@@ -631,6 +745,7 @@ impl HostServer {
 
         let mut pending_sessions: HashMap<u32, PendingSession> = HashMap::new();
         let mut active_session: Option<Arc<ActiveSession>> = None;
+        let mut closed_sessions = VecDeque::<ClosedSession>::new();
         let mut rate_limiter = AuthRateLimiter::new();
 
         let mut buf4 = vec![0u8; 65536];
@@ -643,6 +758,14 @@ impl HostServer {
                 _ = self.host_state_changed.notified() => {
                     let failure = self.host_mute_failure.lock().unwrap().take();
                     if let Some(sess) = active_session.as_ref() {
+                        self.reap_terminals(sess);
+                        if !self.store.settings().mic_passthrough {
+                            let mut microphone = sess.microphone.lock().unwrap();
+                            if microphone.renderer.take().is_some() {
+                                microphone.report(sess, MicReceiverState::Disabled, Some("电脑端已关闭麦克风穿透".into()));
+                                microphone.stopped = microphone.generation != 0;
+                            }
+                        }
                         if let Some(error) = failure {
                             queue_host_mute_failure(sess, error);
                         }
@@ -656,12 +779,23 @@ impl HostServer {
                             if request.confirmation.as_ref().is_some_and(|(deadline, _)| Instant::now() >= *deadline) {
                                 continue;
                             }
-                            if let Some(sess) = active_session.take() {
+                            let closing = if let Some(sess) = active_session.take() {
                                 info!("Force-disconnecting active session {}", sess.session_id);
-                                self.teardown_session(sess, &udp_socket, true).await;
-                            }
-                            if let Some((_, reply)) = request.confirmation {
-                                let _ = reply.send(());
+                                self.teardown_session(sess, &udp_socket, true).await.closing_terminals
+                            } else {
+                                Vec::new()
+                            };
+                            if let Some((deadline, reply)) = request.confirmation {
+                                if closing.is_empty() {
+                                    let _ = reply.send(());
+                                } else {
+                                    tokio::spawn(async move {
+                                        let stopped = tokio::time::timeout_at(deadline.into(), async {
+                                            for mut completion in closing { let _ = completion.changed().await; }
+                                        }).await;
+                                        if stopped.is_ok() { let _ = reply.send(()); }
+                                    });
+                                }
                             }
                         }
                         SessionCommand::Revoke { client_id, deadline, reply } => {
@@ -686,6 +820,7 @@ impl HostServer {
                 }
                 Some((sid, clip_item)) = clip_rx.recv() => {
                     if let Some(ref sess) = active_session {
+                        self.reap_terminals(sess);
                         if sess.session_id == sid && self.store.state().settings.allow_clipboard {
                             let encoded = match clip_item {
                                 OutboundClipboard::Text(clip_text) => encode_control_payload(
@@ -716,6 +851,7 @@ impl HostServer {
                     }
                     // Prune expired pending handshakes (>15s)
                     pending_sessions.retain(|_, p| now.duration_since(p.created_at) < Duration::from_secs(15));
+                    closed_sessions.retain(|session| session.expires_at > now);
                     // Retransmit / flush pending ARQ responses (e.g. AuthResponse)
                     for pend in pending_sessions.values_mut() {
                         flush_pending_arq(pend, &udp_socket, &self.turn_mgr).await;
@@ -742,20 +878,22 @@ impl HostServer {
                         }
                         flush_active_arq(sess, &udp_socket, &self.turn_mgr).await;
                         let idle_ms = now_ms().saturating_sub(sess.last_rx_unix_ms.load(Ordering::Relaxed));
-                        if idle_ms > 3_000 && !sess.input_idle_released.swap(true, Ordering::Relaxed) {
-                            warn!("Session {} idle >3s, releasing held input keys safely", sess.session_id);
-                            let _ = sess.input_tx.try_send(InputTaskCmd::ReleaseAll);
-                        }
-                        // Auto-stop virtual mic renderer and restore default physical mic after 3s silence
+                        if idle_ms > 3_000
+                            && !sess.input_idle_released.load(Ordering::Relaxed)
+                            && sess.input_tx.try_send(InputTaskCmd::ReleaseAll).is_ok()
                         {
-                            let mut mic_g = sess.mic_renderer.lock().unwrap();
-                            if let Some(ref renderer) = *mic_g {
-                                if renderer.idle_duration() > Duration::from_secs(3) {
-                                    if let Some(mut stopped) = mic_g.take() {
-                                        std::thread::spawn(move || stopped.stop());
-                                    }
-                                    sess.last_mic_uplink_ms.store(0, Ordering::Relaxed);
-                                }
+                            warn!("Session {} idle >3s, releasing held input keys safely", sess.session_id);
+                            sess.input_idle_released.store(true, Ordering::Relaxed);
+                        }
+                        {
+                            let mut microphone = sess.microphone.lock().unwrap();
+                            if microphone.renderer.as_ref().is_some_and(MicRenderer::has_exited) {
+                                microphone.renderer.take();
+                                microphone.report(sess, MicReceiverState::Unavailable, Some("电脑端虚拟麦克风已停止，请检查音频设备".into()));
+                                microphone.stopped = microphone.generation != 0;
+                            } else if microphone.renderer.as_ref().is_some_and(|renderer| renderer.idle_duration() > Duration::from_secs(3)) {
+                                microphone.renderer.take();
+                                microphone.report(sess, MicReceiverState::Paused, None);
                             }
                         }
                         if idle_ms > 20_000 {
@@ -865,6 +1003,51 @@ impl HostServer {
                                 &mut pending_sessions,
                             )
                             .await;
+                        }
+                        UdpChannel::SessionClose => {
+                            if let Some(closed) = closed_sessions.iter_mut().find(|session| {
+                                session.session_id == hdr.session_id && session.peer == peer
+                                    && session.via_turn == via_turn && session.expires_at > Instant::now()
+                            }) {
+                                if let Ok((header, body)) = open_udp_packet(&closed.cipher, DIRECTION_C2S, pkt_slice) {
+                                    if body == SESSION_CLOSE_REQUEST && closed.request_replay.check_and_accept(header.seq) {
+                                        closed.confirm(&udp_socket, &self.turn_mgr).await;
+                                    }
+                                    continue;
+                                }
+                            }
+                            let Some(sess) = active_session.as_ref().filter(|sess| {
+                                sess.session_id == hdr.session_id && sess.via_turn == via_turn
+                            }) else { continue };
+                            let Ok((header, body)) = open_udp_packet(&sess.cipher, DIRECTION_C2S, pkt_slice) else {
+                                continue;
+                            };
+                            if body != SESSION_CLOSE_REQUEST {
+                                continue;
+                            }
+                            let mut request_replay = ReplayWindow::default();
+                            if !request_replay.check_and_accept(header.seq) {
+                                continue;
+                            }
+                            let mut closed = ClosedSession {
+                                session_id: sess.session_id,
+                                peer,
+                                via_turn,
+                                cipher: sess.cipher.clone(),
+                                request_replay,
+                                next_reply_seq: 1,
+                                expires_at: Instant::now(),
+                                cleanup: SessionCleanup { closing_terminals: Vec::new(), audio_restored: true },
+                            };
+                            if let Some(sess) = active_session.take() {
+                                closed.cleanup = self.teardown_session(sess, &udp_socket, false).await;
+                                closed.expires_at = Instant::now() + Duration::from_secs(4);
+                                closed.confirm(&udp_socket, &self.turn_mgr).await;
+                                if closed_sessions.len() >= 16 {
+                                    closed_sessions.pop_front();
+                                }
+                                closed_sessions.push_back(closed);
+                            }
                         }
                         _ => {
                             // Route to active session first
@@ -1149,6 +1332,9 @@ impl HostServer {
                     error_code: Some("ERR_DISABLED".into()),
                     retry_after_s: None,
                     error: Some("电脑端已关闭「允许远程控制本机」".into()),
+                    session_close_confirmation: false,
+                    mic_uplink_status: false,
+                    terminal_status: false,
                 };
                 if let Ok(p) = encode_control_payload(ControlMsgType::AuthResponse, &resp) {
                     pend.arq_control.queue_message(&p);
@@ -1167,6 +1353,9 @@ impl HostServer {
                     error_code: Some("ERR_RATE_LIMITED".into()),
                     retry_after_s: Some(retry_s),
                     error: Some(format!("配对码错误次数过多，请 {retry_s} 秒后再试")),
+                    session_close_confirmation: false,
+                    mic_uplink_status: false,
+                    terminal_status: false,
                 };
                 if let Ok(p) = encode_control_payload(ControlMsgType::AuthResponse, &resp) {
                     pend.arq_control.queue_message(&p);
@@ -1219,6 +1408,9 @@ impl HostServer {
                     error_code: Some(code),
                     retry_after_s: cooldown,
                     error: Some(err_msg),
+                    session_close_confirmation: false,
+                    mic_uplink_status: false,
+                    terminal_status: false,
                 };
                 if let Ok(p) = encode_control_payload(ControlMsgType::AuthResponse, &resp) {
                     pend.arq_control.queue_message(&p);
@@ -1242,6 +1434,9 @@ impl HostServer {
                 error_code: None,
                 retry_after_s: None,
                 error: None,
+                session_close_confirmation: true,
+                mic_uplink_status: true,
+                terminal_status: true,
             };
             if let Ok(p) = encode_control_payload(ControlMsgType::AuthResponse, &resp) {
                 pend.arq_control.queue_message(&p);
@@ -1365,9 +1560,7 @@ impl HostServer {
             network_feedback: Mutex::new(None),
             cursor_seq: AtomicU32::new(1),
             last_rx_unix_ms: AtomicU64::new(now_ms()),
-            last_mic_uplink_ms: AtomicU64::new(0),
-            last_mic_notice_ms: AtomicU64::new(0),
-            mic_renderer: Mutex::new(None),
+            microphone: Mutex::new(MicrophoneUplink::default()),
             input_idle_released: AtomicBool::new(false),
             input_tx,
             input_worker: Mutex::new(None),
@@ -1381,6 +1574,7 @@ impl HostServer {
             file_manager: Mutex::new(FileTransferManager::new()),
             file_download: Mutex::new(None),
             terminals: Mutex::new(HashMap::new()),
+            closing_terminals: Mutex::new(Vec::new()),
             clip_stop,
             last_remote_clip,
             last_remote_img_hash,
@@ -1392,6 +1586,11 @@ impl HostServer {
         let store = self.store.clone();
         #[cfg(test)]
         let input_release_observer = self.input_release_observer.lock().unwrap().clone();
+        #[cfg(test)]
+        let native_input_probe = self
+            .native_controller_fixture
+            .as_ref()
+            .and_then(|fixture| fixture.input.clone());
         let mut input_revocations = store.watch_input_revocations();
         let input_worker = tokio::spawn(async move {
             let release = |injector: &mut InputInjector, gamepad: &mut Option<VirtualGamepadBridge>| {
@@ -1429,6 +1628,11 @@ impl HostServer {
                                 release(&mut injector, &mut gamepad);
                             }
                             if epoch != current_epoch || store.input_epoch_if_allowed() != Some(epoch) {
+                                continue;
+                            }
+                            #[cfg(test)]
+                            if let Some(probe) = &native_input_probe {
+                                let _ = probe.send(events);
                                 continue;
                             }
                             let Some(sess) = session_ref.upgrade() else { break };
@@ -1500,6 +1704,11 @@ impl HostServer {
                             flush_non_gamepad(&mut non_gamepad_batch, &mut injector, &mut last_uipi_notice);
                         }
                         Some(InputTaskCmd::ForceReleases { events }) => {
+                            #[cfg(test)]
+                            if let Some(probe) = &native_input_probe {
+                                let _ = probe.send(events.into_iter().filter(InputEvent::is_release).collect());
+                                continue;
+                            }
                             let Some(sess) = session_ref.upgrade() else { break };
                             injector.set_display_rect(*sess.active_display_rect.lock().unwrap());
                             let releases: Vec<InputEvent> = events.into_iter().filter(InputEvent::is_release).collect();
@@ -1652,86 +1861,12 @@ impl HostServer {
             UdpChannel::KeyframeReq => {
                 sess.keyframe_requested.store(true, Ordering::Relaxed);
             }
-            UdpChannel::Audio => {
-                if pt.len() <= 1400 {
-                    let settings = self.store.state().settings;
-                    if !settings.mic_passthrough {
-                        let now = now_ms();
-                        let prev_notice = sess.last_mic_notice_ms.load(Ordering::Relaxed);
-                        if now.saturating_sub(prev_notice) >= 10_000
-                            && sess
-                                .last_mic_notice_ms
-                                .compare_exchange(prev_notice, now, Ordering::Relaxed, Ordering::Relaxed)
-                                .is_ok()
-                        {
-                            let notice = lumadesk_proto::control::HostNoticeMsg {
-                                code: "ERR_MIC_DISABLED".into(),
-                                message: "电脑端未开启「麦克风语音穿透」，请在电脑端设置中开启".into(),
-                            };
-                            if let Ok(p) = encode_control_payload(ControlMsgType::HostNotice, &notice) {
-                                sess.arq_control.lock().unwrap().queue_message(&p);
-                            }
-                        }
-                    } else if let Ok(apkt) = AudioPacket::decode(&pt) {
-                        let prev = sess.last_mic_uplink_ms.swap(now_ms(), Ordering::Relaxed);
-                        let mut mic_guard = sess.mic_renderer.lock().unwrap();
-                        if mic_guard.is_none() {
-                            let probe = probe_virtual_mic_status(Some(&settings.mic_target_device_id));
-                            if let (Some(render_id), Some(render_name)) =
-                                (probe.render_device_id, probe.render_device_name)
-                            {
-                                match MicRenderer::start(
-                                    render_id,
-                                    render_name.clone(),
-                                    probe.capture_device_id,
-                                    settings.mic_auto_default && probe.using_virtual_cable,
-                                ) {
-                                    Ok(renderer) => {
-                                        info!(
-                                            "Real virtual mic active from '{}' ({:?}, {}Hz, {}ch) -> '{}'",
-                                            sess.client_name, apkt.codec, apkt.sample_rate, apkt.channels, render_name
-                                        );
-                                        *mic_guard = Some(renderer);
-                                    }
-                                    Err(err) => {
-                                        warn!("Failed to start virtual mic renderer: {err:#}");
-                                        let now = now_ms();
-                                        let prev_notice = sess.last_mic_notice_ms.load(Ordering::Relaxed);
-                                        if now.saturating_sub(prev_notice) >= 10_000 {
-                                            sess.last_mic_notice_ms.store(now, Ordering::Relaxed);
-                                            let notice = lumadesk_proto::control::HostNoticeMsg {
-                                                code: "ERR_MIC_UNAVAILABLE".into(),
-                                                message: format!("电脑端虚拟麦克风启动失败：{err}"),
-                                            };
-                                            if let Ok(p) = encode_control_payload(ControlMsgType::HostNotice, &notice) {
-                                                sess.arq_control.lock().unwrap().queue_message(&p);
-                                            }
-                                        }
-                                    }
-                                }
-                            } else {
-                                let now = now_ms();
-                                let prev_notice = sess.last_mic_notice_ms.load(Ordering::Relaxed);
-                                if now.saturating_sub(prev_notice) >= 10_000 {
-                                    sess.last_mic_notice_ms.store(now, Ordering::Relaxed);
-                                    let notice = lumadesk_proto::control::HostNoticeMsg {
-                                        code: "ERR_MIC_NO_DRIVER".into(),
-                                        message: "电脑端未检测到虚拟声卡驱动，请在电脑端「音频与外设」设置中一键安装免费 VB-Cable 或选择输出设备".into(),
-                                    };
-                                    if let Ok(p) = encode_control_payload(ControlMsgType::HostNotice, &notice) {
-                                        sess.arq_control.lock().unwrap().queue_message(&p);
-                                    }
-                                }
-                            }
-                        } else if prev == 0 {
-                            info!(
-                                "Mic audio uplink resumed from '{}' ({:?}, {}Hz, {}ch)",
-                                sess.client_name, apkt.codec, apkt.sample_rate, apkt.channels
-                            );
-                        }
-                        if let Some(ref renderer) = *mic_guard {
-                            renderer.push_packet(&apkt);
-                        }
+            UdpChannel::Audio => self.handle_microphone_packet(sess, 0, &pt),
+            UdpChannel::Microphone => {
+                if let Some((generation, audio)) = pt.split_at_checked(4) {
+                    let generation = u32::from_le_bytes(generation.try_into().unwrap());
+                    if generation != 0 {
+                        self.handle_microphone_packet(sess, generation, audio);
                     }
                 }
             }
@@ -1754,6 +1889,51 @@ impl HostServer {
         false
     }
 
+    fn handle_microphone_packet(&self, sess: &ActiveSession, generation: u32, bytes: &[u8]) {
+        if bytes.len() > 1400 {
+            return;
+        }
+        let Ok(packet) = AudioPacket::decode(bytes) else { return };
+        let settings = self.store.settings();
+        let mut microphone = sess.microphone.lock().unwrap();
+        if !microphone.accept_generation(generation) {
+            return;
+        }
+        if !settings.mic_passthrough {
+            microphone.renderer.take();
+            microphone.report(sess, MicReceiverState::Disabled, Some("电脑端未开启麦克风语音穿透".into()));
+            microphone.stopped = generation != 0;
+            return;
+        }
+        if microphone.renderer.is_none() {
+            let probe = probe_virtual_mic_status(Some(&settings.mic_target_device_id));
+            let (Some(render_id), Some(render_name)) = (probe.render_device_id, probe.render_device_name) else {
+                microphone.report(sess, MicReceiverState::NoDevice, Some("电脑端未检测到可用的虚拟麦克风设备".into()));
+                microphone.stopped = generation != 0;
+                return;
+            };
+            match MicRenderer::start(
+                render_id,
+                render_name,
+                probe.capture_device_id,
+                settings.mic_auto_default && probe.using_virtual_cable,
+            ) {
+                Ok(renderer) => microphone.renderer = Some(renderer),
+                Err(error) => {
+                    warn!("Failed to start virtual mic renderer: {error:#}");
+                    microphone.report(sess, MicReceiverState::Unavailable, Some("电脑端虚拟麦克风启动失败".into()));
+                    microphone.stopped = generation != 0;
+                    return;
+                }
+            }
+        }
+        if microphone.renderer.as_ref().is_some_and(|renderer| {
+            renderer.push_packet(&packet) && renderer.is_ready()
+        }) {
+            microphone.report(sess, MicReceiverState::Receiving, None);
+        }
+    }
+
     async fn dispatch_control_msg(
         &self,
         sess: &Arc<ActiveSession>,
@@ -1763,9 +1943,26 @@ impl HostServer {
         let Ok((mtype, mbody)) = decode_control_payload(raw) else {
             return false;
         };
+        #[cfg(test)]
+        if self.native_controller_fixture.is_some()
+            && !matches!(
+                mtype,
+                ControlMsgType::StartStream
+                    | ControlMsgType::Ping
+                    | ControlMsgType::ReliableInput
+                    | ControlMsgType::Disconnect
+            )
+        {
+            return false;
+        }
         match mtype {
             ControlMsgType::StartStream => {
                 if let Ok(req) = serde_json::from_slice::<StartStreamRequest>(mbody) {
+                    #[cfg(test)]
+                    if let Some(fixture) = &self.native_controller_fixture {
+                        fixture.send(self, sess, udp_socket, &req).await;
+                        return false;
+                    }
                     *sess.last_stream_req.lock().unwrap() = Some(req.clone());
                     let gen = sess.stream_gen.fetch_add(1, Ordering::AcqRel) + 1;
                     let sess_c = sess.clone();
@@ -2180,60 +2377,37 @@ impl HostServer {
                 }
             }
             ControlMsgType::TerminalOpen => {
-                if self.store.state().settings.allow_terminal {
-                    if let Ok(req) = serde_json::from_slice::<TerminalOpenMsg>(mbody) {
-                        let sess_weak = Arc::downgrade(sess);
-                        if let Ok(term) = RemoteTerminalSession::spawn(
-                            req.term_id,
-                            req.cols,
-                            req.rows,
-                            req.shell.as_deref(),
-                            move |tid, bytes| {
-                                if let Some(s) = sess_weak.upgrade() {
-                                    let msg = TerminalDataMsg {
-                                        term_id: tid,
-                                        data_b64: base64::engine::general_purpose::STANDARD.encode(bytes),
-                                    };
-                                    if let Ok(p) = encode_control_payload(ControlMsgType::TerminalData, &msg) {
-                                        s.arq_terminal.lock().unwrap().queue_message(&p);
-                                    }
-                                }
-                            },
-                        ) {
-                            sess.terminals.lock().unwrap().insert(req.term_id, term);
-                        }
-                    }
+                if let Ok(request) = serde_json::from_slice::<TerminalOpenMsg>(mbody) {
+                    self.open_terminal(sess, request);
                 }
             }
             ControlMsgType::TerminalResize => {
-                if self.store.state().settings.allow_terminal {
-                    if let Ok(rz) = serde_json::from_slice::<TerminalResizeMsg>(mbody) {
-                        if let Some(term) = sess.terminals.lock().unwrap().get(&rz.term_id) {
-                            let _ = term.resize(rz.cols, rz.rows);
-                        }
-                    }
+                if let Ok(request) = serde_json::from_slice::<TerminalResizeMsg>(mbody) {
+                    self.submit_terminal(sess, request.term_id, TerminalCommand::Resize(request.cols, request.rows));
                 }
             }
             ControlMsgType::TerminalData => {
-                if self.store.state().settings.allow_terminal {
-                    if let Ok(td) = serde_json::from_slice::<TerminalDataMsg>(mbody) {
-                        if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&td.data_b64) {
-                            if let Some(term) = sess.terminals.lock().unwrap().get(&td.term_id) {
-                                let _ = term.write_input(&raw);
-                            }
+                if let Ok(request) = serde_json::from_slice::<TerminalDataMsg>(mbody) {
+                    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(request.data_b64) {
+                        if bytes.len() <= 64 * 1024 {
+                            self.submit_terminal(sess, request.term_id, TerminalCommand::Write(bytes));
                         }
                     }
                 }
             }
             ControlMsgType::TerminalClose => {
-                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(mbody) {
-                    if let Some(tid) = v.get("term_id").and_then(|x| x.as_u64()) {
-                        if let Some(mut term) = sess.terminals.lock().unwrap().remove(&(tid as u32)) {
-                            term.close();
-                        }
+                #[derive(serde::Deserialize)]
+                struct CloseRequest { term_id: u32 }
+                if let Ok(request) = serde_json::from_slice::<CloseRequest>(mbody) {
+                    let worker = sess.terminals.lock().unwrap().remove(&request.term_id);
+                    if let Some(worker) = worker {
+                        sess.closing_terminals.lock().unwrap().push(worker.completion.clone());
+                        drop(worker);
+                        queue_terminal_status(sess, request.term_id, TerminalStatusKind::Closed, None);
                     }
                 }
             }
+
             ControlMsgType::AppListReq => {
                 let sess_c = sess.clone();
                 tokio::spawn(async move {
@@ -2274,6 +2448,13 @@ impl HostServer {
                     });
                 }
             }
+            ControlMsgType::MicUplinkStop => {
+                if let Ok(stop) = serde_json::from_slice::<MicUplinkStop>(mbody) {
+                    if stop.generation != 0 {
+                        sess.microphone.lock().unwrap().stop_generation(stop.generation);
+                    }
+                }
+            }
             ControlMsgType::Disconnect => {
                 info!("Client '{}' sent Disconnect", sess.client_name);
                 return true;
@@ -2283,12 +2464,83 @@ impl HostServer {
         false
     }
 
+    fn open_terminal(&self, sess: &Arc<ActiveSession>, request: TerminalOpenMsg) {
+        let id = request.term_id;
+        self.reap_terminals(sess);
+        let Some(epoch) = self.store.terminal_epoch_if_allowed() else {
+            queue_terminal_status(sess, id, TerminalStatusKind::Rejected, Some("电脑端未允许远程终端"));
+            return;
+        };
+        let mut terminals = sess.terminals.lock().unwrap();
+        if terminals.contains_key(&id) {
+            return;
+        }
+        let Ok(permit) = self.terminal_slots.clone().try_acquire_owned() else {
+            queue_terminal_status(sess, id, TerminalStatusKind::Rejected, Some("电脑端终端仍在使用或关闭，请稍后重试"));
+            return;
+        };
+        let session = Arc::downgrade(sess);
+        let store = self.store.clone();
+        let allowed = move || store.terminal_epoch_if_allowed() == Some(epoch);
+        let worker = TerminalWorker::start(request, epoch, permit, allowed, move |event| {
+            let Some(session) = session.upgrade() else { return };
+            match event {
+                TerminalEvent::Ready => queue_terminal_status(&session, id, TerminalStatusKind::Ready, None),
+                TerminalEvent::Failed => queue_terminal_status(&session, id, TerminalStatusKind::Rejected, Some("电脑端终端启动失败")),
+                TerminalEvent::Closed => queue_terminal_status(&session, id, TerminalStatusKind::Closed, Some("电脑端终端进程已退出")),
+                TerminalEvent::Output(bytes) => {
+                    let mut stream = session.arq_terminal.lock().unwrap();
+                    if stream.pending_count() < 64 {
+                        let data = TerminalDataMsg {
+                            term_id: id,
+                            data_b64: base64::engine::general_purpose::STANDARD.encode(bytes),
+                        };
+                        if let Ok(frame) = encode_control_payload(ControlMsgType::TerminalData, &data) {
+                            stream.queue_message(&frame);
+                        }
+                    }
+                }
+            }
+        });
+        match worker {
+            Ok(worker) => { terminals.insert(id, worker); }
+            Err(error) => {
+                warn!("Could not start remote terminal worker: {error}");
+                queue_terminal_status(sess, id, TerminalStatusKind::Rejected, Some("电脑端终端启动失败"));
+            }
+        }
+    }
+
+    fn submit_terminal(&self, sess: &ActiveSession, id: u32, command: TerminalCommand) {
+        let epoch = self.store.terminal_epoch_if_allowed();
+        if let Some(worker) = sess.terminals.lock().unwrap().get(&id) {
+            if Some(worker.epoch) == epoch && !worker.submit(command) {
+                queue_terminal_status(sess, id, TerminalStatusKind::Busy, Some("终端正在处理输入，请稍后重试"));
+            }
+        }
+    }
+
+    fn reap_terminals(&self, sess: &ActiveSession) {
+        let epoch = self.store.terminal_epoch_if_allowed();
+        let mut closing = sess.closing_terminals.lock().unwrap();
+        closing.retain(|completion| completion.has_changed().is_ok());
+        sess.terminals.lock().unwrap().retain(|id, worker| {
+            if Some(worker.epoch) != epoch {
+                closing.push(worker.completion.clone());
+                queue_terminal_status(sess, *id, TerminalStatusKind::Closed, Some("电脑端已撤回远程终端权限"));
+                false
+            } else {
+                worker.completion.has_changed().is_ok()
+            }
+        });
+    }
+
     async fn teardown_session(
         &self,
         sess: Arc<ActiveSession>,
         udp_socket: &DualUdpSocket,
         notify_client: bool,
-    ) {
+    ) -> SessionCleanup {
         let input_worker = sess.input_worker.lock().unwrap().take();
         if let Some(worker) = input_worker {
             worker.abort();
@@ -2305,20 +2557,20 @@ impl HostServer {
         sess.clip_stop.store(true, Ordering::Relaxed);
         *sess.file_manager.lock().unwrap() = FileTransferManager::new();
         drop(sess.file_download.lock().unwrap().take());
-        for (_, mut term) in sess.terminals.lock().unwrap().drain() {
-            term.close();
+        let mut closing_terminals = std::mem::take(&mut *sess.closing_terminals.lock().unwrap());
+        for (_, term) in sess.terminals.lock().unwrap().drain() {
+            closing_terminals.push(term.completion.clone());
+            drop(term);
         }
         sess.stream_gen.fetch_add(1, Ordering::AcqRel);
         if let Some(mut worker) = sess.stream_worker.lock().unwrap().take() {
             worker.stop();
         }
-        if let Some(mut mic) = sess.mic_renderer.lock().unwrap().take() {
-            mic.stop();
-        }
+        sess.microphone.lock().unwrap().renderer.take();
         // Always clear privacy curtain, restore physical audio & mic, and allow display sleep on disconnect
         disable_privacy_curtain();
-        lumadesk_audio::mute::restore_original_audio_endpoint();
-        lumadesk_audio::mute::restore_original_mic_endpoint();
+        let output_restored = lumadesk_audio::mute::restore_original_audio_endpoint();
+        let mic_restored = lumadesk_audio::mute::restore_original_mic_endpoint();
         unsafe {
             SetThreadExecutionState(ES_CONTINUOUS);
         }
@@ -2332,6 +2584,7 @@ impl HostServer {
             info!("Locking workstation on disconnect as configured");
             let _ = lock_workstation();
         }
+        SessionCleanup { closing_terminals, audio_restored: output_restored && mic_restored }
     }
 
     fn host_capabilities(&self, settings: &crate::state::HostSettings) -> HostCapabilities {
@@ -2430,6 +2683,13 @@ fn queue_stream_error(sess: &ActiveSession, message: &str) {
     };
     if let Ok(payload) = encode_control_payload(ControlMsgType::HostNotice, &notice) {
         sess.arq_control.lock().unwrap().queue_message(&payload);
+    }
+}
+
+fn queue_terminal_status(sess: &ActiveSession, term_id: u32, state: TerminalStatusKind, message: Option<&str>) {
+    let status = TerminalStatusMsg { term_id, state, message: message.map(str::to_owned) };
+    if let Ok(frame) = encode_control_payload(ControlMsgType::TerminalStatus, &status) {
+        sess.arq_control.lock().unwrap().queue_message(&frame);
     }
 }
 
@@ -2619,6 +2879,24 @@ fn scale_bgra(src: &[u8], src_size: (usize, usize), dst: &mut Vec<u8>, dst_size:
             dst[to..to + 4].copy_from_slice(&src[from..from + 4]);
         }
     }
+}
+
+fn resolve_stream_color(
+    request: &StartStreamRequest,
+    settings: &HostSettings,
+    codec: VideoCodecId,
+    supports_hdr10: bool,
+    supports_yuv444: bool,
+) -> (bool, bool) {
+    if request.sdr_420_only {
+        return (false, false);
+    }
+    let yuv444 = (request.yuv444 || settings.true_color_444) && supports_yuv444;
+    let hdr10 = (request.hdr10 || settings.hdr_enabled)
+        && !yuv444
+        && codec == VideoCodecId::Hevc
+        && supports_hdr10;
+    (hdr10, yuv444)
 }
 
 fn start_stream_pipeline(
@@ -2885,11 +3163,13 @@ fn start_stream_pipeline(
     let disp_idx = target.info.index;
     let full_range = req.full_range_sdr;
     let nv_caps = lumadesk_encode::nvenc_native::probe_native_nvenc_capabilities();
-    let req_yuv444 = (req.yuv444 || st_settings.true_color_444) && nv_caps.supports_yuv444();
-    let req_hdr10 = (req.hdr10 || st_settings.hdr_enabled)
-        && !req_yuv444
-        && codec_id == VideoCodecId::Hevc
-        && nv_caps.supports_hdr10();
+    let (req_hdr10, req_yuv444) = resolve_stream_color(
+        &req,
+        &st_settings,
+        codec_id,
+        nv_caps.supports_hdr10(),
+        nv_caps.supports_yuv444(),
+    );
     let hw_cursor = req.hardware_cursor && store.state().settings.hardware_cursor;
 
     let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<VideoInitMeta, String>>(1);
@@ -2984,6 +3264,7 @@ fn start_stream_pipeline(
         yuv444: meta.yuv444,
         native_width: meta.native_width,
         native_height: meta.native_height,
+        first_video_frame_id: None,
     };
 
     Ok((started, handle, meta.rect))
@@ -3250,6 +3531,7 @@ where
                             yuv444: encoder.is_yuv444,
                             native_width,
                             native_height,
+                            first_video_frame_id: None,
                         };
                         if let Ok(p) = encode_control_payload(ControlMsgType::StreamStarted, &refreshed) {
                             sess.arq_control.lock().unwrap().queue_message(&p);
@@ -3422,6 +3704,29 @@ mod stream_pipeline_tests {
     use super::*;
 
     #[test]
+    fn sdr_420_constraint_overrides_stock_color_preferences_for_one_session() {
+        let mut request: StartStreamRequest = serde_json::from_value(serde_json::json!({
+            "display_index": 0, "codec": "h264", "width": 1280, "height": 720, "fps": 30,
+            "bitrate_kbps": 5000, "audio_codec": "none",
+        }))
+        .unwrap();
+        let settings = HostSettings {
+            hdr_enabled: true,
+            true_color_444: true,
+            ..HostSettings::default()
+        };
+        assert!(!request.sdr_420_only);
+        assert_eq!(resolve_stream_color(&request, &settings, VideoCodecId::H264, true, true), (false, true));
+        assert_eq!(resolve_stream_color(&request, &settings, VideoCodecId::Hevc, true, false), (true, false));
+
+        request.sdr_420_only = true;
+        request.yuv444 = true;
+        request.hdr10 = true;
+        assert_eq!(resolve_stream_color(&request, &settings, VideoCodecId::H264, true, true), (false, false));
+        assert_eq!(resolve_stream_color(&request, &settings, VideoCodecId::Hevc, true, true), (false, false));
+    }
+
+    #[test]
     fn stream_size_preserves_desktop_aspect_and_even_encoder_bounds() {
         assert_eq!(fit_stream_resolution(3840, 2160, 1920, 1200).unwrap(), (1920, 1080));
         assert_eq!(fit_stream_resolution(1080, 1920, 1280, 720).unwrap(), (404, 720));
@@ -3587,3 +3892,5 @@ mod gate3_mtu_tests {
 mod test_udp_client;
 #[cfg(test)]
 mod loopback_tests;
+#[cfg(test)]
+mod native_controller_loopback;

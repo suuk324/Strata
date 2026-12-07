@@ -1,10 +1,14 @@
 pub mod arq;
+pub mod assist;
 pub mod audio_codec;
+pub mod client;
 pub mod control;
 pub mod crypto;
 pub mod fec;
 pub mod media;
 pub mod ratelimit;
+pub mod signaling;
+pub mod turn;
 
 /// V5 Single-UDP Multiplexed Wire Protocol version
 pub const PROTOCOL_VERSION: u32 = 2;

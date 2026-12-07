@@ -209,6 +209,7 @@ pub struct MicRenderer {
     capture_device_id: Option<String>,
     ring: Arc<Mutex<VecDeque<i16>>>,
     stop_flag: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
     rms_bits: Arc<AtomicU32>,
     last_push: Mutex<Instant>,
     handle: Option<thread::JoinHandle<()>>,
@@ -223,24 +224,21 @@ impl MicRenderer {
     ) -> Result<Self> {
         let ring = Arc::new(Mutex::new(VecDeque::<i16>::with_capacity(MAX_JITTER_SAMPLES)));
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(AtomicBool::new(false));
         let rms_bits = Arc::new(AtomicU32::new(0));
-
-        if auto_default_comm_mic {
-            if let Some(ref cap_id) = capture_device_id {
-                if let Err(e) = crate::mute::enable_virtual_mic_default(cap_id) {
-                    warn!("Auto-switching default communications mic failed (continuing anyway): {e}");
-                }
-            }
-        }
 
         let dev_id_clone = render_device_id.clone();
         let dev_name_clone = render_device_name.clone();
         let ring_clone = ring.clone();
         let stop_clone = stop_flag.clone();
+        let ready_clone = ready.clone();
+        let comm_mic = if auto_default_comm_mic { capture_device_id.clone() } else { None };
         let handle = thread::Builder::new()
             .name("lumadesk-mic-render".to_string())
             .spawn(move || {
-                if let Err(e) = run_mic_wasapi_render(&dev_id_clone, &dev_name_clone, ring_clone, stop_clone) {
+                if let Err(e) = run_mic_wasapi_render(
+                    &dev_id_clone, &dev_name_clone, ring_clone, stop_clone, &ready_clone, comm_mic.as_deref(),
+                ) {
                     warn!("Virtual mic WASAPI render thread exited: {e:#}");
                 }
             })?;
@@ -251,6 +249,7 @@ impl MicRenderer {
             capture_device_id,
             ring,
             stop_flag,
+            ready,
             rms_bits,
             last_push: Mutex::new(Instant::now()),
             handle: Some(handle),
@@ -277,10 +276,18 @@ impl MicRenderer {
         f32::from_bits(self.rms_bits.load(Ordering::Relaxed))
     }
 
-    pub fn push_packet(&self, pkt: &AudioPacket) {
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire) && !self.has_exited()
+    }
+
+    pub fn has_exited(&self) -> bool {
+        self.handle.as_ref().is_none_or(|handle| handle.is_finished())
+    }
+
+    pub fn push_packet(&self, pkt: &AudioPacket) -> bool {
         let samples = decode_mic_packet_to_stereo_48k(pkt);
         if samples.is_empty() {
-            return;
+            return false;
         }
         // Compute normalized RMS voice level [0.0, 1.0]
         let sum_sq: f64 = samples
@@ -302,14 +309,15 @@ impl MicRenderer {
             g.drain(..drop_n);
         }
         g.extend(samples);
+        true
     }
 
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
+            crate::mute::restore_original_mic_endpoint();
         }
-        crate::mute::restore_original_mic_endpoint();
     }
 }
 
@@ -324,6 +332,8 @@ fn run_mic_wasapi_render(
     device_name: &str,
     ring: Arc<Mutex<VecDeque<i16>>>,
     stop_flag: Arc<AtomicBool>,
+    ready: &AtomicBool,
+    comm_mic: Option<&str>,
 ) -> Result<()> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -363,6 +373,14 @@ fn run_mic_wasapi_render(
         let buffer_frames = audio_client.GetBufferSize()?;
         let render_client: IAudioRenderClient = audio_client.GetService()?;
         audio_client.Start()?;
+        if !stop_flag.load(Ordering::Relaxed) {
+            if let Some(device_id) = comm_mic {
+                if let Err(error) = crate::mute::enable_virtual_mic_default(device_id) {
+                    warn!("Auto-switching default communications mic failed: {error}");
+                }
+            }
+            ready.store(true, Ordering::Release);
+        }
         info!(
             "Virtual mic WASAPI render started on '{}' (48kHz stereo S16LE, buffer={} frames)",
             device_name, buffer_frames

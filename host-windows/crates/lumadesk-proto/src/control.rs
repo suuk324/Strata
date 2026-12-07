@@ -46,6 +46,9 @@ pub enum ControlMsgType {
     AppListResp = 0x36,
     LaunchAppReq = 0x37,
     HostStateSync = 0x38,
+    MicUplinkStatus = 0x39,
+    MicUplinkStop = 0x3A,
+    TerminalStatus = 0x3B,
 }
 
 impl TryFrom<u8> for ControlMsgType {
@@ -92,6 +95,9 @@ impl TryFrom<u8> for ControlMsgType {
             0x36 => Ok(Self::AppListResp),
             0x37 => Ok(Self::LaunchAppReq),
             0x38 => Ok(Self::HostStateSync),
+            0x39 => Ok(Self::MicUplinkStatus),
+            0x3A => Ok(Self::MicUplinkStop),
+            0x3B => Ok(Self::TerminalStatus),
             _ => Err(anyhow!("unknown control message type: 0x{v:02x}")),
         }
     }
@@ -189,6 +195,34 @@ pub struct AuthResponse {
     #[serde(default)]
     pub retry_after_s: Option<u64>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub session_close_confirmation: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mic_uplink_status: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminal_status: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MicReceiverState {
+    Receiving,
+    Paused,
+    Disabled,
+    NoDevice,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MicUplinkStatus {
+    pub generation: u32,
+    pub state: MicReceiverState,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MicUplinkStop {
+    pub generation: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -210,6 +244,9 @@ pub struct StartStreamRequest {
     pub yuv444: bool,
     #[serde(default = "default_true")]
     pub hardware_cursor: bool,
+    /// The receiver cannot decode HDR or 4:4:4, even if enabled in host settings.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sdr_420_only: bool,
 }
 
 fn default_true() -> bool {
@@ -237,6 +274,8 @@ pub struct StreamStartedResponse {
     pub native_width: u32,
     #[serde(default)]
     pub native_height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_video_frame_id: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -434,6 +473,22 @@ pub struct TerminalResizeMsg {
     pub term_id: u32,
     pub cols: u16,
     pub rows: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalStatusKind {
+    Ready,
+    Rejected,
+    Closed,
+    Busy,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalStatusMsg {
+    pub term_id: u32,
+    pub state: TerminalStatusKind,
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

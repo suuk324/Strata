@@ -48,6 +48,484 @@ async fn authenticate(
     serde_json::from_slice(&body).unwrap()
 }
 
+fn close_datagram(client: &TestUdpClient, seq: u64) -> Vec<u8> {
+    seal_udp_packet(
+        &client.cipher,
+        DIRECTION_C2S,
+        client.session_id,
+        UdpChannel::SessionClose,
+        seq,
+        &SESSION_CLOSE_REQUEST,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn production_controller_pairs_and_reconnects_with_the_verified_host() {
+    use lumadesk_proto::client::{ClientHandshake, ClientPacket, ClientTransport};
+
+    async fn handshake(addr: SocketAddr) -> (UdpSocket, ClientTransport) {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket.connect(addr).await.unwrap();
+        let attempt = ClientHandshake::new("controller-test".into(), "Strata test".into(), "windows".into()).unwrap();
+        socket.send(attempt.datagram()).await.unwrap();
+        let mut bytes = [0; 4096];
+        let len = tokio::time::timeout(Duration::from_secs(2), socket.recv(&mut bytes))
+            .await.unwrap().unwrap();
+        (socket, attempt.accept(&bytes[..len]).unwrap())
+    }
+
+    async fn await_control(socket: &UdpSocket, client: &mut ClientTransport, expected: ControlMsgType) -> Vec<u8> {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut bytes = [0; 1536];
+            loop {
+                for outgoing in client.poll_control(Instant::now()).unwrap() {
+                    socket.send(&outgoing).await.unwrap();
+                }
+                let Ok(received) = tokio::time::timeout(Duration::from_millis(30), socket.recv(&mut bytes)).await else {
+                    continue;
+                };
+                let len = received.unwrap();
+                if let Some(ClientPacket::Control(messages)) = client.receive(&bytes[..len]).unwrap() {
+                    if let Some((_, payload)) = messages.into_iter().find(|(kind, _)| *kind == expected) {
+                        return payload;
+                    }
+                }
+            }
+        }).await.expect("controller did not receive control response")
+    }
+
+    async fn close(socket: &UdpSocket, client: &mut ClientTransport) {
+        let request = client.seal(UdpChannel::SessionClose, &SESSION_CLOSE_REQUEST).unwrap();
+        socket.send(&request).await.unwrap();
+        let mut bytes = [0; 1536];
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let len = socket.recv(&mut bytes).await.unwrap();
+                if let Some(ClientPacket::Channel(UdpChannel::SessionClose, payload)) = client.receive(&bytes[..len]).unwrap() {
+                    assert_eq!(payload, SESSION_CLOSE_CONFIRMED);
+                    assert!(client.receive(&bytes[..len]).unwrap().is_none());
+                    break;
+                }
+            }
+        }).await.expect("controller did not receive close confirmation");
+    }
+
+    let Some(profile) = isolated_session_test_profile(
+        "server::loopback_tests::production_controller_pairs_and_reconnects_with_the_verified_host",
+    ) else { return };
+    let store = HostStateStore::load_or_create(profile.join("host.json"));
+    let mut settings = store.settings();
+    settings.lock_on_disconnect = false;
+    settings.allow_clipboard = false;
+    store.update_settings(settings);
+    let server = HostServer::new(store.clone());
+    let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let addr = udp.local_addr().unwrap();
+    let socket = DualUdpSocket::from_v4(udp);
+    let (stun_tx, _stun_rx) = mpsc::channel(1);
+    let (turn_tx, _turn_rx) = mpsc::channel(1);
+    let task = tokio::spawn(async move {
+        server.run_udp_loop(socket, stun_tx, Arc::default(), turn_tx).await
+    });
+    let fingerprint = store.identity().fingerprint();
+
+    let (socket, mut client) = handshake(addr).await;
+    assert!(client.verify_fingerprint("00").is_err());
+    client.verify_fingerprint(&fingerprint).unwrap();
+    client.queue_control(ControlMsgType::AuthRequest, &AuthRequest {
+        pin: Some(store.state().pin), auth_token: None, client_ed25519_pub_b64: None,
+    }).unwrap();
+    let response = await_control(&socket, &mut client, ControlMsgType::AuthResponse).await;
+    let paired: AuthResponse = serde_json::from_slice(&response).unwrap();
+    assert!(paired.ok && paired.session_close_confirmation);
+    let token = paired.auth_token.unwrap();
+    close(&socket, &mut client).await;
+
+    let reconnect_start = Instant::now();
+    let (socket, mut client) = handshake(addr).await;
+    client.verify_fingerprint(&fingerprint).unwrap();
+    client.queue_control(ControlMsgType::AuthRequest, &AuthRequest {
+        pin: None, auth_token: Some(token), client_ed25519_pub_b64: None,
+    }).unwrap();
+    let response = await_control(&socket, &mut client, ControlMsgType::AuthResponse).await;
+    let reconnected: AuthResponse = serde_json::from_slice(&response).unwrap();
+    assert!(reconnected.ok && reconnected.session_id != paired.session_id);
+    report_loopback_time("remembered_reconnect_ms", reconnect_start.elapsed());
+    client.queue_control(ControlMsgType::Ping, &PingPong { client_ts_us: 42, server_ts_us: 0 }).unwrap();
+    let pong: PingPong = serde_json::from_slice(&await_control(&socket, &mut client, ControlMsgType::Pong).await).unwrap();
+    assert_eq!(pong.client_ts_us, 42);
+    close(&socket, &mut client).await;
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
+async fn production_stream_client_receives_synthetic_video_from_the_paired_host() {
+    use lumadesk_proto::client::session::{CloseOutcome, ConnectionIdentity, Credential, StreamClient, StreamEvent};
+
+    let Some(profile) = isolated_session_test_profile(
+        "server::loopback_tests::production_stream_client_receives_synthetic_video_from_the_paired_host",
+    ) else { return };
+    let store = HostStateStore::load_or_create(profile.join("host.json"));
+    let mut settings = store.settings();
+    settings.allow_input_control = false;
+    settings.allow_clipboard = false;
+    settings.lock_on_disconnect = false;
+    store.update_settings(settings);
+
+    let server = Arc::new(HostServer::new(store.clone()));
+    let (paired_tx, paired_rx) = oneshot::channel();
+    *server.paired_media_session.lock().unwrap() = Some(paired_tx);
+    let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let addr = udp.local_addr().unwrap();
+    let socket = DualUdpSocket::from_v4(udp);
+    let (stun_tx, _stun_rx) = mpsc::channel(1);
+    let (turn_tx, _turn_rx) = mpsc::channel(1);
+    let task = tokio::spawn({
+        let server = server.clone();
+        let socket = socket.clone();
+        async move { server.run_udp_loop(socket, stun_tx, Arc::default(), turn_tx).await }
+    });
+    let pin = store.state().pin;
+    let fingerprint = store.identity().fingerprint();
+    let host_identity = store.identity().public_bytes();
+    let (frame, _) = synthetic_h264_keyframe(640, 360);
+    let expected = frame.data.clone();
+    let (connected_tx, connected_rx) = oneshot::channel();
+    let client = tokio::task::spawn_blocking(move || {
+        let connection_start = Instant::now();
+        let mut client = StreamClient::connect(addr, ConnectionIdentity {
+            client_id: "stream-controller-test", client_name: "Strata test", platform: "windows",
+            host_fingerprint: &fingerprint, pinned_host_identity: Some(host_identity),
+        }, Credential::Pin(&pin), || false).unwrap();
+        connected_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            for event in client.poll().unwrap() {
+                if let StreamEvent::Frame(received) = event {
+                    assert!(received.keyframe);
+                    assert_eq!(received.data, expected);
+                    assert!(!client.allow_input());
+                    report_loopback_time("first_encoded_frame_ms", connection_start.elapsed());
+                    let close_start = Instant::now();
+                    assert_eq!(client.close().unwrap(), CloseOutcome::Confirmed);
+                    report_loopback_time("confirmed_close_ms", close_start.elapsed());
+                    return;
+                }
+            }
+        }
+        panic!("production controller did not yield the expected video frame");
+    });
+
+    let session = tokio::time::timeout(Duration::from_secs(3), paired_rx).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(3), connected_rx).await.unwrap().unwrap();
+    let start = StreamStartedResponse {
+        width: 640, height: 360, fps: 30, codec: "h264".into(), audio_codec: "none".into(),
+        sample_rate: 0, channels: 0, encoder_name: "isolated fixture".into(),
+        full_range: true, hdr10: false, yuv444: false, native_width: 640, native_height: 360,
+        first_video_frame_id: None,
+    };
+    let payload = encode_control_payload(ControlMsgType::StreamStarted, &start).unwrap();
+    session.arq_control.lock().unwrap().queue_message(&payload);
+    flush_active_arq(&session, &socket, &server.turn_mgr).await;
+    let peer = *session.client_addr.lock().unwrap();
+    let shards = packetize_video_frame(1, frame.timestamp_us, VideoCodecId::H264, true, 0, &frame.data, true, 0.0).unwrap();
+    for shard in shards.into_iter().skip(1) {
+        let packet = seal_udp_packet(
+            &session.cipher, DIRECTION_S2C, session.session_id, UdpChannel::Video,
+            session.tx_seq.next(UdpChannel::Video), &shard.encode(),
+        ).unwrap();
+        send_udp_or_turn(&socket, &server.turn_mgr, peer, false, &packet).await;
+    }
+    client.await.unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+}
+
+async fn receive_close_confirmation(client: &TestUdpClient) -> u64 {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut buffer = [0; 1536];
+        loop {
+            let (size, _) = client.udp.recv_from(&mut buffer).await.unwrap();
+            if let Ok((header, payload)) = open_udp_packet(&client.cipher, DIRECTION_S2C, &buffer[..size]) {
+                if header.channel == UdpChannel::SessionClose {
+                    assert_eq!(header.session_id, client.session_id);
+                    assert_eq!(payload, SESSION_CLOSE_CONFIRMED);
+                    return header.seq;
+                }
+            }
+        }
+    })
+    .await
+    .expect("expected authenticated close confirmation")
+}
+
+#[tokio::test]
+async fn client_close_retries_and_late_receipts_leave_new_session_connected() {
+    let Some(profile) = isolated_session_test_profile(
+        "server::loopback_tests::client_close_retries_and_late_receipts_leave_new_session_connected",
+    ) else { return };
+    let store = HostStateStore::load_or_create(profile.join("host.json"));
+    let mut settings = store.settings();
+    settings.allow_clipboard = false;
+    settings.allow_terminal = false;
+    settings.lock_on_disconnect = false;
+    store.update_settings(settings);
+
+    let server = HostServer::new(store.clone());
+    let (paired_tx, paired_rx) = oneshot::channel();
+    *server.paired_media_session.lock().unwrap() = Some(paired_tx);
+    let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let addr = udp.local_addr().unwrap();
+    let socket = DualUdpSocket::from_v4(udp);
+    let (stun_tx, _stun_rx) = mpsc::channel(1);
+    let (turn_tx, _turn_rx) = mpsc::channel(1);
+    let task = tokio::spawn(async move {
+        server.run_udp_loop(socket, stun_tx, Arc::default(), turn_tx).await
+    });
+
+    let client_id = "close-confirmation-test";
+    let (mut initial, _) = TestUdpClient::handshake(addr, client_id).await;
+    let auth = authenticate(&mut initial, Some(store.state().pin), None).await;
+    assert!(auth.ok && auth.session_close_confirmation);
+    let token = auth.auth_token.unwrap();
+
+    // Hold a teardown dependency open without involving a real terminal process.
+    let session = paired_rx.await.unwrap();
+    let (worker_finished, completion) = watch::channel(());
+    session.closing_terminals.lock().unwrap().push(completion);
+    drop(session);
+
+    // Drop the first close request by withholding it from the loopback socket.
+    let _dropped_request = close_datagram(&initial, 1);
+    assert!(store.telemetry().connected);
+    initial.udp.send_to(&close_datagram(&initial, 2), addr).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while store.telemetry().connected {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("expected the host to take the old session offline");
+    assert!(tokio::time::timeout(Duration::from_millis(100), receive_close_confirmation(&initial)).await.is_err());
+
+    drop(worker_finished);
+    let request_retry = close_datagram(&initial, 3);
+    initial.udp.send_to(&request_retry, addr).await.unwrap();
+    // Consume the first receipt as if the network dropped it for the client.
+    assert_eq!(receive_close_confirmation(&initial).await, 1);
+    assert!(!store.telemetry().connected);
+
+    let (mut replacement, _) = TestUdpClient::handshake(addr, client_id).await;
+    let reauth = authenticate(&mut replacement, None, Some(token)).await;
+    assert!(reauth.ok && reauth.session_close_confirmation);
+    assert_ne!(reauth.session_id, auth.session_id);
+    assert!(store.telemetry().connected);
+
+    // An exact replay earns no new receipt. The old session can receive
+    // repeated confirmations on fresh retries without clearing the replacement.
+    initial.udp.send_to(&request_retry, addr).await.unwrap();
+    initial.udp.send_to(&close_datagram(&initial, 4), addr).await.unwrap();
+    assert_eq!(receive_close_confirmation(&initial).await, 2);
+    initial.udp.send_to(&close_datagram(&initial, 5), addr).await.unwrap();
+    assert_eq!(receive_close_confirmation(&initial).await, 3);
+    assert!(tokio::time::timeout(Duration::from_millis(100), receive_close_confirmation(&initial)).await.is_err());
+    assert!(store.telemetry().connected);
+    let ping = PingPong { client_ts_us: now_us(), server_ts_us: 0 };
+    replacement.send_control(ControlMsgType::Ping, &ping).await;
+    assert_eq!(replacement.recv_control().await.0, ControlMsgType::Pong);
+
+    replacement.udp.send_to(&close_datagram(&replacement, 1), addr).await.unwrap();
+    assert_eq!(receive_close_confirmation(&replacement).await, 1);
+    assert!(!store.telemetry().connected);
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
+async fn total_packet_loss_still_releases_session_input() {
+    let Some(profile) = isolated_session_test_profile(
+        "server::loopback_tests::total_packet_loss_still_releases_session_input",
+    ) else { return };
+    let store = HostStateStore::load_or_create(profile.join("host.json"));
+    let mut settings = store.settings();
+    settings.allow_clipboard = false;
+    settings.allow_terminal = false;
+    settings.lock_on_disconnect = false;
+    store.update_settings(settings);
+    let server = HostServer::new(store.clone());
+    let (release_tx, mut releases) = mpsc::unbounded_channel();
+    *server.input_release_observer.lock().unwrap() = Some(release_tx);
+    let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let addr = udp.local_addr().unwrap();
+    let socket = DualUdpSocket::from_v4(udp);
+    let (stun_tx, _stun_rx) = mpsc::channel(1);
+    let (turn_tx, _turn_rx) = mpsc::channel(1);
+    let task = tokio::spawn(async move {
+        server.run_udp_loop(socket, stun_tx, Arc::default(), turn_tx).await
+    });
+
+    let (mut client, _) = TestUdpClient::handshake(addr, "idle-release-test").await;
+    let auth = authenticate(&mut client, Some(store.state().pin), None).await;
+    assert!(auth.ok);
+    assert_eq!(tokio::time::timeout(Duration::from_secs(4), releases.recv()).await.unwrap(), Some(()));
+    assert!(store.telemetry().connected);
+    client.udp.send_to(&close_datagram(&client, 1), addr).await.unwrap();
+    assert_eq!(receive_close_confirmation(&client).await, 1);
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
+async fn microphone_status_matches_capture_generation_and_rejects_disabled_host() {
+    let directory = TestDirectory::new();
+    let store = HostStateStore::load_or_create(directory.0.join("host.json"));
+    let mut settings = store.settings();
+    settings.allow_clipboard = false;
+    settings.mic_passthrough = false;
+    store.update_settings(settings);
+    let server = HostServer::new(store.clone());
+    let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let addr = udp.local_addr().unwrap();
+    let socket = DualUdpSocket::from_v4(udp);
+    let (stun_tx, _stun_rx) = mpsc::channel(1);
+    let (turn_tx, _turn_rx) = mpsc::channel(1);
+    let task = tokio::spawn(async move {
+        server.run_udp_loop(socket, stun_tx, Arc::default(), turn_tx).await
+    });
+    let (mut client, _) = TestUdpClient::handshake(addr, "microphone-status-test").await;
+    let auth = authenticate(&mut client, Some(store.state().pin), None).await;
+    assert!(auth.ok && auth.mic_uplink_status);
+
+    let audio = AudioPacket {
+        frame_id: 1, timestamp_us: now_us(), codec: AudioCodecId::PcmS16Le,
+        channels: 1, sample_rate: 48_000, sample_count: 480, data: vec![0; 960],
+    }.encode();
+    let frame = |generation: u32, seq| {
+        let mut payload = generation.to_le_bytes().to_vec();
+        payload.extend_from_slice(&audio);
+        seal_udp_packet(&client.cipher, DIRECTION_C2S, auth.session_id, UdpChannel::Microphone, seq, &payload).unwrap()
+    };
+    let disabled = frame(1, 1);
+    let duplicate = frame(1, 2);
+    let obsolete = frame(2, 3);
+    let current = frame(3, 4);
+
+    client.udp.send_to(&disabled, addr).await.unwrap();
+    client.udp.send_to(&duplicate, addr).await.unwrap();
+    let (kind, payload) = client.recv_control().await;
+    assert_eq!(kind, ControlMsgType::MicUplinkStatus);
+    let status: MicUplinkStatus = serde_json::from_slice(&payload).unwrap();
+    assert_eq!((status.generation, status.state), (1, MicReceiverState::Disabled));
+
+    client.send_control(ControlMsgType::MicUplinkStop, &MicUplinkStop { generation: 2 }).await;
+    let ping = PingPong { client_ts_us: now_us(), server_ts_us: 0 };
+    client.send_control(ControlMsgType::Ping, &ping).await;
+    assert_eq!(client.recv_control().await.0, ControlMsgType::Pong);
+    client.udp.send_to(&obsolete, addr).await.unwrap();
+    client.udp.send_to(&current, addr).await.unwrap();
+    let (kind, payload) = client.recv_control().await;
+    assert_eq!(kind, ControlMsgType::MicUplinkStatus);
+    let status: MicUplinkStatus = serde_json::from_slice(&payload).unwrap();
+    assert_eq!((status.generation, status.state), (3, MicReceiverState::Disabled));
+    assert!(store.telemetry().connected);
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
+async fn terminal_status_and_permission_revocation_keep_control_responsive() {
+    let Some(profile) = isolated_session_test_profile(
+        "server::loopback_tests::terminal_status_and_permission_revocation_keep_control_responsive",
+    ) else { return };
+    let _ = tracing_subscriber::fmt().with_max_level(tracing::Level::WARN).with_test_writer().try_init();
+    let store = HostStateStore::load_or_create(profile.join("host.json"));
+    let mut settings = store.settings();
+    settings.allow_clipboard = false;
+    settings.allow_terminal = false;
+    settings.lock_on_disconnect = false;
+    store.update_settings(settings);
+
+    let server = Arc::new(HostServer::new(store.clone()));
+    let (paired_tx, paired_rx) = oneshot::channel();
+    *server.paired_media_session.lock().unwrap() = Some(paired_tx);
+    let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let addr = udp.local_addr().unwrap();
+    let socket = DualUdpSocket::from_v4(udp);
+    let (stun_tx, _stun_rx) = mpsc::channel(1);
+    let (turn_tx, _turn_rx) = mpsc::channel(1);
+    let task = tokio::spawn({
+        let server = server.clone();
+        async move { server.run_udp_loop(socket, stun_tx, Arc::default(), turn_tx).await }
+    });
+
+    let (mut client, _) = TestUdpClient::handshake(addr, "terminal-permission-test").await;
+    let auth = authenticate(&mut client, Some(store.state().pin), None).await;
+    assert!(auth.ok && auth.terminal_status);
+    let session = paired_rx.await.unwrap();
+    let set_permission = |enabled| {
+        let patch = serde_json::json!({"allow_terminal": enabled});
+        store.save_settings_patch(patch.as_object().unwrap().clone()).unwrap();
+    };
+    let open = |term_id| TerminalOpenMsg { term_id, cols: 80, rows: 24, shell: Some("powershell".into()) };
+
+    client.send_terminal(ControlMsgType::TerminalOpen, &open(1)).await;
+    let (kind, payload) = client.recv_control().await;
+    assert_eq!(kind, ControlMsgType::TerminalStatus);
+    let rejected: TerminalStatusMsg = serde_json::from_slice(&payload).unwrap();
+    assert_eq!((rejected.term_id, rejected.state), (1, TerminalStatusKind::Rejected));
+    assert!(session.terminals.lock().unwrap().is_empty());
+
+    set_permission(true);
+    client.send_terminal(ControlMsgType::TerminalOpen, &open(2)).await;
+    let (kind, payload) = client.recv_control().await;
+    assert_eq!(kind, ControlMsgType::TerminalStatus);
+    let ready: TerminalStatusMsg = serde_json::from_slice(&payload).unwrap();
+    assert_eq!((ready.term_id, ready.state), (2, TerminalStatusKind::Ready));
+    let mut completion = session.terminals.lock().unwrap().get(&2).unwrap().completion.clone();
+
+    // Separate the marker in the command so echoing input cannot pass for
+    // actual command output. The test revokes permission during a benign wait.
+    let input = TerminalDataMsg {
+        term_id: 2,
+        data_b64: base64::engine::general_purpose::STANDARD.encode(
+            b"Write-Output ('STRATA_TEST_' + 'READY'); Start-Sleep -Seconds 10\r\n",
+        ),
+    };
+    client.send_terminal(ControlMsgType::TerminalData, &input).await;
+    let mut output = Vec::new();
+    let marker = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let (kind, payload) = client.recv_terminal().await;
+            assert_eq!(kind, ControlMsgType::TerminalData);
+            let data: TerminalDataMsg = serde_json::from_slice(&payload).unwrap();
+            assert_eq!(data.term_id, 2);
+            output.extend(base64::engine::general_purpose::STANDARD.decode(data.data_b64).unwrap());
+            if output.windows(b"STRATA_TEST_READY".len()).any(|window| window == b"STRATA_TEST_READY") {
+                break;
+            }
+        }
+    }).await;
+    assert!(marker.is_ok(), "test shell did not start its benign wait, output: {:?}", String::from_utf8_lossy(&output));
+    // An immediate re-enable must not restore the old terminal.
+    set_permission(false);
+    set_permission(true);
+    server.notify_host_state_changed();
+    let (kind, payload) = client.recv_control().await;
+    assert_eq!(kind, ControlMsgType::TerminalStatus);
+    let closed: TerminalStatusMsg = serde_json::from_slice(&payload).unwrap();
+    assert_eq!((closed.term_id, closed.state), (2, TerminalStatusKind::Closed));
+    assert!(session.terminals.lock().unwrap().is_empty());
+
+    let ping = PingPong { client_ts_us: now_us(), server_ts_us: 0 };
+    client.send_control(ControlMsgType::Ping, &ping).await;
+    let (kind, _) = tokio::time::timeout(Duration::from_secs(1), client.recv_control()).await.unwrap();
+    assert_eq!(kind, ControlMsgType::Pong);
+    assert!(tokio::time::timeout(Duration::from_secs(3), completion.changed()).await.unwrap().is_err());
+    assert!(store.telemetry().connected);
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+}
+
 #[tokio::test]
 async fn host_state_sync_reports_authorized_settings_and_live_changes() {
     let directory = TestDirectory::new();
@@ -261,24 +739,39 @@ fn isolated_session_test_profile(test: &str) -> Option<PathBuf> {
     const FIXTURE_PROFILE: &str = "STRATA_ISOLATED_SESSION_TEST_PROFILE";
     let Some(profile) = std::env::var_os(FIXTURE_PROFILE) else {
         let directory = TestDirectory::new();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
             .args(["--exact", test, "--test-threads=1"])
             .env(FIXTURE_PROFILE, &directory.0)
-            .env("APPDATA", &directory.0)
-            .output()
-            .unwrap();
+            .env("APPDATA", &directory.0);
+        let timings = std::env::var_os("STRATA_LOOPBACK_TIMINGS").is_some();
+        if timings {
+            command.arg("--nocapture");
+        }
+        let output = command.output().unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
             output.status.success() && stdout.contains("1 passed"),
             "{stdout}\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
+        if timings {
+            for line in stdout.lines().filter(|line| line.contains("strata_timing,")) {
+                println!("{}", &line[line.find("strata_timing,").unwrap()..]);
+            }
+        }
         return None;
     };
     assert_eq!(std::env::var_os("APPDATA").as_ref(), Some(&profile));
     let profile = PathBuf::from(profile);
     assert!(!profile.join("Strata/saved_audio_device.txt").exists());
     Some(profile)
+}
+
+fn report_loopback_time(metric: &str, elapsed: Duration) {
+    if std::env::var_os("STRATA_LOOPBACK_TIMINGS").is_some() {
+        println!("strata_timing,{metric},{:.3}", elapsed.as_secs_f64() * 1_000.0);
+    }
 }
 
 #[tokio::test]
@@ -1083,7 +1576,7 @@ async fn paired_download_pauses_and_resumes_from_committed_offset() {
     assert!(host_task.await.unwrap_err().is_cancelled());
 }
 
-fn synthetic_h264_keyframe(width: usize, height: usize) -> (lumadesk_encode::EncodedFrame, String) {
+pub(super) fn synthetic_h264_keyframe(width: usize, height: usize) -> (lumadesk_encode::EncodedFrame, String) {
     let mut encoder = VideoEncoder::new(
         EncoderConfig {
             codec: VideoCodecId::H264,

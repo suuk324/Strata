@@ -27,6 +27,8 @@ pub enum UdpChannel {
     UdpPong = 0x17,
     PunchProbe = 0x18,
     GamepadHaptics = 0x19,
+    SessionClose = 0x1A,
+    Microphone = 0x1B,
 }
 
 impl TryFrom<u8> for UdpChannel {
@@ -45,10 +47,17 @@ impl TryFrom<u8> for UdpChannel {
             0x17 => Ok(Self::UdpPong),
             0x18 => Ok(Self::PunchProbe),
             0x19 => Ok(Self::GamepadHaptics),
+            0x1A => Ok(Self::SessionClose),
+            0x1B => Ok(Self::Microphone),
             _ => Err(anyhow!("unknown UDP channel: 0x{v:02x}")),
         }
     }
 }
+
+pub const SESSION_CLOSE_REQUEST: [u8; 1] = [1];
+pub const SESSION_CLOSE_CONFIRMED: [u8; 1] = [2];
+pub const SESSION_CLOSE_AUDIO_RESTORE_FAILED: [u8; 1] = [3];
+pub const SESSION_CLOSE_SHARING_STOPPED: [u8; 1] = [4];
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

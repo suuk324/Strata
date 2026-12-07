@@ -164,6 +164,10 @@ impl ArqStreamEngine {
         self.pending_tx.len()
     }
 
+    pub(crate) fn last_pending_sequence(&self) -> Option<u32> {
+        self.pending_tx.back().map(|packet| packet.msg_seq)
+    }
+
     fn cumulative_ack(&self) -> u32 {
         self.next_rx_seq.saturating_sub(1)
     }

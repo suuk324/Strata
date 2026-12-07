@@ -7,28 +7,33 @@ use std::io::{Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use anyhow::{anyhow, Result};
+use lumadesk_proto::control::TerminalOpenMsg;
+use tokio::sync::{watch, OwnedSemaphorePermit};
 use tracing::warn;
 use windows::core::PWSTR;
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, DuplicateHandle, HANDLE, DUPLICATE_SAME_ACCESS, INVALID_HANDLE_VALUE, WAIT_TIMEOUT};
 use windows::Win32::Storage::FileSystem::WriteFile;
 use windows::Win32::System::Console::{
     ClosePseudoConsole, CreatePseudoConsole, ResizePseudoConsole, COORD, HPCON,
 };
+use windows::Win32::System::IO::CancelSynchronousIo;
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::Threading::{
-    CreateProcessW, DeleteProcThreadAttributeList, InitializeProcThreadAttributeList,
-    TerminateProcess, UpdateProcThreadAttribute, EXTENDED_STARTUPINFO_PRESENT,
+    CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, InitializeProcThreadAttributeList,
+    TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject, EXTENDED_STARTUPINFO_PRESENT,
     LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-    STARTUPINFOEXW, STARTUPINFOW,
+    STARTUPINFOEXW, STARTUPINFOW, INFINITE, STARTF_USESTDHANDLES,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -37,7 +42,6 @@ enum TerminalBackend {
     ConPty {
         hpcon: isize,
         in_write: Arc<Mutex<Option<OwnedHandle>>>,
-        process_handle: isize,
     },
     Piped {
         stdin: Arc<Mutex<Option<ChildStdin>>>,
@@ -48,23 +52,52 @@ enum TerminalBackend {
 pub struct RemoteTerminalSession {
     pub term_id: u32,
     backend: TerminalBackend,
-    job_handle: Option<isize>,
+    process: Arc<TerminalProcess>,
 }
 
-fn attach_job_object(proc_raw: HANDLE) -> Option<isize> {
+struct TerminalProcess {
+    handle: OwnedHandle,
+    job: Option<OwnedHandle>,
+    terminating: AtomicBool,
+}
+
+impl TerminalProcess {
+    fn new(handle: OwnedHandle) -> Self {
+        let job = attach_job_object(HANDLE(handle.as_raw_handle()));
+        Self { handle, job, terminating: AtomicBool::new(false) }
+    }
+
+    fn terminate(&self) {
+        if self.terminating.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        unsafe {
+            if self.job.as_ref().is_some_and(|job| TerminateJobObject(HANDLE(job.as_raw_handle()), 0).is_ok()) {
+                return;
+            }
+            let _ = TerminateProcess(HANDLE(self.handle.as_raw_handle()), 0);
+        }
+    }
+
+    fn is_running(&self) -> bool {
+        unsafe { WaitForSingleObject(HANDLE(self.handle.as_raw_handle()), 0) == WAIT_TIMEOUT }
+    }
+}
+
+fn attach_job_object(proc_raw: HANDLE) -> Option<OwnedHandle> {
     unsafe {
-        CreateJobObjectW(None, None).ok().map(|job| {
-            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            let _ = SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            );
-            let _ = AssignProcessToJobObject(job, proc_raw);
-            job.0 as isize
-        })
+        let job = CreateJobObjectW(None, None).ok()?;
+        let owned = OwnedHandle::from_raw_handle(job.0);
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        ).ok()?;
+        AssignProcessToJobObject(job, proc_raw).ok()?;
+        Some(owned)
     }
 }
 
@@ -176,6 +209,12 @@ impl RemoteTerminalSession {
             let si = STARTUPINFOEXW {
                 StartupInfo: STARTUPINFOW {
                     cb: std::mem::size_of::<STARTUPINFOEXW>() as u32,
+                    // Let ConPTY supply all three streams even if the host
+                    // was itself launched from a console or redirected pipe.
+                    dwFlags: STARTF_USESTDHANDLES,
+                    hStdInput: INVALID_HANDLE_VALUE,
+                    hStdOutput: INVALID_HANDLE_VALUE,
+                    hStdError: INVALID_HANDLE_VALUE,
                     ..Default::default()
                 },
                 lpAttributeList: attr_list,
@@ -202,7 +241,7 @@ impl RemoteTerminalSession {
                 return Err(e.into());
             }
             let _ = CloseHandle(pi.hThread);
-            let job_handle = attach_job_object(pi.hProcess);
+            let process = Arc::new(TerminalProcess::new(OwnedHandle::from_raw_handle(pi.hProcess.0)));
 
             // Spawn ConPTY output reader (UTF-8 stream including VT sequences)
             let out_file_owned = OwnedHandle::from_raw_handle(out_read.0 as _);
@@ -225,9 +264,8 @@ impl RemoteTerminalSession {
                 backend: TerminalBackend::ConPty {
                     hpcon: hpcon.0 as isize,
                     in_write: Arc::new(Mutex::new(Some(in_owned))),
-                    process_handle: pi.hProcess.0 as isize,
                 },
-                job_handle,
+                process,
             })
         }
     }
@@ -251,7 +289,19 @@ impl RemoteTerminalSession {
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()?;
 
-        let job_handle = attach_job_object(HANDLE(child.as_raw_handle() as *mut c_void));
+        let process = unsafe {
+            let own_process = GetCurrentProcess();
+            let mut duplicate = HANDLE::default();
+            if let Err(error) = DuplicateHandle(
+                own_process, HANDLE(child.as_raw_handle()), own_process, &mut duplicate,
+                0, false, DUPLICATE_SAME_ACCESS,
+            ) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error.into());
+            }
+            Arc::new(TerminalProcess::new(OwnedHandle::from_raw_handle(duplicate.0)))
+        };
 
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
@@ -292,7 +342,7 @@ impl RemoteTerminalSession {
                 stdin: Arc::new(Mutex::new(stdin)),
                 child: Mutex::new(Some(child)),
             },
-            job_handle,
+            process,
         })
     }
 
@@ -342,21 +392,18 @@ impl RemoteTerminalSession {
     }
 
     pub fn close(&mut self) {
-        match &self.backend {
+        self.process.terminate();
+        match &mut self.backend {
             TerminalBackend::ConPty {
                 hpcon,
                 in_write,
-                process_handle,
             } => {
                 *in_write.lock().unwrap() = None;
+                let hpcon = std::mem::take(hpcon);
                 unsafe {
-                    if *hpcon != 0 {
-                        ClosePseudoConsole(HPCON(*hpcon));
-                    }
-                    if *process_handle != 0 {
-                        let ph = HANDLE(*process_handle as *mut c_void);
-                        let _ = TerminateProcess(ph, 0);
-                        let _ = CloseHandle(ph);
+                    if hpcon != 0 {
+                        let _ = WaitForSingleObject(HANDLE(self.process.handle.as_raw_handle()), INFINITE);
+                        ClosePseudoConsole(HPCON(hpcon));
                     }
                 }
             }
@@ -368,16 +415,123 @@ impl RemoteTerminalSession {
                 }
             }
         }
-        if let Some(raw) = self.job_handle.take() {
-            unsafe {
-                let _ = CloseHandle(HANDLE(raw as *mut c_void));
-            }
-        }
     }
 }
 
 impl Drop for RemoteTerminalSession {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+pub(crate) enum TerminalCommand {
+    Write(Vec<u8>),
+    Resize(u16, u16),
+}
+
+pub(crate) enum TerminalEvent {
+    Ready,
+    Failed,
+    Output(Vec<u8>),
+    Closed,
+}
+
+#[derive(Default)]
+struct TerminalCancellation {
+    cancelled: AtomicBool,
+    process: Mutex<Option<Arc<TerminalProcess>>>,
+}
+
+pub(crate) struct TerminalWorker {
+    pub epoch: u64,
+    commands: mpsc::SyncSender<TerminalCommand>,
+    cancellation: Arc<TerminalCancellation>,
+    thread: Option<thread::JoinHandle<()>>,
+    pub completion: watch::Receiver<()>,
+}
+
+impl TerminalWorker {
+    pub fn start(
+        request: TerminalOpenMsg,
+        epoch: u64,
+        permit: OwnedSemaphorePermit,
+        allowed: impl Fn() -> bool + Send + Sync + 'static,
+        event: impl Fn(TerminalEvent) + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let (commands, incoming) = mpsc::sync_channel(16);
+        let (finished, completion) = watch::channel(());
+        let cancellation = Arc::new(TerminalCancellation::default());
+        let worker_cancellation = cancellation.clone();
+        let can_run = Arc::new(move || !worker_cancellation.cancelled.load(Ordering::Acquire) && allowed());
+        let event = Arc::new(event);
+        let thread = thread::Builder::new().name("strata-terminal".into()).spawn({
+            let cancellation = cancellation.clone();
+            move || {
+                let _permit = permit;
+                let _finished = finished;
+                if !can_run() { return; }
+                let send_output = {
+                    let can_run = can_run.clone();
+                    let event = event.clone();
+                    move |_, bytes| {
+                        if can_run() { event(TerminalEvent::Output(bytes)); }
+                    }
+                };
+                let mut terminal = match RemoteTerminalSession::spawn(
+                    request.term_id, request.cols, request.rows, request.shell.as_deref(), send_output,
+                ) {
+                    Ok(terminal) => terminal,
+                    Err(error) => {
+                        warn!("Unable to open remote terminal: {error:#}");
+                        if can_run() { event(TerminalEvent::Failed); }
+                        return;
+                    }
+                };
+                {
+                    let mut process = cancellation.process.lock().unwrap();
+                    if !can_run() { return; }
+                    *process = Some(terminal.process.clone());
+                }
+                if can_run() { event(TerminalEvent::Ready); }
+                while can_run() && terminal.process.is_running() {
+                    let command = match incoming.recv_timeout(Duration::from_millis(100)) {
+                        Ok(command) => command,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+                    if !can_run() { break; }
+                    let result = match command {
+                        TerminalCommand::Write(bytes) => terminal.write_input(&bytes),
+                        TerminalCommand::Resize(cols, rows) => terminal.resize(cols, rows),
+                    };
+                    if let Err(error) = result {
+                        warn!("Remote terminal I/O stopped: {error:#}");
+                        break;
+                    }
+                }
+                terminal.close();
+                cancellation.process.lock().unwrap().take();
+                if can_run() { event(TerminalEvent::Closed); }
+            }
+        })?;
+        Ok(Self { epoch, commands, cancellation, thread: Some(thread), completion })
+    }
+
+    pub fn submit(&self, command: TerminalCommand) -> bool {
+        self.commands.try_send(command).is_ok()
+    }
+}
+
+impl Drop for TerminalWorker {
+    fn drop(&mut self) {
+        self.cancellation.cancelled.store(true, Ordering::Release);
+        let process = self.cancellation.process.lock().unwrap().take();
+        if let (Some(process), Some(thread)) = (process, self.thread.take()) {
+            // Terminate the spawned job independently of a blocked pipe call.
+            tokio::task::spawn_blocking(move || {
+                process.terminate();
+                unsafe { let _ = CancelSynchronousIo(HANDLE(thread.as_raw_handle())); }
+            });
+        }
     }
 }

@@ -2,6 +2,86 @@
 
 All multi-byte integers are **little-endian**.
 
+## Authenticated session status
+
+The encrypted `AuthResponse` advertises optional booleans
+`session_close_confirmation`, `mic_uplink_status`, and `terminal_status`.
+Missing flags preserve the previous behavior.
+
+- With `session_close_confirmation`, encrypted UDP channel `0x1A` carries
+  one byte: client request `1`, host confirmation `2`, or host exit with
+  audio restore failure `3`. The Windows host matches the authenticated session and
+  responds after teardown, including terminal worker completion. A client
+  retry uses a fresh envelope sequence. The host can answer retries briefly
+  after teardown without touching a replacement session.
+- With `mic_uplink_status`, encrypted UDP channel `0x1B` carries a nonzero
+  `u32` capture generation followed by the usual audio packet. The host sends
+  `MicUplinkStatus` (`0x39`) on the control ARQ stream, with `generation`,
+  `state`, and optional `message`. The client ends that generation with
+  `MicUplinkStop` (`0x3A`). Late audio and stops from older generations
+  do not affect the current capture. Clients without the flag use the
+  existing audio channel `0x11` for uplink.
+- With `terminal_status`, terminal commands and output remain on the
+  terminal ARQ stream. `TerminalStatus` (`0x3B`) arrives on the control
+  ARQ stream with `term_id`, `state` (`ready`, `rejected`, `closed`, or
+  `busy`), and optional `message`. A client waits for `ready` before
+  sending input and ignores late events for a closed terminal.
+
+## Mobile assistance on single UDP v2
+
+An invitation includes the LAN address and port, the host fingerprint (the
+first eight bytes of SHA-256 of its Ed25519 public key, in hexadecimal), and a
+six-digit PIN. A viewer verifies the signed handshake and matches the
+fingerprint before sending the PIN in an encrypted `AuthRequest`. The host
+opens a two-minute invitation and creates one pending request. A valid PIN
+yields an authenticated `HostNotice` with code `ASSIST_PENDING` and gives the
+owner up to 45 seconds to decide. Approval yields `AuthResponse` with a session
+ID and no saved-device token. Refusal uses `ERR_ASSIST_DENIED`. An unanswered
+request expires with `ERR_ASSIST_TIMEOUT`. The host can retransmit the rejected
+result for up to four seconds.
+
+The host uses `HostStateSync.allow_input_control` to grant or revoke input
+independently of viewing. The Android owner must explicitly grant operation
+after granting viewing. Apple screen sharing always leaves this field false.
+The Android host accepts pointer and touch events for the active approved
+session. The media flow uses the usual H.264 video shards after
+`StartStream`. For mobile sharing, `StreamStarted.first_video_frame_id`
+is the inclusive floor of the new format, compared using the same wrapping
+frame-ID ordering as the video stream. The sender pauses media and input
+until the ordered control acknowledgement, then resumes with a keyframe.
+Receivers clear buffered frames from the previous format and reject late
+shards below the floor. The field is optional on Windows desktop hosts.
+A confirmed viewer-initiated mobile close ends the authorization and media.
+The mobile host sends two copies of its close receipt before closing its listener.
+When the owner stops sharing, the mobile host invalidates the invitation and
+ends both active and verified pending viewing. It sends three copies of byte
+`4` on the encrypted `0x1A` channel with one envelope sequence. The viewer
+processes the notice once without waiting for ordered control. The host also
+sends a legacy `Disconnect` on the control ARQ stream. Byte `4` does not serve
+as the receipt for a viewer-initiated close. An idle approved mobile session
+expires after eight seconds without authenticated activity. All viewer
+annotations stay on the viewer.
+
+## Windows controller relay fallback
+
+Windows and Android controllers can use the Windows host's existing default
+MQTT-over-WSS signaling after a successful local pairing. Relay fallback
+requires an explicit opt-in, a stored full host key and a nine-digit device
+code. The controller first attempts a direct UDP handshake. On transport
+failure it verifies a recent, signed host beacon from the device's hidden
+topic. It allocates an authenticated TURN relay, binds a channel to the
+advertised host relay, and sends its new relay address on the existing
+encrypted punch channel. The inner Strata handshake, pairing token, media
+and close receipt use the same protocol as the direct path. The controller
+uses the advertised TURN transport or tries verified TLS on the same
+hostname and port 443 after an unavailable UDP path. TCP and TLS still
+request a UDP allocation on the peer side. ChannelData on a stream
+uses four-byte alignment and preserves incomplete frames across read
+timeouts. An explicit TURN authentication or binding rejection ends the attempt.
+The controller
+refreshes the allocation and channel and sends Refresh with lifetime zero on
+exit. Mobile assistance remains a LAN flow.
+
 ## Current single-UDP file and gamepad channels
 
 The v2.7 file flow runs after pairing on single-UDP `ReliableControl` (`0x01`), logical ARQ stream `1`. Each assembled message has a one-byte type followed by UTF-8 JSON.
@@ -43,6 +123,7 @@ After key exchange (encrypted frames):
 4. Encrypted `AuthRequest` (`0x03`): `{ pin?: string, auth_token?: string, udp_port?: u16 }`
 5. Encrypted `AuthResponse` (`0x04`): `{ ok: bool, auth_token?: string, session_id: u32, udp_port: u16, displays: [...], error?: string }`
 6. Encrypted `StartStream` (`0x05`): `{ display_index: u32, codec: "h264"|"hevc", width: u32, height: u32, fps: u32, bitrate_kbps: u32, audio_codec: "pcm"|"adpcm"|"none" }`
+   Optional `sdr_420_only: true` restricts the session to SDR 4:2:0, including when the host normally prefers HDR or 4:4:4. Hosts that do not implement this field can ignore it. The client must still validate the actual `StreamStarted` format.
 7. Encrypted `StreamStarted` (`0x06`): `{ width, height, fps, codec, audio_codec, sample_rate, channels }`
 8. Encrypted `UpdateStreamConfig` (`0x07`): dynamic bitrate / fps / display change
 9. Encrypted `RequestKeyframe` (`0x08`): PLI keyframe request
