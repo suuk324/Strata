@@ -76,6 +76,7 @@ pub struct DisplayTarget {
     pub adapter_index: u32,
     pub output_index: u32,
     pub adapter_name: String,
+    pub desktop_hdr_enabled: Option<bool>,
     pub rect: RECT,
 }
 
@@ -152,6 +153,7 @@ pub fn enumerate_displays() -> Result<Vec<DisplayTarget>> {
                             adapter_index: adapter_idx,
                             output_index: output_idx,
                             adapter_name: adapter_name.clone(),
+                            desktop_hdr_enabled: output_hdr_enabled(&output),
                             rect,
                         });
                     }
@@ -440,15 +442,20 @@ pub fn normalize_cursor_hotspot(
     (x_norm, y_norm)
 }
 
+fn output_hdr_enabled(output: &IDXGIOutput) -> Option<bool> {
+    unsafe {
+        output.cast::<IDXGIOutput6>().ok()
+            .and_then(|output| output.GetDesc1().ok())
+            .map(|desc| desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+    }
+}
+
 unsafe fn duplicate_output_for(
     device: &ID3D11Device,
     output: &IDXGIOutput,
     prefer_fp16: bool,
 ) -> Result<IDXGIOutputDuplication> {
-    let hdr_output = prefer_fp16
-        && output.cast::<IDXGIOutput6>().ok()
-            .and_then(|output| output.GetDesc1().ok())
-            .is_some_and(|desc| desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+    let hdr_output = prefer_fp16 && output_hdr_enabled(output) == Some(true);
     if let Ok(out5) = output.cast::<IDXGIOutput5>() {
         let dup_res = if hdr_output {
             let fmts = [DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM];

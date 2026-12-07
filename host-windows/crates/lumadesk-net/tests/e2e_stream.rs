@@ -68,8 +68,8 @@ async fn live_desktop_2k_hevc_single_udp_e2e_and_ratelimit() {
         audio_codec: "none".to_string(),
         fec_enabled: true,
         full_range_sdr: true,
-        hdr10: false,
-        yuv444: false,
+        hdr10: Some(false),
+        yuv444: Some(false),
         hardware_cursor: true,
         sdr_420_only: false,
     };

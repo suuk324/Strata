@@ -225,6 +225,7 @@ async fn production_stream_client_receives_synthetic_video_from_the_paired_host(
         sample_rate: 0, channels: 0, encoder_name: "isolated fixture".into(),
         full_range: true, hdr10: false, yuv444: false, native_width: 640, native_height: 360,
         first_video_frame_id: None,
+        desktop_hdr_enabled: None,
     };
     let payload = encode_control_payload(ControlMsgType::StreamStarted, &start).unwrap();
     session.arq_control.lock().unwrap().queue_message(&payload);

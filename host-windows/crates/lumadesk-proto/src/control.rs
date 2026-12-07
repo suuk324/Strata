@@ -238,10 +238,10 @@ pub struct StartStreamRequest {
     pub fec_enabled: bool,
     #[serde(default = "default_true")]
     pub full_range_sdr: bool,
-    #[serde(default)]
-    pub hdr10: bool,
-    #[serde(default)]
-    pub yuv444: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdr10: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yuv444: Option<bool>,
     #[serde(default = "default_true")]
     pub hardware_cursor: bool,
     /// The receiver cannot decode HDR or 4:4:4, even if enabled in host settings.
@@ -276,6 +276,8 @@ pub struct StreamStartedResponse {
     pub native_height: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_video_frame_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_hdr_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

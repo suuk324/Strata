@@ -2044,8 +2044,8 @@ impl HostServer {
                             if let Some(w) = upd.width { new_req.width = w; }
                             if let Some(h) = upd.height { new_req.height = h; }
                             if let Some(c) = upd.codec { new_req.codec = c; }
-                            if let Some(hdr) = upd.hdr10 { new_req.hdr10 = hdr; }
-                            if let Some(y444) = upd.yuv444 { new_req.yuv444 = y444; }
+                            if let Some(hdr) = upd.hdr10 { new_req.hdr10 = Some(hdr); }
+                            if let Some(y444) = upd.yuv444 { new_req.yuv444 = Some(y444); }
                             *sess.last_stream_req.lock().unwrap() = Some(new_req.clone());
                             let gen = sess.stream_gen.fetch_add(1, Ordering::AcqRel) + 1;
                             let sess_c = sess.clone();
@@ -2891,8 +2891,12 @@ fn resolve_stream_color(
     if request.sdr_420_only {
         return (false, false);
     }
-    let yuv444 = (request.yuv444 || settings.true_color_444) && supports_yuv444;
-    let hdr10 = (request.hdr10 || settings.hdr_enabled)
+    let (requested_hdr, requested_yuv444) = match (request.hdr10, request.yuv444) {
+        (None, None) => (settings.hdr_enabled, settings.true_color_444),
+        (hdr, yuv444) => (hdr.unwrap_or_default(), yuv444.unwrap_or_default()),
+    };
+    let yuv444 = requested_yuv444 && supports_yuv444;
+    let hdr10 = requested_hdr
         && !yuv444
         && codec == VideoCodecId::Hevc
         && supports_hdr10;
@@ -2939,8 +2943,8 @@ fn start_stream_pipeline(
         VIDEO_FLAG_FULL_RANGE
     } else {
         0
-    }) | (if req.hdr10 { VIDEO_FLAG_HDR10 } else { 0 })
-        | (if req.yuv444 { VIDEO_FLAG_YUV444 } else { 0 });
+    }) | (if req.hdr10 == Some(true) { VIDEO_FLAG_HDR10 } else { 0 })
+        | (if req.yuv444 == Some(true) { VIDEO_FLAG_YUV444 } else { 0 });
 
     *sess.recovery.lock().unwrap() = FrameRecovery::None;
     *sess.network_feedback.lock().unwrap() = None;
@@ -3265,6 +3269,7 @@ fn start_stream_pipeline(
         native_width: meta.native_width,
         native_height: meta.native_height,
         first_video_frame_id: None,
+        desktop_hdr_enabled: target.desktop_hdr_enabled,
     };
 
     Ok((started, handle, meta.rect))
@@ -3322,7 +3327,7 @@ where
             Ok((encoder, ow, oh))
         };
 
-        if try_hdr {
+        if try_hdr && cap.target.desktop_hdr_enabled != Some(false) {
             let hdr_path = (|| -> Result<_> {
                 if !matches!(cap.capture_frame(300)?, CaptureResult::Frame(_)) || !cap.has_fp16_frame() {
                     return Err(anyhow!("desktop capture did not provide an FP16 surface"));
@@ -3532,6 +3537,7 @@ where
                             native_width,
                             native_height,
                             first_video_frame_id: None,
+                            desktop_hdr_enabled: capturer.target.desktop_hdr_enabled,
                         };
                         if let Ok(p) = encode_control_payload(ControlMsgType::StreamStarted, &refreshed) {
                             sess.arq_control.lock().unwrap().queue_message(&p);
@@ -3718,10 +3724,17 @@ mod stream_pipeline_tests {
         assert!(!request.sdr_420_only);
         assert_eq!(resolve_stream_color(&request, &settings, VideoCodecId::H264, true, true), (false, true));
         assert_eq!(resolve_stream_color(&request, &settings, VideoCodecId::Hevc, true, false), (true, false));
+        request.hdr10 = Some(false);
+        request.yuv444 = Some(false);
+        assert_eq!(resolve_stream_color(&request, &settings, VideoCodecId::Hevc, true, true), (false, false));
+        request.yuv444 = Some(true);
+        assert_eq!(resolve_stream_color(&request, &settings, VideoCodecId::H264, true, true), (false, true));
+        request.hdr10 = Some(true);
+        assert_eq!(resolve_stream_color(&request, &settings, VideoCodecId::Hevc, true, false), (true, false));
 
         request.sdr_420_only = true;
-        request.yuv444 = true;
-        request.hdr10 = true;
+        request.yuv444 = Some(true);
+        request.hdr10 = Some(true);
         assert_eq!(resolve_stream_color(&request, &settings, VideoCodecId::H264, true, true), (false, false));
         assert_eq!(resolve_stream_color(&request, &settings, VideoCodecId::Hevc, true, true), (false, false));
     }

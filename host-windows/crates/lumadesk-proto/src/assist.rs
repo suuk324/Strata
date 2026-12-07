@@ -652,6 +652,7 @@ fn stream_ready(width: u32, height: u32, first: u32) -> StreamStartedResponse {
         native_width: width,
         native_height: height,
         first_video_frame_id: Some(first),
+        desktop_hdr_enabled: None,
     }
 }
 

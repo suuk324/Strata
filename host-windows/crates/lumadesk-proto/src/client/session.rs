@@ -307,8 +307,8 @@ impl StreamClient {
             audio_codec: "none".into(),
             fec_enabled: true,
             full_range_sdr: false,
-            hdr10: false,
-            yuv444: false,
+            hdr10: Some(false),
+            yuv444: Some(false),
             hardware_cursor: false,
             sdr_420_only: true,
         };

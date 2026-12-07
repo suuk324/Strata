@@ -236,6 +236,7 @@ fn serve(
                                 native_width: 640,
                                 native_height: 360,
                                 first_video_frame_id: None,
+                                desktop_hdr_enabled: None,
                             };
                             session.queue(ControlMsgType::StreamStarted, &format)?;
                             session.flush()?;
