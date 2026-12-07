@@ -195,6 +195,16 @@ final class AppState: ObservableObject {
         return openGroup(.init(code: code, worker: worker.trimmingCharacters(in: .whitespacesAndNewlines)), persist: true)
     }
 
+    @discardableResult
+    func ensureGroupJoined(code: String, worker: String) -> Bool {
+        guard let validCode = StrataCoreBridge.validatedCode(code) else { return false }
+        let cleanWorker = worker.trimmingCharacters(in: .whitespacesAndNewlines)
+        if groupConfiguration?.code == validCode && groupConfiguration?.worker == cleanWorker {
+            return true
+        }
+        return openGroup(.init(code: validCode, worker: cleanWorker), persist: true)
+    }
+
     private func openGroup(_ configuration: StrataGroupConfiguration, persist: Bool) -> Bool {
         let generation = UUID()
         guard let bridge = StrataCoreBridge(configuration: configuration, id: clientId, queue: .main, receive: { [weak self] message in
@@ -235,8 +245,12 @@ final class AppState: ObservableObject {
         StrataHaptics.light()
         activeLaunchPanel = panel
         var selected = host
-        if panel == .desktop, groupConfiguration != nil, selected.groupDeviceId == nil {
-            selected.groupDeviceId = groupDevices.first { $0.id == host.id && $0.online && $0.allowDirect }?.id
+        if groupConfiguration != nil {
+            if let card = groupDevices.first(where: { $0.id == host.id }) {
+                selected.groupDeviceId = (card.online && card.allowDirect) ? card.id : nil
+            }
+        } else {
+            selected.groupDeviceId = nil
         }
         activeHost = selected
     }
@@ -250,6 +264,7 @@ final class AppState: ObservableObject {
             if merged.pinnedIdentityPubB64 == nil { merged.pinnedIdentityPubB64 = savedHosts[idx].pinnedIdentityPubB64 }
             if merged.pinnedIdentityFingerprint == nil { merged.pinnedIdentityFingerprint = savedHosts[idx].pinnedIdentityFingerprint }
             if merged.macAddress == nil { merged.macAddress = savedHosts[idx].macAddress }
+            if merged.groupDeviceId == nil { merged.groupDeviceId = savedHosts[idx].groupDeviceId }
             if merged.candidateIps == nil || merged.candidateIps?.isEmpty == true {
                 merged.candidateIps = savedHosts[idx].candidateIps
             }

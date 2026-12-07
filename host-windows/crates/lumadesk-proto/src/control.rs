@@ -410,6 +410,10 @@ pub struct PairingQrPayload {
     pub mac_addr: Option<String>,
     #[serde(default)]
     pub turn_relay: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_worker: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

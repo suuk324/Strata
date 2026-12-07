@@ -35,4 +35,23 @@ final class StrataGroupDeviceTests: XCTestCase {
         XCTAssertEqual(direct.label, "P2P 局域网")
         XCTAssertNil(direct.rttMs)
     }
+
+    func testPairingQrPayloadDecodesWithAndWithoutGroupCredentials() throws {
+        let withGroup = Data("""
+        {"v":1,"host_id":"h1","device_code":"123456789","name":"MyPC",
+         "ips":["192.168.1.2"],"port":47990,"pin":"654321",
+         "group_code":"STRATA-GRP-TEST","group_worker":"https://w.example.dev"}
+        """.utf8)
+        let decoded = try JSONDecoder().decode(PairingQrPayload.self, from: withGroup)
+        XCTAssertEqual(decoded.hostId, "h1")
+        XCTAssertEqual(decoded.groupCode, "STRATA-GRP-TEST")
+        XCTAssertEqual(decoded.groupWorker, "https://w.example.dev")
+
+        let legacy = Data("""
+        {"v":1,"host_id":"h1","name":"LegacyPC","ips":["10.0.0.2"],"port":47990,"pin":"111111"}
+        """.utf8)
+        let legacyDecoded = try JSONDecoder().decode(PairingQrPayload.self, from: legacy)
+        XCTAssertNil(legacyDecoded.groupCode)
+        XCTAssertNil(legacyDecoded.groupWorker)
+    }
 }

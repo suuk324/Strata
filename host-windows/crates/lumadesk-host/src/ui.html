@@ -2151,7 +2151,7 @@ hostIpc("controller_devices");
       el('group-disconnect-host').hidden = !result.host_active;
       if (initial || lastConfigured !== result.configured) {
         el('group-worker').value = result.worker;
-        el('group-direct').checked = result.allow_direct;
+        el('group-direct').checked = result.configured ? result.allow_direct : true;
         lastConfigured = result.configured;
         initial = false;
       }
@@ -2183,6 +2183,7 @@ hostIpc("controller_devices");
   el('group-create').onclick = () => configure('create');
   el('group-join').onclick = () => configure('join');
   el('group-save').onclick = () => configure('configure');
+  el('group-direct').onchange = () => { if (lastConfigured) configure('configure'); };
   el('group-leave').onclick = () => {
     if (confirm('退出叠境设备组？')) configure('leave');
   };

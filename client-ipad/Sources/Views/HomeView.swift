@@ -232,7 +232,7 @@ struct HomeView: View {
             QRScannerSheet { payload in
                 let candidates = payload.ips.filter { $0 != payload.turnRelay }
                 let ip = candidates.first ?? ""
-                let host = SavedHost(
+                var host = SavedHost(
                     id: payload.hostId,
                     deviceCode: payload.deviceCode,
                     name: payload.name,
@@ -247,6 +247,11 @@ struct HomeView: View {
                     resolutionText: nil,
                     thumbnailJpegB64: nil
                 )
+                if let groupCode = payload.groupCode,
+                   let validCode = StrataCoreBridge.validatedCode(groupCode),
+                   appState.ensureGroupJoined(code: validCode, worker: payload.groupWorker ?? "") {
+                    host.groupDeviceId = payload.hostId
+                }
                 appState.upsertHost(host)
                 scannedHost = host
             }

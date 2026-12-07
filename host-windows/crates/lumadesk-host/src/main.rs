@@ -111,18 +111,23 @@ impl UiShared {
             self.server.live_turn_relay_addr()
         };
         // A cached discovery snapshot can outlive a TURN, PIN, hostname, or port change.
+        let (group_code, group_worker) = qr_group_credentials(&self.device_group);
         if let Ok(mut payload) = serde_json::from_str::<PairingQrPayload>(&snap.qr_payload_json) {
             let qr_dirty = payload.turn_relay != relay_addr
                 || payload.pin != snap.pin
                 || payload.name != snap.host_name
                 || payload.port != snap.settings.media_port
-                || payload.device_code != snap.device_code;
+                || payload.device_code != snap.device_code
+                || payload.group_code != group_code
+                || payload.group_worker != group_worker;
             if qr_dirty {
                 payload.turn_relay = relay_addr.clone();
                 payload.pin = snap.pin.clone();
                 payload.name = snap.host_name.clone();
                 payload.port = snap.settings.media_port;
                 payload.device_code = snap.device_code.clone();
+                payload.group_code = group_code;
+                payload.group_worker = group_worker;
                 (snap.qr_payload_json, snap.qr_svg) = render_pairing_qr(&payload);
             }
         } else if snap.network_health.turn_relay_addr != relay_addr {
@@ -172,6 +177,13 @@ fn config_file_path() -> PathBuf {
     target
 }
 
+fn qr_group_credentials(group: &device_group::DeviceGroup) -> (Option<String>, Option<String>) {
+    match group.qr_credentials() {
+        Some((code, worker)) => (Some(code), worker),
+        None => (None, None),
+    }
+}
+
 fn render_pairing_qr(payload: &PairingQrPayload) -> (String, String) {
     let json = serde_json::to_string(payload).unwrap_or_default();
     let image = QrCode::new(json.as_bytes())
@@ -210,6 +222,7 @@ fn build_snapshot(shared: &UiShared) -> HostRuntimeSnapshot {
         base64::engine::general_purpose::STANDARD.encode(server.store.identity().public_bytes());
 
     let turn_relay_addr = server.live_turn_relay_addr();
+    let (group_code, group_worker) = qr_group_credentials(&shared.device_group);
     let qr_payload = PairingQrPayload {
         v: PROTOCOL_VERSION,
         host_id: st.host_id.clone(),
@@ -221,6 +234,8 @@ fn build_snapshot(shared: &UiShared) -> HostRuntimeSnapshot {
         identity_pub_b64,
         mac_addr: inv.primary_mac.clone(),
         turn_relay: turn_relay_addr.clone(),
+        group_code,
+        group_worker,
     };
     let (qr_payload_json, qr_svg) = render_pairing_qr(&qr_payload);
 
@@ -1179,6 +1194,10 @@ fn run_app(headless: bool) -> Result<()> {
         ipv6_binding_disabled: AtomicBool::new(false),
         window_visible: AtomicBool::new(!headless),
     });
+
+    if let Err(error) = shared.device_group.ensure_default_group() {
+        warn!("Failed to auto-initialize personal device group: {error:#}");
+    }
 
     // Dedicated background thread for snapshot & desktop thumbnail refresh.
     // NEVER run DXGI/WGC/SetThreadDesktop on the GUI STA thread!

@@ -25,6 +25,8 @@ struct DeviceCard {
     gpu: String,
     resolution: String,
     fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device_code: Option<String>,
     #[serde(default)]
     identity_pub_b64: Option<String>,
     mac: Option<String>,
@@ -106,6 +108,34 @@ impl DeviceGroup {
             disconnect: tokio::sync::Notify::new(),
             configure: Mutex::new(()),
         })
+    }
+
+    pub fn ensure_default_group(&self) -> Result<()> {
+        let _guard = self.configure.lock().unwrap();
+        if self.server.store.state().device_group.is_some() {
+            return Ok(());
+        }
+        let secret = GroupSecret::generate();
+        self.server
+            .store
+            .save_device_group(Some(DeviceGroupConfig {
+                secret_dpapi: protect_bytes_b64(secret.code().as_bytes())?,
+                worker: String::new(),
+                allow_direct: true,
+            }))?;
+        self.reload
+            .send_modify(|version| *version = version.wrapping_add(1));
+        tracing::info!("Auto-initialized personal device group with allow_direct = true");
+        Ok(())
+    }
+
+    pub fn qr_credentials(&self) -> Option<(String, Option<String>)> {
+        let (cfg, secret) = self.settings().ok()?;
+        if !cfg.allow_direct {
+            return None;
+        }
+        let worker = (!cfg.worker.trim().is_empty()).then(|| cfg.worker.clone());
+        Some((secret.code().to_string(), worker))
     }
 
     fn settings(&self) -> Result<(DeviceGroupConfig, GroupSecret)> {
@@ -325,6 +355,7 @@ impl DeviceGroup {
         let server = Arc::clone(&self.server);
         let allow_direct = cfg.allow_direct;
         let card = tokio::task::spawn_blocking(move || {
+            let st = server.store.state();
             let displays = enumerate_displays().unwrap_or_default();
             let resolution = displays
                 .iter()
@@ -334,11 +365,12 @@ impl DeviceGroup {
                     format!("{} × {}", d.info.width, d.info.height)
                 });
             DeviceCard {
-                name: server.store.state().host_name,
+                name: st.host_name,
                 os: "Windows".into(),
                 gpu: server.gpu_name.clone(),
                 resolution,
                 fingerprint: server.store.identity().fingerprint(),
+                device_code: Some(st.device_code),
                 identity_pub_b64: Some(
                     base64::engine::general_purpose::STANDARD
                         .encode(server.store.identity().public_bytes()),
@@ -614,6 +646,7 @@ mod tests {
                     gpu: String::new(),
                     resolution: String::new(),
                     fingerprint: String::new(),
+                    device_code: None,
                     identity_pub_b64: None,
                     mac: None,
                     allow_direct: true,
@@ -685,6 +718,48 @@ mod tests {
             HostSession::new(&server, "device-a".into(), "sess-2".into(), &offer_a2).unwrap();
         assert!(matches!(answer2, Signal::Answer { .. }));
         assert_eq!(replacement.id, "sess-2");
+
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn host_first_start_auto_initializes_device_group() {
+        let directory = std::env::temp_dir().join(format!("strata-group-auto-{}", Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("host_config.json");
+        let group = DeviceGroup::new(Arc::new(HostServer::new(HostStateStore::load_or_create(
+            &path,
+        ))));
+        assert_eq!(group.api("status", b"").unwrap()["configured"], false);
+
+        group.ensure_default_group().unwrap();
+        let status = group.api("status", b"").unwrap();
+        assert_eq!(status["configured"], true);
+        assert_eq!(status["allow_direct"], true);
+        let code = group.api("code", b"").unwrap()["code"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(strata_core::group::GroupSecret::from_code(&code).is_ok());
+        assert_eq!(group.qr_credentials(), Some((code.clone(), None)));
+
+        // Calling ensure_default_group again must be idempotent and never clobber existing group.
+        group.ensure_default_group().unwrap();
+        assert_eq!(group.api("code", b"").unwrap()["code"], code);
+
+        // Verify host_config.json stays BOM-free and never leaks the group sync code in plaintext.
+        let file = std::fs::read(&path).unwrap();
+        assert!(!file.starts_with(&[0xef, 0xbb, 0xbf]));
+        assert!(!std::str::from_utf8(&file).unwrap().contains(&code));
+
+        // Turning off allow_direct stops embedding group_code in QR and survives ensure_default_group.
+        group
+            .api("configure", br#"{"worker":"","allow_direct":false}"#)
+            .unwrap();
+        group.ensure_default_group().unwrap();
+        assert_eq!(group.api("status", b"").unwrap()["allow_direct"], false);
+        assert!(group.qr_credentials().is_none());
 
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(directory).unwrap();

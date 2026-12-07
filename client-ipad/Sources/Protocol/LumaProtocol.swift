@@ -468,6 +468,8 @@ struct PairingQrPayload: Codable {
     let identityPubB64: String?
     let macAddr: String?
     let turnRelay: String?
+    let groupCode: String?
+    let groupWorker: String?
 
     enum CodingKeys: String, CodingKey {
         case v, name, ips, port, pin
@@ -476,6 +478,8 @@ struct PairingQrPayload: Codable {
         case identityPubB64 = "identity_pub_b64"
         case macAddr = "mac_addr"
         case turnRelay = "turn_relay"
+        case groupCode = "group_code"
+        case groupWorker = "group_worker"
     }
 }
 

@@ -50,6 +50,8 @@ struct Card {
     gpu: String,
     resolution: String,
     fingerprint: String,
+    #[serde(default)]
+    device_code: Option<String>,
     identity_pub_b64: Option<String>,
     mac: Option<String>,
     allow_direct: bool,
@@ -79,7 +81,7 @@ fn insert_card(devices: &mut BTreeMap<String, Device>, secret: &GroupSecret, rec
             record.device_id.clone(),
             Device {
                 device_id: record.device_id,
-                device_code: card.fingerprint,
+                device_code: card.device_code.unwrap_or(card.fingerprint),
                 host_name: card.name,
                 os: card.os,
                 gpu_name: card.gpu,
