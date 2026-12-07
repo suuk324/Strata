@@ -424,6 +424,12 @@ enum InputTaskCmd {
     ReleaseAll,
 }
 
+pub struct WebRtcDatagram {
+    pub source: SocketAddr,
+    pub relay: Option<SocketAddr>,
+    pub data: Vec<u8>,
+}
+
 pub struct HostServer {
     pub store: HostStateStore,
     pub gpu_name: String,
@@ -450,6 +456,7 @@ pub struct HostServer {
     #[cfg(test)]
     native_controller_fixture: Option<native_controller_loopback::SyntheticDesktop>,
     udp_socket_ref: Arc<Mutex<Option<Arc<DualUdpSocket>>>>,
+    webrtc_packets: Mutex<Option<mpsc::Sender<WebRtcDatagram>>>,
 }
 
 struct DisconnectRequest {
@@ -515,7 +522,46 @@ impl HostServer {
             #[cfg(test)]
             native_controller_fixture: None,
             udp_socket_ref: Arc::new(Mutex::new(None)),
+            webrtc_packets: Mutex::new(None),
         }
+    }
+
+    pub fn attach_webrtc_transport(&self) -> mpsc::Receiver<WebRtcDatagram> {
+        let (tx, rx) = mpsc::channel(256);
+        *self.webrtc_packets.lock().unwrap() = Some(tx);
+        rx
+    }
+
+    fn offer_webrtc_datagram(&self, source: SocketAddr, via_turn: bool, data: &[u8]) {
+        let guard = self.webrtc_packets.lock().unwrap();
+        let Some(sender) = guard.as_ref().filter(|sender| !sender.is_closed()) else { return };
+        let relay = if via_turn {
+            let Some(addr) = self.live_turn_relay_addr().and_then(|addr| addr.parse().ok()) else { return };
+            Some(addr)
+        } else {
+            None
+        };
+        let _ = sender.try_send(WebRtcDatagram { source, relay, data: data.to_vec() });
+    }
+
+    pub async fn send_webrtc_datagram(&self, source: SocketAddr, target: SocketAddr, data: &[u8]) -> Result<()> {
+        let socket = self.shared_udp_socket().context("media UDP socket unavailable")?;
+        let relay = self.live_turn_relay_addr().and_then(|addr| addr.parse::<SocketAddr>().ok());
+        if relay == Some(source) {
+            if let Some((server, packet)) = self.turn_mgr.build_permission_packet(target.ip()) {
+                self.turn_mgr.send_relay(&socket, server, &packet).await?;
+            }
+            if let Some((server, packet)) = self.turn_mgr.register_relayed_peer(target) {
+                self.turn_mgr.send_relay(&socket, server, &packet).await?;
+            }
+            let (server, packet) = self.turn_mgr.wrap_outbound_if_relayed(target, data)
+                .context("TURN allocation no longer available")?;
+            let is_rtp = data.first().is_some_and(|byte| (128..=191).contains(byte));
+            self.turn_mgr.send_relay_packet(&socket, server, &packet, is_rtp).await?;
+        } else {
+            socket.send_to(data, target).await?;
+        }
+        Ok(())
     }
 
     pub fn live_turn_relay_addr(&self) -> Option<String> {
@@ -1021,6 +1067,8 @@ impl HostServer {
                         drop(txs);
                         if let Some(mapped) = matched {
                             let _ = stun_resp_tx.try_send(mapped);
+                        } else if !shutting_down {
+                            self.offer_webrtc_datagram(peer, false, &buf[..raw_len]);
                         }
                         continue;
                     }
@@ -1034,6 +1082,10 @@ impl HostServer {
                         Some(ref v) => v.as_slice(),
                         None => &buf[..raw_len],
                     };
+                    if !pkt_slice.starts_with(&lumadesk_proto::UDP_MAGIC) {
+                        self.offer_webrtc_datagram(peer, via_turn, pkt_slice);
+                        continue;
+                    }
                     let len = pkt_slice.len();
                     if len < UDP_HEADER_LEN {
                         continue;

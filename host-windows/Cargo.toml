@@ -9,6 +9,7 @@ members = [
     "crates/lumadesk-net",
     "crates/lumadesk-host",
     "crates/lumadesk-svc",
+    "crates/strata-core",
 ]
 
 [workspace.package]

@@ -811,8 +811,12 @@ impl TurnRelayManager {
     }
 
     fn credentials_due(&self) -> bool {
+        self.credentials_due_at(Instant::now())
+    }
+
+    fn credentials_due_at(&self, now: Instant) -> bool {
         self.inner.lock().unwrap().as_ref()
-            .is_some_and(|a| a.ice_issued_at.elapsed() >= Duration::from_secs(36_000))
+            .is_some_and(|a| now.duration_since(a.ice_issued_at) >= Duration::from_secs(36_000))
     }
 
     fn handle_response(&self, source: SocketAddr, message: TurnMessage) -> (bool, Vec<RelayPacket>) {
@@ -1807,8 +1811,7 @@ mod tests {
     fn unauthorized_transaction_invalidates_credentials_for_immediate_reallocation() {
         let (manager, server) = live_relay();
         assert!(!manager.credentials_due());
-        manager.inner.lock().unwrap().as_mut().unwrap().ice_issued_at -= Duration::from_secs(36_001);
-        assert!(manager.credentials_due());
+        assert!(manager.credentials_due_at(Instant::now() + Duration::from_secs(36_001)));
 
         let (_, packet) = manager.build_keepalive_packets(true).pop().unwrap();
         let response = TurnMessage::ErrorResponse {

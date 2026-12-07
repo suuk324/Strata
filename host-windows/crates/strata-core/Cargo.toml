@@ -1,0 +1,21 @@
+[package]
+name = "strata-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aes-gcm.workspace = true
+anyhow.workspace = true
+base64.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+hmac.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+str0m = { version = "0.26", default-features = false, features = ["rust-crypto"] }
+tokio.workspace = true
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+zeroize = "1"
+lumadesk-proto = { path = "../lumadesk-proto" }
