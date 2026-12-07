@@ -23,6 +23,7 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
@@ -48,7 +49,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var markup: ViewerMarkup
     private lateinit var mark: Button
     private lateinit var clearMark: Button
-    private lateinit var setup: ScrollView
+    private lateinit var setup: LinearLayout
+    private lateinit var tabBar: LinearLayout
+    private lateinit var tabDevicesPage: ScrollView
+    private lateinit var tabAssistPage: ScrollView
+    private lateinit var tabSettingsPage: ScrollView
+    private lateinit var tabButtons: List<Button>
+    private var activeTab = 0
+    private lateinit var palette: ThemePalette
+    private var themeMode = THEME_SYSTEM
     private lateinit var devices: LinearLayout
     private lateinit var status: TextView
     private lateinit var controls: LinearLayout
@@ -91,89 +100,97 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        themeMode = prefs.getString(KEY_THEME_MODE, THEME_SYSTEM) ?: THEME_SYSTEM
+        activeTab = savedInstanceState?.getInt(KEY_ACTIVE_TAB, 0) ?: prefs.getInt(KEY_ACTIVE_TAB, 0)
+        palette = resolvePalette(themeMode)
+        applySystemBars()
         book = try { DeviceBook(this) } catch (_: Exception) {
             setContentView(label("无法读取此设备的配对记录").apply { setPadding(dp(24), dp(32), dp(24), dp(24)) })
             return
         }
         val root = column().apply {
-            setBackgroundColor(COLOR_BG)
+            setBackgroundColor(palette.bg)
             setOnApplyWindowInsetsListener { view, insets ->
                 val edge = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
                 view.setPadding(edge.left + dp(14), edge.top + dp(10), edge.right + dp(14), edge.bottom + dp(8))
                 insets
             }
         }
+
         val heading = row().apply {
             setPadding(dp(2), dp(2), dp(2), dp(8))
         }
-        val brandCol = column()
-        brandCol.addView(TextView(this).apply {
+        val brandRow = row()
+        brandRow.addView(TextView(this).apply {
             text = "Strata 叠境"
             textSize = 19f
             setTypeface(Typeface.DEFAULT_BOLD)
-            setTextColor(COLOR_TEXT)
+            setTextColor(palette.text)
         })
-        heading.addView(brandCol, LinearLayout.LayoutParams(0, -2, 1f))
-        mark = pillButton("本机标注", COLOR_SURFACE_2, COLOR_TEXT, COLOR_BORDER_STRONG) {
+        brandRow.addView(TextView(this).apply {
+            text = "3.0.1"
+            textSize = 11f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(palette.brand)
+            background = roundedBg(palette.brandSoft, 99, Color.TRANSPARENT)
+            setPadding(dp(8), dp(2), dp(8), dp(2))
+        }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(8) })
+        heading.addView(brandRow, LinearLayout.LayoutParams(0, -2, 1f))
+        mark = pillButton("本机标注", palette.surface2, palette.text, palette.borderStrong) {
             markup.marking = !markup.marking
             mark.text = if (markup.marking) "停止标注" else "本机标注"
             mark.background = roundedBg(
-                if (markup.marking) COLOR_AMBER else COLOR_SURFACE_2,
+                if (markup.marking) palette.amber else palette.surface2,
                 10,
-                if (markup.marking) COLOR_AMBER else COLOR_BORDER_STRONG
+                if (markup.marking) palette.amber else palette.borderStrong
             )
-            mark.setTextColor(if (markup.marking) Color.rgb(20, 24, 33) else COLOR_TEXT)
+            mark.setTextColor(if (markup.marking) Color.rgb(20, 24, 33) else palette.text)
             clearMark.visibility = if (markup.marking) View.VISIBLE else View.GONE
         }.apply { visibility = View.GONE }
         heading.addView(mark, marginEnd(6))
-        clearMark = pillButton("清除标注", COLOR_SURFACE_2, COLOR_TEXT_2, COLOR_BORDER_STRONG) { markup.clear() }
+        clearMark = pillButton("清除标注", palette.surface2, palette.text2, palette.borderStrong) { markup.clear() }
             .apply { visibility = View.GONE }
         heading.addView(clearMark, marginEnd(6))
-        close = pillButton("断开", COLOR_RED_SOFT, COLOR_RED, Color.TRANSPARENT) { stop() }.apply { isEnabled = false }
+        close = pillButton("断开", palette.redSoft, palette.red, Color.TRANSPARENT) { stop() }.apply { isEnabled = false }
         heading.addView(close)
         root.addView(heading)
 
         status = TextView(this).apply {
-            text = "选择已配对设备或添加新设备"
+            text = "选择已配对设备或前往远程协助"
             textSize = 12.5f
-            setTextColor(COLOR_TEXT_2)
-            background = roundedBg(COLOR_SURFACE, 11, COLOR_BORDER)
+            setTextColor(palette.text2)
+            background = roundedBg(palette.surface, 11, palette.border)
             setPadding(dp(12), dp(9), dp(12), dp(9))
         }
         root.addView(status, marginBottom(10))
 
-        val settings = column().apply {
-            setPadding(0, 0, 0, dp(16))
-        }
-        setup = ScrollView(this).apply {
-            isVerticalScrollBarEnabled = false
-            addView(settings)
-        }
+        // ===== 3-Tab Unified Strata Shell =====
+        setup = column()
 
-        val assistCard = cardContainer()
-        assistCard.addView(sectionHeader("让别人协助这台设备", "局域网被协助"))
-        assistPanel = column()
-        assistCard.addView(assistPanel)
-        assistPanel.addView(primaryButton("发起屏幕共享") { requestScreenSharing() })
-        settings.addView(assistCard, marginBottom(12))
-
+        // Tab 1: 我的设备
+        val devicesContent = column().apply { setPadding(0, 0, 0, dp(14)) }
         val pairedCard = cardContainer()
         pairedCard.addView(sectionHeader("已配对设备", "点击一键重连"))
         devices = column()
-        pairedCard.addView(devices, marginBottom(10))
-        val optionsBox = column().apply {
-            background = roundedBg(COLOR_SURFACE_2, 11, COLOR_BORDER)
-            setPadding(dp(12), dp(6), dp(12), dp(6))
+        pairedCard.addView(devices)
+        devicesContent.addView(pairedCard, marginBottom(12))
+        tabDevicesPage = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            addView(devicesContent)
         }
-        highQuality = switch("1080p 60 帧")
-        optionsBox.addView(highQuality, marginBottom(4))
-        useRelay = switch("直连失败时使用电脑已有中继")
-        optionsBox.addView(useRelay)
-        pairedCard.addView(optionsBox)
-        settings.addView(pairedCard, marginBottom(12))
+
+        // Tab 2: 远程协助
+        val assistContent = column().apply { setPadding(0, 0, 0, dp(14)) }
+        val assistCard = cardContainer()
+        assistCard.addView(sectionHeader("让别人协助这台设备", "局域网屏幕共享"))
+        assistPanel = column()
+        assistCard.addView(assistPanel)
+        assistPanel.addView(primaryButton("发起屏幕共享") { requestScreenSharing() })
+        assistContent.addView(assistCard, marginBottom(12))
 
         val addCard = cardContainer()
-        addCard.addView(sectionHeader("添加设备", "电脑或协助邀请"))
+        addCard.addView(sectionHeader("连接电脑或手机/平板", "输入地址、指纹与验证码"))
         address = field("设备地址，例如 192.168.1.20", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI, mono = true)
         fingerprint = field("被控端显示的 16 位设备指纹", InputType.TYPE_CLASS_TEXT, mono = true)
         pin = field("验证码", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
@@ -190,11 +207,95 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             }
         }
         addCard.addView(connect, marginTop(4))
-        settings.addView(addCard)
+        assistContent.addView(addCard)
+        tabAssistPage = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            addView(assistContent)
+        }
+
+        // Tab 3: 设置
+        val settingsContent = column().apply { setPadding(0, 0, 0, dp(14)) }
+        val qualityCard = cardContainer()
+        qualityCard.addView(sectionHeader("画质与网络", "主动控制偏好"))
+        val optionsBox = column().apply {
+            background = roundedBg(palette.surface2, 11, palette.border)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+        }
+        highQuality = switch("1080p 60 帧").apply {
+            isChecked = prefs.getBoolean(KEY_HIGH_QUALITY, false)
+            setOnCheckedChangeListener { _, checked -> prefs.edit().putBoolean(KEY_HIGH_QUALITY, checked).apply() }
+        }
+        optionsBox.addView(highQuality, marginBottom(4))
+        useRelay = switch("直连失败时使用电脑已有中继").apply {
+            isChecked = prefs.getBoolean(KEY_USE_RELAY, false)
+            setOnCheckedChangeListener { _, checked -> prefs.edit().putBoolean(KEY_USE_RELAY, checked).apply() }
+        }
+        optionsBox.addView(useRelay)
+        qualityCard.addView(optionsBox)
+        settingsContent.addView(qualityCard, marginBottom(12))
+
+        val themeCard = cardContainer()
+        themeCard.addView(sectionHeader("界面主题", "与桌面端 / iOS 统一配色"))
+        val themeRow = row()
+        val modes = listOf(THEME_SYSTEM to "跟随系统", THEME_LIGHT to "浅色", THEME_DARK to "深色")
+        modes.forEachIndexed { idx, (key, title) ->
+            val selected = themeMode == key
+            val btn = pillButton(
+                title,
+                if (selected) palette.brand else palette.surface2,
+                if (selected) Color.WHITE else palette.text2,
+                if (selected) palette.brand else palette.border
+            ) {
+                if (themeMode != key) {
+                    prefs.edit().putString(KEY_THEME_MODE, key).putInt(KEY_ACTIVE_TAB, activeTab).apply()
+                    recreate()
+                }
+            }
+            themeRow.addView(btn, LinearLayout.LayoutParams(0, -2, 1f).apply {
+                if (idx < modes.lastIndex) marginEnd = dp(6)
+            })
+        }
+        themeCard.addView(themeRow)
+        settingsContent.addView(themeCard, marginBottom(12))
+
+        val aboutCard = cardContainer()
+        aboutCard.addView(sectionHeader("关于 Strata 叠境", "v3.0.1"))
+        aboutCard.addView(TextView(this).apply {
+            text = "零月费跨平台远程桌面与屏幕协助客户端（版本 3.0.1 · Build 15），支持局域网与受权中继连接 Windows / Android / iOS 设备，以及本机屏幕被协助。"
+            textSize = 12.5f
+            setTextColor(palette.text2)
+            setLineSpacing(dp(3).toFloat(), 1f)
+        })
+        settingsContent.addView(aboutCard)
+        tabSettingsPage = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            addView(settingsContent)
+        }
+
+        val tabContentHost = FrameLayout(this).apply {
+            addView(tabDevicesPage, FrameLayout.LayoutParams(-1, -1))
+            addView(tabAssistPage, FrameLayout.LayoutParams(-1, -1))
+            addView(tabSettingsPage, FrameLayout.LayoutParams(-1, -1))
+        }
+        setup.addView(tabContentHost, LinearLayout.LayoutParams(-1, 0, 1f))
+
+        tabBar = row().apply {
+            background = roundedBg(palette.surface, 16, palette.border)
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+        }
+        val tabTitles = listOf("我的设备", "远程协助", "设置")
+        tabButtons = tabTitles.mapIndexed { idx, title ->
+            pillButton(title, Color.TRANSPARENT, palette.text2, Color.TRANSPARENT) { selectTab(idx) }.also { btn ->
+                tabBar.addView(btn, LinearLayout.LayoutParams(0, -2, 1f).apply {
+                    if (idx < tabTitles.lastIndex) marginEnd = dp(4)
+                })
+            }
+        }
+        setup.addView(tabBar, marginTop(8))
         root.addView(setup, LinearLayout.LayoutParams(-1, 0, 1f))
 
         stage = FrameLayout(this).apply {
-            background = roundedBg(COLOR_STAGE, 12, COLOR_BORDER)
+            background = roundedBg(COLOR_STAGE, 12, palette.border)
             visibility = View.GONE
         }
         display = SurfaceView(this).apply {
@@ -211,31 +312,31 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
         controls = column().apply {
             visibility = View.GONE
-            background = roundedBg(COLOR_SURFACE, 14, COLOR_BORDER)
+            background = roundedBg(palette.surface, 14, palette.border)
             setPadding(dp(10), dp(10), dp(10), dp(10))
         }
-        val modes = row()
+        val modesRow = row()
         trackpad = switch("虚拟鼠标").apply {
             setOnCheckedChangeListener { _, _ -> releaseContact() }
         }
-        modes.addView(trackpad, LinearLayout.LayoutParams(0, -2, 1f))
-        modes.addView(pillButton("左键", COLOR_SURFACE_2, COLOR_TEXT, COLOR_BORDER_STRONG) { click(1) }, marginEnd(6))
-        modes.addView(pillButton("右键", COLOR_SURFACE_2, COLOR_TEXT, COLOR_BORDER_STRONG) { click(2) })
-        controls.addView(modes, marginBottom(8))
+        modesRow.addView(trackpad, LinearLayout.LayoutParams(0, -2, 1f))
+        modesRow.addView(pillButton("左键", palette.surface2, palette.text, palette.borderStrong) { click(1) }, marginEnd(6))
+        modesRow.addView(pillButton("右键", palette.surface2, palette.text, palette.borderStrong) { click(2) })
+        controls.addView(modesRow, marginBottom(8))
         val wheel = row()
         wheel.addView(
-            pillButton("向上滚动", COLOR_SURFACE_2, COLOR_TEXT, COLOR_BORDER_STRONG) { scroll(120) },
+            pillButton("向上滚动", palette.surface2, palette.text, palette.borderStrong) { scroll(120) },
             LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) }
         )
         wheel.addView(
-            pillButton("向下滚动", COLOR_SURFACE_2, COLOR_TEXT, COLOR_BORDER_STRONG) { scroll(-120) },
+            pillButton("向下滚动", palette.surface2, palette.text, palette.borderStrong) { scroll(-120) },
             LinearLayout.LayoutParams(0, -2, 1f)
         )
         controls.addView(wheel, marginBottom(8))
         val typing = row()
         textInput = field("向电脑输入文字", InputType.TYPE_CLASS_TEXT)
         typing.addView(textInput, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
-        typing.addView(pillButton("发送", COLOR_BRAND, Color.WHITE, COLOR_BRAND) {
+        typing.addView(pillButton("发送", palette.brand, Color.WHITE, palette.brand) {
             val text = textInput.text.toString()
             if (inputAllowed && rendered && text.isNotEmpty()) {
                 val cps = text.codePoints().toArray()
@@ -252,7 +353,42 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         controls.addView(typing)
         root.addView(controls, marginTop(8))
         setContentView(root)
+        selectTab(activeTab.coerceIn(0, 2))
         refreshDevices()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt(KEY_ACTIVE_TAB, activeTab)
+    }
+
+    private fun selectTab(index: Int) {
+        activeTab = index.coerceIn(0, 2)
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putInt(KEY_ACTIVE_TAB, activeTab).apply()
+        tabDevicesPage.visibility = if (activeTab == 0) View.VISIBLE else View.GONE
+        tabAssistPage.visibility = if (activeTab == 1) View.VISIBLE else View.GONE
+        tabSettingsPage.visibility = if (activeTab == 2) View.VISIBLE else View.GONE
+        tabButtons.forEachIndexed { idx, btn ->
+            val selected = idx == activeTab
+            btn.background = roundedBg(if (selected) palette.brandSoft else Color.TRANSPARENT, 11, Color.TRANSPARENT)
+            btn.setTextColor(if (selected) palette.brand else palette.text2)
+        }
+    }
+
+    private fun applySystemBars() {
+        @Suppress("DEPRECATION")
+        window.statusBarColor = palette.bg
+        @Suppress("DEPRECATION")
+        window.navigationBarColor = palette.bg
+        if (Build.VERSION.SDK_INT >= 30) {
+            val flags = if (palette.isLight) {
+                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            } else 0
+            window.insetsController?.setSystemBarsAppearance(
+                flags,
+                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            )
+        }
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) { activeSurface = holder.surface }
@@ -346,62 +482,78 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 assistPanel.addView(TextView(this).apply {
                     text = current.message
                     textSize = 12.5f
-                    setTextColor(COLOR_TEXT_2)
+                    setTextColor(palette.text2)
                     setPadding(dp(2), 0, dp(2), dp(8))
                 })
             }
             assistPanel.addView(primaryButton("发起屏幕共享") { requestScreenSharing() })
             return
         }
+        val stateBadge = when {
+            current.controlling -> "允许远程操作"
+            current.sharing -> "仅观看"
+            else -> "等待批准"
+        }
         val stateColor = when {
-            current.controlling -> COLOR_AMBER
-            current.sharing -> COLOR_GREEN
-            else -> COLOR_BRAND
+            current.controlling -> palette.amber
+            current.sharing -> palette.green
+            else -> palette.brand
         }
         val stateBg = when {
-            current.controlling -> COLOR_AMBER_SOFT
-            current.sharing -> COLOR_GREEN_SOFT
-            else -> COLOR_BRAND_SOFT
+            current.controlling -> palette.amberSoft
+            current.sharing -> palette.greenSoft
+            else -> palette.brandSoft
         }
-        assistPanel.addView(TextView(this).apply {
+        val banner = row().apply {
+            background = roundedBg(stateBg, 10, Color.TRANSPARENT)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+        }
+        banner.addView(TextView(this).apply {
             text = current.message
             textSize = 13f
             setTypeface(Typeface.DEFAULT_BOLD)
             setTextColor(stateColor)
-            background = roundedBg(stateBg, 10, Color.TRANSPARENT)
-            setPadding(dp(12), dp(8), dp(12), dp(8))
-        }, marginBottom(8))
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        banner.addView(TextView(this).apply {
+            text = stateBadge
+            textSize = 11f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(stateColor)
+            background = roundedBg(palette.surface, 99, stateColor)
+            setPadding(dp(8), dp(2), dp(8), dp(2))
+        })
+        assistPanel.addView(banner, marginBottom(8))
         if (!current.sharing && current.address.isNotEmpty()) {
             assistPanel.addView(TextView(this).apply {
                 text = "地址：${current.address}\n设备指纹：${current.fingerprint}\n本次验证码：${current.pin}"
                 textSize = 13f
                 typeface = Typeface.MONOSPACE
-                setTextColor(COLOR_TEXT)
+                setTextColor(palette.text)
                 setLineSpacing(dp(3).toFloat(), 1f)
-                background = roundedBg(COLOR_SURFACE_2, 11, COLOR_BORDER)
+                background = roundedBg(palette.surface2, 11, palette.border)
                 setPadding(dp(12), dp(10), dp(12), dp(10))
                 setTextIsSelectable(true)
             }, marginBottom(8))
         }
         current.requestId?.let { request ->
             val reqCard = column().apply {
-                background = roundedBg(COLOR_BRAND_SOFT, 12, COLOR_BRAND)
+                background = roundedBg(palette.brandSoft, 12, palette.brand)
                 setPadding(dp(12), dp(10), dp(12), dp(10))
             }
             reqCard.addView(TextView(this).apply {
                 text = "${current.helper} 请求观看屏幕"
                 textSize = 13.5f
                 setTypeface(Typeface.DEFAULT_BOLD)
-                setTextColor(COLOR_TEXT)
+                setTextColor(palette.text)
                 setPadding(0, 0, 0, dp(8))
             })
             val actions = row()
             actions.addView(
-                pillButton("仅允许观看", COLOR_GREEN, Color.WHITE, COLOR_GREEN) { AssistCaptureService.answer(request, true) },
+                pillButton("仅允许观看", palette.green, Color.WHITE, palette.green) { AssistCaptureService.answer(request, true) },
                 LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) }
             )
             actions.addView(
-                pillButton("拒绝", COLOR_SURFACE_2, COLOR_TEXT_2, COLOR_BORDER_STRONG) { AssistCaptureService.answer(request, false) },
+                pillButton("拒绝", palette.surface2, palette.text2, palette.borderStrong) { AssistCaptureService.answer(request, false) },
                 LinearLayout.LayoutParams(0, -2, 1f)
             )
             reqCard.addView(actions)
@@ -409,11 +561,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
         if (current.sharing && current.inputPossible) {
             val ctrlBtn = if (current.controlling) {
-                pillButton("取消远程操作", COLOR_AMBER_SOFT, COLOR_AMBER, COLOR_AMBER) {
+                pillButton("取消远程操作", palette.amberSoft, palette.amber, palette.amber) {
                     AssistCaptureService.control(false)
                 }
             } else {
-                pillButton("允许远程操作", COLOR_BRAND_SOFT, COLOR_BRAND, COLOR_BRAND) {
+                pillButton("允许远程操作", palette.brandSoft, palette.brand, palette.brand) {
                     val enabled = AssistGestureService.active != null
                     AlertDialog.Builder(this).setTitle("本次远程操作")
                         .setMessage("无障碍服务仅用于你在场的当前协助。允许后，对方可以在共享屏幕上点按、滑动和滚动。你可随时停止。")
@@ -426,7 +578,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             }
             assistPanel.addView(ctrlBtn, marginBottom(8))
         }
-        assistPanel.addView(pillButton("停止共享", COLOR_RED_SOFT, COLOR_RED, Color.TRANSPARENT) {
+        assistPanel.addView(pillButton("停止共享", palette.redSoft, palette.red, Color.TRANSPARENT) {
             AssistCaptureService.stopSharing()
         })
     }
@@ -612,27 +764,56 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         devices.removeAllViews()
         val remembered = book.hosts()
         if (remembered.isEmpty()) {
-            devices.addView(TextView(this).apply {
+            val emptyBox = column().apply {
+                background = roundedBg(palette.surface2, 12, palette.border)
+                setPadding(dp(16), dp(22), dp(16), dp(18))
+                gravity = Gravity.CENTER_HORIZONTAL
+            }
+            emptyBox.addView(TextView(this).apply {
                 text = "暂无配对记录"
+                textSize = 15f
+                setTypeface(Typeface.DEFAULT_BOLD)
+                gravity = Gravity.CENTER
+                setTextColor(palette.text)
+            }, marginBottom(6))
+            emptyBox.addView(TextView(this).apply {
+                text = "前往「远程协助」输入电脑、手机或平板的地址、设备指纹与验证码即可快速配对连接"
                 textSize = 12.5f
                 gravity = Gravity.CENTER
-                setTextColor(COLOR_TEXT_3)
-                background = roundedBg(COLOR_SURFACE_2, 10, COLOR_BORDER)
-                setPadding(dp(12), dp(12), dp(12), dp(12))
-            })
+                setTextColor(palette.text2)
+            }, marginBottom(14))
+            emptyBox.addView(primaryButton("前往远程协助添加设备") { selectTab(1) })
+            devices.addView(emptyBox)
+            return
         }
         for (host in remembered) {
-            val row = row()
-            val connectBtn = pillButton(host.optString("name", host.getString("address")), COLOR_SURFACE_2, COLOR_TEXT, COLOR_BORDER) {
+            val itemCard = row().apply {
+                background = roundedBg(palette.surface2, 12, palette.border)
+                setPadding(dp(12), dp(10), dp(10), dp(10))
+            }
+            val meta = column()
+            meta.addView(TextView(this).apply {
+                text = host.optString("name", host.getString("address"))
+                textSize = 14.5f
+                setTypeface(Typeface.DEFAULT_BOLD)
+                setTextColor(palette.text)
+            })
+            meta.addView(TextView(this).apply {
+                text = host.optString("address", "")
+                textSize = 11.5f
+                typeface = Typeface.MONOSPACE
+                setTextColor(palette.text3)
+            })
+            itemCard.addView(meta, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
+            itemCard.addView(pillButton("连接", palette.brand, Color.WHITE, palette.brand) {
                 start(JSONObject(host.toString()))
-            }.apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL }
-            row.addView(connectBtn, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) })
-            row.addView(pillButton("移除", COLOR_RED_SOFT, COLOR_RED, Color.TRANSPARENT) {
+            }, marginEnd(6))
+            itemCard.addView(pillButton("移除", palette.redSoft, palette.red, Color.TRANSPARENT) {
                 runCatching { book.forget(host.getString("fingerprint")) }
                     .onSuccess { refreshDevices() }
                     .onFailure { status.text = "无法移除该配对记录" }
             })
-            devices.addView(row, marginBottom(6))
+            devices.addView(itemCard, marginBottom(8))
         }
     }
 
@@ -652,8 +833,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             markup.clear()
             markup.marking = false
             mark.text = "本机标注"
-            mark.background = roundedBg(COLOR_SURFACE_2, 10, COLOR_BORDER_STRONG)
-            mark.setTextColor(COLOR_TEXT)
+            mark.background = roundedBg(palette.surface2, 10, palette.borderStrong)
+            mark.setTextColor(palette.text)
             clearMark.visibility = View.GONE
         }
     }
@@ -756,7 +937,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun cardContainer() = column().apply {
-        background = roundedBg(COLOR_SURFACE, 16, COLOR_BORDER)
+        background = roundedBg(palette.surface, 16, palette.border)
         setPadding(dp(14), dp(14), dp(14), dp(14))
     }
 
@@ -766,21 +947,21 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             text = title
             textSize = 15f
             setTypeface(Typeface.DEFAULT_BOLD)
-            setTextColor(COLOR_TEXT)
+            setTextColor(palette.text)
         }, LinearLayout.LayoutParams(0, -2, 1f))
         addView(TextView(this@MainActivity).apply {
             text = hint
             textSize = 11.5f
-            setTextColor(COLOR_TEXT_3)
+            setTextColor(palette.text3)
         })
     }
 
     private fun label(text: String, size: Float = 14f) = TextView(this).apply {
-        this.text = text; textSize = size; setTextColor(COLOR_TEXT); setPadding(dp(3), dp(8), dp(3), dp(8))
+        this.text = text; textSize = size; setTextColor(palette.text); setPadding(dp(3), dp(8), dp(3), dp(8))
     }
 
     private fun primaryButton(text: String, action: () -> Unit) =
-        pillButton(text, COLOR_BRAND, Color.WHITE, COLOR_BRAND, action).apply {
+        pillButton(text, palette.brand, Color.WHITE, palette.brand, action).apply {
             minimumHeight = dp(42)
         }
 
@@ -801,12 +982,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private fun switch(text: String) = Switch(this).apply {
         this.text = text
         textSize = 13.5f
-        setTextColor(COLOR_TEXT)
+        setTextColor(palette.text)
         setPadding(dp(2), dp(6), dp(2), dp(6))
-        thumbTintList = ColorStateList.valueOf(COLOR_TEXT)
+        thumbTintList = ColorStateList.valueOf(if (palette.isLight) Color.WHITE else palette.text)
         trackTintList = ColorStateList(
             arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
-            intArrayOf(COLOR_BRAND, COLOR_BORDER_STRONG)
+            intArrayOf(palette.brand, palette.borderStrong)
         )
     }
 
@@ -816,29 +997,91 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         setSingleLine(true)
         textSize = 13.5f
         if (mono) typeface = Typeface.MONOSPACE
-        setTextColor(COLOR_TEXT)
-        setHintTextColor(COLOR_TEXT_3)
-        background = roundedBg(COLOR_SURFACE_2, 10, COLOR_BORDER)
+        setTextColor(palette.text)
+        setHintTextColor(palette.text3)
+        background = roundedBg(palette.surface2, 10, palette.border)
         setPadding(dp(12), dp(10), dp(12), dp(10))
     }
 
+    private fun resolvePalette(mode: String): ThemePalette {
+        val systemNight = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        val useLight = when (mode) {
+            THEME_LIGHT -> true
+            THEME_DARK -> false
+            else -> !systemNight
+        }
+        return if (useLight) LIGHT_PALETTE else DARK_PALETTE
+    }
+
+    private data class ThemePalette(
+        val isLight: Boolean,
+        val bg: Int,
+        val surface: Int,
+        val surface2: Int,
+        val border: Int,
+        val borderStrong: Int,
+        val text: Int,
+        val text2: Int,
+        val text3: Int,
+        val brand: Int,
+        val brandSoft: Int,
+        val green: Int,
+        val greenSoft: Int,
+        val amber: Int,
+        val amberSoft: Int,
+        val red: Int,
+        val redSoft: Int,
+    )
+
     companion object {
-        private val COLOR_BG = Color.rgb(17, 21, 32)
+        private const val PREFS_NAME = "strata_ui_prefs"
+        private const val KEY_THEME_MODE = "theme_mode"
+        private const val KEY_ACTIVE_TAB = "active_tab"
+        private const val KEY_HIGH_QUALITY = "high_quality"
+        private const val KEY_USE_RELAY = "use_relay"
+        private const val THEME_SYSTEM = "system"
+        private const val THEME_LIGHT = "light"
+        private const val THEME_DARK = "dark"
         private val COLOR_STAGE = Color.rgb(9, 12, 18)
-        private val COLOR_SURFACE = Color.rgb(26, 31, 46)
-        private val COLOR_SURFACE_2 = Color.rgb(33, 39, 56)
-        private val COLOR_BORDER = Color.argb(26, 255, 255, 255)
-        private val COLOR_BORDER_STRONG = Color.argb(46, 255, 255, 255)
-        private val COLOR_TEXT = Color.rgb(241, 245, 250)
-        private val COLOR_TEXT_2 = Color.rgb(154, 165, 184)
-        private val COLOR_TEXT_3 = Color.rgb(104, 116, 138)
-        private val COLOR_BRAND = Color.rgb(59, 130, 246)
-        private val COLOR_BRAND_SOFT = Color.argb(42, 59, 130, 246)
-        private val COLOR_GREEN = Color.rgb(16, 185, 129)
-        private val COLOR_GREEN_SOFT = Color.argb(42, 16, 185, 129)
-        private val COLOR_AMBER = Color.rgb(245, 158, 11)
-        private val COLOR_AMBER_SOFT = Color.argb(42, 245, 158, 11)
-        private val COLOR_RED = Color.rgb(248, 113, 113)
-        private val COLOR_RED_SOFT = Color.argb(42, 248, 113, 113)
+
+        private val LIGHT_PALETTE = ThemePalette(
+            isLight = true,
+            bg = Color.rgb(245, 247, 251),
+            surface = Color.rgb(255, 255, 255),
+            surface2 = Color.rgb(247, 249, 252),
+            border = Color.rgb(229, 233, 240),
+            borderStrong = Color.rgb(213, 220, 232),
+            text = Color.rgb(20, 24, 33),
+            text2 = Color.rgb(90, 101, 122),
+            text3 = Color.rgb(140, 151, 172),
+            brand = Color.rgb(0, 122, 255),
+            brandSoft = Color.argb(26, 0, 122, 255),
+            green = Color.rgb(16, 185, 129),
+            greenSoft = Color.argb(30, 16, 185, 129),
+            amber = Color.rgb(217, 119, 6),
+            amberSoft = Color.argb(34, 245, 158, 11),
+            red = Color.rgb(239, 68, 68),
+            redSoft = Color.argb(28, 239, 68, 68),
+        )
+
+        private val DARK_PALETTE = ThemePalette(
+            isLight = false,
+            bg = Color.rgb(17, 21, 32),
+            surface = Color.rgb(26, 31, 46),
+            surface2 = Color.rgb(33, 39, 56),
+            border = Color.argb(26, 255, 255, 255),
+            borderStrong = Color.argb(46, 255, 255, 255),
+            text = Color.rgb(241, 245, 250),
+            text2 = Color.rgb(154, 165, 184),
+            text3 = Color.rgb(104, 116, 138),
+            brand = Color.rgb(59, 130, 246),
+            brandSoft = Color.argb(42, 59, 130, 246),
+            green = Color.rgb(16, 185, 129),
+            greenSoft = Color.argb(42, 16, 185, 129),
+            amber = Color.rgb(245, 158, 11),
+            amberSoft = Color.argb(42, 245, 158, 11),
+            red = Color.rgb(248, 113, 113),
+            redSoft = Color.argb(42, 248, 113, 113),
+        )
     }
 }

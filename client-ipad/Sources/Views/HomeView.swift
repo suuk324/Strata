@@ -54,6 +54,9 @@ struct HomeView: View {
     // Remote Assist / Connect page (M07)
     @State private var assistCode = ""
     @State private var assistPin = ""
+    @State private var mobileAssistAddress = ""
+    @State private var mobileAssistFingerprint = ""
+    @State private var mobileAssistPin = ""
     #if STRATA_ASSIST_SHARING
     @State private var showSupportShare = false
     #endif
@@ -67,6 +70,15 @@ struct HomeView: View {
     private var validManualFingerprint: Bool {
         let value = manualFingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
         return value.isEmpty || value.range(of: "^[0-9A-Fa-f]{16}$", options: .regularExpression) != nil
+    }
+
+    private var validMobileAssistInput: Bool {
+        let addr = mobileAssistAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fp = mobileAssistFingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pin = mobileAssistPin.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !addr.isEmpty
+            && fp.range(of: "^[0-9A-Fa-f]{16}$", options: .regularExpression) != nil
+            && !pin.isEmpty
     }
 
     // Settings collapsible advanced section
@@ -651,7 +663,7 @@ struct HomeView: View {
                                     .foregroundStyle(.white)
                             }
                             VStack(alignment: .leading, spacing: 3) {
-                                Text("共享这台设备")
+                                Text("让别人协助这台设备（屏幕共享）")
                                     .font(.headline)
                                     .foregroundStyle(.primary)
                                 Text("发起局域网屏幕共享，供协助人员观看并指导")
@@ -667,6 +679,35 @@ struct HomeView: View {
                     }
                     .buttonStyle(.plain)
                     .sheet(isPresented: $showSupportShare) { SupportShareView(discovery: discovery) }
+                    #else
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 12) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .fill(LumaTheme.onlineGreen.opacity(0.14))
+                                    .frame(width: 44, height: 44)
+                                Image(systemName: "rectangle.on.rectangle")
+                                    .font(.title3.weight(.semibold))
+                                    .foregroundStyle(LumaTheme.onlineGreen)
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("让别人协助这台设备（屏幕共享）")
+                                    .font(.headline)
+                                Text("当前为 SideStore 免费签名兼容的单 Target 日常版")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                        }
+                        Text("本包已专注提供主动控制电脑、手机与平板能力；如需本机发起屏幕共享供他人协助，请使用含 ReplayKit 扩展的签名安装包。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(LumaTheme.card(scheme), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(LumaTheme.border(scheme)))
                     #endif
                     Button {
                         StrataHaptics.light()
@@ -738,7 +779,68 @@ struct HomeView: View {
                     .background(LumaTheme.card(scheme), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(LumaTheme.border(scheme)))
 
-                    DisclosureGroup("高级直连（手动输入 IP / IPv6 / 域名）", isExpanded: $showAdvancedDirect) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        HStack(spacing: 10) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(LumaTheme.brandBlue.opacity(0.14))
+                                    .frame(width: 36, height: 36)
+                                Image(systemName: "iphone.and.arrow.forward")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(LumaTheme.brandBlue)
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("协助手机 / 平板（Android / iOS）")
+                                    .font(.headline)
+                                Text("输入被协助设备显示的局域网地址、16 位指纹与本次验证码")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        VStack(spacing: 10) {
+                            TextField("设备地址（如 192.168.1.25 或 192.168.1.25:47990）", text: $mobileAssistAddress)
+                                .font(.system(size: 15, design: .monospaced))
+                                .autocorrectionDisabled()
+                                .textInputAutocapitalization(.never)
+                                .padding(12)
+                                .background(LumaTheme.surfaceSecondary(scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                            TextField("16 位设备指纹", text: $mobileAssistFingerprint)
+                                .font(.system(size: 15, design: .monospaced))
+                                .autocorrectionDisabled()
+                                .textInputAutocapitalization(.characters)
+                                .padding(12)
+                                .background(LumaTheme.surfaceSecondary(scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                            TextField("本次验证码", text: $mobileAssistPin)
+                                .font(.system(size: 15, design: .monospaced))
+                                .autocorrectionDisabled()
+                                .textInputAutocapitalization(.never)
+                                .padding(12)
+                                .background(LumaTheme.surfaceSecondary(scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+
+                        Button {
+                            connectMobileAssist()
+                        } label: {
+                            Text("连接协助")
+                                .font(.headline)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(
+                                    validMobileAssistInput ? LumaTheme.brandBlue : Color.gray.opacity(0.35),
+                                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                )
+                                .foregroundStyle(.white)
+                        }
+                        .disabled(!validMobileAssistInput)
+                    }
+                    .padding(18)
+                    .background(LumaTheme.card(scheme), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(LumaTheme.border(scheme)))
+
+                    DisclosureGroup("高级直连（自定义端口 / 域名连电脑）", isExpanded: $showAdvancedDirect) {
                         VStack(spacing: 10) {
                             TextField("设备名称（可选）", text: $manualName)
                                 .textFieldStyle(.roundedBorder)
@@ -818,6 +920,46 @@ struct HomeView: View {
             }
             .navigationBarTitleDisplayMode(.inline)
         }
+    }
+
+    private func connectMobileAssist() {
+        let raw = mobileAssistAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fingerprint = mobileAssistFingerprint.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let pin = mobileAssistPin.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty, !fingerprint.isEmpty, !pin.isEmpty else { return }
+
+        var hostIp = raw
+        var port = LumaConstants.defaultMediaPort
+        if raw.hasPrefix("["), let closeBracket = raw.firstIndex(of: "]") {
+            hostIp = String(raw[raw.index(after: raw.startIndex)..<closeBracket])
+            let suffix = raw[raw.index(after: closeBracket)...]
+            if suffix.hasPrefix(":"), let parsed = UInt16(suffix.dropFirst()) {
+                port = parsed
+            }
+        } else if let colon = raw.lastIndex(of: ":"), raw.firstIndex(of: ":") == colon,
+                  let parsed = UInt16(raw[raw.index(after: colon)...]) {
+            hostIp = String(raw[..<colon])
+            port = parsed
+        }
+
+        let host = SavedHost(
+            id: "assist-\(hostIp)-\(port)-\(fingerprint)",
+            deviceCode: nil,
+            name: hostIp,
+            hostIp: hostIp,
+            candidateIps: [hostIp],
+            macAddress: nil,
+            mediaPort: port,
+            authToken: nil,
+            lastPin: pin,
+            pinnedIdentityPubB64: nil,
+            pinnedIdentityFingerprint: fingerprint,
+            gpuName: "",
+            resolutionText: nil,
+            thumbnailJpegB64: nil
+        )
+        mobileAssistPin = ""
+        appState.launchHost(host, panel: .desktop)
     }
 
     private func cleanDigits(_ s: String) -> String {

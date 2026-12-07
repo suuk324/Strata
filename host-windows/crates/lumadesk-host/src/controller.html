@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="zh-CN" data-theme="light">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Strata 叠境 · 控制电脑</title>
+<title>Strata 叠境 · 控制与协助</title>
 <style>
   :root, [data-theme="dark"] {
     color-scheme: dark;
@@ -57,6 +57,7 @@
   }
 
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   html, body {
     margin: 0; width: 100%; height: 100%; overflow: hidden;
     background: var(--bg); color: var(--text);
@@ -327,7 +328,7 @@
     </div>
     <div class="brand-titles">
       <h1>Strata 叠境</h1>
-      <span class="mode-pill">控制电脑</span>
+      <span class="mode-pill">控制与协助</span>
     </div>
   </div>
   <div class="actions">
@@ -341,8 +342,8 @@
   <aside>
     <section class="panel-card">
       <div class="card-head">
-        <h2>已配对电脑</h2>
-        <span class="section-hint">点击快速重连</span>
+        <h2>已配对设备</h2>
+        <span class="section-hint">点击一键重连</span>
       </div>
       <div id="devices"><p class="empty-devices">暂无配对记录</p></div>
       <label>画质
@@ -355,13 +356,13 @@
     </section>
     <section class="panel-card">
       <div class="card-head">
-        <h2>添加电脑</h2>
+        <h2>连接电脑 / 手机 / 平板</h2>
         <span class="section-hint">局域网 / 协助邀请</span>
       </div>
       <form id="pair">
-        <label>电脑地址 <input id="address" placeholder="192.168.1.20" autocomplete="off" required maxlength="255"></label>
-        <label>设备指纹 <input id="fingerprint" placeholder="被控端二维码窗口内的指纹" autocomplete="off" required maxlength="16"></label>
-        <label>验证码 <input id="pin" type="password" placeholder="输入 6 位验证码或固定密码" autocomplete="off" required maxlength="64"></label>
+        <label>设备 / 电脑地址 <input id="address" placeholder="局域网 IP / 公网地址，如 192.168.1.20" autocomplete="off" required maxlength="255"></label>
+        <label>16 位设备指纹 <input id="fingerprint" placeholder="被控端显示的 16 位安全指纹" autocomplete="off" required maxlength="16"></label>
+        <label>6 位验证码 / 固定密码 <input id="pin" type="password" placeholder="输入 6 位验证码或固定密码" autocomplete="off" required maxlength="64"></label>
         <button class="primary" id="connect">配对并连接</button>
       </form>
     </section>
@@ -378,7 +379,7 @@
               <path d="M8 20h8M12 17v3"></path>
             </svg>
           </div>
-          <p id="placeholder-text">连接电脑后在这里显示桌面</p>
+          <p id="placeholder-text">连接电脑、手机或平板后在这里显示画面</p>
           <span class="placeholder-sub">支持局域网直连、受权中继与只读本地标注</span>
         </div>
       </div>
@@ -503,7 +504,7 @@ async function refreshStatus() {
     byId("status-dot").dataset.phase = state.phase;
     byId("status").textContent = [state.host, state.message].filter(Boolean).join(" · ");
     if (!displayed) byId("placeholder-text").textContent = transportWarned
-      ? "当前 WebView2 无法解码远程画面" : isBusy(state.phase) ? state.message : "连接电脑后在这里显示桌面";
+      ? "当前 WebView2 无法解码远程画面" : isBusy(state.phase) ? state.message : "连接电脑、手机或平板后在这里显示画面";
     updateControls();
   } finally {
     setTimeout(refreshStatus, 150);

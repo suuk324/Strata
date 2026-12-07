@@ -527,6 +527,11 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
         <span>远程协助</span>
       </button>
+      <button class="nav-item" id="navControllerBtn" onclick="hostIpc('open_controller')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="2" y="4" width="14" height="10" rx="2"/><rect x="13" y="10" width="9" height="11" rx="2"/><path d="M6 18h4"/></svg>
+        <span>控制其他设备</span>
+        <span class="nav-badge" style="background:var(--brand-soft);color:var(--brand);">多端</span>
+      </button>
       <button class="nav-item" data-page="settings" onclick="switchPage('settings', this)">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
         <span>设置</span>
@@ -605,7 +610,7 @@
 
         <div class="section-bar">
           <div class="section-title">本机电脑 <span class="section-sub">打开手机 / iPad 端扫码或输入设备码即可进入桌面</span></div>
-          <button class="btn btn-primary" onclick="hostIpc('open_controller')">控制其他电脑</button>
+          <button class="btn btn-primary" onclick="hostIpc('open_controller')">控制其他设备</button>
         </div>
 
         <div class="hero-host-card">
@@ -653,6 +658,19 @@
 
       <!-- ===== PAGE 2: 远程协助 ===== -->
       <section class="page" id="page-assist">
+        <div class="panel" style="margin-bottom:18px; display:flex; align-items:center; justify-content:space-between; gap:18px;">
+          <div style="display:flex; align-items:center; gap:14px; min-width:0;">
+            <div class="client-icon" style="width:46px; height:46px; border-radius:12px;">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="14" height="10" rx="2"/><rect x="13" y="10" width="9" height="11" rx="2"/><path d="M6 18h4"/></svg>
+            </div>
+            <div style="min-width:0;">
+              <div style="font-size:15px; font-weight:700; color:var(--text);">主动协助 / 控制其他设备（电脑 / 手机 / 平板）</div>
+              <div style="font-size:12.5px; color:var(--text-2); margin-top:3px;">通过局域网地址或受权中继直连其他 Windows 电脑、Android 与 iOS/iPadOS 设备，支持键鼠操控、中文直输与只读本地标注</div>
+            </div>
+          </div>
+          <button class="btn btn-primary" style="height:36px; padding:0 16px; flex-shrink:0;" onclick="hostIpc('open_controller')">打开控制与协助</button>
+        </div>
+
         <div class="assist-grid">
           <div class="panel">
             <div class="panel-title">
