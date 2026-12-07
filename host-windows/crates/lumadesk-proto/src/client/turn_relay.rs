@@ -69,6 +69,10 @@ pub struct TurnRelay {
 }
 
 impl TurnRelay {
+    pub(super) fn uses_stream(&self) -> bool {
+        self.socket.reliable()
+    }
+
     /// Opens the relay before signaling advertises the outgoing allocation to the host.
     pub fn open(
         server: SocketAddr,

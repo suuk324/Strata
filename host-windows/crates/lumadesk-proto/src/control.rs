@@ -209,6 +209,8 @@ pub struct AuthRequest {
     pub auth_token: Option<String>,
     #[serde(default)]
     pub client_ed25519_pub_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_uses_stream: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -119,6 +119,12 @@ impl TestUdpClient {
         (client, sh)
     }
 
+    #[allow(dead_code)]
+    pub fn switch_route(&mut self, udp: UdpSocket, host_addr: SocketAddr) {
+        self.udp = udp;
+        self.host_addr = host_addr;
+    }
+
     pub async fn send_control<T: serde::Serialize>(&mut self, msg_type: ControlMsgType, body: &T) {
         let payload = encode_control_payload(msg_type, body).unwrap();
         self.arq.queue_message(&payload);

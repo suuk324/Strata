@@ -471,7 +471,7 @@ final class TurnRelayConnection {
                   activeConn === self.conn, !self.cancelled else { return }
             switch st {
             case .ready:
-                self.request(.allocate)
+                if !self.channelBound && self.transaction == nil { self.request(.allocate) }
             case .failed:
                 self.fail()
             default:

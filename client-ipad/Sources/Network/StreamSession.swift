@@ -218,6 +218,7 @@ final class LumaStreamSession: ObservableObject {
     private var requestedFileListPath: String?
 
     private var udpConn: NWConnection?
+    private weak var udpReceiving: NWConnection?
     private var advertisedRelayUsesStream = false
     private var usesStreamRelay: Bool {
         selectedRouteUsesRelay && (advertisedRelayUsesStream || turnConn?.usesStreamTransport == true)
@@ -284,11 +285,24 @@ final class LumaStreamSession: ObservableObject {
         let routeLabel: String
         let conn: NWConnection
         let usesRelay: Bool
+        let endpointKey: String
     }
     private var racerConns: [RacerEntry] = []
+    private var racersReceiving: Set<ObjectIdentifier> = []
     private var racerTurnConn: TurnRelayConnection?
     private var attemptedKeys: Set<String> = []
     private var wanSignaling: WanSignalingClient?
+    private var retiredStartupEndpoint: String?
+    private var selectedRacerEndpoint: String?
+    private var relayHandshakeAllowed = false
+    private var directOfferReady = false
+    private var directPunchCandidates: [String] = []
+    private var pendingRelayedAddress: String?
+    private var upgradeDeadline: CFTimeInterval = 0
+    private var nextUpgradeProbe: CFTimeInterval = 0
+    private var candidateTokens: [ObjectIdentifier: UInt64] = [:]
+    private var pendingDirectUpgrade: (entry: RacerEntry, token: UInt64)?
+
 
     // Frame reassembly & stats (accessed only on netQueue)
     private var buckets: [UInt32: FrameBucket] = [:]
@@ -453,11 +467,21 @@ final class LumaStreamSession: ObservableObject {
             r.conn.cancel()
         }
         racerConns.removeAll()
+        racersReceiving.removeAll()
         racerTurnConn?.cancel()
         racerTurnConn = nil
         attemptedKeys.removeAll()
         wanSignaling?.cancel()
         wanSignaling = nil
+        relayHandshakeAllowed = false
+        directOfferReady = false
+        directPunchCandidates.removeAll()
+        pendingRelayedAddress = nil
+        upgradeDeadline = 0
+        nextUpgradeProbe = 0
+        candidateTokens.removeAll()
+        pendingDirectUpgrade = nil
+        selectedRacerEndpoint = nil
     }
 
     private func teardownTransportOnNetQueue() {
@@ -506,6 +530,7 @@ final class LumaStreamSession: ObservableObject {
         cancelAllRacersAndSignalingOnNetQueue()
         udpConn?.cancel()
         udpConn = nil
+        udpReceiving = nil
         turnConn?.cancel()
         turnConn = nil
         advertisedRelayUsesStream = false
@@ -542,8 +567,9 @@ final class LumaStreamSession: ObservableObject {
         typicalFrameShards = 1
     }
 
-    private func startFreshUdpHandshake(isReconnect: Bool, tryRelayFirst: Bool = false) {
+    private func startFreshUdpHandshake(isReconnect: Bool, excludingEndpoint: String? = nil) {
         teardownTransportOnNetQueue()
+        retiredStartupEndpoint = excludingEndpoint
         attemptStartedAt = CACurrentMediaTime()
         reportedHdrFallback = false
 
@@ -562,10 +588,6 @@ final class LumaStreamSession: ObservableObject {
         self.pendingKeyExchange = kp
         self.handshakeRetryCount = 0
         let initialList = candidateEndpoints.isEmpty ? [hostIp] : candidateEndpoints
-        let onlyWan = networkPath?.usesInterfaceType(.cellular) == true
-            || initialList.filter { !$0.isEmpty }.allSatisfy {
-                Self.parseCandidate($0, defaultPort: mediaPort).isWan
-            }
         let hasWanSignaling = pinnedIdentityPubB64 != nil && hostDeviceCode?.isEmpty == false
         self.handshakeRetryLimit = hasWanSignaling ? 75 : 18
         let hello = ClientHello(
@@ -588,184 +610,116 @@ final class LumaStreamSession: ObservableObject {
             DispatchQueue.main.async { self.routeProbeLog.removeAll() }
         }
         startArqAndWatchdogTimer()
-        if tryRelayFirst,
-           let pubB64 = pinnedIdentityPubB64, let hostPub = Data(base64Encoded: pubB64),
-           let code = hostDeviceCode, !code.isEmpty {
-            discoverRelayForStartupRetry(hostPub: hostPub, deviceCode: code)
-            return
-        }
         appendProbeLog("开始并发探测：已知节点 \(candidateEndpoints.count) 条")
         for raw in initialList {
             let parsed = Self.parseCandidate(raw, defaultPort: mediaPort)
             launchRacerCandidate(host: parsed.host, port: parsed.port, routeLabel: parsed.routeLabel, sendPunchFirst: parsed.isWan)
         }
 
-        // Concurrently run parallel multi-STUN probe (keeps localPort) + E2EE EMQX WAN beacon fetch
-        if let pubB64 = pinnedIdentityPubB64,
-           let hostPub = Data(base64Encoded: pubB64),
-           let code = hostDeviceCode,
-           !code.isEmpty {
-            let sigClient = WanSignalingClient()
-            self.wanSignaling = sigClient
+        guard let pubB64 = pinnedIdentityPubB64, let hostPub = Data(base64Encoded: pubB64),
+              let code = hostDeviceCode, !code.isEmpty else { return }
+        let signaling = WanSignalingClient()
+        wanSignaling = signaling
+        var fetchedBeacon: SignalEndpointBeacon?
+        var fetchedStun: WanSignalingClient.StunProbeResult?
 
-            var fetchedBeacon: SignalEndpointBeacon?
-            var fetchedStun: WanSignalingClient.StunProbeResult?
-            var wanDirectLaunched = false
-            var punchOfferPublished = false
-            var relayFallbackScheduled = false
+        let startPunchAndRelayWindow: () -> Void = { [weak self, weak signaling] in
+            guard let self = self, let signaling = signaling, self.wanSignaling === signaling,
+                  let beacon = fetchedBeacon, let stun = fetchedStun, !self.directOfferReady,
+                  !self.userRequestedDisconnect else { return }
 
-            let tryLaunchWanAndPublishPunch: (Bool) -> Void = { [weak self] allowUnpinnedFallback in
-                guard let self = self, self.wanSignaling === sigClient,
-                      !self.handshakeCompleted, !self.userRequestedDisconnect,
-                      let beacon = fetchedBeacon else { return }
-
-                let localPinPort = fetchedStun?.localPort
-                if !wanDirectLaunched && (localPinPort != nil || allowUnpinnedFallback) {
-                    wanDirectLaunched = true
-                    let candidates = [(beacon.upnpPublicAddr, "UPnP 直连"), (beacon.stunPublicAddr, "UDP 打洞直连")]
-                    for (raw, label) in candidates {
-                        guard let raw = raw, !raw.isEmpty else { continue }
-                        let endpoint = Self.parseCandidate(raw, defaultPort: beacon.mediaPort)
-                        self.launchRacerCandidate(host: endpoint.host, port: endpoint.port,
-                                                  routeLabel: label, sendPunchFirst: true)
-                    }
+            signaling.sendPunchOffer(hostEd25519Pub: hostPub, deviceCode: code, clientId: self.clientId,
+                                     clientCandidates: stun.mappedAddrs, clientSymmetric: stun.isSymmetricNat)
+            let publicIPv6 = !beacon.ipv6Addrs.isEmpty && stun.mappedAddrs.contains { $0.hasPrefix("[") }
+            if let pin = stun.localPort {
+                let candidates = [(beacon.upnpPublicAddr, "UPnP 直连"), (beacon.stunPublicAddr, "UDP 打洞直连")]
+                for (raw, label) in candidates {
+                    guard let raw = raw, !raw.isEmpty else { continue }
+                    let endpoint = Self.parseCandidate(raw, defaultPort: beacon.mediaPort)
+                    self.launchRacerCandidate(host: endpoint.host, port: endpoint.port,
+                                              routeLabel: label, sendPunchFirst: true, pinnedLocalPort: pin)
                 }
-                if !punchOfferPublished, let stun = fetchedStun, !stun.mappedAddrs.isEmpty {
-                    if let pin = localPinPort {
-                        let ipv4Candidates = [(beacon.upnpPublicAddr, "UPnP 直连"), (beacon.stunPublicAddr, "UDP 打洞直连")]
-                        for (raw, label) in ipv4Candidates {
-                            guard let raw = raw, !raw.isEmpty else { continue }
-                            let endpoint = Self.parseCandidate(raw, defaultPort: beacon.mediaPort)
-                            self.launchRacerCandidate(host: endpoint.host, port: endpoint.port,
-                                                      routeLabel: label, sendPunchFirst: true, pinnedLocalPort: pin)
-                        }
-                        for ip in beacon.ipv6Addrs {
-                            self.launchRacerCandidate(host: ip, port: beacon.mediaPort,
-                                                      routeLabel: "公网 IPv6", sendPunchFirst: true,
-                                                      pinnedLocalPort: pin)
-                        }
-                    }
-                    punchOfferPublished = true
-                    self.appendProbeLog("已发送打洞候选（\(stun.isSymmetricNat ? "对称型 NAT" : "锥型 NAT")）")
-                    sigClient.fetchHostBeaconAndSendPunch(
-                        hostEd25519Pub: hostPub,
-                        deviceCode: code,
-                        clientId: self.clientId,
-                        clientCandidates: stun.mappedAddrs,
-                        clientSymmetric: stun.isSymmetricNat
-                    ) { _ in }
-                }
-                if (onlyWan || wanDirectLaunched), !relayFallbackScheduled,
-                   let relay = beacon.turnRelayAddr, !relay.isEmpty {
-                    relayFallbackScheduled = true
-                    self.handshakeRetryLimit = 75
-                    self.netQueue.asyncAfter(deadline: .now() + (onlyWan ? 0 : 2)) { [weak self] in
-                        guard let self = self, self.wanSignaling === sigClient,
-                              !self.handshakeCompleted, !self.userRequestedDisconnect,
-                              self.turnConn == nil, self.udpConn == nil else { return }
-                        self.appendProbeLog("直连尚未完成，尝试中继兜底")
-                        self.launchRelayCandidates(beacon: beacon, relay: relay)
-                    }
+                for ip in beacon.ipv6Addrs {
+                    self.launchRacerCandidate(host: ip, port: beacon.mediaPort,
+                                              routeLabel: "公网 IPv6", sendPunchFirst: true, pinnedLocalPort: pin)
                 }
             }
-
-            WanSignalingClient.probeStunMultiEndpoint(queue: netQueue) { [weak self] stunRes in
-                guard let self = self, self.wanSignaling === sigClient,
-                      !self.handshakeCompleted, !self.userRequestedDisconnect else { return }
-                fetchedStun = stunRes
-                self.appendProbeLog("STUN 探测结束：\(stunRes.mappedAddrs.count) 个映射")
-                tryLaunchWanAndPublishPunch(true)
-            }
-
-            sigClient.fetchHostBeaconViaEmqx(
-                hostEd25519Pub: hostPub,
-                deviceCode: code
-            ) { [weak self] beacon in
-                guard let self = self, let beacon = beacon else { return }
-                self.netQueue.async {
-                    guard self.wanSignaling === sigClient,
-                          !self.handshakeCompleted, !self.userRequestedDisconnect else { return }
-                    fetchedBeacon = beacon
-                    var discovered: [(String, UInt16, String, Bool)] = []
-                    let hasPublicV6 = !beacon.ipv6Addrs.isEmpty
-                    let hasUpnp = beacon.upnpPublicAddr?.isEmpty == false
-                    let hasStun = beacon.stunPublicAddr?.isEmpty == false
-                    let hasRelay = beacon.turnRelayAddr?.isEmpty == false
-                    self.appendProbeLog("已发现候选：IPv6 \(beacon.ipv6Addrs.count) 条、局域网 \(beacon.lanIpv4s.count) 条、UPnP \(hasUpnp ? "有" : "无")、STUN \(hasStun ? "有" : "无")、中继 \(hasRelay ? "有" : "无")")
-                    let hint: String?
-                    if !hasPublicV6 && !hasUpnp && !hasStun && !hasRelay {
-                        hint = "已收到电脑的在线信息，本次没有发现公网直连或中继候选。可在电脑端运行「连通性一键自检」。"
-                    } else if !hasRelay {
-                        hint = "已发现公网直连候选，本次没有发现中继兜底。候选需实际连接才能确认可用。"
-                    } else {
-                        hint = nil
-                    }
-                    DispatchQueue.main.async { self.wanDiagnosticHint = hint }
-                    for ip in beacon.lanIpv4s where ip != "127.0.0.1" {
-                        discovered.append((ip, beacon.mediaPort, "局域网", false))
-                    }
-                    for ip6 in beacon.ipv6Addrs {
-                        discovered.append((ip6, beacon.mediaPort, "公网 IPv6", true))
-                    }
-                    for mesh in beacon.meshIpv4s ?? [] {
-                        discovered.append((mesh, beacon.mediaPort, "虚拟组网", false))
-                    }
-                    for item in discovered {
-                        self.launchRacerCandidate(
-                            host: item.0,
-                            port: item.1,
-                            routeLabel: item.2,
-                            sendPunchFirst: item.3
-                        )
-                    }
-                    tryLaunchWanAndPublishPunch(false)
-                    if !wanDirectLaunched {
-                        self.netQueue.asyncAfter(deadline: .now() + 0.45) {
-                            tryLaunchWanAndPublishPunch(true)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private func discoverRelayForStartupRetry(hostPub: Data, deviceCode: String) {
-        let discovery = WanSignalingClient()
-        wanSignaling = discovery
-        appendProbeLog("正在重新向已配对电脑读取中继候选")
-        publishStartup(.routeDiscovery, "直连未能出画面，正在确认中继兜底…")
-        discovery.fetchHostBeaconViaEmqx(hostEd25519Pub: hostPub, deviceCode: deviceCode) { [weak self] beacon in
-            guard let self = self else { return }
-            self.netQueue.async {
-                guard self.wanSignaling === discovery, !self.userRequestedDisconnect,
-                      !self.handshakeCompleted else { return }
-                guard let beacon = beacon,
-                      let relay = beacon.turnRelayAddr?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !relay.isEmpty else {
-                    self.appendProbeLog("本次未取得中继候选，继续按直连优先重试")
-                    self.startFreshUdpHandshake(isReconnect: true)
-                    return
-                }
-                self.handshakeRetryCount = 0
-                self.handshakeRetryLimit = 75
-                self.lastHelloSentTime = CFAbsoluteTimeGetCurrent()
-                self.appendProbeLog("已取得中继候选，本次优先试连中继")
-                self.publishStartup(.handshake, "直连未能出画面，正在试连中继…")
+            self.directPunchCandidates = stun.isSymmetricNat
+                ? stun.mappedAddrs.filter { $0.hasPrefix("[") } : stun.mappedAddrs
+            self.directOfferReady = true
+            self.publishPendingRelayAddress()
+            guard let relay = beacon.turnRelayAddr, !relay.isEmpty else { return }
+            let delay = RelayRacePolicy.delay(clientSymmetric: stun.isSymmetricNat, hasPublicIPv6: publicIPv6)
+            self.netQueue.asyncAfter(deadline: .now() + delay) { [weak self, weak signaling] in
+                guard let self = self, let signaling = signaling, self.wanSignaling === signaling,
+                      !self.handshakeCompleted, self.turnConn == nil, self.udpConn == nil,
+                      !self.userRequestedDisconnect else { return }
+                self.relayHandshakeAllowed = true
+                self.appendProbeLog("直连探测未建立会话，开放 TURN 中继握手")
                 self.launchRelayCandidates(beacon: beacon, relay: relay)
             }
         }
+
+        WanSignalingClient.probeStunMultiEndpoint(queue: netQueue) { [weak self, weak signaling] stun in
+            guard let self = self, let signaling = signaling, self.wanSignaling === signaling else { return }
+            fetchedStun = stun
+            self.appendProbeLog("STUN 探测结束：\(stun.mappedAddrs.count) 个映射")
+            startPunchAndRelayWindow()
+        }
+        signaling.fetchHostBeaconViaEmqx(hostEd25519Pub: hostPub, deviceCode: code, keepOpen: true) { [weak self, weak signaling] beacon in
+            guard let self = self, let signaling = signaling, let beacon = beacon else { return }
+            self.netQueue.async {
+                guard self.wanSignaling === signaling, !self.handshakeCompleted,
+                      !self.userRequestedDisconnect else { return }
+                fetchedBeacon = beacon
+                let hasRelay = beacon.turnRelayAddr?.isEmpty == false
+                self.appendProbeLog("已发现候选：IPv6 \(beacon.ipv6Addrs.count) 条、局域网 \(beacon.lanIpv4s.count) 条、中继 \(hasRelay ? "有" : "无")")
+                let hint = hasRelay ? nil : "已收到电脑的在线信息，本次没有发现中继兜底。候选需实际连接才能确认可用。"
+                DispatchQueue.main.async { self.wanDiagnosticHint = hint }
+                for ip in beacon.lanIpv4s where ip != "127.0.0.1" {
+                    self.launchRacerCandidate(host: ip, port: beacon.mediaPort, routeLabel: "局域网", sendPunchFirst: false)
+                }
+                for ip in beacon.ipv6Addrs {
+                    self.launchRacerCandidate(host: ip, port: beacon.mediaPort, routeLabel: "公网 IPv6", sendPunchFirst: true)
+                }
+                for mesh in beacon.meshIpv4s ?? [] {
+                    self.launchRacerCandidate(host: mesh, port: beacon.mediaPort, routeLabel: "虚拟组网", sendPunchFirst: false)
+                }
+                let candidates = [(beacon.upnpPublicAddr, "UPnP 直连"), (beacon.stunPublicAddr, "UDP 打洞直连")]
+                for (raw, label) in candidates {
+                    guard let raw = raw, !raw.isEmpty else { continue }
+                    let endpoint = Self.parseCandidate(raw, defaultPort: beacon.mediaPort)
+                    self.launchRacerCandidate(host: endpoint.host, port: endpoint.port,
+                                              routeLabel: label, sendPunchFirst: true)
+                }
+                if let relay = beacon.turnRelayAddr, !relay.isEmpty, let ice = beacon.turnIce {
+                    self.advertisedRelayUsesStream = TurnWire.parseTurnEndpoint(ice.turnUrl)
+                        .map { $0.transport != .udp } ?? false
+                    self.startTurnRelayRacer(credentials: ice, peerRelayAddr: relay)
+                }
+                startPunchAndRelayWindow()
+            }
+        }
+    }
+
+    private func publishPendingRelayAddress() {
+        guard directOfferReady, let address = pendingRelayedAddress else { return }
+        pendingRelayedAddress = nil
+        publishPunchCandidates([address])
+    }
+
+    private func publishPunchCandidates(_ candidates: [String]) {
+        guard !candidates.isEmpty, let signaling = wanSignaling,
+              let key = pinnedIdentityPubB64.flatMap({ Data(base64Encoded: $0) }), let code = hostDeviceCode else { return }
+        signaling.sendPunchOffer(hostEd25519Pub: key, deviceCode: code, clientId: clientId,
+                                 clientCandidates: candidates)
     }
 
     private func launchRelayCandidates(beacon: SignalEndpointBeacon, relay: String) {
-        if let ice = beacon.turnIce, let endpoint = TurnWire.parseTurnEndpoint(ice.turnUrl) {
-            advertisedRelayUsesStream = endpoint.transport != .udp
-        }
         let endpoint = Self.parseCandidate(relay, defaultPort: beacon.mediaPort)
         launchRacerCandidate(host: endpoint.host, port: endpoint.port,
                              routeLabel: "TURN 中继", sendPunchFirst: true, usesRelay: true)
-        if let ice = beacon.turnIce {
-            startTurnRelayRacer(credentials: ice, peerRelayAddr: relay)
-        }
+        if let hello = cachedHelloPacket { racerTurnConn?.send(payload: hello) }
     }
 
     private func startTurnRelayRacer(credentials: TurnIceCredentials, peerRelayAddr: String) {
@@ -775,18 +729,14 @@ final class LumaStreamSession: ObservableObject {
         tc.onReady = { [weak self, weak tc] relayedAddress in
             guard let self = self, let tc = tc, self.racerTurnConn === tc,
                   !self.handshakeCompleted, !self.userRequestedDisconnect else { return }
-            self.appendProbeLog("TURN 中继通道已绑定，正在与电脑握手")
-            if let signaling = self.wanSignaling,
-               let key = self.pinnedIdentityPubB64.flatMap({ Data(base64Encoded: $0) }),
-               let code = self.hostDeviceCode {
-                signaling.fetchHostBeaconAndSendPunch(hostEd25519Pub: key, deviceCode: code,
-                    clientId: self.clientId, clientCandidates: [relayedAddress]) { _ in }
-            }
-            if let hello = self.cachedHelloPacket { tc.send(payload: hello) }
+            self.appendProbeLog("TURN 中继通道已预分配并绑定")
+            self.pendingRelayedAddress = relayedAddress
+            self.publishPendingRelayAddress()
+            if self.relayHandshakeAllowed, let hello = self.cachedHelloPacket { tc.send(payload: hello) }
         }
         tc.onInboundPayload = { [weak self, weak tc] data in
             guard let self = self, let tc = tc else { return }
-            if self.racerTurnConn === tc && !self.handshakeCompleted && self.turnConn == nil && self.udpConn == nil {
+            if self.racerTurnConn === tc && self.relayHandshakeAllowed && !self.handshakeCompleted && self.turnConn == nil && self.udpConn == nil {
                 if let hdr = UdpEnvelopeHeader.parse(data), hdr.channel == .handshakePlain {
                     self.promoteWinningTurn(tc, initialDatagram: data)
                     return
@@ -812,12 +762,7 @@ final class LumaStreamSession: ObservableObject {
         selectedRouteLabel = "TURN 中继"
         selectedRouteUsesRelay = true
         self.racerTurnConn = nil
-        for other in racerConns {
-            other.conn.cancel()
-        }
-        racerConns.removeAll()
-        wanSignaling?.cancel()
-        wanSignaling = nil
+        retainDirectRacers()
         appendProbeLog("TURN 中继候选收到回应，正在验证电脑身份")
         publishStartup(.verifying, "「TURN 中继」已收到回应，正在验证电脑身份")
         handleUdpDatagram(initialDatagram)
@@ -830,8 +775,10 @@ final class LumaStreamSession: ObservableObject {
         let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, port > 0 else { return }
         let suffix = pinnedLocalPort.map { "@p\($0)" } ?? ""
-        let key = "\(trimmed):\(port)\(suffix)"
-        guard !attemptedKeys.contains(key), !handshakeCompleted else { return }
+        let endpointKey = "\(trimmed):\(port)"
+        let key = "\(endpointKey)\(suffix):\(usesRelay)"
+        guard !attemptedKeys.contains(key), !handshakeCompleted,
+              usesRelay ? relayHandshakeAllowed : retiredStartupEndpoint != endpointKey else { return }
         attemptedKeys.insert(key)
 
         let endpoint = NWEndpoint.hostPort(
@@ -845,14 +792,17 @@ final class LumaStreamSession: ObservableObject {
             params.requiredLocalEndpoint = NWEndpoint.hostPort(host: localHost, port: np)
         }
         let conn = NWConnection(to: endpoint, using: params)
-        let entry = RacerEntry(routeLabel: routeLabel, conn: conn, usesRelay: usesRelay)
+        let entry = RacerEntry(routeLabel: routeLabel, conn: conn, usesRelay: usesRelay, endpointKey: endpointKey)
         racerConns.append(entry)
 
         conn.stateUpdateHandler = { [weak self, weak conn] st in
             guard let self = self, let conn = conn else { return }
             if case .ready = st {
+                guard self.racerConns.contains(where: { $0.conn === conn }) else { return }
+                self.receiveRacerLoop(entry)
                 guard !self.handshakeCompleted, self.udpConn == nil, self.turnConn == nil,
-                      self.racerConns.contains(where: { $0.conn === conn }) else { return }
+                      self.racerConns.contains(where: { $0.conn === conn }),
+                      !usesRelay || self.relayHandshakeAllowed else { return }
                 DispatchQueue.main.async {
                     if self.connectStage == .routeDiscovery {
                         self.connectStage = .handshake
@@ -868,61 +818,159 @@ final class LumaStreamSession: ObservableObject {
             }
         }
         conn.start(queue: netQueue)
-        receiveRacerLoop(entry)
     }
 
     private func receiveRacerLoop(_ entry: RacerEntry) {
+        let key = ObjectIdentifier(entry.conn)
+        guard racersReceiving.insert(key).inserted else { return }
         entry.conn.receiveMessage { [weak self] content, _, _, error in
-            guard let self = self, !self.handshakeCompleted, self.udpConn == nil, self.turnConn == nil,
-                  self.racerConns.contains(where: { $0.conn === entry.conn }) else { return }
-            if let data = content, !data.isEmpty {
-                if let hdr = UdpEnvelopeHeader.parse(data) {
+            guard let self = self else { return }
+            self.racersReceiving.remove(key)
+            guard self.racerConns.contains(where: { $0.conn === entry.conn }) else { return }
+            if let data = content, let hdr = UdpEnvelopeHeader.parse(data) {
+                if self.selectedRouteUsesRelay && !entry.usesRelay {
+                    self.handleDirectUpgradeDatagram(data, header: hdr, entry: entry)
+                } else if !self.handshakeCompleted, self.udpConn == nil, self.turnConn == nil,
+                          !entry.usesRelay || self.relayHandshakeAllowed {
                     if hdr.channel == .handshakePlain {
                         self.promoteWinningRacer(entry, initialDatagram: data)
                         return
-                    } else if hdr.channel == .punchProbe {
-                        self.appendProbeLog("收到主机打洞回包（\(entry.routeLabel)），立即握手")
-                        if let helloPkt = self.cachedHelloPacket {
-                            entry.conn.send(content: helloPkt, completion: .idempotent)
-                        }
+                    } else if hdr.channel == .punchProbe, let hello = self.cachedHelloPacket {
+                        entry.conn.send(content: hello, completion: .idempotent)
                     }
                 }
             }
-            if error == nil {
+            if error == nil && self.racerConns.contains(where: { $0.conn === entry.conn }) {
                 self.receiveRacerLoop(entry)
             }
         }
     }
 
+    private func retainDirectRacers(except winner: NWConnection? = nil) {
+        for entry in racerConns where entry.usesRelay && entry.conn !== winner { entry.conn.cancel() }
+        racerConns.removeAll { $0.usesRelay }
+    }
+
     private func promoteWinningRacer(_ winner: RacerEntry, initialDatagram: Data) {
-        self.udpConn = winner.conn
+        udpConn = winner.conn
         selectedRouteLabel = winner.routeLabel
         selectedRouteUsesRelay = winner.usesRelay
-
-        for other in racerConns where other.conn !== winner.conn {
-            other.conn.cancel()
+        selectedRacerEndpoint = winner.endpointKey
+        if winner.usesRelay {
+            retainDirectRacers(except: winner.conn)
+        } else {
+            racerConns.removeAll { $0.conn === winner.conn }
+            cancelAllRacersAndSignalingOnNetQueue()
+            selectedRacerEndpoint = winner.endpointKey
         }
-        racerConns.removeAll()
         racerTurnConn?.cancel()
         racerTurnConn = nil
-        wanSignaling?.cancel()
-        wanSignaling = nil
         appendProbeLog("候选线路「\(winner.routeLabel)」收到回应，正在验证电脑身份")
         publishStartup(.verifying, "「\(winner.routeLabel)」已收到回应，正在验证电脑身份")
+        monitorActiveUdp(winner.conn)
+        handleUdpDatagram(initialDatagram)
+    }
 
-        // Continue receiving on the winning socket and process ServerHello immediately
-        winner.conn.stateUpdateHandler = { [weak self, weak connection = winner.conn] state in
-            guard let self = self, let connection = connection,
-                  self.udpConn === connection, self.closeAttempt == nil else { return }
+    private func monitorActiveUdp(_ udp: NWConnection) {
+        udp.stateUpdateHandler = { [weak self, weak udp] state in
+            guard let self = self, let udp = udp, self.udpConn === udp, self.closeAttempt == nil else { return }
             switch state {
-            case .failed, .waiting, .cancelled:
-                self.scheduleReconnectOrFail(reason: "直连通道已断开")
+            case .ready:
+                self.receiveUdpLoop(udp)
+            case .failed, .cancelled:
+                self.scheduleReconnectOrFail(reason: "UDP 通道已断开")
             default:
                 break
             }
         }
-        receiveUdpLoop(winner.conn)
-        handleUdpDatagram(initialDatagram)
+        receiveUdpLoop(udp)
+    }
+
+    private func tickDirectUpgrade() {
+        guard authenticated, selectedRouteUsesRelay, upgradeDeadline != 0 else { return }
+        let now = CACurrentMediaTime()
+        if now >= upgradeDeadline && pendingDirectUpgrade == nil {
+            cancelAllRacersAndSignalingOnNetQueue()
+            return
+        }
+        guard now >= nextUpgradeProbe else { return }
+        if let pending = pendingDirectUpgrade {
+            if now >= upgradeDeadline + 2 {
+                cancelAllRacersAndSignalingOnNetQueue()
+                return
+            }
+            nextUpgradeProbe = now + 0.2
+            sendDirectUpgradeProbe(.commit, token: pending.token, entry: pending.entry)
+        } else {
+            nextUpgradeProbe = now + 3
+            publishPunchCandidates(directPunchCandidates)
+            for candidate in racerConns where !candidate.usesRelay {
+                guard case .ready = candidate.conn.state else { continue }
+                receiveRacerLoop(candidate)
+                let key = ObjectIdentifier(candidate.conn)
+                let token = candidateTokens[key] ?? UInt64.random(in: 1...UInt64.max)
+                candidateTokens[key] = token
+                sendDirectUpgradeProbe(.probe, token: token, entry: candidate)
+            }
+        }
+    }
+
+    private func sendDirectUpgradeProbe(_ phase: DirectRouteProbe.Phase, token: UInt64, entry: RacerEntry) {
+        guard let cipher = cipher else { return }
+        let body = DirectRouteProbe(phase: phase, token: token).payload
+        let seq = nextSeq(for: .udpPing)
+        if let packet = try? cipher.sealUdpPacket(sessionId: sessionId, channel: .udpPing, seq: seq, plaintext: body) {
+            entry.conn.send(content: packet, completion: .idempotent)
+        }
+    }
+
+    private func handleDirectUpgradeDatagram(_ data: Data, header: UdpEnvelopeHeader, entry: RacerEntry) {
+        guard authenticated, header.sessionId == sessionId, closeAttempt == nil else { return }
+        if header.channel == .udpPong,
+           let cipher = cipher, let (opened, payload) = try? cipher.openUdpPacket(data),
+           let probe = DirectRouteProbe(payload: payload),
+           candidateTokens[ObjectIdentifier(entry.conn)] == probe.token {
+            switch probe.phase {
+            case .probe:
+                guard pendingDirectUpgrade == nil, CACurrentMediaTime() < upgradeDeadline else { return }
+            case .commit:
+                guard let pending = pendingDirectUpgrade, pending.entry.conn === entry.conn,
+                      pending.token == probe.token else { return }
+            }
+            var replay = rxReplayByChannel[opened.channel.rawValue] ?? ReplayWindow()
+            guard replay.checkAndAccept(opened.seq) else { return }
+            rxReplayByChannel[opened.channel.rawValue] = replay
+            if probe.phase == .probe {
+                pendingDirectUpgrade = (entry, probe.token)
+                nextUpgradeProbe = 0
+                tickDirectUpgrade()
+            } else {
+                finishDirectUpgrade(entry)
+            }
+            return
+        }
+        if pendingDirectUpgrade?.entry.conn === entry.conn {
+            // The host may start sending direct media before the commit acknowledgment arrives.
+            handleUdpDatagram(data, confirmedDirectRoute: entry)
+        }
+    }
+
+    private func finishDirectUpgrade(_ entry: RacerEntry) {
+        let previousUdp = udpConn
+        udpConn = entry.conn
+        selectedRouteLabel = entry.routeLabel
+        selectedRouteUsesRelay = false
+        lastRxPacketTime = CFAbsoluteTimeGetCurrent()
+        racerConns.removeAll { $0.conn === entry.conn }
+        cancelAllRacersAndSignalingOnNetQueue()
+        selectedRacerEndpoint = entry.endpointKey
+        previousUdp?.cancel()
+        turnConn?.cancel()
+        turnConn = nil
+        monitorActiveUdp(entry.conn)
+        startTelemetryTimer()
+        appendProbeLog("已保留会话并热切换至「\(entry.routeLabel)」")
+        DispatchQueue.main.async { self.activeRouteLabel = entry.routeLabel }
     }
 
     private static func parseCandidate(_ raw: String, defaultPort: UInt16) -> (host: String, port: UInt16, routeLabel: String, isWan: Bool) {
@@ -1004,17 +1052,18 @@ final class LumaStreamSession: ObservableObject {
                         seq: UInt64(handshakeRetryCount + 1),
                         payload: Data("LD-PUNCH".utf8)
                     )
-                    for entry in racerConns {
+                    for entry in racerConns where !entry.usesRelay || relayHandshakeAllowed {
                         entry.conn.send(content: punch, completion: .idempotent)
                         entry.conn.send(content: pkt, completion: .idempotent)
                     }
-                    racerTurnConn?.send(payload: pkt)
+                    if relayHandshakeAllowed { racerTurnConn?.send(payload: pkt) }
                 }
             }
             return
         }
 
         guard udpConn != nil || turnConn != nil else { return }
+        tickDirectUpgrade()
         if let startupWait = startupWait, CACurrentMediaTime() >= startupDeadline {
             scheduleReconnectOrFail(reason: startupWait.failure)
             return
@@ -1049,6 +1098,7 @@ final class LumaStreamSession: ObservableObject {
             stalledOnAuthorizedDirect: authenticated && !selectedRouteUsesRelay && startupWait != nil,
             canReadHostBeacon: pinnedIdentityPubB64 != nil && hostDeviceCode?.isEmpty == false
         )
+        let excludedEndpoint = tryRelayFirst ? selectedRacerEndpoint : nil
         if tryRelayFirst {
             appendProbeLog("直连授权后仍未出画面，下次重试将尝试中继兜底")
         }
@@ -1063,7 +1113,7 @@ final class LumaStreamSession: ObservableObject {
         netQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self = self, !self.userRequestedDisconnect,
                   self.connectionGeneration == retryGeneration else { return }
-            self.startFreshUdpHandshake(isReconnect: true, tryRelayFirst: tryRelayFirst)
+            self.startFreshUdpHandshake(isReconnect: true, excludingEndpoint: excludedEndpoint)
         }
     }
 
@@ -1104,25 +1154,25 @@ final class LumaStreamSession: ObservableObject {
     }
 
     private func receiveUdpLoop(_ udp: NWConnection) {
+        guard udpReceiving !== udp else { return }
+        udpReceiving = udp
         udp.receiveMessage { [weak self] content, _, _, error in
             guard let self = self, self.udpConn === udp else { return }
+            self.udpReceiving = nil
             if let data = content, !data.isEmpty {
                 self.handleUdpDatagram(data)
             }
-            guard self.udpConn === udp else { return }
-            if error == nil {
+            if self.udpConn === udp, error == nil {
                 self.receiveUdpLoop(udp)
-            } else if self.closeAttempt == nil {
-                self.scheduleReconnectOrFail(reason: "直连收包中断")
             }
         }
     }
 
-    private func handleUdpDatagram(_ datagram: Data) {
+    private func handleUdpDatagram(_ datagram: Data, confirmedDirectRoute: RacerEntry? = nil) {
         guard let hdr = UdpEnvelopeHeader.parse(datagram) else { return }
 
         if hdr.channel == .handshakePlain {
-            if !handshakeCompleted {
+            if confirmedDirectRoute == nil && !handshakeCompleted {
                 handleServerHello(Data(datagram.dropFirst(16)))
             }
             return
@@ -1139,6 +1189,7 @@ final class LumaStreamSession: ObservableObject {
         guard rw.checkAndAccept(openedHdr.seq) else { return }
         rxReplayByChannel[openedHdr.channel.rawValue] = rw
         lastRxPacketTime = CFAbsoluteTimeGetCurrent()
+        if let directRoute = confirmedDirectRoute { finishDirectUpgrade(directRoute) }
 
         if let attempt = closeAttempt {
             if openedHdr.channel == .sessionClose,
@@ -1200,7 +1251,7 @@ final class LumaStreamSession: ObservableObject {
             }
 
         case .udpPong:
-            if pt.count >= 8 {
+            if pt.count == 8 {
                 let sentTs = pt.readUInt64LE(at: 0)
                 let rtt = Double(Self.nowUs() &- sentTs) / 1000.0
                 let diff = abs(rtt - lastRttMs)
@@ -1290,7 +1341,8 @@ final class LumaStreamSession: ObservableObject {
             }
 
             // Send encrypted AuthRequest via Single-UDP ARQ ReliableControl
-            let authReq = AuthRequest(pin: pin, authToken: authToken, clientEd25519PubB64: nil)
+            let authReq = AuthRequest(pin: pin, authToken: authToken, clientEd25519PubB64: nil,
+                                      relayUsesStream: turnConn?.usesStreamTransport == true ? true : nil)
             sendControlMessage(.authRequest, body: authReq)
             flushArqOnNetQueue()
         } catch {
@@ -1313,6 +1365,10 @@ final class LumaStreamSession: ObservableObject {
                 return
             }
             self.authenticated = true
+            if selectedRouteUsesRelay {
+                upgradeDeadline = CACurrentMediaTime() + 15
+                nextUpgradeProbe = 0
+            }
             self.hasAuthenticated = true
             self.supportsSessionClose = resp.sessionCloseConfirmation == true
             self.supportsMicReceipt = resp.micUplinkStatus == true
@@ -1832,7 +1888,8 @@ final class LumaStreamSession: ObservableObject {
         netQueue.async { [weak self] in
             guard let self = self, self.authenticated else { return }
             let now = CFAbsoluteTimeGetCurrent()
-            guard now - self.lastKeyframeReqTime > 0.25 else { return }
+            let interval = self.usesStreamRelay ? 0.75 : 0.25
+            guard now - self.lastKeyframeReqTime > interval else { return }
             self.lastKeyframeReqTime = now
             self.sendEncryptedUdp(channel: .keyframeReq, plaintext: Data([1]))
         }
@@ -2669,6 +2726,7 @@ func setMicUplinkEnabled(_ enabled: Bool) {
             } else if let udp = udpConn {
                 udp.send(content: pkt, completion: .idempotent)
             }
+            pendingDirectUpgrade?.entry.conn.send(content: pkt, completion: .idempotent)
         }
     }
 

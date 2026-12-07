@@ -46,6 +46,7 @@ async fn live_desktop_2k_hevc_single_udp_e2e_and_ratelimit() {
                 pin: Some(pin),
                 auth_token: None,
                 client_ed25519_pub_b64: None,
+                relay_uses_stream: None,
             },
         )
         .await;
@@ -151,6 +152,7 @@ async fn live_desktop_2k_hevc_single_udp_e2e_and_ratelimit() {
                     pin: Some("000000".to_string()),
                     auth_token: None,
                     client_ed25519_pub_b64: None,
+                    relay_uses_stream: None,
                 },
             )
             .await;

@@ -40,6 +40,7 @@ async fn authenticate(
                 pin,
                 auth_token,
                 client_ed25519_pub_b64: None,
+                relay_uses_stream: None,
             },
         )
         .await;
@@ -134,7 +135,7 @@ async fn production_controller_pairs_and_reconnects_with_the_verified_host() {
     assert!(client.verify_fingerprint("00").is_err());
     client.verify_fingerprint(&fingerprint).unwrap();
     client.queue_control(ControlMsgType::AuthRequest, &AuthRequest {
-        pin: Some(store.state().pin), auth_token: None, client_ed25519_pub_b64: None,
+        pin: Some(store.state().pin), auth_token: None, client_ed25519_pub_b64: None, relay_uses_stream: None,
     }).unwrap();
     let response = await_control(&socket, &mut client, ControlMsgType::AuthResponse).await;
     let paired: AuthResponse = serde_json::from_slice(&response).unwrap();
@@ -146,7 +147,7 @@ async fn production_controller_pairs_and_reconnects_with_the_verified_host() {
     let (socket, mut client) = handshake(addr).await;
     client.verify_fingerprint(&fingerprint).unwrap();
     client.queue_control(ControlMsgType::AuthRequest, &AuthRequest {
-        pin: None, auth_token: Some(token), client_ed25519_pub_b64: None,
+        pin: None, auth_token: Some(token), client_ed25519_pub_b64: None, relay_uses_stream: None,
     }).unwrap();
     let response = await_control(&socket, &mut client, ControlMsgType::AuthResponse).await;
     let reconnected: AuthResponse = serde_json::from_slice(&response).unwrap();
@@ -231,7 +232,7 @@ async fn production_stream_client_receives_synthetic_video_from_the_paired_host(
     let payload = encode_control_payload(ControlMsgType::StreamStarted, &start).unwrap();
     session.arq_control.lock().unwrap().queue_message(&payload);
     flush_active_arq(&session, &socket, &server.turn_mgr).await;
-    let peer = *session.client_addr.lock().unwrap();
+    let peer = session.route().peer;
     let shards = packetize_video_frame(1, frame.timestamp_us, VideoCodecId::H264, true, 0, &frame.data, true, 0.0).unwrap();
     for shard in shards.into_iter().skip(1) {
         let packet = seal_udp_packet(
@@ -911,11 +912,18 @@ async fn local_disconnect_allows_the_same_paired_device_to_reconnect() {
 
 #[tokio::test]
 async fn relay_reconnect_replaces_the_direct_session_status() {
+    exercise_relay_route("server::loopback_tests::relay_reconnect_replaces_the_direct_session_status", false).await;
+}
+
+#[tokio::test]
+async fn authenticated_relay_session_upgrades_to_direct_without_resetting_arq() {
+    exercise_relay_route("server::loopback_tests::authenticated_relay_session_upgrades_to_direct_without_resetting_arq", true).await;
+}
+
+async fn exercise_relay_route(test: &str, hot_upgrade: bool) {
     use crate::turn::{wrap_channel_data, TurnIceCredentials};
 
-    let Some(profile) = isolated_session_test_profile(
-        "server::loopback_tests::relay_reconnect_replaces_the_direct_session_status",
-    ) else {
+    let Some(profile) = isolated_session_test_profile(test) else {
         return;
     };
     let store = HostStateStore::load_or_create(&profile.join("host.json"));
@@ -1001,19 +1009,83 @@ async fn relay_reconnect_replaces_the_direct_session_status() {
     assert!(relayed_status.connected, "relayed session responds, but status shows idle");
     assert_eq!(relayed_status.transport, Some(SessionTransport::Relay));
 
-    relay_manager.set_enabled(false);
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while store.telemetry().connected {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("relay disable did not close the relayed session");
-    assert_eq!(store.telemetry().transport, None);
+    if hot_upgrade {
+        let candidate = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let token = [0x12; 8];
+        let mut probe = [0; 13];
+        probe[..4].copy_from_slice(DIRECT_PROBE_MAGIC);
+        probe[5..].copy_from_slice(&token);
+        let mut commit = probe;
+        commit[4] = 1;
+        let encode = |seq, body: &[u8]| {
+            seal_udp_packet(&relayed.cipher, DIRECTION_C2S, relayed.session_id,
+                UdpChannel::UdpPing, seq, body).unwrap()
+        };
+        let mut buffer = [0; 2048];
 
-    let (mut resumed, _) = TestUdpClient::handshake(host_addr, CLIENT_ID).await;
-    assert!(authenticate(&mut resumed, None, Some(token)).await.ok);
-    assert_eq!(store.telemetry().transport, Some(SessionTransport::Direct));
+        let mut invalid = encode(1, &probe);
+        *invalid.last_mut().unwrap() ^= 1;
+        candidate.send_to(&invalid, host_addr).await.unwrap();
+        candidate.send_to(&encode(2, &commit), host_addr).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(80), candidate.recv_from(&mut buffer)).await.is_err());
+        assert_eq!(store.telemetry().transport, Some(SessionTransport::Relay));
+
+        async fn expect_pong(sock: &UdpSocket, host: SocketAddr, client: &TestUdpClient, expected: &[u8]) {
+            let mut data = [0; 2048];
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let (n, src) = sock.recv_from(&mut data).await.unwrap();
+                    assert_eq!(src, host);
+                    let (header, body) = open_udp_packet(&client.cipher, DIRECTION_S2C, &data[..n]).unwrap();
+                    assert_eq!(header.session_id, client.session_id);
+                    if header.channel == UdpChannel::UdpPong {
+                        assert_eq!(body, expected);
+                        return;
+                    }
+                }
+            }).await.expect("direct Pong timed out");
+        }
+        let probe_packet = encode(3, &probe);
+        let wrong_address = encode(4, &commit);
+        let commit_packet = encode(5, &commit);
+        let commit_retry_packet = encode(6, &commit);
+        candidate.send_to(&probe_packet, host_addr).await.unwrap();
+        expect_pong(&candidate, host_addr, &relayed, &probe).await;
+        other.send_to(&wrong_address, host_addr).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(80), other.recv_from(&mut buffer)).await.is_err());
+        relayed.send_control(ControlMsgType::Ping, &ping).await;
+        assert_eq!(relayed.recv_control().await.0, ControlMsgType::Pong);
+        assert_eq!(store.telemetry().transport, Some(SessionTransport::Relay));
+
+        candidate.send_to(&commit_packet, host_addr).await.unwrap();
+        expect_pong(&candidate, host_addr, &relayed, &commit).await;
+        candidate.send_to(&commit_retry_packet, host_addr).await.unwrap();
+        expect_pong(&candidate, host_addr, &relayed, &commit).await;
+        assert_eq!(store.telemetry().transport, Some(SessionTransport::Direct));
+
+        let session_id = relayed.session_id;
+        relayed.switch_route(candidate, host_addr);
+        relay_manager.set_enabled(false);
+        relayed.send_control(ControlMsgType::Ping, &ping).await;
+        assert_eq!(relayed.recv_control().await.0, ControlMsgType::Pong);
+        assert_eq!(relayed.session_id, session_id);
+        assert!(store.telemetry().connected);
+    } else {
+        relay_manager.set_enabled(false);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while store.telemetry().connected {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("relay disable did not close the relayed session");
+        assert_eq!(store.telemetry().transport, None);
+
+        let (mut resumed, _) = TestUdpClient::handshake(host_addr, CLIENT_ID).await;
+        assert!(authenticate(&mut resumed, None, Some(token)).await.ok);
+        assert_eq!(store.telemetry().transport, Some(SessionTransport::Direct));
+    }
 
     relay_task.abort();
     assert!(relay_task.await.unwrap_err().is_cancelled());
@@ -1671,10 +1743,10 @@ async fn paired_synthetic_media_survives_one_missing_video_shard() {
         .await
         .expect("host did not establish the paired session")
         .unwrap();
-    let peer = *session.client_addr.lock().unwrap();
+    let peer = session.route().peer;
     assert_eq!(peer, client.udp.local_addr().unwrap());
     assert_eq!(session.session_id, client.session_id);
-    assert!(!session.via_turn);
+    assert!(!session.route().via_turn);
 
     let samples = synthetic_stereo_samples();
     let audio = AudioPacket {
@@ -1977,8 +2049,8 @@ async fn send_concurrent_media(
     frame: lumadesk_encode::EncodedFrame,
     mut stop: oneshot::Receiver<()>,
 ) -> (u32, u32) {
-    let peer = *session.client_addr.lock().unwrap();
-    assert!(peer.ip().is_loopback() && !session.via_turn);
+    let peer = session.route().peer;
+    assert!(peer.ip().is_loopback() && !session.route().via_turn);
     let mut shards = packetize_video_frame(
         1, 0, VideoCodecId::H264, true, VIDEO_FLAG_FULL_RANGE, &frame.data, true, 0.01,
     )

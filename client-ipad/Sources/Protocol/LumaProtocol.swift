@@ -246,11 +246,13 @@ struct AuthRequest: Codable {
     let pin: String?
     let authToken: String?
     let clientEd25519PubB64: String?
+    let relayUsesStream: Bool?
 
     enum CodingKeys: String, CodingKey {
         case pin
         case authToken = "auth_token"
         case clientEd25519PubB64 = "client_ed25519_pub_b64"
+        case relayUsesStream = "relay_uses_stream"
     }
 }
 

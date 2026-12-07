@@ -188,6 +188,60 @@ final class WanSignalingClient {
         }
     }
 
+    private final class StunTargets {
+        private let lock = NSLock()
+        private var targets: [(Int, sockaddr_in6)] = []
+
+        func append(_ addresses: [(Int, sockaddr_in6)]) {
+            lock.lock()
+            targets += addresses
+            lock.unlock()
+        }
+
+        func take() -> [(Int, sockaddr_in6)] {
+            lock.lock()
+            defer { lock.unlock() }
+            let pending = targets
+            targets.removeAll()
+            return pending
+        }
+    }
+
+    private static func resolveStunTargets(host: String, port: UInt16, server: Int) -> [(Int, sockaddr_in6)] {
+        var hints = addrinfo(ai_flags: 0, ai_family: AF_UNSPEC, ai_socktype: SOCK_DGRAM,
+                             ai_protocol: IPPROTO_UDP, ai_addrlen: 0, ai_canonname: nil, ai_addr: nil, ai_next: nil)
+        var result: UnsafeMutablePointer<addrinfo>?
+        guard Darwin.getaddrinfo(host, String(port), &hints, &result) == 0, let first = result else { return [] }
+        defer { Darwin.freeaddrinfo(first) }
+        var targets: [(Int, sockaddr_in6)] = []
+        var families = Set<Int32>()
+        var entry: UnsafeMutablePointer<addrinfo>? = first
+        while let address = entry {
+            let target = address.pointee
+            entry = target.ai_next
+            guard let raw = target.ai_addr, families.insert(target.ai_family).inserted else { continue }
+            if target.ai_family == AF_INET6 {
+                targets.append((server, UnsafeRawPointer(raw).assumingMemoryBound(to: sockaddr_in6.self).pointee))
+            } else if target.ai_family == AF_INET {
+                let ipv4 = UnsafeRawPointer(raw).assumingMemoryBound(to: sockaddr_in.self).pointee
+                var mapped = sockaddr_in6()
+                mapped.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+                mapped.sin6_family = sa_family_t(AF_INET6)
+                mapped.sin6_port = ipv4.sin_port
+                var ip = ipv4.sin_addr.s_addr
+                withUnsafeMutableBytes(of: &mapped.sin6_addr) { bytes in
+                    bytes[10] = 0xff
+                    bytes[11] = 0xff
+                    withUnsafeBytes(of: &ip) { address in
+                        for i in 0..<4 { bytes[12 + i] = address[i] }
+                    }
+                }
+                targets.append((server, mapped))
+            }
+        }
+        return targets
+    }
+
     private static func runStunProbe() -> StunProbeResult {
         let fd = Darwin.socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP)
         guard fd >= 0 else {
@@ -215,89 +269,56 @@ final class WanSignalingClient {
         let localPort = UInt16(bigEndian: assigned.sin6_port)
 
         let flags = Darwin.fcntl(fd, F_GETFL, 0)
-        if flags >= 0 {
-            _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        guard flags >= 0, Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else {
+            return StunProbeResult(mappedAddrs: [], primaryMappedAddr: nil, localPort: nil, isSymmetricNat: false)
         }
 
-        // Send parallel RFC 5389 Binding Requests to up to 4 independent STUN servers on the SAME localPort
-        var txIds: [Data] = []
-        for (host, port) in defaultStunHosts.prefix(4) {
-            var hints = addrinfo(
-                ai_flags: 0,
-                ai_family: AF_UNSPEC,
-                ai_socktype: SOCK_DGRAM,
-                ai_protocol: IPPROTO_UDP,
-                ai_addrlen: 0,
-                ai_canonname: nil,
-                ai_addr: nil,
-                ai_next: nil
-            )
-            var res: UnsafeMutablePointer<addrinfo>?
-            if Darwin.getaddrinfo(host, String(port), &hints, &res) == 0, let first = res {
-                defer { Darwin.freeaddrinfo(res) }
-                var seenFamilies = Set<Int32>()
-                var address: UnsafeMutablePointer<addrinfo>? = first
-                while let entry = address {
-                    let target = entry.pointee
-                    address = target.ai_next
-                    guard seenFamilies.insert(target.ai_family).inserted else { continue }
-                    var req = Data(count: 20)
-                    req[1] = 0x01
-                    req[4] = 0x21; req[5] = 0x12; req[6] = 0xA4; req[7] = 0x42
-                    for i in 8..<20 { req[i] = UInt8.random(in: 0...255) }
-                    let sent = req.withUnsafeBytes { rawPtr -> Int in
-                        if target.ai_family == AF_INET6 {
-                            return Darwin.sendto(fd, rawPtr.baseAddress, req.count, 0, target.ai_addr, target.ai_addrlen)
-                        }
-                        guard target.ai_family == AF_INET, let addr = target.ai_addr else { return -1 }
-                        let ipv4 = UnsafeRawPointer(addr).assumingMemoryBound(to: sockaddr_in.self).pointee
-                        var mapped = sockaddr_in6()
-                        mapped.sin6_len = UInt8(size)
-                        mapped.sin6_family = sa_family_t(AF_INET6)
-                        mapped.sin6_port = ipv4.sin_port
-                        var ip = ipv4.sin_addr.s_addr
-                        withUnsafeMutableBytes(of: &mapped.sin6_addr) { bytes in
-                            bytes[10] = 0xff; bytes[11] = 0xff
-                            withUnsafeBytes(of: &ip) { ipv4Bytes in
-                                for i in 0..<4 { bytes[12 + i] = ipv4Bytes[i] }
-                            }
-                        }
-                        return withUnsafePointer(to: &mapped) {
-                            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                                Darwin.sendto(fd, rawPtr.baseAddress, req.count, 0, $0, size)
-                            }
-                        }
-                    }
-                    if sent == req.count { txIds.append(req.subdata(in: 8..<20)) }
-                }
+        let deadline = DispatchTime.now().uptimeNanoseconds + 350_000_000
+        let resolved = StunTargets()
+        for (server, endpoint) in defaultStunHosts.prefix(4).enumerated() {
+            stunProbeQueue.async {
+                resolved.append(resolveStunTargets(host: endpoint.0, port: endpoint.1, server: server))
             }
         }
 
+        var transactions: [Data: Int] = [:]
         var mapped: [String] = []
-        let deadline = CFAbsoluteTimeGetCurrent() + 0.85
+        var ipv4ByServer: [Int: String] = [:]
         var recvBuf = [UInt8](repeating: 0, count: 512)
-        while !txIds.isEmpty {
-            let remMs = Int32((deadline - CFAbsoluteTimeGetCurrent()) * 1000.0)
-            if remMs <= 0 { break }
+        while mapped.count < 2 && DispatchTime.now().uptimeNanoseconds < deadline {
+            for (server, target) in resolved.take() {
+                var request = Data(count: 20)
+                request[1] = 0x01
+                request[4] = 0x21; request[5] = 0x12; request[6] = 0xA4; request[7] = 0x42
+                for i in 8..<20 { request[i] = UInt8.random(in: 0...255) }
+                let sent = withUnsafePointer(to: target) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { address in
+                        request.withUnsafeBytes { raw in
+                            Darwin.sendto(fd, raw.baseAddress, raw.count, 0, address, size)
+                        }
+                    }
+                }
+                if sent == request.count { transactions[request.subdata(in: 8..<20)] = server }
+            }
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard now < deadline else { break }
+            let remainingMs = (deadline - now + 999_999) / 1_000_000
             var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            let rc = Darwin.poll(&pfd, 1, remMs)
-            if rc <= 0 { break }
-            while true {
+            guard Darwin.poll(&pfd, 1, Int32(min(remainingMs, 10))) > 0 else { continue }
+            while mapped.count < 2 && DispatchTime.now().uptimeNanoseconds < deadline {
                 let n = Darwin.recvfrom(fd, &recvBuf, recvBuf.count, 0, nil, nil)
                 if n <= 0 { break }
-                let pkt = Data(recvBuf[0..<n])
-                guard pkt.count >= 28 else { continue }
-                let rxTx = pkt.subdata(in: 8..<20)
-                guard let txIdx = txIds.firstIndex(of: rxTx) else { continue }
-                txIds.remove(at: txIdx)
-                if let addr = Self.parseStunXorMappedAddress(pkt) {
-                    mapped.append(addr)
-                }
+                guard n >= 28 else { continue }
+                let packet = Data(recvBuf[0..<n])
+                guard let address = parseStunXorMappedAddress(packet),
+                      let server = transactions.removeValue(forKey: packet.subdata(in: 8..<20)) else { continue }
+                mapped.append(address)
+                if !address.hasPrefix("[") { ipv4ByServer[server] = address }
             }
         }
 
         let mappedV4 = mapped.filter { !$0.hasPrefix("[") }
-        let isSym = Set(mappedV4).count > 1
+        let isSym = Set(ipv4ByServer.values).count > 1
         var candidates = mapped
         if localPort > 0 {
             for endpoint in publicIpv6Candidates(port: localPort) {
@@ -381,129 +402,147 @@ final class WanSignalingClient {
     // MARK: - Pure Swift MQTT 3.1.1 over URLSessionWebSocketTask
 
     private let session = URLSession(configuration: .ephemeral)
-
-    func fetchHostBeaconAndSendPunch(
-        hostEd25519Pub: Data,
-        deviceCode: String,
-        clientId: String,
-        clientCandidates: [String],
-        clientSymmetric: Bool = false,
-        brokerUrl: String = defaultEmqxUrl,
-        completion: @escaping (SignalEndpointBeacon?) -> Void
-    ) {
-        guard let url = URL(string: brokerUrl) else {
-            completion(nil)
-            return
-        }
-        let topic = Self.deriveHiddenTopic(hostEd25519Pub: hostEd25519Pub, deviceCode: deviceCode)
-        let punchTopic = "\(topic)/punch"
-        var req = URLRequest(url: url)
-        req.setValue("mqtt", forHTTPHeaderField: "Sec-WebSocket-Protocol")
-
-        let task = session.webSocketTask(with: req)
-        task.resume()
-
-        let completionLock = NSLock()
-        var completed = false
-        let finishOnce: (SignalEndpointBeacon?) -> Void = { beacon in
-            completionLock.lock()
-            let shouldComplete = !completed
-            completed = true
-            completionLock.unlock()
-            guard shouldComplete else { return }
-            task.cancel(with: .normalClosure, reason: nil)
-            completion(beacon)
-        }
-
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5.0) {
-            finishOnce(nil)
-        }
-
-        let connectPkt = Self.buildMqttConnect(clientId: "strata-ios-\(UInt32.random(in: 10000...99999))")
-        let subPkt = Self.buildMqttSubscribe(packetId: 1, topic: topic)
-
-        task.send(.data(connectPkt)) { err in
-            if err != nil { finishOnce(nil); return }
-            task.receive { result in
-                guard case .success(.data(let ack)) = result,
-                      ack.count == 4, ack[0] == 0x20, ack[1] == 2,
-                      ack[2] == 0, ack[3] == 0 else {
-                    finishOnce(nil)
-                    return
-                }
-                task.send(.data(subPkt)) { err2 in
-                    if err2 != nil { finishOnce(nil); return }
-                    // Simultaneously publish encrypted punch offer if we have candidate endpoints
-                    if !clientCandidates.isEmpty {
-                        let offer = SignalPunchOffer(
-                            clientId: clientId,
-                            clientCandidates: clientCandidates,
-                            clientSymmetric: clientSymmetric,
-                            timestampUnix: UInt64(Date().timeIntervalSince1970)
-                        )
-                        if let env = Self.sealClientPunchOffer(
-                            hostEd25519Pub: hostEd25519Pub,
-                            deviceCode: deviceCode,
-                            offer: offer
-                        ), let json = try? JSONEncoder().encode(env) {
-                            let pubPkt = Self.buildMqttPublish(topic: punchTopic, payload: json, retain: false)
-                            task.send(.data(pubPkt)) { error in
-                                if error == nil {
-                                    Self.readLoop(task: task, hostPub: hostEd25519Pub, deviceCode: deviceCode, completion: finishOnce)
-                                } else {
-                                    finishOnce(nil)
-                                }
-                            }
-                            return
-                        }
-                    }
-                    Self.readLoop(task: task, hostPub: hostEd25519Pub, deviceCode: deviceCode, completion: finishOnce)
-                }
-            }
-        }
-    }
+    private let signalingQueue = DispatchQueue(label: "com.lumadesk.signaling")
+    private var socket: URLSessionWebSocketTask?
+    private var beaconHandler: ((SignalEndpointBeacon?) -> Void)?
+    private var beacon: SignalEndpointBeacon?
+    private var mqttBuffer = Data()
+    private var awaitingConnack = true
+    private var keepOpen = false
+    private var punchPackets: [Data] = []
+    private var keepalive: DispatchSourceTimer?
 
     func fetchHostBeaconViaEmqx(
         hostEd25519Pub: Data,
         deviceCode: String,
         brokerUrl: String = defaultEmqxUrl,
+        keepOpen: Bool = false,
         completion: @escaping (SignalEndpointBeacon?) -> Void
     ) {
-        fetchHostBeaconAndSendPunch(
-            hostEd25519Pub: hostEd25519Pub,
-            deviceCode: deviceCode,
-            clientId: "strata-ios",
-            clientCandidates: [],
-            brokerUrl: brokerUrl,
-            completion: completion
-        )
+        signalingQueue.async {
+            if let beacon = self.beacon {
+                completion(beacon)
+                return
+            }
+            guard self.socket == nil, let url = URL(string: brokerUrl) else {
+                completion(nil)
+                return
+            }
+            self.beaconHandler = completion
+            self.keepOpen = keepOpen
+            let socket = self.session.webSocketTask(with: url, protocols: ["mqtt"])
+            self.socket = socket
+            socket.resume()
+            self.sendMqtt(Self.buildMqttConnect(clientId: "strata-ios-\(UInt32.random(in: 10000...99999))"), on: socket)
+            self.receiveMqtt(socket, hostPub: hostEd25519Pub, deviceCode: deviceCode)
+            // One-shot callers may release the client while awaiting the retained beacon.
+            self.signalingQueue.asyncAfter(deadline: .now() + 5) { [weak socket] in
+                guard let socket = socket, self.socket === socket, self.beacon == nil else { return }
+                self.closeSocket()
+            }
+        }
+    }
+
+    func sendPunchOffer(
+        hostEd25519Pub: Data, deviceCode: String, clientId: String,
+        clientCandidates: [String], clientSymmetric: Bool = false
+    ) {
+        let offer = SignalPunchOffer(clientId: clientId, clientCandidates: clientCandidates,
+                                    clientSymmetric: clientSymmetric, timestampUnix: UInt64(Date().timeIntervalSince1970))
+        guard !clientCandidates.isEmpty,
+              let env = Self.sealClientPunchOffer(hostEd25519Pub: hostEd25519Pub, deviceCode: deviceCode, offer: offer),
+              let json = try? JSONEncoder().encode(env) else { return }
+        let topic = Self.deriveHiddenTopic(hostEd25519Pub: hostEd25519Pub, deviceCode: deviceCode)
+        let packet = Self.buildMqttPublish(topic: "\(topic)/punch", payload: json, retain: false)
+        signalingQueue.async {
+            guard let socket = self.socket else { return }
+            if self.awaitingConnack {
+                self.punchPackets.append(packet)
+            } else {
+                self.sendMqtt(packet, on: socket)
+            }
+        }
     }
 
     func cancel() {
-        session.invalidateAndCancel()
+        signalingQueue.async {
+            self.closeSocket()
+            self.session.invalidateAndCancel()
+        }
     }
 
     deinit { session.invalidateAndCancel() }
 
-    private static func readLoop(
-        task: URLSessionWebSocketTask,
-        hostPub: Data,
-        deviceCode: String,
-        completion: @escaping (SignalEndpointBeacon?) -> Void
-    ) {
-        task.receive { result in
-            switch result {
-            case .failure:
-                completion(nil)
-            case .success(let msg):
-                if case .data(let raw) = msg,
-                   let payload = Self.extractMqttPublishPayload(raw),
-                   let env = try? JSONDecoder().decode(EncryptedSignalEnvelope.self, from: payload),
-                   let beacon = Self.openBeacon(hostEd25519Pub: hostPub, deviceCode: deviceCode, envelope: env) {
-                    completion(beacon)
+    private func closeSocket() {
+        socket?.cancel(with: .normalClosure, reason: nil)
+        socket = nil
+        keepalive?.cancel()
+        keepalive = nil
+        let listener = beaconHandler
+        beaconHandler = nil
+        mqttBuffer.removeAll()
+        punchPackets.removeAll()
+        beacon = nil
+        awaitingConnack = true
+        listener?(nil)
+    }
+
+    private func sendMqtt(_ packet: Data, on socket: URLSessionWebSocketTask) {
+        socket.send(.data(packet)) { [weak self, weak socket] error in
+            guard let self = self, let socket = socket, error != nil else { return }
+            self.signalingQueue.async {
+                if self.socket === socket { self.closeSocket() }
+            }
+        }
+    }
+
+    private func receiveMqtt(_ socket: URLSessionWebSocketTask, hostPub: Data, deviceCode: String) {
+        socket.receive { [weak self, weak socket] result in
+            guard let self = self, let socket = socket else { return }
+            self.signalingQueue.async {
+                guard self.socket === socket else { return }
+                guard case .success(.data(let bytes)) = result else {
+                    self.closeSocket()
                     return
                 }
-                Self.readLoop(task: task, hostPub: hostPub, deviceCode: deviceCode, completion: completion)
+                self.mqttBuffer.append(bytes)
+                guard self.mqttBuffer.count <= 256 * 1024 else {
+                    self.closeSocket()
+                    return
+                }
+                while let packet = MqttFraming.takePacket(from: &self.mqttBuffer) {
+                    if self.awaitingConnack {
+                        guard packet == Data([0x20, 2, 0, 0]) else {
+                            self.closeSocket()
+                            return
+                        }
+                        self.awaitingConnack = false
+                        let topic = Self.deriveHiddenTopic(hostEd25519Pub: hostPub, deviceCode: deviceCode)
+                        self.sendMqtt(Self.buildMqttSubscribe(packetId: 1, topic: topic), on: socket)
+                        for offer in self.punchPackets { self.sendMqtt(offer, on: socket) }
+                        self.punchPackets.removeAll()
+                        let timer = DispatchSource.makeTimerSource(queue: self.signalingQueue)
+                        timer.schedule(deadline: .now() + 15, repeating: 15)
+                        timer.setEventHandler { [weak self, weak socket] in
+                            guard let self = self, let socket = socket, self.socket === socket else { return }
+                            self.sendMqtt(Data([0xc0, 0]), on: socket)
+                        }
+                        timer.resume()
+                        self.keepalive = timer
+                    } else if let payload = Self.extractMqttPublishPayload(packet),
+                              let env = try? JSONDecoder().decode(EncryptedSignalEnvelope.self, from: payload),
+                              let beacon = Self.openBeacon(hostEd25519Pub: hostPub, deviceCode: deviceCode, envelope: env) {
+                        self.beacon = beacon
+                        let listener = self.beaconHandler
+                        self.beaconHandler = nil
+                        listener?(beacon)
+                        if !self.keepOpen {
+                            self.closeSocket()
+                            return
+                        }
+                    }
+                }
+                self.receiveMqtt(socket, hostPub: hostPub, deviceCode: deviceCode)
             }
         }
     }

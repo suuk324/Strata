@@ -688,6 +688,7 @@ mod tests {
                     pin: Some(host.pin().into()),
                     auth_token: None,
                     client_ed25519_pub_b64: None,
+                    relay_uses_stream: None,
                 },
             )
             .unwrap();

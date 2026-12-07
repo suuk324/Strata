@@ -208,6 +208,7 @@ impl StreamClient {
                 pin,
                 auth_token,
                 client_ed25519_pub_b64: None,
+                relay_uses_stream: matches!(&path, DatagramPath::Relay(relay) if relay.uses_stream()).then_some(true),
             },
         )?;
 

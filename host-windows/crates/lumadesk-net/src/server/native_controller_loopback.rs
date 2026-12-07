@@ -43,8 +43,8 @@ impl SyntheticDesktop {
             host.store.settings().allow_input_control,
             self.input.is_some()
         );
-        let address = *session.client_addr.lock().unwrap();
-        assert!(address.ip().is_loopback() && !session.via_turn);
+        let address = session.route().peer;
+        assert!(address.ip().is_loopback() && !session.route().via_turn);
         let (width, height, fps, encoder_name) = match &self.media {
             SyntheticMedia::Still(_, encoder) => (WIDTH, HEIGHT, 30, encoder.clone()),
             SyntheticMedia::Sustained(video) => {
