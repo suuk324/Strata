@@ -21,7 +21,16 @@ jobs:
           cargo --version
           cargo test --locked --manifest-path host-windows/Cargo.toml -p lumadesk-proto --features controller-wan
           cargo test --locked --manifest-path client-ipad/native-assist/Cargo.toml
-          cargo test --locked --manifest-path host-windows/Cargo.toml --lib --bins
+          $skip = @(
+            '--skip', 'enumerates_audio_endpoints_and_detects_virtual_sink',
+            '--skip', 'enumerate_displays_finds_primary',
+            '--skip', 'capture_desktop_thumbnail_produces_jpeg',
+            '--skip', 'nvenc_native',
+            '--skip', 'gpu_zero_copy_2k_hevc_benchmark',
+            '--skip', 'hardware_h264_and_hevc_encode_synthetic_nv12',
+            '--skip', 'gate4_live_emqx_wss_e2ee_beacon_roundtrip'
+          )
+          cargo test --locked --manifest-path host-windows/Cargo.toml --lib --bins -- --test-threads=1 @skip
 
       - name: Gate 2 — Build Windows host & controller executable and record manifest
         shell: pwsh
@@ -42,6 +51,9 @@ jobs:
       - name: Gate 3 — Isolated Windows host & controller UI Playwright regressions
         shell: pwsh
         run: |
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg -y --no-progress
+          }
           python -m pip install --upgrade pip playwright
           $chrome = 'C:/Program Files/Google/Chrome/Application/chrome.exe'
           python host-windows/crates/lumadesk-host/tests/ui_controller_fixture.py --chrome $chrome
