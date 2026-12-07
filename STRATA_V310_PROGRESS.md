@@ -42,6 +42,22 @@ CI 使用 `STRATA_ANDROID_KEYSTORE_BASE64` 和三个同名密码/别名 Secret �
 - 阶段 2 复验：Rust 109 项通过、7 项原有忽略；状态页 43 场景与 Windows 主控 DOM 通过；Android 离线 17 项 JUnit 与 Debug APK 构建、验签和 ZIP 16 KiB 检查通过；Swift 56 文件语法扫描通过、Apple ABI 2 项通过。APK SHA-256 为 `923245BA1027746229563B30C3854F3E11F6725F2E0D7BA486B5368F9A9EDC66`。
 - iPadOS 真机外设验收待做。小键盘和锁定同步通过现有协议，手柄组合键成员有 90 ms 识别窗口，已独立按下的按键继续作为游戏输入。Apple Pencil 实际采样率由硬件与系统提供。
 
-## 阶段 3
+## 阶段 3 · 部分完成
 
-待推进。
+- Android 主控：右侧操作栏及 3.5 秒细拉条、抽屉内退出/旋转/静音/画质/隐私黑屏/窗口选择/Windows 快捷键。串流工作线程用 AudioTrack 非阻塞播放 48 kHz 双声道 PCM。首页支持相机拍照或相册识别配对二维码、NSD 局域网设备发现及基于网卡 MAC 的 WOL。二维码由 ZXing Core 在设备本地解码。
+- Windows 主控：宿主「我的设备」显示主控配对卡片，可按保存的指纹一键启动或唤起主控窗口。加入原生无边框全屏、鼠标移至顶部唤出工具栏且 3.5 秒自动隐藏、PCM 播放、多显示器切换、双向手动文本剪贴板。主控画质沿用 H.264 720p30 和 1080p60。
+- 待续：Windows 主控 HEVC、更高帧率和 `WH_KEYBOARD_LL` 系统热键透传。设备验收需覆盖 iOS/Android 真机、5G、窗口关闭和切换、外设、音频、扫码与 WOL，以及用上一版的发布密钥覆盖安装正式 APK。
+
+### 最终本机验证
+
+| 检查 | 结果 |
+| --- | --- |
+| Windows Rust 离线 `--lib --bins` | 109 项通过，0 失败，7 项原有手动/专项用例保持忽略。 |
+| Windows DOM | 43 个状态页场景、Windows 主控 fixture、保存设备卡片按指纹发起连接通过。 |
+| Android Gradle 离线 | 18 项 JUnit 通过，包含新增的 PCM 消息拆包回归。API 26 起步，三种 ABI 的 Debug APK 构建、apksigner v2、ZIP 及每个 ELF LOAD 的 16 KiB 对齐均通过。 |
+| Apple | 56 个 Swift 文件语法扫描和项目约束检查通过，两项 native-assist ABI 单测通过。 |
+| Cloudflare Worker | 本机房间路由、保留消息、打洞转发与到期行为模拟通过。 |
+
+验签后的 Debug APK：`client-android/app/build/outputs/apk/debug/app-debug.apk`。SHA-256 为 `47274A55DED732EBEFC68A075F8E9F171E2BB7775C6FA5CA6A24B6DAD1C5AD47`。本机验证使用 Debug 签名。正式 Release 签名使用本文前述配置。
+
+阶段 3 实现提交：`bf8509c`（Android 和共享客户端协议）、`f100e87`（Windows 主控）。所有提交保留在本地 `main`，未推送。
