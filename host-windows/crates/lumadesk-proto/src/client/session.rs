@@ -311,6 +311,7 @@ impl StreamClient {
             yuv444: Some(false),
             hardware_cursor: false,
             sdr_420_only: true,
+            capture_hwnd: None,
         };
         self.opened_at = Instant::now();
         self.transport

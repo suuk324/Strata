@@ -4,6 +4,7 @@ import UIKit
 enum ControlSubpage: String, Identifiable {
     case quality = "画质"
     case screen = "屏幕"
+    case windows = "窗口全屏"
     case peripherals = "外设"
     case security = "安全"
     case tools = "工具"
@@ -16,7 +17,7 @@ enum ControlSubpage: String, Identifiable {
 /// Strata v3.0 UU-Aligned Scrollable Operation Drawer & 7 Sub-Drawers:
 /// - Exact hierarchy verified from user's 4 real UU screenshots + Figma pages 3 & 6:
 ///   1. Conditional amber banner: `隐私安全状态需关注` (jumps to `安全`)
-///   2. Horizontal-scroll 7 quick tiles: `退出远控 / 旋转屏幕 / 声音 / 麦克风 / 仅观看 / 小窗模式 / 全屏窗口`
+///   2. Horizontal-scroll quick tiles: `退出远控 / 旋转屏幕 / 声音 / 麦克风 / 仅观看 / 小窗模式 / 画面铺满 / 窗口全屏`
 ///   3. `操作` section: `[A] 启用按键映射` + Connected Dual-Tab Card `[ 屏幕触控 | 鼠标指针 ]`
 ///      - `屏幕触控` (hides desktop cursor): `平板触控模式` + `虚拟鼠标`
 ///      - `鼠标指针` (shows desktop cursor): `显示鼠标按键`
@@ -72,6 +73,7 @@ struct ControlCenterOverlay: View {
                         switch page {
                         case .quality: qualitySubpage
                         case .screen: screenSubpage
+                        case .windows: windowsSubpage
                         case .peripherals: peripheralsSubpage
                         case .security: securitySubpage
                         case .tools: toolsSubpage
@@ -116,7 +118,7 @@ struct ControlCenterOverlay: View {
                             .buttonStyle(.plain)
                         }
 
-                        // 2. Horizontal-Scroll 7 Function Tiles (matches user's UU screenshots 1-3!)
+                        // 2. Horizontal-Scroll Function Tiles (matches user's UU screenshots 1-3!)
                         topTilesScrollRow
 
                         // 3. `操作` Section
@@ -266,12 +268,23 @@ struct ControlCenterOverlay: View {
 
                 quickSquareTile(
                     icon: fillScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
-                    title: "全屏窗口",
+                    title: fillScreen ? "原始比例" : "画面铺满",
                     active: fillScreen
                 ) {
                     StrataHaptics.light()
                     fillScreen.toggle()
                     onNotice(fillScreen ? "已铺满屏幕显示" : "已恢复原始比例")
+                }
+                if session.hostCapabilities?.supportsWindowCapture == true {
+                    quickSquareTile(
+                        icon: "macwindow",
+                        title: "窗口全屏",
+                        active: session.activeCaptureWindow != nil
+                    ) {
+                        StrataHaptics.light()
+                        session.requestCaptureWindows()
+                        activePage = .windows
+                    }
                 }
             }
             .padding(.horizontal, 1)
@@ -782,6 +795,52 @@ struct ControlCenterOverlay: View {
     }
 
     // MARK: - Subpage 2: 屏幕
+
+    private var windowsSubpage: some View {
+        subCard("采集来源") {
+            VStack(alignment: .leading, spacing: 12) {
+                Button {
+                    session.selectCaptureWindow(nil)
+                    isPresented = false
+                } label: {
+                    Label("恢复整个桌面", systemImage: session.activeCaptureWindow == nil ? "checkmark.circle.fill" : "display")
+                }
+                Divider()
+                if session.isLoadingCaptureWindows {
+                    ProgressView("正在读取电脑窗口…")
+                } else if let error = session.captureWindowListError {
+                    Text(error).foregroundStyle(.secondary)
+                } else if session.captureWindows.isEmpty {
+                    Text("电脑当前没有可采集的窗口").foregroundStyle(.secondary)
+                }
+                ForEach(session.captureWindows) { window in
+                    Button {
+                        session.selectCaptureWindow(window.hwnd)
+                        isPresented = false
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(window.title).lineLimit(2)
+                                Text("\(window.processName) · \(window.width) × \(window.height)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if session.activeCaptureWindow == window.hwnd {
+                                Image(systemName: "checkmark.circle.fill")
+                            }
+                        }
+                    }
+                }
+                Button {
+                    session.requestCaptureWindows()
+                } label: {
+                    Label("刷新窗口列表", systemImage: "arrow.clockwise")
+                }
+                .disabled(session.isLoadingCaptureWindows)
+            }
+        }
+    }
 
     private var screenSubpage: some View {
         VStack(spacing: 12) {

@@ -72,6 +72,7 @@ async fn live_desktop_2k_hevc_single_udp_e2e_and_ratelimit() {
         yuv444: Some(false),
         hardware_cursor: true,
         sdr_420_only: false,
+        capture_hwnd: None,
     };
     client
         .send_control(ControlMsgType::StartStream, &start_req)

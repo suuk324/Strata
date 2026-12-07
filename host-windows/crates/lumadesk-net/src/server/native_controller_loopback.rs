@@ -82,6 +82,7 @@ impl SyntheticDesktop {
             native_height: height,
             first_video_frame_id: None,
             desktop_hdr_enabled: None,
+            capture_hwnd: None,
         };
         let payload = encode_control_payload(ControlMsgType::StreamStarted, &response).unwrap();
         session.arq_control.lock().unwrap().queue_message(&payload);

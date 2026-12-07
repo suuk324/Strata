@@ -150,6 +150,12 @@ final class LumaStreamSession: ObservableObject {
     @Published var displays: [DisplayInfo] = []
     @Published var hostCapabilities: HostCapabilities?
     @Published var activeDisplayIndex: UInt32 = 0
+    @Published private(set) var captureWindows: [CaptureWindowInfo] = []
+    @Published private(set) var activeCaptureWindow: UInt64?
+    @Published private(set) var isLoadingCaptureWindows = false
+    @Published private(set) var captureWindowListError: String?
+    private var captureWindowRequest: UInt64 = 0
+    private var waitingForCaptureWindows = false
     @Published var issuedAuthToken: String?
     @Published var verifiedIdentityPubB64: String?
     @Published var latestThumbnailB64: String?
@@ -466,7 +472,12 @@ final class LumaStreamSession: ObservableObject {
             self.activeRouteLabel = "未连接"
             self.fileTransferConnectionGeneration = nil
             self.hostState = nil
+            self.activeCaptureWindow = nil
+            self.captureWindows = []
+            self.isLoadingCaptureWindows = false
+            self.captureWindowListError = nil
         }
+        waitingForCaptureWindows = false
         lastRxPacketTime = 0
         lastKeyframeReqTime = 0
         arqTimer?.cancel()
@@ -1350,6 +1361,7 @@ final class LumaStreamSession: ObservableObject {
                         self.sharedFormatRevision &+= 1
                     }
                     self.stats.resolutionText = "\(resp.width)x\(resp.height)"
+                    self.activeCaptureWindow = resp.captureHwnd
                     self.actualCodec = resp.codec.lowercased()
                     self.actualHdr10 = resp.hdr10 == true
                     self.actualFullRange = resp.fullRange == true
@@ -1372,7 +1384,17 @@ final class LumaStreamSession: ObservableObject {
                     completeStartupIfReady()
                 }
                 sendUdpPing()
-                requestDesktopThumbnail()
+                if resp.captureHwnd == nil { requestDesktopThumbnail() }
+            }
+
+        case .windowListResp:
+            guard authenticated, waitingForCaptureWindows,
+                  let response = try? JSONDecoder().decode(WindowListResp.self, from: body) else { return }
+            waitingForCaptureWindows = false
+            DispatchQueue.main.async {
+                self.captureWindows = response.windows
+                self.isLoadingCaptureWindows = false
+                self.captureWindowListError = nil
             }
 
         case .thumbnailResponse:
@@ -1941,6 +1963,37 @@ final class LumaStreamSession: ObservableObject {
                     self.scheduleReconnectOrFail(reason: "切回前台快速恢复连接")
                 }
             }
+        }
+    }
+
+    func requestCaptureWindows() {
+        netQueue.async { [weak self] in
+            guard let self = self, self.authenticated, !self.waitingForCaptureWindows else { return }
+            self.waitingForCaptureWindows = true
+            self.captureWindowRequest &+= 1
+            let request = self.captureWindowRequest
+            DispatchQueue.main.async {
+                self.isLoadingCaptureWindows = true
+                self.captureWindowListError = nil
+            }
+            self.sendControlMessage(.windowListReq, body: [String: String]())
+            self.flushArqOnNetQueue()
+            self.netQueue.asyncAfter(deadline: .now() + 5) { [weak self] in
+                guard let self = self, self.waitingForCaptureWindows, self.captureWindowRequest == request else { return }
+                self.waitingForCaptureWindows = false
+                DispatchQueue.main.async {
+                    self.isLoadingCaptureWindows = false
+                    self.captureWindowListError = "未收到窗口列表，请刷新重试"
+                }
+            }
+        }
+    }
+
+    func selectCaptureWindow(_ hwnd: UInt64?) {
+        netQueue.async { [weak self] in
+            guard let self = self, self.authenticated else { return }
+            self.sendControlMessage(.selectCaptureWindow, body: SelectCaptureWindow(hwnd: hwnd))
+            self.flushArqOnNetQueue()
         }
     }
 

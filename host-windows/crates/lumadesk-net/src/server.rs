@@ -1956,13 +1956,48 @@ impl HostServer {
             return false;
         }
         match mtype {
-            ControlMsgType::StartStream => {
-                if let Ok(req) = serde_json::from_slice::<StartStreamRequest>(mbody) {
+            ControlMsgType::WindowListReq => {
+                let sess = sess.clone();
+                tokio::task::spawn_blocking(move || {
+                    if let Ok(windows) = lumadesk_capture::enumerate_capture_windows() {
+                        if let Ok(payload) = encode_control_payload(
+                            ControlMsgType::WindowListResp,
+                            &lumadesk_proto::control::WindowListResp { windows },
+                        ) {
+                            sess.arq_control.lock().unwrap().queue_message(&payload);
+                        }
+                    }
+                });
+            }
+            ControlMsgType::StartStream | ControlMsgType::SelectCaptureWindow => {
+                let base_request = sess.last_stream_req.lock().unwrap().clone();
+                let request = if mtype == ControlMsgType::SelectCaptureWindow {
+                    serde_json::from_slice::<lumadesk_proto::control::SelectCaptureWindow>(mbody)
+                        .ok()
+                        .zip(base_request)
+                        .and_then(|(selection, mut request)| {
+                            if selection.hwnd.is_some_and(|hwnd| !lumadesk_capture::capture_window_exists(hwnd)) {
+                                queue_window_notice(sess, "所选窗口已关闭或不可见，请刷新窗口列表");
+                                return None;
+                            }
+                            request.capture_hwnd = selection.hwnd;
+                            Some(request)
+                        })
+                } else {
+                    serde_json::from_slice::<StartStreamRequest>(mbody).ok().map(|mut request| {
+                        request.capture_hwnd = base_request
+                            .filter(|req| req.display_index == request.display_index)
+                            .and_then(|req| req.capture_hwnd);
+                        request
+                    })
+                };
+                if let Some(req) = request {
                     #[cfg(test)]
                     if let Some(fixture) = &self.native_controller_fixture {
                         fixture.send(self, sess, udp_socket, &req).await;
                         return false;
                     }
+                    let selecting_window = mtype == ControlMsgType::SelectCaptureWindow;
                     *sess.last_stream_req.lock().unwrap() = Some(req.clone());
                     let gen = sess.stream_gen.fetch_add(1, Ordering::AcqRel) + 1;
                     let sess_c = sess.clone();
@@ -1982,7 +2017,7 @@ impl HostServer {
                             if let Some(mut p) = prev {
                                 p.stop();
                             }
-                            start_stream_pipeline(req, store_c, sess_pipe, udp_c, turn_c)
+                            start_stream_pipeline(req, store_c, sess_pipe, udp_c, turn_c, selecting_window)
                         })
                         .await;
                         match res {
@@ -2016,7 +2051,11 @@ impl HostServer {
                             }
                             Ok(Err(e)) => {
                                 error!("start_stream_pipeline failed: {e:#}");
-                                queue_stream_error(&sess_c, "无法开始视频串流，请检查电脑显示和编码设置");
+                                if selecting_window {
+                                    queue_window_notice(&sess_c, "无法切换采集来源，请重试或恢复整个桌面");
+                                } else {
+                                    queue_stream_error(&sess_c, "无法开始视频串流，请检查电脑显示和编码设置");
+                                }
                             }
                             Err(e) => {
                                 error!("start_stream_pipeline task panicked: {e}");
@@ -2038,7 +2077,10 @@ impl HostServer {
                     if needs_restart {
                         let base_req = sess.last_stream_req.lock().unwrap().clone();
                         if let Some(mut new_req) = base_req {
-                            if let Some(d) = upd.display_index { new_req.display_index = d; }
+                            if let Some(d) = upd.display_index {
+                                new_req.display_index = d;
+                                new_req.capture_hwnd = None;
+                            }
                             if let Some(br) = upd.bitrate_kbps { new_req.bitrate_kbps = br; }
                             if let Some(f) = upd.fps { new_req.fps = f; }
                             if let Some(w) = upd.width { new_req.width = w; }
@@ -2064,7 +2106,7 @@ impl HostServer {
                                     if let Some(mut p) = prev {
                                         p.stop();
                                     }
-                                    start_stream_pipeline(new_req, store_c, sess_pipe, udp_c, turn_c)
+                                    start_stream_pipeline(new_req, store_c, sess_pipe, udp_c, turn_c, false)
                                 })
                                 .await;
                                 match res {
@@ -2191,6 +2233,9 @@ impl HostServer {
                 }
             }
             ControlMsgType::ThumbnailRequest => {
+                if sess.last_stream_req.lock().unwrap().as_ref().is_some_and(|req| req.capture_hwnd.is_some()) {
+                    return false;
+                }
                 // Serve recent 2-second cache immediately; otherwise capture off the UDP loop via spawn_blocking.
                 if let Some((at, cached)) = sess.thumbnail_cache.lock().unwrap().as_ref() {
                     if at.elapsed() < Duration::from_secs(2) {
@@ -2599,6 +2644,7 @@ impl HostServer {
             supports_hdr10: nv_caps.supports_hdr10(),
             supports_yuv444: nv_caps.supports_yuv444(),
             supports_hardware_cursor: true,
+            supports_window_capture: lumadesk_capture::supports_window_capture(),
             virtual_mic_ready: settings.mic_passthrough && mic_probe.ready,
             virtual_mic_name: mic_probe
                 .capture_device_name
@@ -2673,6 +2719,16 @@ async fn flush_pending_arq(
 fn queue_file_complete(sess: &ActiveSession, done: FileCompleteMsg) {
     if let Ok(payload) = encode_control_payload(ControlMsgType::FileComplete, &done) {
         sess.arq_file.lock().unwrap().queue_message(&payload);
+    }
+}
+
+fn queue_window_notice(sess: &ActiveSession, message: &str) {
+    let notice = lumadesk_proto::control::HostNoticeMsg {
+        code: "window_capture".into(),
+        message: message.into(),
+    };
+    if let Ok(payload) = encode_control_payload(ControlMsgType::HostNotice, &notice) {
+        sess.arq_control.lock().unwrap().queue_message(&payload);
     }
 }
 
@@ -2909,6 +2965,7 @@ fn start_stream_pipeline(
     sess: Arc<ActiveSession>,
     udp_socket: Arc<DualUdpSocket>,
     turn_mgr: TurnRelayManager,
+    selecting_window: bool,
 ) -> Result<(StreamStartedResponse, StreamPipelineHandle, lumadesk_capture::RECT)> {
     let st_settings = store.state().settings;
     let displays = enumerate_displays()?;
@@ -3165,6 +3222,9 @@ fn start_stream_pipeline(
     let v_store = store.clone();
     let v_sess = sess.clone();
     let disp_idx = target.info.index;
+    let capture_hwnd = req.capture_hwnd;
+    let first_video_frame_id = (selecting_window || capture_hwnd.is_some())
+        .then(|| sess.next_video_frame_id.load(Ordering::Acquire));
     let full_range = req.full_range_sdr;
     let nv_caps = lumadesk_encode::nvenc_native::probe_native_nvenc_capabilities();
     let (req_hdr10, req_yuv444) = resolve_stream_color(
@@ -3174,7 +3234,7 @@ fn start_stream_pipeline(
         nv_caps.supports_hdr10(),
         nv_caps.supports_yuv444(),
     );
-    let hw_cursor = req.hardware_cursor && store.state().settings.hardware_cursor;
+    let hw_cursor = capture_hwnd.is_none() && req.hardware_cursor && store.state().settings.hardware_cursor;
 
     let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<VideoInitMeta, String>>(1);
 
@@ -3199,6 +3259,7 @@ fn start_stream_pipeline(
             }
             if let Err(e) = run_video_pipeline(
                 disp_idx,
+                capture_hwnd,
                 codec_id,
                 req.width,
                 req.height,
@@ -3268,8 +3329,9 @@ fn start_stream_pipeline(
         yuv444: meta.yuv444,
         native_width: meta.native_width,
         native_height: meta.native_height,
-        first_video_frame_id: None,
+        first_video_frame_id,
         desktop_hdr_enabled: target.desktop_hdr_enabled,
+        capture_hwnd,
     };
 
     Ok((started, handle, meta.rect))
@@ -3278,6 +3340,7 @@ fn start_stream_pipeline(
 #[allow(clippy::too_many_arguments)]
 fn run_video_pipeline<F1, F2>(
     display_index: u32,
+    capture_hwnd: Option<u64>,
     requested_codec: VideoCodecId,
     req_w: u32,
     req_h: u32,
@@ -3306,7 +3369,11 @@ where
     let init_br = target_bitrate.load(Ordering::Relaxed);
 
     let build_path = |try_hdr, br, fps| -> Result<_> {
-        let mut cap = ScreenCapturer::new_with_options(display_index, try_hdr, hw_cursor)?;
+        let mut cap = if let Some(hwnd) = capture_hwnd {
+            ScreenCapturer::new_for_window(display_index, hwnd)?
+        } else {
+            ScreenCapturer::new_with_options(display_index, try_hdr, hw_cursor)?
+        };
         let build = |cap: &ScreenCapturer, codec, hdr| -> Result<_> {
             let src_width = cap.target.info.width;
             let src_height = cap.target.info.height;
@@ -3327,7 +3394,7 @@ where
             Ok((encoder, ow, oh))
         };
 
-        if try_hdr && cap.target.desktop_hdr_enabled != Some(false) {
+        if try_hdr && capture_hwnd.is_none() && cap.target.desktop_hdr_enabled != Some(false) {
             let hdr_path = (|| -> Result<_> {
                 if !matches!(cap.capture_frame(300)?, CaptureResult::Frame(_)) || !cap.has_fp16_frame() {
                     return Err(anyhow!("desktop capture did not provide an FP16 surface"));
@@ -3473,6 +3540,11 @@ where
             encoder.force_keyframe();
         }
 
+        if let Some(hwnd) = capture_hwnd {
+            if let Some(rect) = capturer.current_window_rect(hwnd) {
+                *sess.active_display_rect.lock().unwrap() = rect;
+            }
+        }
         let timeout_ms = (frame_interval.as_millis() as u32).clamp(3, 16);
         let mut captured = capturer.capture_frame(timeout_ms)?;
         if matches!(captured, CaptureResult::Frame(_)) && encoder.is_hdr10 != capturer.has_fp16_frame() {
@@ -3536,12 +3608,17 @@ where
                             yuv444: encoder.is_yuv444,
                             native_width,
                             native_height,
-                            first_video_frame_id: None,
+                            first_video_frame_id: capture_hwnd.map(|_| sess.next_video_frame_id.load(Ordering::Acquire)),
                             desktop_hdr_enabled: capturer.target.desktop_hdr_enabled,
+                            capture_hwnd,
                         };
                         if let Ok(p) = encode_control_payload(ControlMsgType::StreamStarted, &refreshed) {
                             sess.arq_control.lock().unwrap().queue_message(&p);
                         }
+                    }
+                    Err(e) if capture_hwnd.is_some() => {
+                        queue_window_notice(&sess, "所选窗口已不可用，请选择其他窗口或恢复整个桌面");
+                        return Err(e.context("window capture rebuild failed"));
                     }
                     Err(e) => return Err(e.context("video pipeline rebuild failed")),
                 }

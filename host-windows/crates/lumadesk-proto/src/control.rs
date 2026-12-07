@@ -49,6 +49,9 @@ pub enum ControlMsgType {
     MicUplinkStatus = 0x39,
     MicUplinkStop = 0x3A,
     TerminalStatus = 0x3B,
+    WindowListReq = 0x3C,
+    WindowListResp = 0x3D,
+    SelectCaptureWindow = 0x3E,
 }
 
 impl TryFrom<u8> for ControlMsgType {
@@ -98,6 +101,9 @@ impl TryFrom<u8> for ControlMsgType {
             0x39 => Ok(Self::MicUplinkStatus),
             0x3A => Ok(Self::MicUplinkStop),
             0x3B => Ok(Self::TerminalStatus),
+            0x3C => Ok(Self::WindowListReq),
+            0x3D => Ok(Self::WindowListResp),
+            0x3E => Ok(Self::SelectCaptureWindow),
             _ => Err(anyhow!("unknown control message type: 0x{v:02x}")),
         }
     }
@@ -114,6 +120,25 @@ pub struct DisplayInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptureWindowInfo {
+    pub hwnd: u64,
+    pub title: String,
+    pub process_name: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WindowListResp {
+    pub windows: Vec<CaptureWindowInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelectCaptureWindow {
+    pub hwnd: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostCapabilities {
     pub codecs: Vec<String>,
     pub audio_codecs: Vec<String>,
@@ -127,6 +152,8 @@ pub struct HostCapabilities {
     pub supports_yuv444: bool,
     #[serde(default)]
     pub supports_hardware_cursor: bool,
+    #[serde(default)]
+    pub supports_window_capture: bool,
     #[serde(default)]
     pub virtual_mic_ready: bool,
     #[serde(default)]
@@ -247,6 +274,8 @@ pub struct StartStreamRequest {
     /// The receiver cannot decode HDR or 4:4:4, even if enabled in host settings.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sdr_420_only: bool,
+    #[serde(skip)]
+    pub capture_hwnd: Option<u64>,
 }
 
 fn default_true() -> bool {
@@ -278,6 +307,8 @@ pub struct StreamStartedResponse {
     pub first_video_frame_id: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop_hdr_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_hwnd: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -541,6 +541,7 @@ impl AssistHost {
                 supports_hdr10: false,
                 supports_yuv444: false,
                 supports_hardware_cursor: false,
+                supports_window_capture: false,
                 virtual_mic_ready: false,
                 virtual_mic_name: None,
             },
@@ -653,6 +654,7 @@ fn stream_ready(width: u32, height: u32, first: u32) -> StreamStartedResponse {
         native_height: height,
         first_video_frame_id: Some(first),
         desktop_hdr_enabled: None,
+        capture_hwnd: None,
     }
 }
 

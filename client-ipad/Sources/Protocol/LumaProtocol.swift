@@ -58,6 +58,32 @@ enum ControlMsgType: UInt8 {
     case micUplinkStatus = 0x39
     case micUplinkStop = 0x3A
     case terminalStatus = 0x3B
+    case windowListReq = 0x3C
+    case windowListResp = 0x3D
+    case selectCaptureWindow = 0x3E
+}
+
+struct CaptureWindowInfo: Codable, Identifiable {
+    let hwnd: UInt64
+    let title: String
+    let processName: String
+    let width: UInt32
+    let height: UInt32
+
+    var id: UInt64 { hwnd }
+
+    enum CodingKeys: String, CodingKey {
+        case hwnd, title, width, height
+        case processName = "process_name"
+    }
+}
+
+struct WindowListResp: Codable {
+    let windows: [CaptureWindowInfo]
+}
+
+struct SelectCaptureWindow: Codable {
+    let hwnd: UInt64?
 }
 
 struct QuickAppInfo: Codable, Identifiable, Equatable, Hashable {
@@ -141,6 +167,7 @@ struct HostCapabilities: Codable {
     let supportsHdr10: Bool?
     let supportsYuv444: Bool?
     let supportsHardwareCursor: Bool?
+    let supportsWindowCapture: Bool?
     let virtualMicReady: Bool?
     let virtualMicName: String?
 
@@ -153,6 +180,7 @@ struct HostCapabilities: Codable {
         case supportsHdr10 = "supports_hdr10"
         case supportsYuv444 = "supports_yuv444"
         case supportsHardwareCursor = "supports_hardware_cursor"
+        case supportsWindowCapture = "supports_window_capture"
         case virtualMicReady = "virtual_mic_ready"
         case virtualMicName = "virtual_mic_name"
     }
@@ -292,6 +320,7 @@ struct StreamStartedResponse: Codable {
     let encoderName: String?
     let fullRange: Bool?
     let desktopHdrEnabled: Bool?
+    let captureHwnd: UInt64?
     let hdr10: Bool?
     let yuv444: Bool?
     let nativeWidth: UInt32?
@@ -305,6 +334,7 @@ struct StreamStartedResponse: Codable {
         case encoderName = "encoder_name"
         case fullRange = "full_range"
         case desktopHdrEnabled = "desktop_hdr_enabled"
+        case captureHwnd = "capture_hwnd"
         case nativeWidth = "native_width"
         case nativeHeight = "native_height"
         case firstVideoFrameId = "first_video_frame_id"

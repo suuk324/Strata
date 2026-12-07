@@ -1,4 +1,7 @@
 pub mod cursor;
+mod windows_capture;
+pub use windows_capture::{capture_window_exists, enumerate_capture_windows, supports_window_capture};
+use windows_capture::{describe_window, window_handle, window_rect};
 pub use cursor::{CursorShapeData, CursorStateUpdate};
 
 use std::sync::{Arc, Condvar, Mutex, Once};
@@ -9,6 +12,7 @@ use lumadesk_proto::control::DisplayInfo;
 use tracing::{debug, info, warn};
 use windows::core::{Interface, PCWSTR};
 use windows::Foundation::TypedEventHandler;
+use windows::Graphics::SizeInt32;
 use windows::Graphics::Capture::{
     Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
@@ -37,7 +41,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
     EnumDisplaySettingsW, GetDC, GetDIBits, MonitorFromPoint, ReleaseDC, SelectObject, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, DEVMODEW, DIB_RGB_COLORS, ENUM_CURRENT_SETTINGS, HMONITOR,
+    BITMAPINFOHEADER, BI_RGB, DEVMODEW, DIB_RGB_COLORS, ENUM_CURRENT_SETTINGS,
     MONITOR_DEFAULTTOPRIMARY, SRCCOPY,
 };
 use windows::Win32::System::StationsAndDesktops::{
@@ -222,33 +226,33 @@ struct WgcBackend {
     _session: GraphicsCaptureSession,
     _item: GraphicsCaptureItem,
     frame_ready: Arc<(Mutex<bool>, Condvar)>,
+    window_size: Option<SizeInt32>,
 }
 
 impl WgcBackend {
-    fn new(device: &ID3D11Device, rect: RECT, capture_cursor_in_frame: bool) -> Result<Self> {
+    fn new(device: &ID3D11Device, rect: RECT, window: Option<HWND>, capture_cursor_in_frame: bool) -> Result<Self> {
         unsafe {
             let _ = RoInitialize(RO_INIT_MULTITHREADED);
-            let pt = POINT {
-                x: rect.left + (rect.right - rect.left) / 2,
-                y: rect.top + (rect.bottom - rect.top) / 2,
-            };
-            let hmon: HMONITOR = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
-            if hmon.is_invalid() {
-                return Err(anyhow!("MonitorFromPoint failed"));
-            }
-
             let interop: IGraphicsCaptureItemInterop =
                 windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
                     .context("IGraphicsCaptureItemInterop factory failed")?;
-            let item: GraphicsCaptureItem = interop
-                .CreateForMonitor(hmon)
-                .context("WGC CreateForMonitor failed")?;
+            let item: GraphicsCaptureItem = if let Some(hwnd) = window {
+                interop.CreateForWindow(hwnd).context("WGC CreateForWindow failed")?
+            } else {
+                let pt = POINT { x: rect.left + (rect.right - rect.left) / 2, y: rect.top + (rect.bottom - rect.top) / 2 };
+                let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
+                if hmon.is_invalid() {
+                    return Err(anyhow!("MonitorFromPoint failed"));
+                }
+                interop.CreateForMonitor(hmon).context("WGC CreateForMonitor failed")?
+            };
 
             let dxgi_device: IDXGIDevice = device.cast()?;
             let inspectable = CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device)?;
             let d3d_device: IDirect3DDevice = inspectable.cast()?;
 
             let size = item.Size()?;
+            anyhow::ensure!(size.Width > 0 && size.Height > 0, "WGC item has no visible area");
             let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
                 &d3d_device,
                 DirectXPixelFormat::B8G8R8A8UIntNormalized,
@@ -278,6 +282,7 @@ impl WgcBackend {
                 _session: session,
                 _item: item,
                 frame_ready,
+                window_size: window.map(|_| size),
             })
         }
     }
@@ -287,7 +292,7 @@ impl WgcBackend {
         context: &ID3D11DeviceContext,
         dst: &ID3D11Texture2D,
         timeout_ms: u32,
-    ) -> Result<bool> {
+    ) -> Result<CaptureResult> {
         // Wait briefly for next frame event if none already queued
         if let Ok(frame) = self.frame_pool.TryGetNextFrame() {
             return self.copy_wgc_frame(context, dst, frame);
@@ -305,7 +310,7 @@ impl WgcBackend {
         if let Ok(frame) = self.frame_pool.TryGetNextFrame() {
             return self.copy_wgc_frame(context, dst, frame);
         }
-        Ok(false)
+        Ok(CaptureResult::Timeout)
     }
 
     fn copy_wgc_frame(
@@ -313,7 +318,18 @@ impl WgcBackend {
         context: &ID3D11DeviceContext,
         dst: &ID3D11Texture2D,
         frame: windows::Graphics::Capture::Direct3D11CaptureFrame,
-    ) -> Result<bool> {
+    ) -> Result<CaptureResult> {
+        if let Some(expected) = self.window_size {
+            let size = frame.ContentSize()?;
+            if size.Width != expected.Width || size.Height != expected.Height {
+                let _ = frame.Close();
+                return Ok(if size.Width > 0 && size.Height > 0 {
+                    CaptureResult::DeviceLost
+                } else {
+                    CaptureResult::Timeout
+                });
+            }
+        }
         let surface = frame.Surface()?;
         let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
         let src_tex: ID3D11Texture2D = unsafe { access.GetInterface()? };
@@ -321,7 +337,7 @@ impl WgcBackend {
             context.CopyResource(dst, &src_tex);
         }
         let _ = frame.Close();
-        Ok(true)
+        Ok(CaptureResult::Frame(dst.clone()))
     }
 }
 
@@ -487,15 +503,40 @@ impl ScreenCapturer {
         prefer_fp16: bool,
         hardware_cursor: bool,
     ) -> Result<Self> {
+        Self::new_with_source(display_index, prefer_fp16, hardware_cursor, None)
+    }
+
+    pub fn new_for_window(display_index: u32, hwnd: u64) -> Result<Self> {
+        let hwnd = window_handle(hwnd).context("invalid window handle")?;
+        Self::new_with_source(display_index, false, false, Some(hwnd))
+    }
+
+    fn new_with_source(
+        display_index: u32,
+        prefer_fp16: bool,
+        hardware_cursor: bool,
+        window: Option<HWND>,
+    ) -> Result<Self> {
         ensure_dpi_aware();
         try_attach_input_desktop();
 
         let displays = enumerate_displays()?;
-        let target = displays
-            .into_iter()
-            .find(|d| d.info.index == display_index)
-            .or_else(|| enumerate_displays().ok()?.into_iter().next())
-            .ok_or_else(|| anyhow!("no active displays found"))?;
+        let window_target = window.map(|hwnd| describe_window(hwnd).context("window is no longer visible")).transpose()?;
+        let mut target = window_target.as_ref()
+            .and_then(|(_, rect)| {
+                let x = rect.left + (rect.right - rect.left) / 2;
+                let y = rect.top + (rect.bottom - rect.top) / 2;
+                displays.iter().find(|display| display.rect.left <= x && x < display.rect.right
+                    && display.rect.top <= y && y < display.rect.bottom)
+            })
+            .or_else(|| displays.iter().find(|display| display.info.index == display_index))
+            .or_else(|| displays.first())
+            .context("no active displays found")?
+            .clone();
+        if let Some((title, rect)) = window_target {
+            target.info.name = title;
+            target.rect = rect;
+        }
 
         info!(
             "Initializing capturer on {} ({}x{} @{}Hz, adapter: {})",
@@ -544,6 +585,14 @@ impl ScreenCapturer {
             let device = device.ok_or_else(|| anyhow!("D3D11 device missing"))?;
             let context = context.ok_or_else(|| anyhow!("D3D11 context missing"))?;
 
+            let window_backend = window.map(|hwnd| WgcBackend::new(&device, target.rect, Some(hwnd), true)).transpose()?;
+            if let Some(size) = window_backend.as_ref().and_then(|backend| backend.window_size) {
+                target.info.width = size.Width as u32;
+                target.info.height = size.Height as u32;
+                target.rect.right = target.rect.left + size.Width;
+                target.rect.bottom = target.rect.top + size.Height;
+            }
+
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: target.info.width,
                 Height: target.info.height,
@@ -564,31 +613,35 @@ impl ScreenCapturer {
             let frame_texture = frame_texture.unwrap();
 
             // Tier 1: DXGI DuplicateOutput1 (FP16 HDR-safe when prefer_fp16=true) / DuplicateOutput
-            let dxgi_try: Result<IDXGIOutputDuplication> =
-                duplicate_output_for(&device, &output, prefer_fp16);
+            let (backend, backend_name) = if let Some(wgc) = window_backend {
+                (CaptureBackend::Wgc(wgc), "WGC window")
+            } else {
+                let dxgi_try: Result<IDXGIOutputDuplication> =
+                    duplicate_output_for(&device, &output, prefer_fp16);
 
-            let (backend, backend_name) = match dxgi_try {
-                Ok(dup) => {
-                    info!("Capture backend: DXGI Desktop Duplication");
-                    (CaptureBackend::Dxgi(dup), "DXGI")
-                }
-                Err(dxgi_err) => {
-                    warn!("DXGI Desktop Duplication unavailable ({dxgi_err}), trying Windows.Graphics.Capture (WGC)...");
-                    match WgcBackend::new(&device, target.rect, !hardware_cursor) {
-                        Ok(wgc) => {
-                            info!("Capture backend: Windows.Graphics.Capture (WGC GPU)");
-                            (CaptureBackend::Wgc(wgc), "WGC")
-                        }
-                        Err(wgc_err) => {
-                            warn!("WGC unavailable ({wgc_err}), using GDI GPU-upload fallback");
-                            (
-                                CaptureBackend::Gdi(GdiBackend::new(
-                                    target.rect,
-                                    target.info.width,
-                                    target.info.height,
-                                )),
-                                "GDI",
-                            )
+                match dxgi_try {
+                    Ok(dup) => {
+                        info!("Capture backend: DXGI Desktop Duplication");
+                        (CaptureBackend::Dxgi(dup), "DXGI")
+                    }
+                    Err(dxgi_err) => {
+                        warn!("DXGI Desktop Duplication unavailable ({dxgi_err}), trying Windows.Graphics.Capture (WGC)...");
+                        match WgcBackend::new(&device, target.rect, None, !hardware_cursor) {
+                            Ok(wgc) => {
+                                info!("Capture backend: Windows.Graphics.Capture (WGC GPU)");
+                                (CaptureBackend::Wgc(wgc), "WGC")
+                            }
+                            Err(wgc_err) => {
+                                warn!("WGC unavailable ({wgc_err}), using GDI GPU-upload fallback");
+                                (
+                                    CaptureBackend::Gdi(GdiBackend::new(
+                                        target.rect,
+                                        target.info.width,
+                                        target.info.height,
+                                    )),
+                                    "GDI",
+                                )
+                            }
                         }
                     }
                 }
@@ -612,6 +665,13 @@ impl ScreenCapturer {
                 pending_cursor_update: None,
             })
         }
+    }
+
+    pub fn current_window_rect(&self, hwnd: u64) -> Option<RECT> {
+        let mut rect = window_rect(window_handle(hwnd)?)?;
+        rect.right = rect.left + self.target.info.width as i32;
+        rect.bottom = rect.top + self.target.info.height as i32;
+        Some(rect)
     }
 
     /// True native physical monitor dimensions (independent of encoder downscale).
@@ -838,12 +898,9 @@ impl ScreenCapturer {
                 }
             },
             CaptureBackend::Wgc(wgc) => {
-                if wgc.acquire_into(&self.context, &self.frame_texture, timeout_ms)? {
-                    self.has_frame = true;
-                    Ok(CaptureResult::Frame(self.frame_texture.clone()))
-                } else {
-                    Ok(CaptureResult::Timeout)
-                }
+                let frame = wgc.acquire_into(&self.context, &self.frame_texture, timeout_ms)?;
+                self.has_frame |= matches!(frame, CaptureResult::Frame(_));
+                Ok(frame)
             }
             CaptureBackend::Gdi(gdi) => {
                 if gdi.capture_into(&self.context, &self.frame_texture)? {
