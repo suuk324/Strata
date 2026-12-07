@@ -58,4 +58,16 @@ final class StrataGroupDeviceTests: XCTestCase {
         XCTAssertNil(legacyDecoded.groupCode)
         XCTAssertNil(legacyDecoded.groupWorker)
     }
+
+    func testGroupImageClipboardAssemblerReassemblesOutOfOrderChunks() throws {
+        var assembler = GroupImageClipboardAssembler()
+        let full = Data(repeating: 0xAB, count: GroupImageClipboardAssembler.chunkSize + 256)
+        let part0 = full.prefix(GroupImageClipboardAssembler.chunkSize).base64EncodedString()
+        let part1 = full.dropFirst(GroupImageClipboardAssembler.chunkSize).base64EncodedString()
+
+        XCTAssertNil(assembler.push(id: "img1", index: 1, total: 2, dataB64: part1))
+        let assembled = assembler.push(id: "img1", index: 0, total: 2, dataB64: part0)
+        XCTAssertEqual(assembled, full)
+        XCTAssertNil(assembler.push(id: "img2", index: 2, total: 2, dataB64: part0))
+    }
 }

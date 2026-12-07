@@ -57,6 +57,7 @@ pub struct CaptureWorker {
     commands: mpsc::Sender<CaptureCommand>,
     stop: Arc<AtomicBool>,
     release: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl CaptureWorker {
@@ -67,7 +68,7 @@ impl CaptureWorker {
         let release = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
         let worker_release = release.clone();
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("strata-webrtc-capture".into())
             .spawn(move || {
                 let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
@@ -84,6 +85,7 @@ impl CaptureWorker {
             commands,
             stop,
             release,
+            thread: Some(thread),
         })
     }
 
@@ -92,11 +94,19 @@ impl CaptureWorker {
             self.release.store(true, Ordering::Release);
         }
     }
+
+    pub fn stop_and_join(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.release.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 impl Drop for CaptureWorker {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.stop_and_join();
     }
 }
 

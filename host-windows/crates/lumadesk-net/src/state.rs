@@ -470,7 +470,7 @@ impl HostStateStore {
         self.input_revocations.subscribe()
     }
 
-    pub(crate) fn terminal_epoch_if_allowed(&self) -> Option<u64> {
+    pub fn terminal_epoch_if_allowed(&self) -> Option<u64> {
         let state = self.inner.read().unwrap();
         state.settings.allow_terminal.then(|| *self.terminal_revocations.borrow())
     }

@@ -201,6 +201,8 @@ final class LumaStreamSession: ObservableObject {
     private var groupHasVideo = false
     private var groupFormat = (fullRange: false, hdr10: false, yuv444: false)
     private var groupKeepalive: DispatchSourceTimer?
+    private var groupUploadInFlight = 0
+    private var groupImageClipboard = GroupImageClipboardAssembler()
     private let audioPlayer = LowLatencyAudioPlayer()
     private var hostSendsAudio = false
     private var localAudioMuted = false
@@ -375,6 +377,8 @@ final class LumaStreamSession: ObservableObject {
             self.groupVideoCodec = nil
             self.groupHasVideo = false
             self.groupFormat = (false, false, false)
+            self.groupUploadInFlight = 0
+            self.groupImageClipboard.reset()
             let generation = self.connectionGeneration
             let bridge = StrataCoreBridge(configuration: configuration, id: UUID().uuidString, queue: self.netQueue) { [weak self] message in
                 guard let self, self.connectionGeneration == generation else { return }
@@ -425,13 +429,22 @@ final class LumaStreamSession: ObservableObject {
             case 2:
                 switch value["state"] as? String {
                 case "authenticating":
+                    guard closeAttempt == nil, !userRequestedDisconnect else { return }
                     DispatchQueue.main.async { self.connectStage = .verifying }
                 case "connected":
+                    guard closeAttempt == nil, !userRequestedDisconnect else { return }
                     if !authenticated {
                         authenticated = true
+                        supportsMicReceipt = true
+                        supportsTerminalStatus = true
+                        let generation = connectionGeneration
+                        DispatchQueue.main.async {
+                            self.fileTransferConnectionGeneration = generation
+                        }
                         if targetStreamReq?.audioCodec != "none" { audioPlayer.start() }
                         groupRTC?.send(["type": "sources"], control: true)
                         sendGroupQuality()
+                        groupKeepalive?.cancel()
                         let timer = DispatchSource.makeTimerSource(queue: netQueue)
                         timer.schedule(deadline: .now() + 1, repeating: 1)
                         timer.setEventHandler { [weak self] in
@@ -440,6 +453,11 @@ final class LumaStreamSession: ObservableObject {
                             self.groupVideoFrames = 0
                             DispatchQueue.main.async { self.stats.fps = Double(frames) }
                             if self.localInputEnabled { self.groupRTC?.send(["type": "input_keepalive"], control: true) }
+                            let now = CACurrentMediaTime()
+                            self.expireRemoteTerminalIfNeeded(now: now)
+                            if let failure = self.micProgress?.failure(at: now) {
+                                self.failMicrophone(failure)
+                            }
                         }
                         groupKeepalive = timer
                         timer.resume()
@@ -450,8 +468,18 @@ final class LumaStreamSession: ObservableObject {
                         self.state = streaming ? .streaming : .connecting("WebRTC")
                     }
                 case "reconnecting":
+                    guard closeAttempt == nil, !userRequestedDisconnect else { return }
                     DispatchQueue.main.async { self.state = .reconnecting(1, "WebRTC ICE") }
                 case "failed":
+                    if closeAttempt != nil {
+                        groupRTC?.disconnect()
+                        finishDisconnect(.unconfirmed)
+                        return
+                    }
+                    guard !userRequestedDisconnect else {
+                        teardownTransportOnNetQueue()
+                        return
+                    }
                     teardownTransportOnNetQueue()
                     let error = value["error"] as? String ?? "设备组连接失败"
                     DispatchQueue.main.async { self.state = .failed(error) }
@@ -459,13 +487,31 @@ final class LumaStreamSession: ObservableObject {
                 }
             case 3:
                 guard let route = try? JSONDecoder().decode(StrataRouteSnapshot.self, from: data) else { return }
+                selectedRouteUsesRelay = (route.local == .relay || route.remote == .relay)
                 DispatchQueue.main.async {
                     self.activeRouteLabel = route.label
                     if let rtt = route.rttMs { self.stats.rttMs = rtt }
                 }
             case 4:
                 switch value["type"] as? String {
+                case "disconnected_ack":
+                    guard let attempt = closeAttempt else { return }
+                    let restored = value["audio_restored"] as? Bool ?? true
+                    let outcome: SessionExitOutcome = CACurrentMediaTime() < attempt.startedAt + attempt.timeout
+                        ? (restored ? .confirmed : .audioRestoreFailed)
+                        : .unconfirmed
+                    groupRTC?.disconnect()
+                    finishDisconnect(outcome)
+                case "capabilities":
+                    if let caps = try? JSONDecoder().decode(HostCapabilities.self, from: data) {
+                        DispatchQueue.main.async { self.hostCapabilities = caps }
+                    }
+                case "host_state":
+                    if authenticated, let sync = try? JSONDecoder().decode(HostStateSync.self, from: data) {
+                        applyHostStateSync(sync)
+                    }
                 case "sources":
+                    waitingForCaptureWindows = false
                     let displays = (try? JSONSerialization.data(withJSONObject: value["displays"] ?? []))
                         .flatMap { try? JSONDecoder().decode([DisplayInfo].self, from: $0) } ?? []
                     let windows = (value["windows"] as? [[String: String]] ?? []).compactMap { value -> CaptureWindowInfo? in
@@ -476,6 +522,7 @@ final class LumaStreamSession: ObservableObject {
                         self.displays = displays
                         self.captureWindows = windows
                         self.isLoadingCaptureWindows = false
+                        self.captureWindowListError = nil
                     }
                 case "format":
                     groupFormat = (value["full_range"] as? Bool ?? false,
@@ -491,6 +538,10 @@ final class LumaStreamSession: ObservableObject {
                     }
                 case "notice":
                     if let message = value["message"] as? String {
+                        let code = value["code"] as? String ?? ""
+                        if code == "ERR_MIC_DISABLED" || code == "ERR_MIC_UNAVAILABLE" || code == "ERR_MIC_NO_DRIVER" {
+                            failMicrophone(message)
+                        }
                         DispatchQueue.main.async { self.latestHostNotice = message }
                     }
                 case "host_mute":
@@ -500,8 +551,57 @@ final class LumaStreamSession: ObservableObject {
                     let mode = value["mode"] as? String ?? "off"
                     DispatchQueue.main.async { self.activePrivacyMode = mode }
                 case "clipboard":
-                    if autoClipboardSync, let text = value["text"] as? String {
-                        DispatchQueue.main.async { UIPasteboard.general.string = text }
+                    if authenticated, autoClipboardSync, let text = value["text"] as? String {
+                        applyRemoteClipboard(text: text, imageData: nil)
+                    }
+                case "image_clipboard":
+                    if authenticated, autoClipboardSync,
+                       let id = value["id"] as? String,
+                       let index = value["index"] as? Int,
+                       let total = value["total"] as? Int,
+                       let dataB64 = value["data_b64"] as? String,
+                       let png = groupImageClipboard.push(id: id, index: index, total: total, dataB64: dataB64) {
+                        applyRemoteClipboard(text: nil, imageData: png)
+                    }
+                case "thumbnail_resp":
+                    if let thumb = try? JSONDecoder().decode(ThumbnailResponseMsg.self, from: data) {
+                        handleThumbnailResponse(thumb)
+                    }
+                case "app_list_resp":
+                    if let resp = try? JSONDecoder().decode(AppListResp.self, from: data) {
+                        handleAppListResponse(resp)
+                    }
+                case "file_list_resp":
+                    if let resp = try? JSONDecoder().decode(FileListRespMsg.self, from: data) {
+                        handleFileListResponse(resp)
+                    }
+                case "file_chunk":
+                    if let ch = try? JSONDecoder().decode(FileChunkMsg.self, from: data) {
+                        handleFileChunk(ch)
+                    }
+                case "file_chunk_ack":
+                    if let transferId = value["transfer_id"] as? String,
+                       let file = outgoingFile, file.id == transferId {
+                        if file.byteCount > 0 && groupUploadInFlight > 0 {
+                            groupUploadInFlight -= 1
+                        }
+                        pumpGroupUpload()
+                    }
+                case "file_complete":
+                    if let done = try? JSONDecoder().decode(FileCompleteMsg.self, from: data) {
+                        handleFileComplete(done)
+                    }
+                case "terminal_status":
+                    if let status = try? JSONDecoder().decode(TerminalStatusMsg.self, from: data) {
+                        handleTerminalStatus(status)
+                    }
+                case "terminal_data":
+                    if let td = try? JSONDecoder().decode(TerminalDataMsg.self, from: data) {
+                        handleTerminalData(td)
+                    }
+                case "mic_status":
+                    if let status = try? JSONDecoder().decode(MicUplinkStatus.self, from: data) {
+                        handleMicUplinkStatus(status)
                     }
                 default: break
                 }
@@ -572,8 +672,26 @@ final class LumaStreamSession: ObservableObject {
             self.userRequestedDisconnect = true
             self.disconnectCompletion = completion
             if let groupRTC = self.groupRTC {
-                groupRTC.disconnect()
-                self.finishDisconnect(.unconfirmed)
+                guard self.authenticated else {
+                    groupRTC.disconnect()
+                    self.finishDisconnect(.noSession)
+                    return
+                }
+                let generation = self.connectionGeneration
+                let now = CACurrentMediaTime()
+                let attempt = SessionCloseAttempt(supportsConfirmation: true, startedAt: now)
+                self.closeAttempt = attempt
+                DispatchQueue.main.async { self.state = .disconnecting }
+                groupRTC.send(["type": "disconnect"], control: true)
+                self.netQueue.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                    guard let self, self.connectionGeneration == generation, self.closeAttempt != nil else { return }
+                    self.groupRTC?.send(["type": "disconnect"], control: true)
+                }
+                self.netQueue.asyncAfter(deadline: .now() + attempt.timeout + 0.02) { [weak self] in
+                    guard let self, self.connectionGeneration == generation, self.closeAttempt != nil else { return }
+                    self.groupRTC?.disconnect()
+                    self.finishDisconnect(.unconfirmed)
+                }
                 return
             }
             guard self.authenticated else {
@@ -661,6 +779,8 @@ final class LumaStreamSession: ObservableObject {
         groupKeepalive?.cancel()
         groupKeepalive = nil
         groupRTC = nil
+        groupUploadInFlight = 0
+        groupImageClipboard.reset()
         connectionGeneration &+= 1
         disconnectCompletion = nil
         closeAttempt = nil
@@ -1640,24 +1760,13 @@ final class LumaStreamSession: ObservableObject {
 
         case .thumbnailResponse:
             if let thumb = try? JSONDecoder().decode(ThumbnailResponseMsg.self, from: body) {
-                DispatchQueue.main.async {
-                    self.latestThumbnailB64 = thumb.jpegB64
-                }
+                handleThumbnailResponse(thumb)
             }
 
         case .hostStateSync:
             guard authenticated,
                   let sync = try? JSONDecoder().decode(HostStateSync.self, from: body) else { return }
-            receivedHostState = true
-            hostAllowsInput = sync.allowInputControl
-            DispatchQueue.main.async {
-                self.hostState = sync
-                self.activePrivacyMode = sync.privacyMode
-                self.activeHostMute = sync.hostMuteEnabled
-            }
-            if !sync.micPassthrough || !sync.virtualMicReady {
-                failMicrophone("电脑端麦克风穿透或虚拟音频设备已停用")
-            }
+            applyHostStateSync(sync)
 
         case .clipboardSync:
             if authenticated, autoClipboardSync,
@@ -1681,109 +1790,38 @@ final class LumaStreamSession: ObservableObject {
             }
 
         case .fileListResp:
-            if let resp = try? JSONDecoder().decode(FileListRespMsg.self, from: body),
-               resp.path == requestedFileListPath {
-                DispatchQueue.main.async {
-                    self.isLoadingFileList = false
-                    self.remoteFileEntries = resp.entries
-                    if let err = resp.error { self.fileTransferStatus = err }
-                }
+            if let resp = try? JSONDecoder().decode(FileListRespMsg.self, from: body) {
+                handleFileListResponse(resp)
             }
 
         case .fileChunk:
-            if let ch = try? JSONDecoder().decode(FileChunkMsg.self, from: body),
-               let file = incomingFile, file.id == ch.transferId {
-                do {
-                    try file.append(ch)
-                    let size = ByteCountFormatter.string(fromByteCount: Int64(clamping: file.byteCount), countStyle: .file)
-                    updateFileTransfer("正在接收「\(file.entry.name)」 · \(size)")
-                } catch {
-                    cancelFileOnHost(ch.transferId)
-                    incomingFile = nil
-                    updateFileTransfer("下载失败：\(error.localizedDescription)")
-                    startNextQueuedDownloadIfNeeded()
-                }
+            if let ch = try? JSONDecoder().decode(FileChunkMsg.self, from: body) {
+                handleFileChunk(ch)
             }
 
         case .fileComplete:
             if let done = try? JSONDecoder().decode(FileCompleteMsg.self, from: body) {
-                if let file = incomingFile, file.id == done.transferId {
-                    incomingFile = nil
-                    if done.ok {
-                        do {
-                            try file.publish(done)
-                            let rec = FileTransferRecord(name: file.entry.name, sizeBytes: done.totalSize, direction: .received, timestamp: Date())
-                            DispatchQueue.main.async { self.recentFileTransfers.insert(rec, at: 0) }
-                            updateFileTransfer("已校验并保存「\(file.entry.name)」到“文件” App")
-                        } catch {
-                            updateFileTransfer("下载失败：\(error.localizedDescription)")
-                        }
-                    } else {
-                        updateFileTransfer(done.error ?? "文件下载失败")
-                    }
-                    startNextQueuedDownloadIfNeeded()
-                } else if let file = outgoingFile, file.id == done.transferId {
-                    outgoingFile = nil
-                    if done.ok, let expected = file.expectedHash, done.totalSize == file.totalSize,
-                       expected.caseInsensitiveCompare(done.sha256Hex) == .orderedSame {
-                        let rec = FileTransferRecord(name: file.name, sizeBytes: file.totalSize, direction: .sent, timestamp: Date())
-                        DispatchQueue.main.async { self.recentFileTransfers.insert(rec, at: 0) }
-                        updateFileTransfer("已校验并上传「\(file.name)」")
-                    } else {
-                        updateFileTransfer(done.error ?? "上传大小或 SHA-256 校验失败")
-                    }
-                    startNextQueuedDownloadIfNeeded()
-                }
+                handleFileComplete(done)
             }
 
         case .appListResp:
             if let resp = try? JSONDecoder().decode(AppListResp.self, from: body) {
-                DispatchQueue.main.async {
-                    self.quickApps = resp.apps
-                }
+                handleAppListResponse(resp)
             }
 
         case .terminalStatus:
-            expireRemoteTerminalIfNeeded(now: CACurrentMediaTime())
-            if let status = try? JSONDecoder().decode(TerminalStatusMsg.self, from: body),
-               remoteTerminal?.id == status.termId {
-                if let phase = remoteTerminal?.apply(status) {
-                    DispatchQueue.main.async {
-                        self.terminalStatus = phase
-                        self.terminalNotice = nil
-                    }
-                } else if status.state == .busy, remoteTerminal?.status.acceptsInput == true {
-                    DispatchQueue.main.async { self.terminalNotice = status.message }
-                }
+            if let status = try? JSONDecoder().decode(TerminalStatusMsg.self, from: body) {
+                handleTerminalStatus(status)
             }
 
         case .terminalData:
-            expireRemoteTerminalIfNeeded(now: CACurrentMediaTime())
-            if let td = try? JSONDecoder().decode(TerminalDataMsg.self, from: body),
-               td.termId == remoteTerminal?.id,
-               remoteTerminal?.status.acceptsOutput == true,
-               let raw = Data(base64Encoded: td.dataB64) {
-                let legacyReady = remoteTerminal?.receivedOutput()
-                let str = String(decoding: raw, as: UTF8.self)
-                let clean = Self.stripAnsiSequences(str)
-                DispatchQueue.main.async {
-                    if let legacyReady { self.terminalStatus = legacyReady }
-                    if self.terminalOutput.count > 48_000 {
-                        self.terminalOutput = String(self.terminalOutput.suffix(32_000))
-                    }
-                    self.terminalOutput.append(clean)
-                }
+            if let td = try? JSONDecoder().decode(TerminalDataMsg.self, from: body) {
+                handleTerminalData(td)
             }
 
         case .micUplinkStatus:
-            if let status = try? JSONDecoder().decode(MicUplinkStatus.self, from: body),
-               let state = micProgress?.receiver(status, at: CACurrentMediaTime()),
-               let request = activeMicRequest {
-                if case .failed(let reason) = state {
-                    failMicrophone(reason)
-                } else {
-                    publishMicrophone(state, request: request)
-                }
+            if let status = try? JSONDecoder().decode(MicUplinkStatus.self, from: body) {
+                handleMicUplinkStatus(status)
             }
 
         case .hostNotice:
@@ -2273,6 +2311,9 @@ final class LumaStreamSession: ObservableObject {
     func selectCaptureWindow(_ hwnd: UInt64?) {
         netQueue.async { [weak self] in
             guard let self = self, self.authenticated else { return }
+            if self.groupRTC != nil {
+                DispatchQueue.main.async { self.activeCaptureWindow = hwnd }
+            }
             self.sendControlMessage(.selectCaptureWindow, body: SelectCaptureWindow(hwnd: hwnd))
             self.flushArqOnNetQueue()
         }
@@ -2330,7 +2371,11 @@ final class LumaStreamSession: ObservableObject {
                     if let text = text {
                         self.sendControlMessage(.clipboardSync, body: ClipboardSyncMsg(text: text))
                     } else if let png = png {
-                        self.sendControlMessage(.imageClipboardSync, body: ImageClipboardSyncMsg(pngB64: png.base64EncodedString()))
+                        if self.groupRTC != nil {
+                            self.sendGroupClipboardImage(png)
+                        } else {
+                            self.sendControlMessage(.imageClipboardSync, body: ImageClipboardSyncMsg(pngB64: png.base64EncodedString()))
+                        }
                     }
                     self.flushArqOnNetQueue()
                 }
@@ -2444,7 +2489,13 @@ func setMicUplinkEnabled(_ enabled: Bool) {
             data: chunk
         )
         micFrameId &+= 1
-        if progress.supportsReceipt {
+        if let groupRTC {
+            groupRTC.send([
+                "type": "mic_audio",
+                "generation": progress.generation,
+                "packet_b64": packet.encode().base64EncodedString()
+            ], control: true)
+        } else if progress.supportsReceipt {
             var frame = Data()
             frame.appendLE(progress.generation)
             frame.append(packet.encode())
@@ -2465,6 +2516,10 @@ func setMicUplinkEnabled(_ enabled: Bool) {
         let progress = micProgress
         micProgress = nil
         guard authenticated, !userRequestedDisconnect, let progress, progress.supportsReceipt else { return }
+        if let groupRTC {
+            groupRTC.send(["type": "mic_stop", "generation": progress.generation], control: true)
+            return
+        }
         sendControlMessage(.micUplinkStop, body: MicUplinkStop(generation: progress.generation))
         flushControlArq(now: CFAbsoluteTimeGetCurrent())
     }
@@ -2564,8 +2619,8 @@ func setMicUplinkEnabled(_ enabled: Bool) {
     func requestFileList(path: String) {
         netQueue.async { [weak self] in
             guard let self = self else { return }
-            guard self.authenticated,
-                  let payload = try? encodeControlPayload(.fileListReq, body: FileListReqMsg(path: path)) else {
+            let req = FileListReqMsg(path: path)
+            guard self.authenticated else {
                 self.updateFileTransfer("连接电脑后才能读取目录")
                 return
             }
@@ -2573,6 +2628,14 @@ func setMicUplinkEnabled(_ enabled: Bool) {
             DispatchQueue.main.async {
                 self.isLoadingFileList = true
                 self.remoteFileEntries = []
+            }
+            if self.groupRTC != nil {
+                self.sendGroupTypedControl("file_list_req", body: req)
+                return
+            }
+            guard let payload = try? encodeControlPayload(.fileListReq, body: req) else {
+                self.updateFileTransfer("连接电脑后才能读取目录")
+                return
             }
             self.arqFile.queueMessage(payload)
             self.flushArqOnNetQueue()
@@ -2684,7 +2747,12 @@ func setMicUplinkEnabled(_ enabled: Bool) {
                     transferId: file.id, fileName: file.name, targetDir: targetDir,
                     totalSize: file.totalSize, offset: 0
                 )
-                self.arqFile.queueMessage(try encodeControlPayload(.fileUploadInit, body: initMsg))
+                if self.groupRTC != nil {
+                    self.groupUploadInFlight = 0
+                    self.sendGroupTypedControl("file_upload_init", body: initMsg)
+                } else {
+                    self.arqFile.queueMessage(try encodeControlPayload(.fileUploadInit, body: initMsg))
+                }
                 self.outgoingFile = file
                 self.updateFileTransfer("正在上传「\(file.name)」")
             } catch {
@@ -2713,6 +2781,9 @@ func setMicUplinkEnabled(_ enabled: Bool) {
             } else if let file = self.outgoingFile, file.expectedHash == nil {
                 file.paused.toggle()
                 self.updateFileTransfer(file.paused ? "已暂停「\(file.name)」" : "继续上传「\(file.name)」")
+                if !file.paused && self.groupRTC != nil {
+                    self.pumpGroupUpload()
+                }
             }
             self.flushArqOnNetQueue()
         }
@@ -2765,13 +2836,19 @@ func setMicUplinkEnabled(_ enabled: Bool) {
     private func queueDownload(_ file: IncomingFileTransfer) throws {
         let id = UUID().uuidString
         let req = FileDownloadReqMsg(transferId: id, remotePath: file.entry.path, offset: file.byteCount)
-        arqFile.queueMessage(try encodeControlPayload(.fileDownloadReq, body: req))
+        if groupRTC != nil {
+            sendGroupTypedControl("file_download_req", body: req)
+        } else {
+            arqFile.queueMessage(try encodeControlPayload(.fileDownloadReq, body: req))
+        }
         file.id = id
     }
 
     private func cancelFileOnHost(_ id: String) {
         let cancel = FileCompleteMsg(transferId: id, totalSize: 0, sha256Hex: "", ok: false, error: nil)
-        if let payload = try? encodeControlPayload(.fileComplete, body: cancel) {
+        if groupRTC != nil {
+            sendGroupTypedControl("file_complete", body: cancel)
+        } else if let payload = try? encodeControlPayload(.fileComplete, body: cancel) {
             arqFile.queueMessage(payload)
         }
     }
@@ -2797,8 +2874,33 @@ func setMicUplinkEnabled(_ enabled: Bool) {
         }
     }
 
+    private func pumpGroupUpload() {
+        guard groupRTC != nil, let file = outgoingFile, !file.paused, file.expectedHash == nil else { return }
+        do {
+            while groupUploadInFlight < 4 {
+                if let chunk = try file.nextChunk() {
+                    groupUploadInFlight += 1
+                    sendGroupTypedControl("file_chunk", body: chunk)
+                    let size = ByteCountFormatter.string(fromByteCount: Int64(clamping: file.byteCount), countStyle: .file)
+                    updateFileTransfer("正在发送「\(file.name)」 · \(size)")
+                } else {
+                    let done = try file.completion()
+                    sendGroupTypedControl("file_complete", body: done)
+                    updateFileTransfer("正在等待电脑校验「\(file.name)」")
+                    break
+                }
+            }
+        } catch {
+            cancelFileOnHost(file.id)
+            outgoingFile = nil
+            groupUploadInFlight = 0
+            updateFileTransfer("上传失败：\(error.localizedDescription)")
+            netQueue.async { [weak self] in self?.startNextQueuedDownloadIfNeeded() }
+        }
+    }
+
     private func pumpUpload() {
-        guard !arqFile.hasPendingMessages, let file = outgoingFile,
+        guard groupRTC == nil, !arqFile.hasPendingMessages, let file = outgoingFile,
               !file.paused, file.expectedHash == nil else { return }
         do {
             if let chunk = try file.nextChunk() {
@@ -2826,13 +2928,17 @@ func setMicUplinkEnabled(_ enabled: Bool) {
                 self.sendTerminalClose(current.id)
             }
             let req = TerminalOpenMsg(termId: termId, cols: cols, rows: rows, shell: "powershell")
+            self.remoteTerminal = RemoteTerminalProgress(id: termId, supportsStatus: self.supportsTerminalStatus, startedAt: CACurrentMediaTime())
+            DispatchQueue.main.async {
+                self.terminalOutput = ""
+                self.terminalStatus = .opening
+                self.terminalNotice = nil
+            }
+            if self.groupRTC != nil {
+                self.sendGroupTypedControl("terminal_open", body: req)
+                return
+            }
             if let p = try? encodeControlPayload(.terminalOpen, body: req) {
-                self.remoteTerminal = RemoteTerminalProgress(id: termId, supportsStatus: self.supportsTerminalStatus, startedAt: CACurrentMediaTime())
-                DispatchQueue.main.async {
-                    self.terminalOutput = ""
-                    self.terminalStatus = .opening
-                    self.terminalNotice = nil
-                }
                 self.arqTerminal.queueMessage(p)
                 self.flushArqOnNetQueue()
             }
@@ -2848,6 +2954,10 @@ func setMicUplinkEnabled(_ enabled: Bool) {
                 return
             }
             let msg = TerminalDataMsg(termId: termId, dataB64: Data(text.utf8).base64EncodedString())
+            if self.groupRTC != nil {
+                self.sendGroupTypedControl("terminal_data", body: msg)
+                return
+            }
             if let p = try? encodeControlPayload(.terminalData, body: msg) {
                 self.arqTerminal.queueMessage(p)
                 self.flushArqOnNetQueue()
@@ -2879,6 +2989,10 @@ func setMicUplinkEnabled(_ enabled: Bool) {
     }
 
     private func sendTerminalClose(_ termId: UInt32) {
+        if let groupRTC {
+            groupRTC.send(["type": "terminal_close", "term_id": termId], control: true)
+            return
+        }
         if let p = try? encodeControlPayload(.terminalClose, body: ["term_id": termId]) {
             arqTerminal.queueMessage(p)
             flushArqOnNetQueue()
@@ -2890,6 +3004,10 @@ func setMicUplinkEnabled(_ enabled: Bool) {
             guard let self, self.authenticated, !self.userRequestedDisconnect,
                   let terminal = self.remoteTerminal, terminal.id == termId, terminal.status.acceptsOutput else { return }
             let msg = TerminalResizeMsg(termId: termId, cols: cols, rows: rows)
+            if self.groupRTC != nil {
+                self.sendGroupTypedControl("terminal_resize", body: msg)
+                return
+            }
             if let p = try? encodeControlPayload(.terminalResize, body: msg) {
                 self.arqTerminal.queueMessage(p)
                 self.flushArqOnNetQueue()
@@ -2942,6 +3060,148 @@ func setMicUplinkEnabled(_ enabled: Bool) {
         }
     }
 
+    private func sendGroupTypedControl<T: Encodable>(_ typeName: String, body: T) {
+        guard let groupRTC,
+              let data = try? JSONEncoder().encode(body),
+              var dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
+        dict["type"] = typeName
+        groupRTC.send(dict, control: true)
+    }
+
+    private func sendGroupClipboardImage(_ png: Data) {
+        guard let groupRTC, !png.isEmpty, png.count <= GroupImageClipboardAssembler.maxTotalBytes else { return }
+        let chunkSize = GroupImageClipboardAssembler.chunkSize
+        let total = (png.count + chunkSize - 1) / chunkSize
+        let id = UUID().uuidString
+        for index in 0..<total {
+            let start = index * chunkSize
+            let end = min(start + chunkSize, png.count)
+            let chunk = png.subdata(in: start..<end)
+            groupRTC.send([
+                "type": "image_clipboard",
+                "id": id,
+                "index": index,
+                "total": total,
+                "data_b64": chunk.base64EncodedString()
+            ], control: true)
+        }
+    }
+
+    private func applyHostStateSync(_ sync: HostStateSync) {
+        receivedHostState = true
+        hostAllowsInput = sync.allowInputControl
+        DispatchQueue.main.async {
+            self.hostState = sync
+            self.activePrivacyMode = sync.privacyMode
+            self.activeHostMute = sync.hostMuteEnabled
+        }
+        if !sync.micPassthrough || !sync.virtualMicReady {
+            failMicrophone("电脑端麦克风穿透或虚拟音频设备已停用")
+        }
+    }
+
+    private func handleThumbnailResponse(_ thumb: ThumbnailResponseMsg) {
+        DispatchQueue.main.async { self.latestThumbnailB64 = thumb.jpegB64 }
+    }
+
+    private func handleAppListResponse(_ resp: AppListResp) {
+        DispatchQueue.main.async { self.quickApps = resp.apps }
+    }
+
+    private func handleFileListResponse(_ resp: FileListRespMsg) {
+        guard resp.path == requestedFileListPath else { return }
+        DispatchQueue.main.async {
+            self.isLoadingFileList = false
+            self.remoteFileEntries = resp.entries
+            if let err = resp.error { self.fileTransferStatus = err }
+        }
+    }
+
+    private func handleFileChunk(_ ch: FileChunkMsg) {
+        guard let file = incomingFile, file.id == ch.transferId else { return }
+        do {
+            try file.append(ch)
+            let size = ByteCountFormatter.string(fromByteCount: Int64(clamping: file.byteCount), countStyle: .file)
+            updateFileTransfer("正在接收「\(file.entry.name)」 · \(size)")
+        } catch {
+            cancelFileOnHost(ch.transferId)
+            incomingFile = nil
+            updateFileTransfer("下载失败：\(error.localizedDescription)")
+            startNextQueuedDownloadIfNeeded()
+        }
+    }
+
+    private func handleFileComplete(_ done: FileCompleteMsg) {
+        if let file = incomingFile, file.id == done.transferId {
+            incomingFile = nil
+            if done.ok {
+                do {
+                    try file.publish(done)
+                    let rec = FileTransferRecord(name: file.entry.name, sizeBytes: done.totalSize, direction: .received, timestamp: Date())
+                    DispatchQueue.main.async { self.recentFileTransfers.insert(rec, at: 0) }
+                    updateFileTransfer("已校验并保存「\(file.entry.name)」到“文件” App")
+                } catch {
+                    updateFileTransfer("下载失败：\(error.localizedDescription)")
+                }
+            } else {
+                updateFileTransfer(done.error ?? "文件下载失败")
+            }
+            startNextQueuedDownloadIfNeeded()
+        } else if let file = outgoingFile, file.id == done.transferId {
+            outgoingFile = nil
+            groupUploadInFlight = 0
+            if done.ok, let expected = file.expectedHash, done.totalSize == file.totalSize,
+               expected.caseInsensitiveCompare(done.sha256Hex) == .orderedSame {
+                let rec = FileTransferRecord(name: file.name, sizeBytes: file.totalSize, direction: .sent, timestamp: Date())
+                DispatchQueue.main.async { self.recentFileTransfers.insert(rec, at: 0) }
+                updateFileTransfer("已校验并上传「\(file.name)」")
+            } else {
+                updateFileTransfer(done.error ?? "上传大小或 SHA-256 校验失败")
+            }
+            startNextQueuedDownloadIfNeeded()
+        }
+    }
+
+    private func handleTerminalStatus(_ status: TerminalStatusMsg) {
+        expireRemoteTerminalIfNeeded(now: CACurrentMediaTime())
+        guard remoteTerminal?.id == status.termId else { return }
+        if let phase = remoteTerminal?.apply(status) {
+            DispatchQueue.main.async {
+                self.terminalStatus = phase
+                self.terminalNotice = nil
+            }
+        } else if status.state == .busy, remoteTerminal?.status.acceptsInput == true {
+            DispatchQueue.main.async { self.terminalNotice = status.message }
+        }
+    }
+
+    private func handleTerminalData(_ td: TerminalDataMsg) {
+        expireRemoteTerminalIfNeeded(now: CACurrentMediaTime())
+        guard td.termId == remoteTerminal?.id,
+              remoteTerminal?.status.acceptsOutput == true,
+              let raw = Data(base64Encoded: td.dataB64) else { return }
+        let legacyReady = remoteTerminal?.receivedOutput()
+        let str = String(decoding: raw, as: UTF8.self)
+        let clean = Self.stripAnsiSequences(str)
+        DispatchQueue.main.async {
+            if let legacyReady { self.terminalStatus = legacyReady }
+            if self.terminalOutput.count > 48_000 {
+                self.terminalOutput = String(self.terminalOutput.suffix(32_000))
+            }
+            self.terminalOutput.append(clean)
+        }
+    }
+
+    private func handleMicUplinkStatus(_ status: MicUplinkStatus) {
+        guard let state = micProgress?.receiver(status, at: CACurrentMediaTime()),
+              let request = activeMicRequest else { return }
+        if case .failed(let reason) = state {
+            failMicrophone(reason)
+        } else {
+            publishMicrophone(state, request: request)
+        }
+    }
+
     private func sendGroupQuality() {
         guard let request = targetStreamReq else { return }
         groupRTC?.send(["type": "quality", "bitrate_kbps": request.bitrateKbps,
@@ -2979,9 +3239,19 @@ func setMicUplinkEnabled(_ enabled: Bool) {
                     groupRTC.send(["type": "privacy", "mode": privacy.mode], control: true)
                 }
             case .powerAction:
-                if let power = body as? PowerActionMsg, power.action == "lock" {
-                    groupRTC.send(["type": "lock"], control: true)
+                if let power = body as? PowerActionMsg {
+                    groupRTC.send(["type": "power_action", "action": power.action], control: true)
                 }
+            case .gameModeImeSwitch:
+                groupRTC.send(["type": "game_ime_english"], control: true)
+            case .appListReq:
+                groupRTC.send(["type": "app_list_req"], control: true)
+            case .launchAppReq:
+                if let req = body as? LaunchAppReq {
+                    sendGroupTypedControl("launch_app_req", body: req)
+                }
+            case .thumbnailRequest:
+                groupRTC.send(["type": "thumbnail_req"], control: true)
             case .clipboardSync:
                 if let clipboard = body as? ClipboardSyncMsg {
                     groupRTC.send(["type": "set_clipboard", "text": clipboard.text], control: true)
@@ -2995,7 +3265,7 @@ func setMicUplinkEnabled(_ enabled: Bool) {
     }
 
     private func flushArqOnNetQueue() {
-        guard closeAttempt == nil, cipher != nil, (udpConn != nil || turnConn != nil) else { return }
+        guard groupRTC == nil, closeAttempt == nil, cipher != nil, (udpConn != nil || turnConn != nil) else { return }
         pumpUpload()
         let now = CFAbsoluteTimeGetCurrent()
         flushControlArq(now: now)

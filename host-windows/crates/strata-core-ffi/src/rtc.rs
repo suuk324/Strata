@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
@@ -70,6 +70,7 @@ struct Session {
     deadline: Option<Instant>,
     stun: Option<StunProbe>,
     relay: Option<turn::Relay>,
+    control_queue: VecDeque<Vec<u8>>,
     stats: std::collections::HashMap<strata_core::rtc::Mid, (u64, Instant)>,
 }
 
@@ -93,6 +94,7 @@ impl Session {
             deadline: Some(Instant::now() + Duration::from_secs(20)),
             stun: None,
             relay: None,
+            control_queue: VecDeque::new(),
             stats: Default::default(),
         }
     }
@@ -259,6 +261,7 @@ impl Session {
                 )?;
             }
         }
+        self.flush_control_queue()?;
         self.peer.timeout(Instant::now())?;
         for _ in 0..256 {
             match self.peer.poll()? {
@@ -432,9 +435,29 @@ impl Session {
         Ok(())
     }
 
+    fn flush_control_queue(&mut self) -> Result<()> {
+        let Some(channel) = self.control else {
+            return Ok(());
+        };
+        while let Some(front) = self.control_queue.front() {
+            if self.peer.write_channel(channel, false, front)? {
+                self.control_queue.pop_front();
+            } else {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn send(&mut self, control: bool, bytes: &[u8]) -> Result<()> {
         let channel = if control { self.control } else { self.input };
         let channel = channel.context("data channel not open")?;
+        if control {
+            ensure!(self.control_queue.len() < 512, "data channel buffer full");
+            self.control_queue.push_back(bytes.to_vec());
+            self.flush_control_queue()?;
+            return Ok(());
+        }
         ensure!(
             self.peer.write_channel(channel, false, bytes)?,
             "data channel buffer full"

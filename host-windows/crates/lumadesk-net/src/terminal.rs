@@ -424,12 +424,12 @@ impl Drop for RemoteTerminalSession {
     }
 }
 
-pub(crate) enum TerminalCommand {
+pub enum TerminalCommand {
     Write(Vec<u8>),
     Resize(u16, u16),
 }
 
-pub(crate) enum TerminalEvent {
+pub enum TerminalEvent {
     Ready,
     Failed,
     Output(Vec<u8>),
@@ -442,7 +442,7 @@ struct TerminalCancellation {
     process: Mutex<Option<Arc<TerminalProcess>>>,
 }
 
-pub(crate) struct TerminalWorker {
+pub struct TerminalWorker {
     pub epoch: u64,
     commands: mpsc::SyncSender<TerminalCommand>,
     cancellation: Arc<TerminalCancellation>,

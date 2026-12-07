@@ -203,16 +203,86 @@ struct PendingSession {
     created_at: Instant,
 }
 
-enum OutboundClipboard {
+pub enum OutboundClipboard {
     Text(String),
     ImagePng(Vec<u8>),
 }
 
-fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update(data);
     h.finalize().into()
+}
+
+pub fn spawn_clipboard_watcher(
+    stop: Arc<AtomicBool>,
+    store: HostStateStore,
+    last_remote_clip: Arc<Mutex<String>>,
+    last_remote_img_hash: Arc<Mutex<[u8; 32]>>,
+    on_change: impl Fn(OutboundClipboard) + Send + 'static,
+) {
+    tokio::spawn(async move {
+        let mut last_seq = clipboard_sequence_number();
+        let mut last_local_text = if store.state().settings.allow_clipboard {
+            get_clipboard_text()
+        } else {
+            None
+        };
+        let mut last_local_img_hash: Option<[u8; 32]> =
+            if store.state().settings.allow_clipboard {
+                get_clipboard_image_png(MAX_CLIPBOARD_IMAGE_BYTES).map(|b| sha256_bytes(&b))
+            } else {
+                None
+            };
+        while !stop.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            if !store.state().settings.allow_clipboard {
+                last_local_text = None;
+                last_local_img_hash = None;
+                last_seq = clipboard_sequence_number();
+                continue;
+            }
+            let seq = clipboard_sequence_number();
+            if seq == last_seq {
+                continue;
+            }
+            last_seq = seq;
+
+            let cur_img = get_clipboard_image_png(MAX_CLIPBOARD_IMAGE_BYTES);
+            let cur_text = get_clipboard_text();
+
+            let img_sent = if let Some(png) = cur_img {
+                let h = sha256_bytes(&png);
+                let is_echo = *last_remote_img_hash.lock().unwrap() == h;
+                let changed = last_local_img_hash != Some(h) || cur_text.as_deref().unwrap_or("").is_empty();
+                last_local_img_hash = Some(h);
+                if !is_echo && changed {
+                    on_change(OutboundClipboard::ImagePng(png));
+                    true
+                } else {
+                    false
+                }
+            } else {
+                last_local_img_hash = None;
+                false
+            };
+
+            if !img_sent {
+                if let Some(cur) = cur_text {
+                    let is_echo = *last_remote_clip.lock().unwrap() == cur;
+                    if !cur.is_empty() && !is_echo {
+                        last_remote_clip.lock().unwrap().clear();
+                        on_change(OutboundClipboard::Text(cur.clone()));
+                    }
+                    last_local_text = Some(cur);
+                } else {
+                    last_local_text = None;
+                }
+            }
+            let _ = &last_local_text;
+        }
+    });
 }
 
 #[derive(Clone, Copy)]
@@ -279,7 +349,7 @@ struct ActiveSession {
     network_feedback: Mutex<Option<NetworkFeedback>>,
     cursor_seq: AtomicU32,
     last_rx_unix_ms: AtomicU64,
-    microphone: Mutex<MicrophoneUplink>,
+    microphone: Mutex<MicUplinkController>,
     input_idle_released: AtomicBool,
     input_tx: mpsc::Sender<InputTaskCmd>,
     input_worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -305,17 +375,22 @@ impl ActiveSession {
     }
 }
 
+pub enum MicUplinkReport {
+    Status(MicUplinkStatus),
+    LegacyNotice { code: String, message: String },
+}
+
 #[derive(Default)]
-struct MicrophoneUplink {
+pub struct MicUplinkController {
     generation: u32,
     stopped: bool,
     reported: Option<MicReceiverState>,
     last_legacy_notice: Option<Instant>,
-    renderer: Option<MicRenderer>,
+    pub renderer: Option<MicRenderer>,
 }
 
-impl MicrophoneUplink {
-    fn accept_generation(&mut self, generation: u32) -> bool {
+impl MicUplinkController {
+    pub fn accept_generation(&mut self, generation: u32) -> bool {
         if generation < self.generation {
             return false;
         }
@@ -328,7 +403,7 @@ impl MicrophoneUplink {
         !self.stopped
     }
 
-    fn stop_generation(&mut self, generation: u32) {
+    pub fn stop_generation(&mut self, generation: u32) {
         if generation >= self.generation {
             self.renderer.take();
             self.generation = generation;
@@ -336,20 +411,32 @@ impl MicrophoneUplink {
         }
     }
 
-    fn report(&mut self, sess: &ActiveSession, state: MicReceiverState, message: Option<String>) {
-        let frame = if self.generation != 0 {
+    pub fn disable_if_active(&mut self) -> Option<MicUplinkReport> {
+        if self.renderer.take().is_some() {
+            self.stopped = self.generation != 0;
+            return self.build_report(
+                MicReceiverState::Disabled,
+                Some("电脑端已关闭麦克风穿透".into()),
+            );
+        }
+        None
+    }
+
+    pub fn build_report(&mut self, state: MicReceiverState, message: Option<String>) -> Option<MicUplinkReport> {
+        if self.generation != 0 {
             if self.reported == Some(state) {
-                return;
+                return None;
             }
             self.reported = Some(state);
-            encode_control_payload(
-                ControlMsgType::MicUplinkStatus,
-                &MicUplinkStatus { generation: self.generation, state, message },
-            )
+            Some(MicUplinkReport::Status(MicUplinkStatus {
+                generation: self.generation,
+                state,
+                message,
+            }))
         } else {
-            let Some(message) = message else { return };
+            let message = message?;
             if self.last_legacy_notice.is_some_and(|last| last.elapsed() < Duration::from_secs(10)) {
-                return;
+                return None;
             }
             self.last_legacy_notice = Some(Instant::now());
             let code = match state {
@@ -357,14 +444,100 @@ impl MicrophoneUplink {
                 MicReceiverState::NoDevice => "ERR_MIC_NO_DRIVER",
                 _ => "ERR_MIC_UNAVAILABLE",
             };
-            encode_control_payload(
-                ControlMsgType::HostNotice,
-                &lumadesk_proto::control::HostNoticeMsg { code: code.into(), message },
-            )
-        };
-        if let Ok(frame) = frame {
-            sess.arq_control.lock().unwrap().queue_message(&frame);
+            Some(MicUplinkReport::LegacyNotice {
+                code: code.to_string(),
+                message,
+            })
         }
+    }
+
+    pub fn process_packet(
+        &mut self,
+        settings: &crate::state::HostSettings,
+        generation: u32,
+        bytes: &[u8],
+    ) -> Option<MicUplinkReport> {
+        if bytes.len() > 1400 {
+            return None;
+        }
+        let packet = AudioPacket::decode(bytes).ok()?;
+        if !self.accept_generation(generation) {
+            return None;
+        }
+        if !settings.mic_passthrough {
+            self.renderer.take();
+            self.stopped = generation != 0;
+            return self.build_report(
+                MicReceiverState::Disabled,
+                Some("电脑端未开启麦克风语音穿透".into()),
+            );
+        }
+        if self.renderer.is_none() {
+            let probe = probe_virtual_mic_status(Some(&settings.mic_target_device_id));
+            let (Some(render_id), Some(render_name)) = (probe.render_device_id, probe.render_device_name) else {
+                self.stopped = generation != 0;
+                return self.build_report(
+                    MicReceiverState::NoDevice,
+                    Some("电脑端未检测到可用的虚拟麦克风设备".into()),
+                );
+            };
+            match MicRenderer::start(
+                render_id,
+                render_name,
+                probe.capture_device_id,
+                settings.mic_auto_default && probe.using_virtual_cable,
+            ) {
+                Ok(renderer) => self.renderer = Some(renderer),
+                Err(error) => {
+                    warn!("Failed to start virtual mic renderer: {error:#}");
+                    self.stopped = generation != 0;
+                    return self.build_report(
+                        MicReceiverState::Unavailable,
+                        Some("电脑端虚拟麦克风启动失败".into()),
+                    );
+                }
+            }
+        }
+        if self
+            .renderer
+            .as_ref()
+            .is_some_and(|renderer| renderer.push_packet(&packet) && renderer.is_ready())
+        {
+            return self.build_report(MicReceiverState::Receiving, None);
+        }
+        None
+    }
+
+    pub fn poll_state(&mut self) -> Option<MicUplinkReport> {
+        if self.renderer.as_ref().is_some_and(MicRenderer::has_exited) {
+            self.renderer.take();
+            self.stopped = self.generation != 0;
+            return self.build_report(
+                MicReceiverState::Unavailable,
+                Some("电脑端虚拟麦克风已停止，请检查音频设备".into()),
+            );
+        } else if self
+            .renderer
+            .as_ref()
+            .is_some_and(|renderer| renderer.idle_duration() > Duration::from_secs(3))
+        {
+            self.renderer.take();
+            return self.build_report(MicReceiverState::Paused, None);
+        }
+        None
+    }
+}
+
+fn send_mic_report(sess: &ActiveSession, report: MicUplinkReport) {
+    let frame = match report {
+        MicUplinkReport::Status(status) => encode_control_payload(ControlMsgType::MicUplinkStatus, &status),
+        MicUplinkReport::LegacyNotice { code, message } => encode_control_payload(
+            ControlMsgType::HostNotice,
+            &lumadesk_proto::control::HostNoticeMsg { code, message },
+        ),
+    };
+    if let Ok(frame) = frame {
+        sess.arq_control.lock().unwrap().queue_message(&frame);
     }
 }
 
@@ -524,6 +697,18 @@ impl HostServer {
             udp_socket_ref: Arc::new(Mutex::new(None)),
             webrtc_packets: Mutex::new(None),
         }
+    }
+
+    pub fn try_acquire_terminal_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.terminal_slots.clone().try_acquire_owned().ok()
+    }
+
+    pub fn current_capabilities(&self) -> HostCapabilities {
+        self.host_capabilities(&self.store.settings())
+    }
+
+    pub fn build_host_state_sync(&self) -> HostStateSync {
+        build_host_state_sync_from_store(&self.store)
     }
 
     pub fn attach_webrtc_transport(&self) -> mpsc::Receiver<WebRtcDatagram> {
@@ -862,10 +1047,8 @@ impl HostServer {
                     if let Some(sess) = active_session.as_ref() {
                         self.reap_terminals(sess);
                         if !self.store.settings().mic_passthrough {
-                            let mut microphone = sess.microphone.lock().unwrap();
-                            if microphone.renderer.take().is_some() {
-                                microphone.report(sess, MicReceiverState::Disabled, Some("电脑端已关闭麦克风穿透".into()));
-                                microphone.stopped = microphone.generation != 0;
+                            if let Some(report) = sess.microphone.lock().unwrap().disable_if_active() {
+                                send_mic_report(sess, report);
                             }
                         }
                         if let Some(error) = failure {
@@ -987,16 +1170,8 @@ impl HostServer {
                             warn!("Session {} idle >3s, releasing held input keys safely", sess.session_id);
                             sess.input_idle_released.store(true, Ordering::Relaxed);
                         }
-                        {
-                            let mut microphone = sess.microphone.lock().unwrap();
-                            if microphone.renderer.as_ref().is_some_and(MicRenderer::has_exited) {
-                                microphone.renderer.take();
-                                microphone.report(sess, MicReceiverState::Unavailable, Some("电脑端虚拟麦克风已停止，请检查音频设备".into()));
-                                microphone.stopped = microphone.generation != 0;
-                            } else if microphone.renderer.as_ref().is_some_and(|renderer| renderer.idle_duration() > Duration::from_secs(3)) {
-                                microphone.renderer.take();
-                                microphone.report(sess, MicReceiverState::Paused, None);
-                            }
+                        if let Some(report) = sess.microphone.lock().unwrap().poll_state() {
+                            send_mic_report(sess, report);
                         }
                         if idle_ms > 20_000 {
                             warn!("Session {} timed out after {}ms without UDP packets", sess.session_id, idle_ms);
@@ -1577,76 +1752,15 @@ impl HostServer {
         let clip_stop = Arc::new(AtomicBool::new(false));
         let last_remote_clip = Arc::new(Mutex::new(String::new()));
         let last_remote_img_hash = Arc::new(Mutex::new([0u8; 32]));
-        {
-            let stop_c = clip_stop.clone();
-            let last_rc = last_remote_clip.clone();
-            let last_img_rc = last_remote_img_hash.clone();
-            let clip_store = self.store.clone();
-            tokio::spawn(async move {
-                let mut last_seq = clipboard_sequence_number();
-                let mut last_local_text = if clip_store.state().settings.allow_clipboard {
-                    get_clipboard_text()
-                } else {
-                    None
-                };
-                let mut last_local_img_hash: Option<[u8; 32]> =
-                    if clip_store.state().settings.allow_clipboard {
-                        get_clipboard_image_png(MAX_CLIPBOARD_IMAGE_BYTES).map(|b| sha256_bytes(&b))
-                    } else {
-                        None
-                    };
-                while !stop_c.load(Ordering::Relaxed) {
-                    tokio::time::sleep(Duration::from_millis(450)).await;
-                    if !clip_store.state().settings.allow_clipboard {
-                        last_local_text = None;
-                        last_local_img_hash = None;
-                        last_seq = clipboard_sequence_number();
-                        continue;
-                    }
-                    let seq = clipboard_sequence_number();
-                    if seq == last_seq {
-                        continue;
-                    }
-                    last_seq = seq;
-
-                    // Clipboard sequence changed: inspect both image and text so stale text never shadows copied screenshots
-                    // and repeated copies of the same text still propagate cleanly.
-                    let cur_img = get_clipboard_image_png(MAX_CLIPBOARD_IMAGE_BYTES);
-                    let cur_text = get_clipboard_text();
-
-                    let img_sent = if let Some(png) = cur_img {
-                        let h = sha256_bytes(&png);
-                        let is_echo = *last_img_rc.lock().unwrap() == h;
-                        let changed = last_local_img_hash != Some(h) || cur_text.as_deref().unwrap_or("").is_empty();
-                        last_local_img_hash = Some(h);
-                        if !is_echo && changed {
-                            let _ = clip_tx.try_send((session_id, OutboundClipboard::ImagePng(png)));
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        last_local_img_hash = None;
-                        false
-                    };
-
-                    if !img_sent {
-                        if let Some(cur) = cur_text {
-                            let is_echo = *last_rc.lock().unwrap() == cur;
-                            if !cur.is_empty() && !is_echo {
-                                // Clear remote echo marker after genuine local copy so re-copying works
-                                last_rc.lock().unwrap().clear();
-                                let _ = clip_tx.try_send((session_id, OutboundClipboard::Text(cur.clone())));
-                            }
-                            last_local_text = Some(cur);
-                        } else {
-                            last_local_text = None;
-                        }
-                    }
-                    let _ = &last_local_text;
-                }
-            });
-        }
+        spawn_clipboard_watcher(
+            clip_stop.clone(),
+            self.store.clone(),
+            last_remote_clip.clone(),
+            last_remote_img_hash.clone(),
+            move |item| {
+                let _ = clip_tx.try_send((session_id, item));
+            },
+        );
 
         let session = Arc::new(ActiveSession {
             supports_host_state_sync: pend.supports_host_state_sync,
@@ -1674,7 +1788,7 @@ impl HostServer {
             network_feedback: Mutex::new(None),
             cursor_seq: AtomicU32::new(1),
             last_rx_unix_ms: AtomicU64::new(now_ms()),
-            microphone: Mutex::new(MicrophoneUplink::default()),
+            microphone: Mutex::new(MicUplinkController::default()),
             input_idle_released: AtomicBool::new(false),
             input_tx,
             input_worker: Mutex::new(None),
@@ -2028,47 +2142,9 @@ impl HostServer {
     }
 
     fn handle_microphone_packet(&self, sess: &ActiveSession, generation: u32, bytes: &[u8]) {
-        if bytes.len() > 1400 {
-            return;
-        }
-        let Ok(packet) = AudioPacket::decode(bytes) else { return };
         let settings = self.store.settings();
-        let mut microphone = sess.microphone.lock().unwrap();
-        if !microphone.accept_generation(generation) {
-            return;
-        }
-        if !settings.mic_passthrough {
-            microphone.renderer.take();
-            microphone.report(sess, MicReceiverState::Disabled, Some("电脑端未开启麦克风语音穿透".into()));
-            microphone.stopped = generation != 0;
-            return;
-        }
-        if microphone.renderer.is_none() {
-            let probe = probe_virtual_mic_status(Some(&settings.mic_target_device_id));
-            let (Some(render_id), Some(render_name)) = (probe.render_device_id, probe.render_device_name) else {
-                microphone.report(sess, MicReceiverState::NoDevice, Some("电脑端未检测到可用的虚拟麦克风设备".into()));
-                microphone.stopped = generation != 0;
-                return;
-            };
-            match MicRenderer::start(
-                render_id,
-                render_name,
-                probe.capture_device_id,
-                settings.mic_auto_default && probe.using_virtual_cable,
-            ) {
-                Ok(renderer) => microphone.renderer = Some(renderer),
-                Err(error) => {
-                    warn!("Failed to start virtual mic renderer: {error:#}");
-                    microphone.report(sess, MicReceiverState::Unavailable, Some("电脑端虚拟麦克风启动失败".into()));
-                    microphone.stopped = generation != 0;
-                    return;
-                }
-            }
-        }
-        if microphone.renderer.as_ref().is_some_and(|renderer| {
-            renderer.push_packet(&packet) && renderer.is_ready()
-        }) {
-            microphone.report(sess, MicReceiverState::Receiving, None);
+        if let Some(report) = sess.microphone.lock().unwrap().process_packet(&settings, generation, bytes) {
+            send_mic_report(sess, report);
         }
     }
 
@@ -2908,13 +2984,10 @@ fn queue_terminal_status(sess: &ActiveSession, term_id: u32, state: TerminalStat
     }
 }
 
-fn queue_host_state(sess: &ActiveSession, store: &HostStateStore) {
-    if !sess.supports_host_state_sync {
-        return;
-    }
+fn build_host_state_sync_from_store(store: &HostStateStore) -> HostStateSync {
     let settings = store.settings();
     let mic = probe_virtual_mic_status(Some(&settings.mic_target_device_id));
-    let state = HostStateSync {
+    HostStateSync {
         privacy_mode: settings.privacy_mode,
         host_mute_enabled: settings.host_mute_enabled,
         audio_enabled: settings.audio_enabled,
@@ -2922,7 +2995,14 @@ fn queue_host_state(sess: &ActiveSession, store: &HostStateStore) {
         mic_passthrough: settings.mic_passthrough,
         virtual_mic_ready: settings.mic_passthrough && mic.ready,
         virtual_mic_name: mic.capture_device_name.or(mic.render_device_name),
-    };
+    }
+}
+
+fn queue_host_state(sess: &ActiveSession, store: &HostStateStore) {
+    if !sess.supports_host_state_sync {
+        return;
+    }
+    let state = build_host_state_sync_from_store(store);
     if let Ok(payload) = encode_control_payload(ControlMsgType::HostStateSync, &state) {
         sess.arq_control.lock().unwrap().queue_message(&payload);
     }

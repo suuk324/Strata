@@ -964,3 +964,54 @@ extension Data {
         map { String(format: "%02x", $0) }.joined()
     }
 }
+
+struct GroupImageClipboardAssembler {
+    static let chunkSize = 96 * 1024
+    static let maxChunks = 64
+    static let maxTotalBytes = 4 * 1024 * 1024
+
+    private var transferId = ""
+    private var expectedTotal = 0
+    private var parts: [Data?] = []
+    private var receivedCount = 0
+    private var receivedBytes = 0
+
+    mutating func push(id: String, index: Int, total: Int, dataB64: String) -> Data? {
+        guard !id.isEmpty, total > 0, total <= Self.maxChunks, index >= 0, index < total,
+              let chunk = Data(base64Encoded: dataB64), chunk.count <= Self.chunkSize else {
+            return nil
+        }
+        if transferId != id || expectedTotal != total {
+            transferId = id
+            expectedTotal = total
+            parts = Array(repeating: nil, count: total)
+            receivedCount = 0
+            receivedBytes = 0
+        }
+        guard parts[index] == nil else { return nil }
+        let nextTotal = receivedBytes + chunk.count
+        guard nextTotal <= Self.maxTotalBytes else {
+            reset()
+            return nil
+        }
+        receivedBytes = nextTotal
+        parts[index] = chunk
+        receivedCount += 1
+        guard receivedCount == expectedTotal else { return nil }
+        var out = Data(capacity: receivedBytes)
+        for part in parts {
+            guard let part else { return nil }
+            out.append(part)
+        }
+        reset()
+        return out
+    }
+
+    mutating func reset() {
+        transferId = ""
+        expectedTotal = 0
+        parts = []
+        receivedCount = 0
+        receivedBytes = 0
+    }
+}
