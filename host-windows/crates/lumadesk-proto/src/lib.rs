@@ -21,8 +21,8 @@ pub const DEFAULT_DISCOVERY_PORT: u16 = 47988;
 
 /// Strict IPv6/5G zero-fragmentation MTU ceiling (IPv6 min MTU 1280 - 40 IPv6 - 8 UDP - 32 margin)
 pub const MAX_UDP_DATAGRAM: usize = 1200;
-/// 1200 - 16 (UDP header) - 16 (AES-GCM tag) - 24 (VideoShard header) = 1144 bytes
-pub const MAX_VIDEO_SHARD_PAYLOAD: usize = 1144;
+/// 1100 media bytes + 56 protocol bytes + 36 IPv4-peer TURN bytes + 48 IPv6/UDP bytes = 1240 bytes.
+pub const MAX_VIDEO_SHARD_PAYLOAD: usize = 1100;
 /// 1200 - 16 (UDP header) - 16 (AES-GCM tag) - 12 (ARQ inner header) = 1156 -> safe 1120 bytes
 pub const MAX_ARQ_CHUNK_PAYLOAD: usize = 1120;
 

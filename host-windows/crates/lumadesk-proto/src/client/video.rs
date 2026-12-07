@@ -67,9 +67,12 @@ impl VideoReceiver {
         let total = data_count + usize::from(shard.parity_shards);
         let index = usize::from(shard.shard_index);
         let frame_bytes = shard.frame_byte_len as usize;
+        // Older hosts packetize using 1144-byte shards.
+        let supported_data_count = data_count == frame_bytes.div_ceil(MAX_VIDEO_SHARD_PAYLOAD)
+            || data_count == frame_bytes.div_ceil(1144);
         if frame_bytes == 0
             || frame_bytes > MAX_FRAME_BYTES
-            || data_count != frame_bytes.div_ceil(MAX_VIDEO_SHARD_PAYLOAD)
+            || !supported_data_count
             || shard.parity_shards > 255
             || index >= total
             || shard.is_parity() != (index >= data_count)

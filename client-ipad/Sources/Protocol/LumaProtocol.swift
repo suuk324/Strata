@@ -6,7 +6,7 @@ enum LumaConstants {
     static let defaultMediaPort: UInt16 = 47990
     static let discoveryPort: UInt16 = 47988
     static let maxUdpDatagram: Int = 1200
-    static let maxVideoShardPayload: Int = 1144
+    static let maxVideoShardPayload: Int = 1100
     static let maxArqChunkPayload: Int = 1120
     static let udpMagic: [UInt8] = [0x4C, 0x44] // "LD"
     static let discoveryMagic: [UInt8] = Array("LMDS".utf8)

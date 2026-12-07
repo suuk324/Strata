@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -656,12 +657,14 @@ pub struct TurnRelayManager {
     inner: Arc<Mutex<Option<LiveAllocation>>>,
     enabled: Arc<tokio::sync::watch::Sender<bool>>,
     allocation_changed: Arc<tokio::sync::watch::Sender<()>>,
+    video_backpressure: Arc<AtomicU64>,
 }
 
 impl Default for TurnRelayManager {
     fn default() -> Self {
         Self {
             inner: Arc::default(),
+            video_backpressure: Arc::default(),
             enabled: Arc::new(tokio::sync::watch::Sender::new(true)),
             allocation_changed: Arc::new(tokio::sync::watch::Sender::new(())),
         }
@@ -747,7 +750,15 @@ impl TurnRelayManager {
     pub(crate) fn try_send_stream(&self, server: SocketAddr, packet: &[u8], video: bool) -> Option<std::io::Result<usize>> {
         let guard = self.inner.lock().unwrap();
         let allocation = guard.as_ref().filter(|a| a.server_addr == server)?;
-        Some(allocation.stream.as_ref()?.send(packet, video))
+        let result = allocation.stream.as_ref()?.send(packet, video);
+        if result.as_ref().is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock) {
+            self.video_backpressure.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(result)
+    }
+
+    pub(crate) fn video_backpressure(&self) -> u64 {
+        self.video_backpressure.load(Ordering::Relaxed)
     }
 
     pub(crate) async fn send_relay(&self, socket: &DualUdpSocket, server: SocketAddr, packet: &[u8]) -> std::io::Result<usize> {

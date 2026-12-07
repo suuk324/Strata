@@ -78,6 +78,52 @@ impl Drop for HighResFrameTimer {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MediaTransport {
+    DirectUdp,
+    TurnUdp,
+    TurnStream,
+}
+
+impl MediaTransport {
+    pub(crate) fn bitrate_ceiling(self, requested: u32) -> u32 {
+        match self {
+            Self::TurnStream => requested.min(8_000),
+            _ => requested,
+        }
+    }
+
+    pub(crate) fn startup_bitrate(self, requested: u32) -> u32 {
+        match self {
+            Self::TurnStream => requested.min(3_500),
+            Self::TurnUdp => requested.min(12_000),
+            Self::DirectUdp => requested,
+        }
+    }
+
+    pub(crate) fn pacer_rate(self, kbps: u32) -> f64 {
+        let burst = if self == Self::TurnStream { 1.05 } else { 1.35 };
+        f64::from(kbps.clamp(1500, 120_000)) * 125.0 * burst
+    }
+
+    pub(crate) fn fec_loss(self, loss_pct: f32, delay_gradient_ms: f32) -> f32 {
+        match self {
+            Self::TurnStream => 0.0,
+            Self::TurnUdp => loss_pct.max(2.0),
+            Self::DirectUdp if delay_gradient_ms >= 20.0 => loss_pct.max(1.5),
+            Self::DirectUdp => loss_pct,
+        }
+    }
+
+    pub(crate) fn duplicate_opus(self, weak_link: bool) -> bool {
+        match self {
+            Self::TurnStream => false,
+            Self::TurnUdp => true,
+            Self::DirectUdp => weak_link,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BandwidthUsage {
     Underusing,
     Normal,
@@ -88,6 +134,7 @@ pub enum BandwidthUsage {
 pub struct GccRateController {
     current_kbps: f32,
     last_update: Instant,
+    last_stream_backoff: Option<Instant>,
     start_instant: Instant,
     accum_delay_ms: f64,
     smoothed_delay_ms: f64,
@@ -102,6 +149,7 @@ impl GccRateController {
         Self {
             current_kbps: initial_kbps as f32,
             last_update: now,
+            last_stream_backoff: None,
             start_instant: now,
             accum_delay_ms: 0.0,
             smoothed_delay_ms: 0.0,
@@ -187,6 +235,16 @@ impl GccRateController {
         self.current_kbps.clamp(1500.0, max_f) as u32
     }
 
+    pub(crate) fn on_stream_backpressure(&mut self) -> u32 {
+        if self.last_stream_backoff.is_none_or(|last| last.elapsed() >= Duration::from_millis(200)) {
+            let now = Instant::now();
+            self.last_stream_backoff = Some(now);
+            self.last_update = now;
+            self.current_kbps = (self.current_kbps * 0.75).max(1_500.0);
+        }
+        self.current_kbps as u32
+    }
+
     /// Applies a changed user ceiling without treating it as another network observation.
     pub fn limit_to(&mut self, user_max_kbps: u32) -> u32 {
         self.current_kbps = self.current_kbps.clamp(1500.0, user_max_kbps.clamp(1500, 120_000) as f32);
@@ -202,6 +260,30 @@ impl GccRateController {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_relay_starts_low_caps_recovery_and_disables_redundancy() {
+        let stream = MediaTransport::TurnStream;
+        assert_eq!(stream.startup_bitrate(15_000), 3_500);
+        assert_eq!(stream.startup_bitrate(2_000), 2_000);
+        assert_eq!(stream.bitrate_ceiling(15_000), 8_000);
+        assert_eq!(stream.pacer_rate(8_000), 1_050_000.0);
+        assert_eq!(stream.fec_loss(8.0, 50.0), 0.0);
+        assert!(!stream.duplicate_opus(true));
+        assert!(MediaTransport::TurnUdp.duplicate_opus(false));
+        assert_eq!(MediaTransport::TurnUdp.fec_loss(0.0, 0.0), 2.0);
+        assert_eq!(MediaTransport::DirectUdp.fec_loss(0.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn stream_queue_pressure_cuts_bitrate_without_waiting_for_receiver_feedback() {
+        let mut gcc = GccRateController::new(8_000);
+        assert_eq!(gcc.on_stream_backpressure(), 6_000);
+        assert_eq!(gcc.on_stream_backpressure(), 6_000);
+        gcc.last_stream_backoff = Some(Instant::now() - Duration::from_millis(250));
+        assert_eq!(gcc.on_stream_backpressure(), 4_500);
+        assert_eq!(gcc.limit_to(8_000), 4_500);
+    }
 
     #[test]
     fn gcc_trendline_backs_off_on_congestion_and_recovers() {

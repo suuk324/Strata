@@ -234,7 +234,7 @@ impl VideoShard {
     }
 }
 
-/// Splits an encoded video frame into IPv6-MTU-safe <=1144B data shards + RS parity shards.
+/// Splits an encoded video frame into IPv6-MTU-safe <=1100B data shards + RS parity shards.
 #[allow(clippy::too_many_arguments)]
 pub fn packetize_video_frame(
     frame_id: u32,

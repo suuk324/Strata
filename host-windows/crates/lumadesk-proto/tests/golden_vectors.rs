@@ -46,6 +46,7 @@ struct GoldenVectors {
     adpcm_decoded_samples: Vec<i16>,
 
     arq_encoded_hex: String,
+    max_video_shard_payload: usize,
     video_shard_encoded_hex: String,
     cursor_pos_encoded_hex: String,
     nack_bitmap_encoded_hex: String,
@@ -174,6 +175,7 @@ fn build_deterministic_vectors() -> GoldenVectors {
         adpcm_encoded_hex: hex::encode(adpcm_enc),
         adpcm_decoded_samples: adpcm_dec,
         arq_encoded_hex: arq_hex,
+        max_video_shard_payload: lumadesk_proto::MAX_VIDEO_SHARD_PAYLOAD,
         video_shard_encoded_hex: shard_hex,
         cursor_pos_encoded_hex: cursor_hex,
         nack_bitmap_encoded_hex: nack_hex,

@@ -57,7 +57,7 @@ use crate::discovery::{
     collect_host_ip_inventory, spawn_bonjour_hot_reloader, spawn_lan_discovery,
 };
 use crate::file_transfer::{file_failure, list_directory, ActiveDownload, FileTransferManager};
-use crate::pacer::{compress_raw_deflate, GccRateController, HighResFrameTimer};
+use crate::pacer::{compress_raw_deflate, GccRateController, HighResFrameTimer, MediaTransport};
 use crate::privacy::{apply_privacy_mode, disable_privacy_curtain};
 use crate::signaling::spawn_emqx_signaling_daemon;
 use crate::state::{HostSettings, HostStateStore, SessionTransport};
@@ -2984,6 +2984,31 @@ fn resolve_stream_color(
     (hdr10, yuv444)
 }
 
+fn media_transport(via_turn: bool, turn_mgr: &TurnRelayManager) -> MediaTransport {
+    if !via_turn {
+        MediaTransport::DirectUdp
+    } else if matches!(turn_mgr.active_transport(), Some("TURN-TLS443" | "TURN-TCP3478")) {
+        MediaTransport::TurnStream
+    } else {
+        MediaTransport::TurnUdp
+    }
+}
+
+fn queue_priority_media(
+    sess: &ActiveSession, turn_mgr: &TurnRelayManager,
+    udp_pacer: &std::sync::mpsc::SyncSender<Vec<u8>>, packet: Vec<u8>,
+) {
+    if sess.via_turn {
+        let peer = *sess.client_addr.lock().unwrap();
+        if let Some((destination, wrapped)) = turn_mgr.wrap_outbound_if_relayed(peer, &packet) {
+            if turn_mgr.try_send_stream(destination, &wrapped, false).is_some() {
+                return;
+            }
+        }
+    }
+    let _ = udp_pacer.try_send(packet);
+}
+
 fn start_stream_pipeline(
     req: StartStreamRequest,
     store: HostStateStore,
@@ -3003,11 +3028,11 @@ fn start_stream_pipeline(
 
     fit_stream_resolution(target.info.width, target.info.height, req.width, req.height)?;
     let mut fps = req.fps.clamp(15, st_settings.max_fps.clamp(30, 144));
-    let mut bitrate_kbps = req.bitrate_kbps.clamp(1500, 120_000);
-    // Module A3: Conservative startup cap on TURN relay so frame-1 bursts never saturate high-RTT relays
+    let transport = media_transport(sess.via_turn, &turn_mgr);
+    let requested_bitrate = req.bitrate_kbps.clamp(1500, 120_000);
+    let bitrate_kbps = transport.startup_bitrate(requested_bitrate);
     if sess.via_turn {
         fps = fps.min(60);
-        bitrate_kbps = bitrate_kbps.min(12_000);
     }
     let codec_pref = if req.codec.is_empty() || req.codec.eq_ignore_ascii_case("auto") {
         st_settings.default_codec.as_str()
@@ -3031,7 +3056,7 @@ fn start_stream_pipeline(
     *sess.recovery.lock().unwrap() = FrameRecovery::None;
     *sess.network_feedback.lock().unwrap() = None;
     let stop_flag = Arc::new(AtomicBool::new(false));
-    let target_bitrate = Arc::new(AtomicU32::new(bitrate_kbps));
+    let target_bitrate = Arc::new(AtomicU32::new(if transport == MediaTransport::TurnStream { requested_bitrate } else { bitrate_kbps }));
     let target_fps = Arc::new(AtomicU32::new(fps));
     let effective_bitrate = Arc::new(AtomicU32::new(bitrate_kbps));
 
@@ -3050,10 +3075,12 @@ fn start_stream_pipeline(
         std::thread::Builder::new()
             .name("strata-udp-pacer".to_string())
             .spawn(move || {
-                let send_now = |pkt: &[u8], peer: SocketAddr| {
-                    let Some((destination, packet)) = peer_datagram(&pacer_turn, peer, s_ref.via_turn, pkt) else { return; };
+                let send_now = |pkt: &[u8], peer: SocketAddr| -> bool {
+                    let Some((destination, packet)) = peer_datagram(&pacer_turn, peer, s_ref.via_turn, pkt) else { return false; };
                     if s_ref.via_turn {
-                        if pacer_turn.try_send_stream(destination, &packet, is_video_datagram(pkt)).is_some() { return; }
+                        if let Some(result) = pacer_turn.try_send_stream(destination, &packet, is_video_datagram(pkt)) {
+                            return result.is_ok();
+                        }
                     }
                     if let Err(e) = try_send_normalized(&sock, destination, &packet) {
                         if e.kind() == std::io::ErrorKind::WouldBlock {
@@ -3061,6 +3088,7 @@ fn start_stream_pipeline(
                             let _ = try_send_normalized(&sock, destination, &packet);
                         }
                     }
+                    true
                 };
                 let spin_wait_us = |us: u64| {
                     if us == 0 {
@@ -3087,8 +3115,8 @@ fn start_stream_pipeline(
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     };
                     queued.store(false, Ordering::Release);
-                    let kbps = pacer_br.load(Ordering::Relaxed).clamp(1500, 120_000) as f64;
-                    let rate_bps = (kbps * 1000.0 / 8.0) * 1.35;
+                    let transport = media_transport(s_ref.via_turn, &pacer_turn);
+                    let rate_bps = transport.pacer_rate(pacer_br.load(Ordering::Relaxed));
                     for pkt in batch {
                         if pacer_stop.load(Ordering::Relaxed) {
                             break;
@@ -3112,7 +3140,9 @@ fn start_stream_pipeline(
                             break;
                         }
                         bucket_bytes -= need;
-                        send_now(&pkt, peer);
+                        if !send_now(&pkt, peer) {
+                            break;
+                        }
                     }
                 }
             })?
@@ -3153,6 +3183,7 @@ fn start_stream_pipeline(
     let audio_stop = stop_flag.clone();
     let start_audio_capture = || if audio_codec_str != "none" {
         let a_tx = audio_tx;
+        let a_turn = turn_mgr.clone();
         let a_sess = sess.clone();
         let a_store = store.clone();
         let mode = audio_codec_str.clone();
@@ -3180,16 +3211,15 @@ fn start_stream_pipeline(
                     seq,
                     &encoded,
                 ) {
-                    let _ = a_tx.try_send(sealed);
+                    queue_priority_media(&a_sess, &a_turn, &a_tx, sealed);
                 }
                 // Module A4: Under packet loss, high jitter, or TURN relay, emit 1x lightweight redundant
                 // Opus copy (~150B, same frame_id -> deduplicated cleanly by iOS LowLatencyAudioPlayer).
                 if codec == AudioCodecId::Opus {
-                    let weak_audio_link = a_sess.via_turn
-                        || (*a_sess.network_feedback.lock().unwrap())
+                    let weak_audio_link = (*a_sess.network_feedback.lock().unwrap())
                             .filter(|s| s.received_at.elapsed() < Duration::from_secs(3))
                             .is_some_and(|s| s.loss_pct >= 0.8 || s.delay_gradient_ms >= 20.0);
-                    if weak_audio_link {
+                    if media_transport(a_sess.via_turn, &a_turn).duplicate_opus(weak_audio_link) {
                         let dup_seq = a_sess.tx_seq.next(UdpChannel::Audio);
                         if let Ok(dup_sealed) = seal_udp_packet(
                             &a_sess.cipher,
@@ -3199,7 +3229,7 @@ fn start_stream_pipeline(
                             dup_seq,
                             &encoded,
                         ) {
-                            let _ = a_tx.try_send(dup_sealed);
+                            queue_priority_media(&a_sess, &a_turn, &a_tx, dup_sealed);
                         }
                     }
                 }
@@ -3249,6 +3279,7 @@ fn start_stream_pipeline(
     let v_fps = target_fps.clone();
     let v_store = store.clone();
     let v_sess = sess.clone();
+    let v_turn = turn_mgr.clone();
     let disp_idx = target.info.index;
     let capture_hwnd = req.capture_hwnd;
     let first_video_frame_id = (format_boundary || capture_hwnd.is_some())
@@ -3271,7 +3302,7 @@ fn start_stream_pipeline(
         .name("lumadesk-video".to_string())
         .spawn(move || {
             let send_single = |pkt: Vec<u8>| {
-                let _ = single_tx.try_send(pkt);
+                queue_priority_media(&v_sess, &v_turn, &single_tx, pkt);
             };
             let send_batch = |batch: Vec<Vec<u8>>| {
                 if queued_video.swap(true, Ordering::AcqRel) {
@@ -3304,7 +3335,8 @@ fn start_stream_pipeline(
                 effective_bitrate,
                 &queued_video,
                 v_store,
-                v_sess,
+                v_sess.clone(),
+                &v_turn,
                 &send_single,
                 &send_batch,
                 video_audio_codec,
@@ -3387,6 +3419,7 @@ fn run_video_pipeline<F1, F2>(
     queued_video: &AtomicBool,
     store: HostStateStore,
     sess: Arc<ActiveSession>,
+    turn_mgr: &TurnRelayManager,
     send_single: &F1,
     send_batch: &F2,
     audio_codec: String,
@@ -3397,7 +3430,7 @@ where
     F2: Fn(Vec<Vec<u8>>) -> bool,
 {
     let init_fps = target_fps.load(Ordering::Relaxed);
-    let init_br = target_bitrate.load(Ordering::Relaxed);
+    let init_br = effective_bitrate.load(Ordering::Relaxed);
 
     let build_path = |try_hdr, br, fps| -> Result<_> {
         let mut cap = if let Some(hwnd) = capture_hwnd {
@@ -3507,6 +3540,7 @@ where
     let mut last_applied_br = init_br;
     let mut last_applied_fps = init_fps;
     let mut gcc = GccRateController::new(init_br);
+    let mut last_pressure = turn_mgr.video_backpressure();
     let mut last_feedback_at = None;
     let mut frame_timer = HighResFrameTimer::new();
     let mut stat_window_start = Instant::now();
@@ -3524,20 +3558,21 @@ where
         let cur_fps = target_fps.load(Ordering::Relaxed).clamp(15, 144);
         let frame_interval = Duration::from_micros(1_000_000 / cur_fps as u64);
 
-        let requested_br = target_bitrate.load(Ordering::Relaxed);
+        let transport = media_transport(sess.via_turn, turn_mgr);
+        let requested_br = transport.bitrate_ceiling(target_bitrate.load(Ordering::Relaxed));
         let feedback = (*sess.network_feedback.lock().unwrap())
             .filter(|sample| sample.received_at.elapsed() < Duration::from_secs(3));
         let loss_pct = feedback.map_or(0.0, |sample| sample.loss_pct);
         let delay_grad_ms = feedback.map_or(0.0, |sample| sample.delay_gradient_ms);
-        let fec_loss_pct = loss_pct.max(if sess.via_turn {
-            2.0
-        } else if delay_grad_ms >= 20.0 {
-            1.5
-        } else {
-            0.0
-        });
+        let fec_loss_pct = transport.fec_loss(loss_pct, delay_grad_ms);
+        let pressure = turn_mgr.video_backpressure();
+        let under_pressure = transport == MediaTransport::TurnStream && pressure != last_pressure;
+        last_pressure = pressure;
+        if under_pressure {
+            gcc.on_stream_backpressure();
+        }
         let effective_br = match feedback {
-            Some(sample) if Some(sample.received_at) != last_feedback_at => {
+            Some(sample) if Some(sample.received_at) != last_feedback_at && !under_pressure => {
                 last_feedback_at = Some(sample.received_at);
                 gcc.update(requested_br, sample.loss_pct, sample.delay_gradient_ms)
             }
@@ -3734,7 +3769,7 @@ where
                     ef.is_keyframe,
                     extra_flags,
                     &ef.data,
-                    fec_enabled,
+                    fec_enabled && transport != MediaTransport::TurnStream,
                     fec_loss_pct,
                 )?;
                 sess.recent_shards
@@ -3892,7 +3927,7 @@ mod gate3_mtu_tests {
         let cipher = SessionCipher::new(&key);
 
         // 1. Video shard (large 120KB keyframe -> packetized shards)
-        let big_frame = vec![0xABu8; 120_000];
+        let big_frame = vec![0xABu8; 110_000];
         let shards = packetize_video_frame(
             1,
             1000,
@@ -3914,11 +3949,13 @@ mod gate3_mtu_tests {
                 &shard.encode(),
             )
             .unwrap();
-            assert!(
-                sealed.len() <= 1200,
-                "Gate 3 VIOLATION: video shard {} bytes > 1200B MTU",
-                sealed.len()
-            );
+            let ipv4_peer = "192.0.2.1:47990".parse().unwrap();
+            let ipv6_peer = "[2001:db8::1]:47990".parse().unwrap();
+            const IPV6_UDP: usize = 48;
+            assert_eq!(shard.data.len(), 1100);
+            assert_eq!(sealed.len(), 1156);
+            assert_eq!(crate::turn::build_send_indication(ipv4_peer, &sealed).len() + IPV6_UDP, 1240);
+            assert_eq!(crate::turn::build_send_indication(ipv6_peer, &sealed).len() + IPV6_UDP, 1252);
         }
 
         // 2. Opus 10ms stereo audio packet

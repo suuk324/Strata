@@ -218,6 +218,11 @@ final class LumaStreamSession: ObservableObject {
     private var requestedFileListPath: String?
 
     private var udpConn: NWConnection?
+    private var advertisedRelayUsesStream = false
+    private var usesStreamRelay: Bool {
+        selectedRouteUsesRelay && (advertisedRelayUsesStream || turnConn?.usesStreamTransport == true)
+    }
+
     private var turnConn: TurnRelayConnection?
     private var cipher: SessionCipher?
     private var sessionId: UInt32 = 0
@@ -503,6 +508,7 @@ final class LumaStreamSession: ObservableObject {
         udpConn = nil
         turnConn?.cancel()
         turnConn = nil
+        advertisedRelayUsesStream = false
         cipher = nil
         pendingKeyExchange = nil
         cachedHelloPacket = nil
@@ -751,6 +757,9 @@ final class LumaStreamSession: ObservableObject {
     }
 
     private func launchRelayCandidates(beacon: SignalEndpointBeacon, relay: String) {
+        if let ice = beacon.turnIce, let endpoint = TurnWire.parseTurnEndpoint(ice.turnUrl) {
+            advertisedRelayUsesStream = endpoint.transport != .udp
+        }
         let endpoint = Self.parseCandidate(relay, defaultPort: beacon.mediaPort)
         launchRacerCandidate(host: endpoint.host, port: endpoint.port,
                              routeLabel: "TURN 中继", sendPunchFirst: true, usesRelay: true)
@@ -1587,11 +1596,13 @@ final class LumaStreamSession: ObservableObject {
             bucket = FrameBucket(shard: shard)
             buckets[shard.frameId] = bucket
             packetsExpected += bucket.k
-            let generation = connectionGeneration
-            netQueue.asyncAfter(deadline: .now() + .milliseconds(6)) { [weak self, weak bucket] in
-                guard let self = self, let bucket = bucket, self.connectionGeneration == generation,
-                      self.buckets[bucket.frameId] === bucket else { return }
-                self.sendVideoNackIfNeeded(bucket, now: CFAbsoluteTimeGetCurrent())
+            if !usesStreamRelay {
+                let generation = connectionGeneration
+                netQueue.asyncAfter(deadline: .now() + .milliseconds(6)) { [weak self, weak bucket] in
+                    guard let self = self, let bucket = bucket, self.connectionGeneration == generation,
+                          self.buckets[bucket.frameId] === bucket else { return }
+                    self.sendVideoNackIfNeeded(bucket, now: CFAbsoluteTimeGetCurrent())
+                }
             }
         }
         if bucket.add(shard) {
@@ -1602,7 +1613,7 @@ final class LumaStreamSession: ObservableObject {
     }
 
     private func sendVideoNackIfNeeded(_ bucket: FrameBucket, now: CFAbsoluteTime) {
-        guard !bucket.isRecoverable, !bucket.nackSent, now - bucket.createdAt >= 0.006 else { return }
+        guard !usesStreamRelay, !bucket.isRecoverable, !bucket.nackSent, now - bucket.createdAt >= 0.006 else { return }
         for base in stride(from: 0, to: bucket.k, by: 64) {
             let mask = bucket.missingDataMask(base: base)
             if mask != 0 {
@@ -1614,7 +1625,7 @@ final class LumaStreamSession: ObservableObject {
     }
 
     private func drainVideoFrames(now: CFAbsoluteTime) {
-        let reorderWindow = min(0.12, max(0.028, lastRttMs / 1000 + 0.014))
+        let reorderWindow = usesStreamRelay ? 0.25 : min(0.12, max(0.028, lastRttMs / 1000 + 0.014))
         if lastDeliveredFrameId == nil, let start = buckets.values
             .filter({ $0.isKeyframe && $0.isRecoverable })
             .min(by: { $0.createdAt < $1.createdAt }) {
@@ -1626,7 +1637,7 @@ final class LumaStreamSession: ObservableObject {
             return ($0.frameId &- delivered) < ($1.frameId &- delivered)
         }) {
             let distance = lastDeliveredFrameId.map { bucket.frameId &- $0 } ?? 1
-            let expired = now - bucket.createdAt >= reorderWindow || buckets.count > 24
+            let expired = now - bucket.createdAt >= reorderWindow || buckets.count > (usesStreamRelay ? 40 : 24)
             if distance > 1 {
                 guard expired else { return }
                 packetsExpected += Int(min(distance - 1, 120)) * typicalFrameShards
@@ -1676,7 +1687,8 @@ final class LumaStreamSession: ObservableObject {
     private func startTelemetryTimer() {
         telemetryTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: netQueue)
-        timer.schedule(deadline: .now() + 0.5, repeating: 1.0)
+        let interval = usesStreamRelay ? 0.4 : 1.0
+        timer.schedule(deadline: .now() + min(interval, 0.5), repeating: interval)
         timer.setEventHandler { [weak self] in
             self?.tickTelemetry()
         }

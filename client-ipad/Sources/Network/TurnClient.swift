@@ -389,13 +389,15 @@ final class TurnRelayConnection {
     private var ha1Key: Data?
     private enum Operation: Equatable { case allocate, refresh, bind }
 
-    private var transaction: (operation: Operation, id: Data)?
+    private var transaction: (operation: Operation, id: Data, timeoutRetries: Int)?
     private var nonceRetries = 0
     private var relayedAddress: String?
     private var channelBound = false
     private var cancelled = false
     private var refreshTimer: DispatchSourceTimer?
     private var udpFallbackTimer: DispatchSourceTimer?
+
+    var usesStreamTransport: Bool { transport != .udp }
 
     var onReady: ((String) -> Void)?
     var onInboundPayload: ((Data) -> Void)?
@@ -420,10 +422,12 @@ final class TurnRelayConnection {
             port: NWEndpoint.Port(rawValue: port) ?? 3478
         )
         let params: NWParameters
-        switch transport {
-        case .udp: params = .udp
-        case .tcp: params = .tcp
-        case .tls: params = .tls
+        if transport == .udp {
+            params = .udp
+        } else {
+            let tcp = NWProtocolTCP.Options()
+            tcp.noDelay = true
+            params = NWParameters(tls: transport == .tls ? NWProtocolTLS.Options() : nil, tcp: tcp)
         }
         return NWConnection(to: ep, using: params)
     }
@@ -572,7 +576,7 @@ final class TurnRelayConnection {
             realm = r
             nonce = n
             ha1Key = TurnWire.computeHa1(username: credentials.username, realm: r, password: credentials.credential)
-            request(pending.operation)
+            request(pending.operation, timeoutRetries: pending.timeoutRetries)
             return
         }
         guard response.msgType == codes.success else { return }
@@ -596,7 +600,7 @@ final class TurnRelayConnection {
         }
     }
 
-    private func request(_ operation: Operation) {
+    private func request(_ operation: Operation, timeoutRetries: Int = 0) {
         let id = Self.randomTxId()
         let packet: Data?
         switch operation {
@@ -616,7 +620,7 @@ final class TurnRelayConnection {
             }
         }
         guard let packet = packet else { fail(); return }
-        transaction = (operation, id)
+        transaction = (operation, id, timeoutRetries)
         conn.send(content: packet, completion: .idempotent)
         if transport == .udp {
             for delay in [0.35, 0.90] {
@@ -626,9 +630,14 @@ final class TurnRelayConnection {
                 }
             }
         }
-        queue.asyncAfter(deadline: .now() + 3) { [weak self] in
+        let maintainingStream = usesStreamTransport && channelBound && operation != .allocate
+        queue.asyncAfter(deadline: .now() + (maintainingStream ? 8 : 3)) { [weak self] in
             guard let self = self, self.transaction?.id == id else { return }
-            self.fail()
+            if maintainingStream && timeoutRetries == 0 {
+                self.request(operation, timeoutRetries: 1)
+            } else {
+                self.fail()
+            }
         }
     }
 

@@ -26,6 +26,7 @@ private struct GoldenVectors: Decodable {
     let adpcmEncodedHex: String
     let adpcmDecodedSamples: [Int16]
     let arqEncodedHex: String
+    let maxVideoShardPayload: Int
     let videoShardEncodedHex: String
     let cursorPosEncodedHex: String
     let nackBitmapEncodedHex: String
@@ -54,6 +55,7 @@ private struct GoldenVectors: Decodable {
         case adpcmEncodedHex = "adpcm_encoded_hex"
         case adpcmDecodedSamples = "adpcm_decoded_samples"
         case arqEncodedHex = "arq_encoded_hex"
+        case maxVideoShardPayload = "max_video_shard_payload"
         case videoShardEncodedHex = "video_shard_encoded_hex"
         case cursorPosEncodedHex = "cursor_pos_encoded_hex"
         case nackBitmapEncodedHex = "nack_bitmap_encoded_hex"
@@ -108,6 +110,7 @@ final class GoldenVectorTests: XCTestCase {
 
     func testCrossPlatformProtocolGoldenVectorsBitExact() throws {
         let v = try loadVectors()
+        XCTAssertEqual(LumaConstants.maxVideoShardPayload, v.maxVideoShardPayload)
 
         // 1. X25519 + HKDF-SHA256 session key bit-exact match with Rust
         let clientPriv = try XCTUnwrap(Data(hexString: v.x25519ClientPrivHex))

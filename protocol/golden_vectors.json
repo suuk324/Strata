@@ -55,6 +55,7 @@
     53
   ],
   "arq_encoded_hex": "000c0700000005000000050068656c6c6f2d617271",
+  "max_video_shard_payload": 1100,
   "video_shard_encoded_hex": "2a0000000068e5cf8b0100000211040002000100a00f0000aabbccdd",
   "cursor_pos_encoded_hex": "64000000ddccbbaa00800040",
   "nack_bitmap_encoded_hex": "2a00000000001500000000000000",
