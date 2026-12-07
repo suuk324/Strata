@@ -17,6 +17,15 @@ class WireEventsTest {
         assertArrayEquals(byteArrayOf(19, 20), video.encoded)
     }
 
+    @Test fun readsAnInterleavedStereoAudioPacket() {
+        val packet = ByteBuffer.allocate(14).order(ByteOrder.LITTLE_ENDIAN)
+            .put(2).putInt(4).put(byteArrayOf(1, 2, 3, 4))
+            .put(0).putInt(0).array()
+        val events = readEvents(packet)
+        assertArrayEquals(byteArrayOf(1, 2, 3, 4), (events[0] as WireEvent.Audio).samples)
+        assertEquals(WireEvent.Control(""), events[1])
+    }
+
     @Test(expected = IllegalArgumentException::class)
     fun rejectsTruncatedFrames() {
         readEvents(byteArrayOf(1, 20, 0, 0, 0, 12))

@@ -35,6 +35,15 @@ enum AssistCommand {
 }
 
 #[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum ViewerCommand {
+    Quality { high: bool },
+    Privacy { enabled: bool },
+    ListWindows,
+    SelectWindow { hwnd: Option<u64> },
+}
+
+#[derive(Deserialize)]
 struct ConnectRequest {
     address: String,
     fingerprint: String,
@@ -112,13 +121,15 @@ fn connect(
         "identity": client.host_identity(),
         "device_code": client.host_device_code().or(request.device_code.as_deref()),
         "input": client.allow_input(),
+        "window_capture": client.supports_window_capture(),
+        "privacy": client.privacy_mode(),
     });
     let (width, height, fps) = if request.high_quality {
         (1920, 1080, 60)
     } else {
         (1280, 720, 30)
     };
-    client.start(width, height, fps)?;
+    client.start_with_audio(width, height, fps, true)?;
     *session.borrow_mut() = Some(RecoverableStream::new(
         client, &request.address, identity, request.token.as_deref(), relay_code, (width, height, fps),
     ));
@@ -133,6 +144,24 @@ pub extern "system" fn Java_com_strata_remote_NativeClient_recover(
         with_client(|client| client.recover(stopped, notify)).map(u8::from)
     });
     report(&mut env, outcome, 0)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_strata_remote_NativeClient_command(
+    mut env: JNIEnv, _class: JClass, raw: JString,
+) {
+    let outcome = (|| -> Result<()> {
+        let raw: String = env.get_string(&raw)?.into();
+        let command: ViewerCommand = serde_json::from_str(&raw)?;
+        with_client(|client| match command {
+            ViewerCommand::Quality { high: true } => client.change_quality(1920, 1080, 60),
+            ViewerCommand::Quality { high: false } => client.change_quality(1280, 720, 30),
+            ViewerCommand::Privacy { enabled } => client.change_privacy(enabled),
+            ViewerCommand::ListWindows => client.request_capture_windows(),
+            ViewerCommand::SelectWindow { hwnd } => client.select_capture_window(hwnd),
+        })
+    })();
+    report(&mut env, outcome, ());
 }
 
 #[no_mangle]
@@ -309,7 +338,7 @@ fn report<T>(env: &mut JNIEnv, outcome: Result<T>, fallback: T) -> T {
 }
 
 /// Each event starts with a kind byte and little-endian byte count.
-/// Kind 0 is JSON, kind 1 is an H.264 access unit with timestamp and keyframe flag.
+/// Kind 0 is JSON, kind 1 is an H.264 access unit, and kind 2 is 48 kHz stereo PCM.
 fn encode_events(events: Vec<StreamEvent>) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     for event in events {
@@ -322,9 +351,19 @@ fn encode_events(events: Vec<StreamEvent>) -> Result<Vec<u8>> {
                 bytes.extend(frame.data);
                 continue;
             }
+            StreamEvent::Clipboard(_) => continue,
+            StreamEvent::Audio(packet) => {
+                bytes.push(2);
+                bytes.extend_from_slice(&u32::try_from(packet.data.len())?.to_le_bytes());
+                bytes.extend(packet.data);
+                continue;
+            }
+            StreamEvent::CaptureWindows(response) => json!({"type":"windows", "windows":response.windows}),
+            StreamEvent::PrivacyState(mode) => json!({"type":"privacy", "mode":mode}),
             StreamEvent::Started(start) => {
                 json!({"type":"started", "width":start.width, "height":start.height, "fps":start.fps,
-                    "format_frame":start.first_video_frame_id})
+                    "format_frame":start.first_video_frame_id, "audio":start.audio_codec == "pcm",
+                    "capture_hwnd":start.capture_hwnd})
             }
             StreamEvent::InputPermission(allowed) => json!({"type":"input", "enabled":allowed}),
             StreamEvent::Notice(message) => json!({"type":"notice", "message":message}),

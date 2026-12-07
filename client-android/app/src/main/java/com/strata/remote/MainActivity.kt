@@ -3,17 +3,22 @@ package com.strata.remote
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.res.ColorStateList
 import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
+import android.net.nsd.NsdManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
 import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
@@ -35,6 +40,7 @@ import android.widget.Toast
 import android.widget.TextView
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -60,8 +66,24 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var palette: ThemePalette
     private var themeMode = THEME_SYSTEM
     private lateinit var devices: LinearLayout
+    private lateinit var lanDevices: LinearLayout
+    private var lanDiscovery: LanDeviceDiscovery? = null
+    private var discoveredHosts: List<LanHost> = emptyList()
     private lateinit var status: TextView
     private lateinit var controls: LinearLayout
+    private lateinit var viewerRail: Button
+    private lateinit var viewerDrawer: ScrollView
+    private lateinit var viewerDrawerContent: LinearLayout
+    private var railCollapsed = false
+    private var drawerOpen = false
+    private var viewerFps = 30
+    private var viewerAudioAvailable = false
+    private var windowsAvailable = false
+    private var activeWindow: Long? = null
+    private var privacyMode: String? = null
+    private var wantsWindowList = false
+    @Volatile private var viewerMuted = false
+    @Volatile private var viewerForeground = false
     private lateinit var textInput: EditText
     private lateinit var address: EditText
     private lateinit var fingerprint: EditText
@@ -85,6 +107,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var trackY = 32768
     private val main = Handler(Looper.getMainLooper())
     private var lastAssistance = AssistCaptureService.AssistView()
+    private val collapseRail = Runnable {
+        if (rendered && !drawerOpen) {
+            railCollapsed = true
+            updateViewerRail()
+        }
+    }
 
     private val refreshAssistance = object : Runnable {
         override fun run() {
@@ -97,6 +125,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val stop = AtomicBoolean(false)
         val generation = AtomicLong(0)
         val input = ControllerInputQueue()
+        val commands = ArrayBlockingQueue<JSONObject>(8)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -178,6 +207,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         devices = column()
         pairedCard.addView(devices)
         devicesContent.addView(pairedCard, marginBottom(12))
+        devicesContent.addView(primaryButton("扫码绑定设备") { choosePairingQr() }, marginBottom(12))
+        val lanCard = cardContainer()
+        lanCard.addView(sectionHeader("局域网设备", "自动发现"))
+        lanDevices = column()
+        lanCard.addView(lanDevices)
+        devicesContent.addView(lanCard, marginBottom(12))
         tabDevicesPage = ScrollView(this).apply {
             isVerticalScrollBarEnabled = false
             addView(devicesContent)
@@ -310,6 +345,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         stage.addView(videoCover, FrameLayout.LayoutParams(-1, -1))
         markup = ViewerMarkup(this)
         stage.addView(markup, FrameLayout.LayoutParams(1, 1, Gravity.CENTER))
+        installViewerRail()
         stage.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> fitVideo() }
         root.addView(stage, LinearLayout.LayoutParams(-1, 0, 1f))
 
@@ -358,6 +394,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         setContentView(root)
         applySystemBars()
         book.recoveryNotice?.let { Toast.makeText(this, it, Toast.LENGTH_LONG).show() }
+        lanDiscovery = getSystemService(NsdManager::class.java)?.let { manager ->
+            LanDeviceDiscovery(manager) { hosts ->
+                discoveredHosts = hosts
+                refreshDevices()
+            }
+        }
         selectTab(activeTab.coerceIn(0, 2))
         refreshDevices()
     }
@@ -426,6 +468,21 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         main.post(refreshAssistance)
     }
 
+    override fun onResume() {
+        super.onResume()
+        viewerForeground = true
+        refreshDevices()
+        lanDiscovery?.start()
+    }
+
+    override fun onPause() {
+        releaseContact()
+        viewerForeground = false
+        lanDiscovery?.stop()
+        discoveredHosts = emptyList()
+        super.onPause()
+    }
+
     override fun onDestroy() {
         attempt?.stop?.set(true)
         executor.shutdown()
@@ -468,6 +525,40 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     @Suppress("DEPRECATION")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 411 || requestCode == 412) {
+            if (resultCode != RESULT_OK || data == null) return
+            executor.execute {
+                val decoded = runCatching {
+                    val image = if (requestCode == 411) {
+                        if (Build.VERSION.SDK_INT >= 33) data.getParcelableExtra("data", Bitmap::class.java)
+                        else data.getParcelableExtra<Bitmap>("data")
+                    } else {
+                        val uri = data.data ?: error("没有选中图片")
+                        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                        contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
+                        val maxSize = maxOf(options.outWidth, options.outHeight)
+                        require(maxSize > 0) { "图片无法读取" }
+                        options.inSampleSize = 1
+                        while (maxSize / options.inSampleSize > 1600) options.inSampleSize *= 2
+                        options.inJustDecodeBounds = false
+                        contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
+                    } ?: error("相机没有返回照片")
+                    decodePairingQr(image)
+                }
+                runOnUiThread {
+                    if (isFinishing || isDestroyed || attempt != null) return@runOnUiThread
+                    decoded.onSuccess { request ->
+                        AlertDialog.Builder(this).setTitle("绑定 ${request.getString("name")}")
+                            .setMessage(request.getString("address"))
+                            .setPositiveButton("配对并连接") { _, _ -> start(request) }
+                            .setNegativeButton("取消", null).show()
+                    }.onFailure {
+                        Toast.makeText(this, "无法读取 Strata 配对二维码，请使用清晰近照重试", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+            return
+        }
         if (requestCode != 410) return
         if (resultCode != RESULT_OK || data == null) {
             status.text = "未开启屏幕共享"
@@ -590,6 +681,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private fun runSession(session: Attempt, request: JSONObject) {
         val viewer = AvcViewer()
+        val audio = PcmViewerAudio()
+        var audioFailed = false
         var opened = false
         var reason = "连接已结束"
         var host = ""
@@ -615,8 +708,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 .put("token", value.getString("token"))
                 .put("identity", value.getJSONArray("identity"))
                 .put("device_code", value.opt("device_code"))
+                .put("mac", request.opt("mac"))
             update(session) {
                 inputAllowed = allowed
+                windowsAvailable = value.optBoolean("window_capture")
+                privacyMode = value.optString("privacy").takeUnless { value.isNull("privacy") }
                 status.text = listOfNotNull(hostLabel, "已配对，等待画面", qualityNotice).joinToString(" · ")
                 if (saved != null) runCatching { book.remember(saved) }.onFailure { status.text = "已配对，保存配对记录失败" }
             }
@@ -636,9 +732,33 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 session.input.takeHover()?.let { pointer ->
                     if (pointer.generation == session.generation.get()) NativeClient.movePointer(pointer.x, pointer.y)
                 }
+                repeat(4) {
+                    val command = session.commands.poll() ?: return@repeat
+                    if (command.optString("action") == "quality" && command.optBoolean("high") &&
+                        viewer.selectQuality(true) == AvcQuality.STANDARD
+                    ) {
+                        command.put("high", false)
+                        update(session) { Toast.makeText(this, "本机不支持 1080p60，已保持 720p30", Toast.LENGTH_SHORT).show() }
+                    }
+                    runCatching { NativeClient.command(command.toString()) }.onFailure { error ->
+                        update(session) { Toast.makeText(this, error.message ?: "操作失败", Toast.LENGTH_SHORT).show() }
+                    }
+                }
+                if (!viewerForeground || viewerMuted) runCatching { audio.close() }
                 for (event in readEvents(NativeClient.poll())) {
                     when (event) {
                         is WireEvent.Video -> if (viewer.offer(event)) NativeClient.resetDecoder()
+                        is WireEvent.Audio -> if (!audioFailed && viewerForeground && !viewerMuted) {
+                            runCatching { audio.write(event.samples) }.onFailure {
+                                audioFailed = true
+                                runCatching { audio.close() }
+                                update(session) {
+                                    viewerAudioAvailable = false
+                                    refreshViewerDrawer()
+                                    Toast.makeText(this, "无法播放电脑声音", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        }
                         is WireEvent.Control -> {
                             val message = JSONObject(event.text)
                             when (message.getString("type")) {
@@ -654,6 +774,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                                     viewer.height = message.getInt("height")
                                     viewer.fps = message.getInt("fps")
                                     val (width, height) = viewer.width to viewer.height
+                                    val fps = viewer.fps
+                                    val audioAvailable = message.optBoolean("audio") && !audioFailed
+                                    val captureHwnd = message.optLong("capture_hwnd").takeUnless { it == 0L }
+                                    if (!audioAvailable) runCatching { audio.close() }
                                     update(session) {
                                         if (formatChanged) {
                                             contact = false
@@ -662,7 +786,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                                         }
                                         desktopWidth = width
                                         desktopHeight = height
+                                        viewerFps = fps
+                                        viewerAudioAvailable = audioAvailable
+                                        activeWindow = captureHwnd
                                         fitVideo()
+                                        refreshViewerDrawer()
                                     }
                                 }
                                 "input" -> {
@@ -673,6 +801,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                                         inputAllowed = enabled
                                         updateViewerControls()
                                     }
+                                }
+                                "privacy" -> update(session) {
+                                    privacyMode = message.getString("mode")
+                                    refreshViewerDrawer()
+                                }
+                                "windows" -> update(session) {
+                                    if (wantsWindowList && rendered) showWindowPicker(message.getJSONArray("windows"))
                                 }
                                 "notice" -> update(session) { status.text = message.getString("message") }
                                 "rtt" -> rtt = message.getLong("milliseconds")
@@ -687,6 +822,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                                         status.text = message.getString("message")
                                     }
                                     viewer.close()
+                                    runCatching { audio.close() }
                                     val recoveredPermission = NativeClient.recover({ session.stop.get() }) { notice ->
                                         update(session) { if (!session.stop.get()) status.text = notice }
                                     }
@@ -724,6 +860,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         } catch (_: LinkageError) {
             reason = "当前安装包未包含适用的远控组件"
         } finally {
+            runCatching { audio.close() }
             try { viewer.close() } catch (_: Exception) {}
             if (opened) {
                 val userStopped = session.stop.get()
@@ -749,6 +886,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun displayedReset() {
+        windowsAvailable = false
+        wantsWindowList = false
+        activeWindow = null
+        viewerAudioAvailable = false
+        privacyMode = null
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         inputAllowed = false
         contact = false
         clearPresentation()
@@ -768,6 +911,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private fun refreshDevices() {
         devices.removeAllViews()
         val remembered = book.hosts()
+        refreshLanDevices(remembered)
         if (remembered.isEmpty()) {
             val emptyBox = column().apply {
                 background = roundedBg(palette.surface2, 12, palette.border)
@@ -811,7 +955,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             })
             itemCard.addView(meta, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
             itemCard.addView(pillButton("连接", palette.brand, Color.WHITE, palette.brand) {
-                start(JSONObject(host.toString()))
+                val saved = JSONObject(host.toString())
+                val live = discoveredHosts.firstOrNull { it.fingerprint == saved.getString("fingerprint") }
+                if (live != null) {
+                    saved.put("address", live.address)
+                    live.mac?.let { saved.put("mac", it) }
+                }
+                start(saved)
+            }, marginEnd(6))
+            itemCard.addView(pillButton("开机", palette.brandSoft, palette.brand, Color.TRANSPARENT) {
+                wakeSavedHost(host)
             }, marginEnd(6))
             itemCard.addView(pillButton("移除", palette.redSoft, palette.red, Color.TRANSPARENT) {
                 runCatching { book.forget(host.getString("fingerprint")) }
@@ -819,6 +972,76 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                     .onFailure { status.text = "无法移除该配对记录" }
             })
             devices.addView(itemCard, marginBottom(8))
+        }
+    }
+
+    private fun refreshLanDevices(remembered: List<JSONObject>) {
+        lanDevices.removeAllViews()
+        val matched = remembered.map { it.getString("fingerprint") }.toSet()
+        val unpaired = discoveredHosts.filter { it.fingerprint !in matched }
+        if (unpaired.isEmpty()) {
+            lanDevices.addView(label("暂无新的局域网设备", 12f), marginTop(4))
+        }
+        for (host in unpaired) {
+            lanDevices.addView(pillButton("${host.name} · ${host.address}", palette.surface2, palette.text, palette.border) {
+                val password = field("电脑显示的验证码", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+                AlertDialog.Builder(this).setTitle(host.name).setView(password)
+                    .setPositiveButton("配对并连接") { _, _ ->
+                        val secret = password.text.toString().trim()
+                        if (secret.isEmpty()) {
+                            Toast.makeText(this, "请输入电脑显示的验证码", Toast.LENGTH_SHORT).show()
+                        } else {
+                            start(JSONObject().put("address", host.address).put("fingerprint", host.fingerprint)
+                                .put("pin", secret).put("mac", host.mac).put("device_code", host.code))
+                        }
+                    }
+                    .setNegativeButton("取消", null).show()
+            }, marginBottom(6))
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun choosePairingQr() {
+        AlertDialog.Builder(this).setTitle("扫描配对二维码")
+            .setItems(arrayOf("用相机拍摄", "从相册选图")) { _, selected ->
+                val intent = if (selected == 0) Intent(MediaStore.ACTION_IMAGE_CAPTURE)
+                    else Intent(Intent.ACTION_GET_CONTENT).setType("image/*").addCategory(Intent.CATEGORY_OPENABLE)
+                runCatching { startActivityForResult(intent, if (selected == 0) 411 else 412) }
+                    .onFailure { Toast.makeText(this, "当前设备无法打开所选来源", Toast.LENGTH_SHORT).show() }
+            }
+            .setNegativeButton("取消", null).show()
+    }
+
+    private fun wakeSavedHost(host: JSONObject) {
+        val found = discoveredHosts.firstOrNull { it.fingerprint == host.getString("fingerprint") }
+        val savedMac = found?.mac ?: host.optString("mac").takeUnless { host.isNull("mac") }
+        val bytes = savedMac?.let { runCatching { parseWakeMac(it) }.getOrNull() }
+        if (bytes != null) {
+            sendWakePacket(bytes)
+            return
+        }
+        val mac = field("网卡 MAC，例如 00:11:22:33:44:55", InputType.TYPE_CLASS_TEXT, mono = true)
+        AlertDialog.Builder(this).setTitle("添加唤醒网卡 MAC").setView(mac)
+            .setPositiveButton("保存并唤醒") { _, _ ->
+                val value = mac.text.toString()
+                runCatching {
+                    val packetMac = parseWakeMac(value)
+                    book.remember(JSONObject(host.toString()).put("mac", value.trim()))
+                    packetMac
+                }.onSuccess { sendWakePacket(it) }.onFailure {
+                    Toast.makeText(this, it.message ?: "无法保存网卡 MAC", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("取消", null).show()
+    }
+
+    private fun sendWakePacket(mac: ByteArray) {
+        executor.execute {
+            val result = runCatching { wakeOnLan(mac) }
+            runOnUiThread {
+                if (!isDestroyed) Toast.makeText(this, if (result.isSuccess) "已发送局域网唤醒包"
+                    else "当前网络无法发送唤醒包", Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
@@ -831,7 +1054,163 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
+    private fun installViewerRail() {
+        viewerRail = pillButton("操作", palette.surface, palette.text, palette.borderStrong) {
+            if (railCollapsed) {
+                railCollapsed = false
+                updateViewerRail()
+            } else {
+                setViewerDrawer(!drawerOpen)
+            }
+        }
+        stage.addView(viewerRail, FrameLayout.LayoutParams(dp(48), dp(54), Gravity.END or Gravity.CENTER_VERTICAL))
+        viewerDrawerContent = column().apply { setPadding(dp(12), dp(12), dp(12), dp(12)) }
+        viewerDrawer = ScrollView(this).apply {
+            background = roundedBg(palette.surface, 14, palette.borderStrong)
+            isClickable = true
+            isFillViewport = false
+            addView(viewerDrawerContent, FrameLayout.LayoutParams(-1, -2))
+        }
+        val drawerWidth = min(dp(264), resources.displayMetrics.widthPixels - dp(24))
+        stage.addView(viewerDrawer, FrameLayout.LayoutParams(drawerWidth, -1, Gravity.END))
+        updateViewerRail()
+    }
+
+    private fun updateViewerRail() {
+        main.removeCallbacks(collapseRail)
+        if (!rendered) {
+            railCollapsed = false
+            drawerOpen = false
+        }
+        viewerRail.visibility = if (rendered && !drawerOpen) View.VISIBLE else View.GONE
+        viewerDrawer.visibility = if (rendered && drawerOpen) View.VISIBLE else View.GONE
+        viewerRail.text = if (railCollapsed) "▏" else "操作"
+        viewerRail.contentDescription = if (railCollapsed) "展开右侧操作栏" else "打开控制中心"
+        viewerRail.alpha = if (railCollapsed) 0.72f else 1f
+        viewerRail.background = if (railCollapsed) roundedBg(Color.TRANSPARENT, 10)
+            else roundedBg(palette.surface, 10, palette.borderStrong)
+        if (rendered && !drawerOpen && !railCollapsed) main.postDelayed(collapseRail, 3500)
+    }
+
+    private fun setViewerDrawer(open: Boolean) {
+        if (open) releaseContact()
+        drawerOpen = open
+        updateViewerRail()
+        refreshViewerDrawer()
+    }
+
+    private fun refreshViewerDrawer() {
+        if (!drawerOpen) return
+        viewerDrawerContent.removeAllViews()
+        viewerDrawerContent.addView(sectionHeader("控制中心", if (inputAllowed) "" else "仅观看"), marginBottom(6))
+        fun action(title: String, run: () -> Unit) {
+            viewerDrawerContent.addView(
+                pillButton(title, palette.surface2, palette.text, palette.borderStrong, run), marginBottom(6),
+            )
+        }
+        action("收起控制中心") { setViewerDrawer(false) }
+        action("退出远控") { setViewerDrawer(false); stop() }
+        action("旋转屏幕") {
+            requestedOrientation = if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+            } else {
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            }
+            setViewerDrawer(false)
+        }
+        if (viewerAudioAvailable) {
+            action(if (viewerMuted) "恢复电脑声音" else "静音电脑声音") {
+                viewerMuted = !viewerMuted
+                refreshViewerDrawer()
+            }
+        }
+        val high = desktopWidth >= 1920 || viewerFps > 30
+        action(if (high) "画质 · 切换 720p30" else "画质 · 请求 1080p60") {
+            queueViewerCommand("quality", "high" to !high)
+            setViewerDrawer(false)
+        }
+        if (inputAllowed && privacyMode != null) {
+            val dark = privacyMode != "off"
+            action(if (dark) "解除电脑隐私屏" else "开启电脑隐私黑屏") {
+                queueViewerCommand("privacy", "enabled" to !dark)
+            }
+        }
+        if (windowsAvailable) {
+            action(if (activeWindow == null) "窗口全屏" else "切换采集窗口") { requestCaptureWindows() }
+            if (activeWindow != null) {
+                action("恢复整个桌面") {
+                    queueViewerCommand("select_window", "hwnd" to JSONObject.NULL)
+                    setViewerDrawer(false)
+                }
+            }
+        }
+        if (windowsAvailable && inputAllowed) {
+            action("Windows 系统快捷键") { showSystemShortcuts() }
+        }
+    }
+
+    private fun queueViewerCommand(action: String, vararg args: Pair<String, Any>): Boolean {
+        val session = attempt ?: return false
+        if (!rendered || session.stop.get()) return false
+        val command = JSONObject().put("action", action).apply { args.forEach { (name, value) -> put(name, value) } }
+        if (session.commands.offer(command)) return true
+        Toast.makeText(this, "当前操作较多，请稍后重试", Toast.LENGTH_SHORT).show()
+        return false
+    }
+
+    private fun requestCaptureWindows() {
+        val session = attempt ?: return
+        if (wantsWindowList || !queueViewerCommand("list_windows")) return
+        wantsWindowList = true
+        main.postDelayed({
+            if (attempt === session && wantsWindowList) {
+                wantsWindowList = false
+                Toast.makeText(this, "未收到窗口列表，请重试", Toast.LENGTH_SHORT).show()
+            }
+        }, 5000)
+    }
+
+    private fun showWindowPicker(windows: JSONArray) {
+        wantsWindowList = false
+        val available = (0 until windows.length()).map { windows.getJSONObject(it) }
+        val labels = available.map { window ->
+            "${window.getString("title")} · ${window.optString("process_name")} · ${window.getInt("width")}×${window.getInt("height")}"
+        }.toTypedArray()
+        val dialog = AlertDialog.Builder(this).setTitle("选择电脑窗口").setNegativeButton("取消", null)
+        if (labels.isEmpty()) {
+            dialog.setMessage("当前没有可采集的窗口")
+        } else {
+            dialog.setItems(labels) { _, index ->
+                queueViewerCommand("select_window", "hwnd" to available[index].getLong("hwnd"))
+                setViewerDrawer(false)
+            }
+        }
+        dialog.show()
+    }
+
+    private fun showSystemShortcuts() {
+        val shortcuts = listOf(
+            "切换应用 · Alt+Tab" to listOf(0x38 to false, 0x0f to false),
+            "任务视图 · Win+Tab" to listOf(0x5b to true, 0x0f to false),
+            "显示桌面 · Win+D" to listOf(0x5b to true, 0x20 to false),
+        )
+        AlertDialog.Builder(this).setTitle("Windows 系统快捷键")
+            .setItems(shortcuts.map { it.first }.toTypedArray()) { _, index ->
+                if (!rendered || !inputAllowed) return@setItems
+                val keys = shortcuts[index].second
+                fun key(scan: Int, extended: Boolean, down: Boolean) =
+                    event("KeyEvent", "vk" to 0, "scancode" to scan, "down" to down, "extended" to extended)
+                val events = keys.map { (scan, ext) -> key(scan, ext, true) } +
+                    keys.asReversed().map { (scan, ext) -> key(scan, ext, false) }
+                sendEvents(*events.toTypedArray())
+                setViewerDrawer(false)
+            }
+            .setNegativeButton("取消", null).show()
+    }
+
     private fun updateViewerControls() {
+        updateViewerRail()
+        refreshViewerDrawer()
         controls.visibility = if (rendered && inputAllowed) View.VISIBLE else View.GONE
         mark.visibility = if (rendered && !inputAllowed) View.VISIBLE else View.GONE
         if (mark.visibility != View.VISIBLE) {

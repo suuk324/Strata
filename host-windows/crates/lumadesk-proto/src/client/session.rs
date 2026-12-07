@@ -10,11 +10,13 @@ use super::turn_socket::udp_recv;
 use super::video::{EncodedFrame, VideoReceiver};
 use super::{ClientHandshake, ClientPacket, ClientTransport};
 use crate::control::{
-    AuthRequest, AuthResponse, ControlMsgType, HostNoticeMsg, HostStateSync, PingPong,
-    StartStreamRequest, StreamStartedResponse,
+    AuthRequest, AuthResponse, ClipboardSync, ControlMsgType, DisplayInfo, HostNoticeMsg, HostStateSync, PingPong,
+    StartStreamRequest, StreamStartedResponse, WindowListResp,
 };
+#[cfg(feature = "controller-wan")]
+use crate::control::{PrivacyModeMsg, SelectCaptureWindow, UpdateStreamConfig};
 use crate::media::{
-    InputEvent, UdpChannel, VideoShard, SESSION_CLOSE_AUDIO_RESTORE_FAILED,
+    AudioCodecId, AudioPacket, InputEvent, UdpChannel, VideoShard, SESSION_CLOSE_AUDIO_RESTORE_FAILED,
     SESSION_CLOSE_CONFIRMED, SESSION_CLOSE_REQUEST, SESSION_CLOSE_SHARING_STOPPED,
 };
 
@@ -45,6 +47,10 @@ pub struct HostUnreachable;
 pub enum StreamEvent {
     Started(StreamStartedResponse),
     Frame(EncodedFrame),
+    Audio(AudioPacket),
+    Clipboard(String),
+    CaptureWindows(WindowListResp),
+    PrivacyState(String),
     InputPermission(bool),
     Notice(String),
     Rtt(Duration),
@@ -72,6 +78,9 @@ pub struct StreamClient {
     first_frame: bool,
     ended: bool,
     allow_input: bool,
+    privacy_mode: Option<String>,
+    pcm_audio_requested: bool,
+    last_audio_frame: Option<u32>,
     opened_at: Instant,
     last_received: Instant,
     next_ping: Instant,
@@ -195,6 +204,7 @@ impl StreamClient {
         let mut deadline = Instant::now() + HANDSHAKE_LIMIT;
         let mut waiting_for_owner = false;
         let mut allow_input = true;
+        let mut privacy_mode = None;
         let pair: AuthResponse = 'waiting: loop {
             if stopped() {
                 if waiting_for_owner {
@@ -220,6 +230,7 @@ impl StreamClient {
                             ControlMsgType::HostStateSync => {
                                 let state: HostStateSync = serde_json::from_slice(&payload)?;
                                 allow_input = state.allow_input_control;
+                                privacy_mode = Some(state.privacy_mode);
                             }
                             ControlMsgType::HostNotice if !waiting_for_owner => {
                                 let message: HostNoticeMsg = serde_json::from_slice(&payload)?;
@@ -254,6 +265,9 @@ impl StreamClient {
             buffer,
             pair,
             allow_input,
+            privacy_mode,
+            pcm_audio_requested: false,
+            last_audio_frame: None,
             video: VideoReceiver::default(),
             stream_started: false,
             first_frame: false,
@@ -291,6 +305,11 @@ impl StreamClient {
     }
 
     pub fn start(&mut self, width: u32, height: u32, fps: u32) -> Result<()> {
+        self.start_with_audio(width, height, fps, false)
+    }
+
+    pub fn start_with_audio(&mut self, width: u32, height: u32, fps: u32, pcm_audio: bool) -> Result<()> {
+        self.pcm_audio_requested = pcm_audio;
         let request = StartStreamRequest {
             display_index: self
                 .pair
@@ -304,7 +323,7 @@ impl StreamClient {
             height,
             fps,
             bitrate_kbps: if fps > 30 { 10_000 } else { 5_000 },
-            audio_codec: "none".into(),
+            audio_codec: if pcm_audio { "pcm" } else { "none" }.into(),
             fec_enabled: true,
             full_range_sdr: false,
             hdr10: Some(false),
@@ -316,6 +335,79 @@ impl StreamClient {
         self.opened_at = Instant::now();
         self.transport
             .queue_control(ControlMsgType::StartStream, &request)
+    }
+
+    pub fn supports_window_capture(&self) -> bool {
+        self.transport.host().capabilities.supports_window_capture
+    }
+
+    pub fn privacy_mode(&self) -> Option<&str> {
+        self.privacy_mode.as_deref()
+    }
+
+    #[cfg(feature = "controller-wan")]
+    pub(super) fn pcm_audio_requested(&self) -> bool {
+        self.pcm_audio_requested
+    }
+
+    pub fn displays(&self) -> &[DisplayInfo] {
+        &self.pair.displays
+    }
+
+    #[cfg(feature = "controller-wan")]
+    pub(super) fn change_display(&mut self, index: u32) -> Result<()> {
+        ensure!(self.displays().iter().any(|display| display.index == index), "电脑端没有此显示器");
+        self.transport.queue_control(ControlMsgType::UpdateStreamConfig, &UpdateStreamConfig {
+            display_index: Some(index),
+            bitrate_kbps: None,
+            fps: None,
+            width: None,
+            height: None,
+            codec: None,
+            hdr10: None,
+            yuv444: None,
+        })
+    }
+
+    #[cfg(feature = "controller-wan")]
+    pub(super) fn send_clipboard(&mut self, text: String) -> Result<()> {
+        ensure!(self.allow_input && !text.is_empty() && text.len() <= 4096, "当前无法发送剪贴板");
+        self.transport.queue_control(ControlMsgType::ClipboardSync, &ClipboardSync { text })
+    }
+
+    #[cfg(feature = "controller-wan")]
+    pub(super) fn change_quality(&mut self, width: u32, height: u32, fps: u32) -> Result<()> {
+        self.transport.queue_control(ControlMsgType::UpdateStreamConfig, &UpdateStreamConfig {
+            display_index: None,
+            bitrate_kbps: Some(if fps > 30 { 10_000 } else { 5_000 }),
+            fps: Some(fps),
+            width: Some(width),
+            height: Some(height),
+            codec: None,
+            hdr10: None,
+            yuv444: None,
+        })
+    }
+
+    #[cfg(feature = "controller-wan")]
+    pub(super) fn change_privacy(&mut self, enabled: bool) -> Result<()> {
+        ensure!(self.allow_input, "当前为仅观看模式");
+        self.transport.queue_control(
+            ControlMsgType::PrivacyModeUpdate,
+            &PrivacyModeMsg { mode: if enabled { "black" } else { "off" }.into() },
+        )
+    }
+
+    #[cfg(feature = "controller-wan")]
+    pub(super) fn request_capture_windows(&mut self) -> Result<()> {
+        ensure!(self.supports_window_capture(), "当前电脑不支持窗口采集");
+        self.transport.queue_control(ControlMsgType::WindowListReq, &serde_json::json!({}))
+    }
+
+    #[cfg(feature = "controller-wan")]
+    pub(super) fn select_capture_window(&mut self, hwnd: Option<u64>) -> Result<()> {
+        ensure!(self.supports_window_capture(), "当前电脑不支持窗口采集");
+        self.transport.queue_control(ControlMsgType::SelectCaptureWindow, &SelectCaptureWindow { hwnd })
     }
 
     pub fn send_input(&mut self, events: &[InputEvent]) -> Result<()> {
@@ -403,6 +495,23 @@ impl StreamClient {
                             self.video.push(shard, self.last_received);
                         }
                     }
+                    ClientPacket::Channel(UdpChannel::Audio, payload)
+                        if self.stream_started && self.pcm_audio_requested =>
+                    {
+                        if let Ok(packet) = AudioPacket::decode(&payload) {
+                            let newer = self.last_audio_frame.map_or(true, |last| {
+                                let delta = packet.frame_id.wrapping_sub(last);
+                                delta != 0 && delta < (1 << 31)
+                            });
+                            if newer && packet.codec == AudioCodecId::PcmS16Le && packet.channels == 2
+                                && packet.sample_rate == 48_000 && !packet.data.is_empty()
+                                && packet.data.len() == usize::from(packet.sample_count) * 4
+                            {
+                                self.last_audio_frame = Some(packet.frame_id);
+                                result.push(StreamEvent::Audio(packet));
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -442,6 +551,22 @@ impl StreamClient {
                 let state: HostStateSync = serde_json::from_slice(payload)?;
                 self.allow_input = state.allow_input_control;
                 events.push(StreamEvent::InputPermission(self.allow_input));
+                self.privacy_mode = Some(state.privacy_mode.clone());
+                events.push(StreamEvent::PrivacyState(state.privacy_mode));
+            }
+            ControlMsgType::ClipboardSync => {
+                if let Ok(clipboard) = serde_json::from_slice::<ClipboardSync>(payload) {
+                    if !clipboard.text.is_empty() {
+                        events.push(StreamEvent::Clipboard(clipboard.text));
+                    }
+                }
+            }
+            ControlMsgType::WindowListResp => {
+                if self.supports_window_capture() {
+                    if let Ok(windows) = serde_json::from_slice(payload) {
+                        events.push(StreamEvent::CaptureWindows(windows));
+                    }
+                }
             }
             ControlMsgType::HostNotice => {
                 let notice: HostNoticeMsg = serde_json::from_slice(payload)?;

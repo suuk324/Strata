@@ -30,6 +30,7 @@ pub struct RecoverableStream {
     remembered: Option<RememberedRoute>,
     interrupted: Option<Interruption>,
     profile: (u32, u32, u32),
+    pcm_audio: bool,
 }
 
 impl RecoverableStream {
@@ -54,11 +55,13 @@ impl RecoverableStream {
                 token: token.to_owned(),
                 relay_code: relay_code.map(str::to_owned),
             });
+        let pcm_audio = stream.pcm_audio_requested();
         Self {
             stream: Some(stream),
             remembered,
             interrupted: None,
             profile,
+            pcm_audio,
         }
     }
 
@@ -119,7 +122,7 @@ impl RecoverableStream {
             )?,
         };
         let (width, height, fps) = self.profile;
-        stream.start(width, height, fps)?;
+        stream.start_with_audio(width, height, fps, self.pcm_audio)?;
         let allows_input = stream.allow_input();
         self.stream = Some(stream);
         Ok(allows_input)
@@ -131,6 +134,32 @@ impl RecoverableStream {
 
     pub fn move_pointer(&mut self, x: u16, y: u16) -> Result<()> {
         self.input_call(|stream| stream.move_pointer(x, y))
+    }
+
+    pub fn change_display(&mut self, index: u32) -> Result<()> {
+        self.input_call(|stream| stream.change_display(index))
+    }
+
+    pub fn send_clipboard(&mut self, text: String) -> Result<()> {
+        self.input_call(move |stream| stream.send_clipboard(text))
+    }
+
+    pub fn change_quality(&mut self, width: u32, height: u32, fps: u32) -> Result<()> {
+        self.input_call(|stream| stream.change_quality(width, height, fps))?;
+        self.profile = (width, height, fps);
+        Ok(())
+    }
+
+    pub fn change_privacy(&mut self, enabled: bool) -> Result<()> {
+        self.input_call(|stream| stream.change_privacy(enabled))
+    }
+
+    pub fn request_capture_windows(&mut self) -> Result<()> {
+        self.input_call(StreamClient::request_capture_windows)
+    }
+
+    pub fn select_capture_window(&mut self, hwnd: Option<u64>) -> Result<()> {
+        self.input_call(|stream| stream.select_capture_window(hwnd))
     }
 
     fn input_call(

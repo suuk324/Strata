@@ -2106,7 +2106,7 @@ impl HostServer {
                                     if let Some(mut p) = prev {
                                         p.stop();
                                     }
-                                    start_stream_pipeline(new_req, store_c, sess_pipe, udp_c, turn_c, false)
+                                    start_stream_pipeline(new_req, store_c, sess_pipe, udp_c, turn_c, true)
                                 })
                                 .await;
                                 match res {
@@ -2965,7 +2965,7 @@ fn start_stream_pipeline(
     sess: Arc<ActiveSession>,
     udp_socket: Arc<DualUdpSocket>,
     turn_mgr: TurnRelayManager,
-    selecting_window: bool,
+    format_boundary: bool,
 ) -> Result<(StreamStartedResponse, StreamPipelineHandle, lumadesk_capture::RECT)> {
     let st_settings = store.state().settings;
     let displays = enumerate_displays()?;
@@ -3223,7 +3223,7 @@ fn start_stream_pipeline(
     let v_sess = sess.clone();
     let disp_idx = target.info.index;
     let capture_hwnd = req.capture_hwnd;
-    let first_video_frame_id = (selecting_window || capture_hwnd.is_some())
+    let first_video_frame_id = (format_boundary || capture_hwnd.is_some())
         .then(|| sess.next_video_frame_id.load(Ordering::Acquire));
     let full_range = req.full_range_sdr;
     let nv_caps = lumadesk_encode::nvenc_native::probe_native_nvenc_capabilities();
@@ -3236,6 +3236,7 @@ fn start_stream_pipeline(
     );
     let hw_cursor = capture_hwnd.is_none() && req.hardware_cursor && store.state().settings.hardware_cursor;
 
+    let video_audio_codec = audio_codec_str.clone();
     let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<VideoInitMeta, String>>(1);
 
     handle.video_thread = Some(std::thread::Builder::new()
@@ -3278,6 +3279,7 @@ fn start_stream_pipeline(
                 v_sess,
                 &send_single,
                 &send_batch,
+                video_audio_codec,
                 Some(init_tx),
             ) {
                 error!("Video pipeline stopped with error: {e:#}");
@@ -3359,6 +3361,7 @@ fn run_video_pipeline<F1, F2>(
     sess: Arc<ActiveSession>,
     send_single: &F1,
     send_batch: &F2,
+    audio_codec: String,
     init_tx: Option<std::sync::mpsc::SyncSender<Result<VideoInitMeta, String>>>,
 ) -> Result<()>
 where
@@ -3599,7 +3602,7 @@ where
                             height: out_h,
                             fps: cur_fps,
                             codec: if codec_id == VideoCodecId::Hevc { "hevc" } else { "h264" }.to_string(),
-                            audio_codec: if store.state().settings.audio_enabled { "opus" } else { "none" }.to_string(),
+                            audio_codec: audio_codec.clone(),
                             sample_rate: TARGET_SAMPLE_RATE,
                             channels: TARGET_CHANNELS,
                             encoder_name: encoder.encoder_name.clone(),

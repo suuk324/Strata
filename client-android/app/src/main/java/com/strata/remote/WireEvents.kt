@@ -7,6 +7,7 @@ import kotlin.math.roundToInt
 
 internal sealed interface WireEvent {
     data class Control(val text: String) : WireEvent
+    data class Audio(val samples: ByteArray) : WireEvent
     data class Video(val timestamp: Long, val key: Boolean, val encoded: ByteArray) : WireEvent
 }
 
@@ -25,6 +26,10 @@ internal fun readEvents(bytes: ByteArray): List<WireEvent> {
                 val timestamp = input.long
                 val key = input.get().toInt() == 1
                 events += WireEvent.Video(timestamp, key, ByteArray(size - 9).also { input.get(it) })
+            }
+            2 -> {
+                require(size > 0 && size % 4 == 0) { "远控音频采样不完整" }
+                events += WireEvent.Audio(ByteArray(size).also { input.get(it) })
             }
             else -> input.position(input.position() + size)
         }

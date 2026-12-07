@@ -499,6 +499,7 @@ fn run_session(
                     }
                     push_frame(shared, frame);
                 }
+                StreamEvent::Audio(_) | StreamEvent::Clipboard(_) | StreamEvent::CaptureWindows(_) | StreamEvent::PrivacyState(_) => {}
                 StreamEvent::InputPermission(allowed) => {
                     shared.lock().unwrap().status.input = allowed
                 }
