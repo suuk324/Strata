@@ -17,10 +17,10 @@
         {
           "version": "3.0.1",
           "buildVersion": "15",
-          "date": "2026-12-07T10:51:00Z",
-          "localizedDescription": "Strata 叠境 v3.0.1 (Build 15) — 3.0.1 稳定化与跨平台远控正式版：新增会话级退出确认与断网兜底提示、真实麦克风采集/渲染状态链与音频路由恢复、远程终端启停与撤权回执；同步推出 Windows 原生主控端、Android 主控与被协助端，统一全平台 Strata 视觉设计；iOS/iPadOS 保持单 Target、零第三方依赖、最低支持 iOS 16.0（兼容 SideStore 免费签名与 iOS 26 原生液态玻璃），新增观看端液态玻璃本地标注与移动协助批准状态。",
+          "date": "2026-12-07T11:21:00Z",
+          "localizedDescription": "Strata 叠境 v3.0.1 (Build 15) — 3.0.1 稳定化与跨平台多端入口统一正式版：新增会话级退出确认、真实麦克风采集/渲染状态链、远程终端启停与撤权回执；Windows 主导航栏与远程协助页补齐一级「控制其他设备」入口，主控窗默认统一为浅色 Strata 主题；iOS/iPadOS 远程协助页提升「协助手机/平板」与「本机屏幕共享状态」为一级卡片，保持单 Target / iOS 16.0+ / SideStore 免费签名兼容与 iOS 26 原生液态玻璃；Android 重构为统一 3-Tab（我的设备/远程协助/设置）与跟随系统/浅色/深色双主题架构。",
           "downloadURL": "https://github.com/suuk324/Strata/releases/download/v3.0.1/Strata.ipa",
-          "size": 4665233,
+          "size": 4682241,
           "minOSVersion": "16.0"
         },
         {
