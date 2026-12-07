@@ -81,7 +81,7 @@ struct UiShared {
 impl UiShared {
     fn refresh_system_net_checks(&self) {
         self.firewall_rule_ok
-            .store(probe_firewall_rule_ok(), Ordering::Relaxed);
+            .store(probe_firewall_rule_ok(self.server.store.state().settings.media_port), Ordering::Relaxed);
         self.ipv6_binding_disabled
             .store(probe_ipv6_binding_disabled(), Ordering::Relaxed);
     }
@@ -572,7 +572,7 @@ fn handle_custom_protocol(
                 s_bg.refresh_snapshot_now();
             });
             let body = serde_json::json!({
-                "message": "已弹出管理员权限窗口，确认后将自动放行 UDP 47990 端口！"
+                "message": "请确认管理员权限，放行当前 Strata 程序及 UDP 媒体端口。"
             })
             .to_string();
             build_resp(200, "application/json; charset=utf-8", body.into_bytes())
@@ -808,15 +808,63 @@ fn handle_custom_protocol(
     }
 }
 
-fn probe_firewall_rule_ok() -> bool {
+fn firewall_program_literal() -> Option<String> {
+    Some(std::env::current_exe().ok()?.to_str()?.replace('\'', "''"))
+}
+
+fn probe_firewall_rule_ok(port: u16) -> bool {
     use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    std::process::Command::new("netsh")
-        .creation_flags(CREATE_NO_WINDOW)
-        .args(["advfirewall", "firewall", "show", "rule", "name=Strata UDP"])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(true)
+    let Some(program) = firewall_program_literal() else { return false; };
+    let script = format!(r#"
+$ErrorActionPreference = 'Stop'
+$policy = New-Object -ComObject HNetCfg.FwPolicy2
+$programIn = 0
+$programOut = 0
+$media = 0
+foreach ($rule in $policy.Rules) {{
+    if (-not $rule.Enabled -or $rule.Action -ne 1) {{ continue }}
+    $path = [Environment]::ExpandEnvironmentVariables([string]$rule.ApplicationName)
+    if ($path -eq '{program}' -and $rule.Protocol -eq 256) {{
+        if ($rule.Direction -eq 1) {{ $programIn = $programIn -bor $rule.Profiles }}
+        if ($rule.Direction -eq 2) {{ $programOut = $programOut -bor $rule.Profiles }}
+    }}
+    if (!$path -and !$rule.ServiceName -and $rule.Direction -eq 1 -and $rule.Protocol -eq 17 -and
+        ($rule.LocalPorts -split ',\s*') -contains '{port}') {{
+        $media = $media -bor $rule.Profiles
+    }}
+}}
+# NET_FW_PROFILE2_DOMAIN | NET_FW_PROFILE2_PRIVATE | NET_FW_PROFILE2_PUBLIC.
+if (($programIn -band $programOut -band $media -band 7) -ne 7) {{ exit 1 }}
+"#);
+    std::process::Command::new("powershell.exe")
+        .creation_flags(0x0800_0000)
+        .args(["-NoProfile", "-EncodedCommand", &encode_powershell_utf16_b64(&script)])
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn firewall_setup_script(port: u16) -> Option<String> {
+    let program = firewall_program_literal()?;
+    Some(format!(r#"
+$ErrorActionPreference = 'Stop'
+foreach ($direction in 'Inbound','Outbound') {{
+    $name = "Strata-Program-$direction"
+    $rule = Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue
+    if ($rule) {{
+        $rule | Set-NetFirewallRule -Enabled True -Profile Any -Action Allow -Direction $direction -Program '{program}'
+    }} else {{
+        New-NetFirewallRule -Name $name -DisplayName "Strata program ($direction)" -Profile Any -Direction $direction -Action Allow -Program '{program}' | Out-Null
+    }}
+}}
+$ports = @('5353','47988','{port}' | Select-Object -Unique)
+$name = 'Strata-Media-UDP'
+$rule = Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue
+if ($rule) {{
+    $rule | Set-NetFirewallRule -Enabled True -Profile Any -Action Allow -Direction Inbound -Protocol UDP -LocalPort $ports
+}} else {{
+    New-NetFirewallRule -Name $name -DisplayName 'Strata media and discovery (UDP)' -Profile Any -Direction Inbound -Action Allow -Protocol UDP -LocalPort $ports | Out-Null
+}}
+"#))
 }
 
 fn encode_powershell_utf16_b64(script: &str) -> String {
@@ -830,7 +878,7 @@ fn run_elevated_powershell_script(script: &str) -> bool {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let encoded = encode_powershell_utf16_b64(script);
     let launcher = format!(
-        "Start-Process powershell -Verb RunAs -WindowStyle Hidden -ArgumentList '-NoProfile','-EncodedCommand','{encoded}' -Wait"
+        "try {{ $child = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -ArgumentList '-NoProfile','-EncodedCommand','{encoded}' -Wait -PassThru -ErrorAction Stop; exit $child.ExitCode }} catch {{ exit 1 }}"
     );
     std::process::Command::new("powershell")
         .creation_flags(CREATE_NO_WINDOW)
@@ -857,12 +905,11 @@ fn probe_ipv6_binding_disabled() -> bool {
 
 fn run_one_click_network_init(server: &HostServer) -> String {
     let port = server.store.state().settings.media_port;
+    let Some(firewall) = firewall_setup_script(port) else {
+        return "无法读取当前 Strata 程序路径".into();
+    };
     let script = format!(
-        "Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object {{$_.MediaType -match '802' -or $_.NdisPhysicalMedium -in @(1,9,14)}} | ForEach-Object {{ Enable-NetAdapterBinding -Name $_.Name -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue }}; \
-         netsh advfirewall firewall delete rule name=\"LumaDesk TCP\" >$null 2>&1; \
-         netsh advfirewall firewall delete rule name=\"LumaDesk UDP\" >$null 2>&1; \
-         netsh advfirewall firewall delete rule name=\"Strata UDP\" >$null 2>&1; \
-         netsh advfirewall firewall add rule name=\"Strata UDP\" dir=in action=allow protocol=UDP localport=5353,47988,{port}"
+        "Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object {{$_.MediaType -match '802' -or $_.NdisPhysicalMedium -in @(1,9,14)}} | ForEach-Object {{ Enable-NetAdapterBinding -Name $_.Name -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue }}; {firewall}"
     );
     if run_elevated_powershell_script(&script) {
         format!("已永久启用 IPv6 并放行 UDP 5353,47988,{port}")
@@ -951,21 +998,14 @@ fn trigger_system_service_action(action: &str) -> String {
 }
 
 fn configure_windows_firewall(server: &HostServer) -> String {
-    let st = server.store.state().settings;
-    let script = format!(
-        "netsh advfirewall firewall delete rule name=\"LumaDesk TCP\" >$null 2>&1; \
-         netsh advfirewall firewall delete rule name=\"LumaDesk UDP\" >$null 2>&1; \
-         netsh advfirewall firewall delete rule name=\"Strata UDP\" >$null 2>&1; \
-         netsh advfirewall firewall add rule name=\"Strata UDP\" dir=in action=allow protocol=UDP localport=5353,47988,{}",
-        st.media_port
-    );
-    if run_elevated_powershell_script(&script) {
-        format!(
-            "已放行单 UDP 核心端口 5353,47988,{} 防火墙规则（无需开放任何 TCP 端口）！",
-            st.media_port
-        )
+    let port = server.store.state().settings.media_port;
+    let Some(script) = firewall_setup_script(port) else {
+        return "无法读取当前 Strata 程序路径".into();
+    };
+    if run_elevated_powershell_script(&script) && probe_firewall_rule_ok(port) {
+        format!("已放行当前 Strata 程序及 UDP {port}。")
     } else {
-        "防火墙授权取消或失败，请以管理员身份手动放行 UDP 47990。".to_string()
+        format!("防火墙授权取消或失败，请检查当前程序及 UDP {port} 的规则。")
     }
 }
 
@@ -1099,7 +1139,7 @@ fn run_app(headless: bool) -> Result<()> {
         server: server.clone(),
         thumb_bytes: Mutex::new(Vec::new()),
         snapshot: Mutex::new(None),
-        firewall_rule_ok: AtomicBool::new(true),
+        firewall_rule_ok: AtomicBool::new(false),
         ipv6_binding_disabled: AtomicBool::new(false),
         window_visible: AtomicBool::new(!headless),
     });

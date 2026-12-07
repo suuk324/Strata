@@ -1833,7 +1833,7 @@ async function refreshAll(forceThumb) {
         if (initDesc) {
           const missing = [];
           if (needV6) missing.push('开启物理网卡 IPv6');
-          if (needFw) missing.push('放行 Strata UDP 防火墙');
+          if (needFw) missing.push('放行当前 Strata 程序及 UDP 媒体端口');
           initDesc.textContent = `检测到待配置项：${missing.join('、')}。完成配置后请从外部网络试连。`;
         }
       } else {
