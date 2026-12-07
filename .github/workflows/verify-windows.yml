@@ -57,8 +57,8 @@ jobs:
           python -m pip install --upgrade pip playwright
           $chrome = 'C:/Program Files/Google/Chrome/Application/chrome.exe'
           python host-windows/crates/lumadesk-host/tests/ui_controller_fixture.py --chrome $chrome
-          python - <<'PY'
-          import subprocess, sys, time
+          @'
+          import subprocess, sys
           from playwright.sync_api import sync_playwright
 
           proc = subprocess.Popen(
@@ -87,7 +87,7 @@ jobs:
           finally:
               proc.terminate()
               proc.wait(timeout=5)
-          PY
+          '@ | python -
 
       - name: Upload Windows build manifest
         uses: actions/upload-artifact@v4
