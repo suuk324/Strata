@@ -17,7 +17,7 @@ const POLL_WAIT: Duration = Duration::from_millis(12);
 #[cfg(feature = "controller-wan")]
 const CONNECT_LIMIT: Duration = Duration::from_secs(3);
 
-pub(crate) enum TurnSocket {
+pub enum TurnSocket {
     Udp(UdpSocket),
     #[cfg(feature = "controller-wan")]
     Stream(FramedTurnStream),
@@ -37,14 +37,14 @@ impl TurnSocket {
     }
 
     #[cfg(feature = "controller-wan")]
-    pub(crate) fn tcp(server: SocketAddr, stopped: &impl Fn() -> bool) -> Result<Self> {
+    pub fn tcp(server: SocketAddr, stopped: &impl Fn() -> bool) -> Result<Self> {
         let socket = connect_tcp(server, stopped)?;
         socket.set_read_timeout(Some(POLL_WAIT))?;
         Ok(Self::Stream(FramedTurnStream::new(socket)))
     }
 
     #[cfg(feature = "controller-wan")]
-    pub(crate) fn tls(
+    pub fn tls(
         server: SocketAddr,
         hostname: &str,
         stopped: &impl Fn() -> bool,
@@ -55,7 +55,7 @@ impl TurnSocket {
     }
 
     #[cfg(feature = "controller-wan")]
-    pub(crate) fn tls_with_roots(
+    pub fn tls_with_roots(
         server: SocketAddr,
         hostname: &str,
         roots: rustls::RootCertStore,
@@ -92,7 +92,7 @@ impl TurnSocket {
         }
     }
 
-    pub(crate) fn send(&mut self, packet: &[u8]) -> Result<()> {
+    pub fn send(&mut self, packet: &[u8]) -> Result<()> {
         match self {
             Self::Udp(socket) => {
                 socket.send(packet)?;
@@ -103,7 +103,7 @@ impl TurnSocket {
         }
     }
 
-    pub(crate) fn recv(&mut self, buffer: &mut [u8]) -> Result<Option<usize>> {
+    pub fn recv(&mut self, buffer: &mut [u8]) -> Result<Option<usize>> {
         match self {
             Self::Udp(socket) => udp_recv(socket, buffer),
             #[cfg(feature = "controller-wan")]
@@ -143,7 +143,7 @@ trait TurnIo: Read + Write + Send {}
 impl<T: Read + Write + Send> TurnIo for T {}
 
 #[cfg(feature = "controller-wan")]
-pub(crate) struct FramedTurnStream {
+pub struct FramedTurnStream {
     connection: Box<dyn TurnIo>,
     pending: Vec<u8>,
 }

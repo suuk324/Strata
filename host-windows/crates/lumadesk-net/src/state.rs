@@ -273,6 +273,7 @@ pub struct NetworkHealth {
     pub primary_mac: Option<String>,
     #[serde(default)]
     pub turn_relay_active: bool,
+    pub turn_transport: Option<String>,
     #[serde(default)]
     pub turn_relay_addr: Option<String>,
     #[serde(default)]

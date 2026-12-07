@@ -135,6 +135,16 @@ impl StreamClient {
         };
         let socket = UdpSocket::bind(bind_addr).context(HostUnreachable)?;
         socket.connect(addr).context(HostUnreachable)?;
+        Self::connect_direct_socket(socket, identity, credential, stopped, notice)
+    }
+
+    pub(super) fn connect_direct_socket(
+        socket: UdpSocket,
+        identity: ConnectionIdentity<'_>,
+        credential: Credential<'_>,
+        stopped: impl Fn() -> bool,
+        notice: impl FnMut(&str),
+    ) -> Result<Self> {
         socket.set_read_timeout(Some(RECEIVE_WAIT))?;
         Self::connect_path(DatagramPath::Direct(socket), identity, credential, stopped, notice)
     }

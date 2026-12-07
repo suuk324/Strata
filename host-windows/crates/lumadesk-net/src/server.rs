@@ -544,6 +544,7 @@ impl HostServer {
             "turn_server": settings.turn_server_url,
             "turn_relayed_addr": self.live_turn_relay_addr(),
             "turn_active": self.is_turn_relay_active(),
+            "turn_transport": self.turn_mgr.active_transport(),
         }))
     }
 
@@ -703,11 +704,13 @@ impl HostServer {
 
         // Stage 4 (Route 3A · BYOR): Shared-socket TURN relay lifecycle daemon
         let (turn_ctrl_tx, turn_ctrl_rx) = mpsc::channel::<(SocketAddr, TurnMessage)>(32);
+        let (stream_tx, stream_rx) = mpsc::channel(256);
         let turn_shutdown = spawn_turn_relay_daemon(
             self.store.clone(),
             udp_socket.clone(),
             self.turn_mgr.clone(),
             turn_ctrl_rx,
+            stream_tx,
         );
         *self.turn_shutdown.lock().unwrap() = Some(turn_shutdown);
 
@@ -728,7 +731,7 @@ impl HostServer {
             self.store.identity().fingerprint()
         );
 
-        self.run_udp_loop(udp_socket, stun_resp_tx, active_stun_txs, turn_ctrl_tx).await
+        self.run_udp_loop(udp_socket, stun_resp_tx, active_stun_txs, turn_ctrl_tx, stream_rx).await
     }
 
     async fn run_udp_loop(
@@ -737,6 +740,7 @@ impl HostServer {
         stun_resp_tx: mpsc::Sender<SocketAddr>,
         active_stun_txs: Arc<Mutex<Vec<[u8; 12]>>>,
         turn_ctrl_tx: mpsc::Sender<(SocketAddr, TurnMessage)>,
+        mut stream_frames: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
     ) -> Result<()> {
         let (commands, mut session_commands) = mpsc::channel::<SessionCommand>(4);
         *self.session_command_tx.lock().unwrap() = Some(commands);
@@ -907,18 +911,19 @@ impl HostServer {
                         }
                     }
                 }
-                recv_res = recv_dual_udp(&udp_socket, &mut buf4, &mut buf6) => {
-                    let Ok((raw_len, raw_peer, from_v6)) = recv_res else {
+                recv_res = recv_host_packet(&udp_socket, &mut buf4, &mut buf6, &mut stream_frames) => {
+                    let Ok((raw_len, raw_peer, from_v6, stream)) = recv_res else {
                         continue;
                     };
-                    let buf: &[u8] = if from_v6 { &buf6 } else { &buf4 };
+                    let buf: &[u8] = stream.as_deref().unwrap_or(if from_v6 { &buf6 } else { &buf4 });
                     // Stage 4 (Route 3A): Demux RFC 5766 TURN ChannelData / Control / DataIndication ONLY
                     // when the datagram originates from our configured TURN server (note: V5 UDP_MAGIC "LD"
                     // is 0x4C44 which overlaps 0x4000..=0x7FFF ChannelData, so source-addr check is mandatory!).
                     let mut unwrapped_owned: Option<Vec<u8>> = None;
                     let mut peer = canonical_socket_addr(raw_peer);
                     let shutting_down = self.shutting_down.load(Ordering::Acquire);
-                    let from_turn_server = self.turn_mgr.is_from_server(raw_peer);
+                    let from_turn_server = self.turn_mgr.is_from_server(raw_peer, stream.is_some());
+                    if stream.is_some() && !from_turn_server { continue; }
                     if from_turn_server {
                         if let Some((ch, inner)) = parse_channel_data(&buf[..raw_len]) {
                             if shutting_down || !self.turn_mgr.is_enabled() { continue; }
@@ -935,7 +940,7 @@ impl HostServer {
                                         if shutting_down || !self.turn_mgr.is_enabled() { continue; }
                                         // Auto-upgrade this relayed peer to 4-byte ChannelData framing
                                         if let Some((turn_srv, bind_pkt)) = self.turn_mgr.register_relayed_peer(peer_addr) {
-                                            let _ = send_normalized(&udp_socket, turn_srv, &bind_pkt).await;
+                                            let _ = self.turn_mgr.send_relay(&udp_socket, turn_srv, &bind_pkt).await;
                                         }
                                         peer = peer_addr;
                                         unwrapped_owned = Some(data);
@@ -2653,6 +2658,18 @@ impl HostServer {
     }
 }
 
+async fn recv_host_packet(
+    sock: &DualUdpSocket,
+    buf4: &mut [u8],
+    buf6: &mut [u8],
+    frames: &mut mpsc::Receiver<(SocketAddr, Vec<u8>)>,
+) -> std::io::Result<(usize, SocketAddr, bool, Option<Vec<u8>>)> {
+    tokio::select! {
+        udp = recv_dual_udp(sock, buf4, buf6) => udp.map(|(n, peer, v6)| (n, peer, v6, None)),
+        Some((peer, data)) = frames.recv() => Ok((data.len(), peer, false, Some(data))),
+    }
+}
+
 async fn recv_dual_udp(
     sock: &DualUdpSocket,
     buf4: &mut [u8],
@@ -2677,7 +2694,11 @@ async fn send_udp_or_turn(
     payload: &[u8],
 ) {
     if let Some((destination, packet)) = peer_datagram(turn_mgr, peer, via_turn, payload) {
-        let _ = send_normalized(udp_socket, destination, &packet).await;
+        if via_turn {
+            let _ = turn_mgr.send_relay(udp_socket, destination, &packet).await;
+        } else {
+            let _ = send_normalized(udp_socket, destination, &packet).await;
+        }
     }
 }
 
@@ -3027,6 +3048,9 @@ fn start_stream_pipeline(
             .spawn(move || {
                 let send_now = |pkt: &[u8], peer: SocketAddr| {
                     let Some((destination, packet)) = peer_datagram(&pacer_turn, peer, s_ref.via_turn, pkt) else { return; };
+                    if s_ref.via_turn {
+                        if pacer_turn.try_send_stream(destination, &packet).is_some() { return; }
+                    }
                     if let Err(e) = try_send_normalized(&sock, destination, &packet) {
                         if e.kind() == std::io::ErrorKind::WouldBlock {
                             std::thread::yield_now();

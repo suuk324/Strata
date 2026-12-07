@@ -18,7 +18,12 @@ use sha2::{Digest, Sha256};
 use tokio::net::UdpSocket;
 use tracing::{info, warn};
 
+use lumadesk_proto::client::turn_socket::TurnSocket;
 pub use lumadesk_proto::turn::*;
+
+pub(crate) type StreamFrames = tokio::sync::mpsc::Sender<(SocketAddr, Vec<u8>)>;
+type StreamSender = tokio::sync::mpsc::Sender<Vec<u8>>;
+
 
 use crate::discovery::collect_host_ip_inventory;
 use crate::stun::{pin_std_udp_to_physical_ipv4, DualUdpSocket};
@@ -582,9 +587,15 @@ struct LiveAllocation {
     permitted_ips: HashMap<IpAddr, Instant>,
     pending: HashMap<RelayRequest, ([u8; 12], Instant)>,
     ice_issued_at: Instant,
+    stream: Option<StreamSender>,
+    transport: &'static str,
 }
 
 impl LiveAllocation {
+    fn is_live(&self) -> bool {
+        Instant::now() < self.expires_at && self.stream.as_ref().is_none_or(|stream| !stream.is_closed())
+    }
+
     fn send_request(&mut self, request: RelayRequest) -> RelayPacket {
         let tx = new_tx_id();
         self.pending.insert(request, (tx, Instant::now()));
@@ -659,26 +670,26 @@ impl TurnRelayManager {
     pub(crate) fn advertised_allocation(&self) -> Option<(String, TurnIceCredentials)> {
         let g = self.inner.lock().unwrap();
         g.as_ref()
-            .filter(|a| self.is_enabled() && Instant::now() < a.expires_at)
+            .filter(|a| self.is_enabled() && a.is_live())
             .map(|a| (a.relayed_addr.to_string(), a.ice.clone()))
     }
 
     pub fn is_active(&self) -> bool {
         let g = self.inner.lock().unwrap();
-        self.is_enabled() && g.as_ref().is_some_and(|a| Instant::now() < a.expires_at)
+        self.is_enabled() && g.as_ref().is_some_and(LiveAllocation::is_live)
     }
 
     pub fn active_relayed_addr(&self) -> Option<String> {
         let g = self.inner.lock().unwrap();
         g.as_ref()
-            .filter(|a| self.is_enabled() && Instant::now() < a.expires_at)
+            .filter(|a| self.is_enabled() && a.is_live())
             .map(|a| a.relayed_addr.to_string())
     }
 
     pub fn active_ice_credentials(&self) -> Option<TurnIceCredentials> {
         let g = self.inner.lock().unwrap();
         g.as_ref()
-            .filter(|a| self.is_enabled() && Instant::now() < a.expires_at)
+            .filter(|a| self.is_enabled() && a.is_live())
             .map(|a| a.ice.clone())
     }
 
@@ -686,13 +697,43 @@ impl TurnRelayManager {
         self.inner.lock().unwrap().as_ref().map(|a| a.server_addr)
     }
 
-    pub fn is_from_server(&self, raw_peer: SocketAddr) -> bool {
+    pub fn is_from_server(&self, raw_peer: SocketAddr, from_stream: bool) -> bool {
         let canon = canonical_socket_addr(raw_peer);
         self.inner
             .lock()
             .unwrap()
             .as_ref()
-            .is_some_and(|a| canonical_socket_addr(a.server_addr) == canon)
+            .is_some_and(|a| a.server_addr == canon && a.stream.is_some() == from_stream)
+    }
+
+    pub fn active_transport(&self) -> Option<&'static str> {
+        self.inner.lock().unwrap().as_ref()
+            .filter(|a| self.is_enabled() && a.is_live())
+            .map(|a| a.transport)
+    }
+
+    fn active_stream(&self, server: SocketAddr) -> bool {
+        self.inner.lock().unwrap().as_ref().is_some_and(|a| a.server_addr == server && a.stream.is_some())
+    }
+
+    pub(crate) fn try_send_stream(&self, server: SocketAddr, packet: &[u8]) -> Option<std::io::Result<usize>> {
+        let guard = self.inner.lock().unwrap();
+        let allocation = guard.as_ref().filter(|a| a.server_addr == server)?;
+        let stream = allocation.stream.as_ref()?;
+        Some(stream.try_send(packet.to_vec()).map(|_| packet.len()).map_err(|err| {
+            use tokio::sync::mpsc::error::TrySendError;
+            match err {
+                TrySendError::Full(_) => std::io::ErrorKind::WouldBlock.into(),
+                TrySendError::Closed(_) => std::io::ErrorKind::BrokenPipe.into(),
+            }
+        }))
+    }
+
+    pub(crate) async fn send_relay(&self, socket: &DualUdpSocket, server: SocketAddr, packet: &[u8]) -> std::io::Result<usize> {
+        match self.try_send_stream(server, packet) {
+            Some(result) => result,
+            None => send_normalized(socket, server, packet).await,
+        }
     }
 
     pub fn update_nonce(&self, new_nonce: String) {
@@ -798,6 +839,14 @@ impl TurnRelayManager {
         ha1: [u8; 16],
         lifetime_secs: u32,
     ) {
+        self.install_with_transport(server_addr, relayed_addr, ice, realm, nonce, ha1, lifetime_secs, None, "TURN-UDP");
+    }
+
+    fn install_with_transport(
+        &self, server_addr: SocketAddr, relayed_addr: SocketAddr, ice: TurnIceCredentials,
+        realm: String, nonce: String, ha1: [u8; 16], lifetime_secs: u32,
+        stream: Option<StreamSender>, transport: &'static str,
+    ) {
         let mut g = self.inner.lock().unwrap();
         *g = Some(LiveAllocation {
             server_addr: canonical_socket_addr(server_addr),
@@ -814,6 +863,8 @@ impl TurnRelayManager {
             permitted_ips: HashMap::new(),
             pending: HashMap::new(),
             ice_issued_at: Instant::now(),
+            stream,
+            transport,
         });
         self.allocation_changed.send_replace(());
     }
@@ -974,6 +1025,35 @@ async fn release_live_allocation(
     let mut released = true;
     let retry_timeout = Duration::from_millis(800);
     if let Some((server, request)) = turn_mgr.build_refresh_packet(0) {
+        if turn_mgr.active_stream(server) {
+            for _ in 0..2 {
+                let Some((_, request)) = turn_mgr.build_refresh_packet(0) else { break };
+                if !turn_mgr.try_send_stream(server, &request).is_some_and(|result| result.is_ok()) {
+                    released = false;
+                    break;
+                }
+                let tx_id = &request[8..20];
+                let reply = async {
+                    while let Some((source, message)) = replies.recv().await {
+                        if source == server && matches!(&message,
+                            TurnMessage::RefreshSuccess { tx_id: id, .. }
+                            | TurnMessage::ErrorResponse { tx_id: id, msg_type: MSG_REFRESH_ERR, .. } if id == tx_id)
+                        {
+                            return Some(message);
+                        }
+                    }
+                    None
+                };
+                let response = tokio::time::timeout(retry_timeout, reply).await.ok().flatten();
+                released = response.as_ref().is_some_and(release_confirmed);
+                match response {
+                    Some(TurnMessage::ErrorResponse { code: 438, nonce: Some(nonce), .. }) => turn_mgr.update_nonce(nonce),
+                    _ => break,
+                }
+            }
+            turn_mgr.clear();
+            return released;
+        }
         let mut response = exchange_turn_request(udp_socket, server, &request, replies, retry_timeout).await;
         if let Ok(Some(TurnMessage::ErrorResponse { code: 438, nonce: Some(nonce), .. })) = &response {
             turn_mgr.update_nonce(nonce.clone());
@@ -992,6 +1072,101 @@ async fn release_live_allocation(
     released
 }
 
+fn allocate_stream(
+    mut socket: TurnSocket, ice: &TurnIceCredentials,
+) -> Result<(TurnSocket, SocketAddr, u32, String, String, [u8; 16])> {
+    let mut realm = String::new();
+    let mut nonce = String::new();
+    let mut ha1 = [0; 16];
+    let mut buffer = [0u8; 65556];
+    for _ in 0..4 {
+        let tx = new_tx_id();
+        let auth = TurnAuthContext { username: &ice.username, realm: &realm, nonce: &nonce, ha1_key: &ha1 };
+        socket.send(&build_allocate_request(&tx, 600, (!nonce.is_empty()).then_some(&auth)))?;
+        let deadline = Instant::now() + Duration::from_millis(2500);
+        let response = loop {
+            anyhow::ensure!(Instant::now() < deadline, "stream TURN Allocate timed out");
+            if let Some(n) = socket.recv(&mut buffer)? {
+                match parse_turn_message(&buffer[..n]) {
+                    Some(msg @ TurnMessage::AllocateSuccess { tx_id, .. }) if tx_id == tx => break msg,
+                    Some(msg @ TurnMessage::ErrorResponse { tx_id, msg_type: MSG_ALLOCATE_ERR, .. }) if tx_id == tx => break msg,
+                    _ => {}
+                }
+            }
+        };
+        match response {
+            TurnMessage::AllocateSuccess { relayed_addr, lifetime_secs, .. } => {
+                return Ok((socket, relayed_addr, lifetime_secs, realm, nonce, ha1));
+            }
+            TurnMessage::ErrorResponse { code: 401 | 438, realm: new_realm, nonce: Some(new_nonce), .. } => {
+                if let Some(new_realm) = new_realm { realm = new_realm; }
+                anyhow::ensure!(!realm.is_empty(), "TURN challenge missing realm");
+                nonce = new_nonce;
+                ha1 = compute_turn_ha1(&ice.username, &realm, &ice.credential);
+            }
+            msg => return Err(anyhow!("stream TURN Allocate failed: {msg:?}")),
+        }
+    }
+    Err(anyhow!("stream TURN authentication retry limit reached"))
+}
+
+async fn install_cloudflare_stream(
+    ice: TurnIceCredentials, manager: &TurnRelayManager, frames: StreamFrames,
+) -> Result<()> {
+    let (host, _) = parse_turn_udp_host_port(&ice.turn_url)?;
+    let (server, transport, ice, (mut socket, relayed, lifetime, realm, nonce, ha1)) =
+        tokio::task::spawn_blocking(move || {
+            use std::net::ToSocketAddrs;
+            let mut last_error = anyhow!("no TURN stream endpoint");
+            for (port, tls, transport) in [(443, true, "TURN-TLS443"), (3478, false, "TURN-TCP3478")] {
+                let attempt = (|| {
+                    let server = (host.as_str(), port).to_socket_addrs()?
+                        .min_by_key(|addr| addr.is_ipv6()).context("TURN DNS returned no address")?;
+                    let socket = if tls { TurnSocket::tls(server, &host, &|| false)? }
+                        else { TurnSocket::tcp(server, &|| false)? };
+                    let mut credentials = ice.clone();
+                    let scheme = if tls { "turns" } else { "turn" };
+                    credentials.turn_url = format!("{scheme}:{host}:{port}?transport=tcp");
+                    let allocation = allocate_stream(socket, &credentials)?;
+                    Ok((server, transport, credentials, allocation))
+                })();
+                match attempt {
+                    Ok(allocation) => return Ok(allocation),
+                    Err(error) => {
+                        warn!("BYOR {transport} attempt failed: {error:#}");
+                        last_error = error;
+                    }
+                }
+            }
+            Err(last_error)
+        }).await??;
+    anyhow::ensure!(manager.is_enabled(), "TURN relay disabled");
+    let (send, mut outgoing) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
+    manager.install_with_transport(server, relayed, ice, realm, nonce, ha1, lifetime, Some(send), transport);
+    tokio::task::spawn_blocking(move || {
+        let mut buffer = [0; 65556];
+        let result = (|| -> Result<()> {
+            loop {
+                for _ in 0..32 {
+                    match outgoing.try_recv() {
+                        Ok(packet) => socket.send(&packet)?,
+                        Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return Ok(()),
+                    }
+                }
+                if let Some(n) = socket.recv(&mut buffer)? {
+                    if frames.try_send((server, buffer[..n].to_vec())).is_err() && frames.is_closed() {
+                        return Ok(());
+                    }
+                }
+            }
+        })();
+        if let Err(error) = result { warn!("BYOR {transport} stream ended: {error:#}"); }
+    });
+    info!("BYOR TURN relay ONLINE via {transport} {server} -> relayed={relayed}");
+    Ok(())
+}
+
 /// Spawns the shared-socket BYOR TURN lifecycle manager:
 /// Watches `HostStateStore` settings (`turn_mode`), mints Cloudflare credentials or loads custom `coturn`,
 /// performs RFC 5766 `Allocate` on the shared `:47990` UDP socket, and keeps the relay alive via `Refresh`.
@@ -1000,6 +1175,7 @@ pub(crate) fn spawn_turn_relay_daemon(
     udp_socket: Arc<DualUdpSocket>,
     turn_mgr: TurnRelayManager,
     mut turn_ctrl_rx: TurnResponses,
+    stream_frames: StreamFrames,
 ) -> tokio::sync::mpsc::Sender<std::sync::mpsc::Sender<bool>> {
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::mpsc::channel::<std::sync::mpsc::Sender<bool>>(1);
     tokio::spawn(async move {
@@ -1011,7 +1187,7 @@ pub(crate) fn spawn_turn_relay_daemon(
         let mut next_attempt = Instant::now();
         let mut allocation_conflict = None;
         let conflict_backoff = Duration::from_secs(120);
-        let allocate_timeout = Duration::from_secs(3);
+        let allocate_timeout = Duration::from_millis(2500);
 
         let mut maintenance = tokio::time::interval(Duration::from_secs(2));
         maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1026,7 +1202,7 @@ pub(crate) fn spawn_turn_relay_daemon(
                     if let Some((source, message)) = response {
                         let (invalidated, retry) = turn_mgr.handle_response(source, message);
                         for (server, packet) in retry {
-                            let _ = send_normalized(&udp_socket, server, &packet).await;
+                            let _ = turn_mgr.send_relay(&udp_socket, server, &packet).await;
                         }
                         if !invalidated {
                             continue;
@@ -1073,7 +1249,7 @@ pub(crate) fn spawn_turn_relay_daemon(
 
             if turn_mgr.is_active() {
                 for (server, packet) in turn_mgr.build_keepalive_packets(refresh) {
-                    let _ = send_normalized(&udp_socket, server, &packet).await;
+                    let _ = turn_mgr.send_relay(&udp_socket, server, &packet).await;
                 }
                 continue;
             }
@@ -1130,7 +1306,18 @@ pub(crate) fn spawn_turn_relay_daemon(
             let resp1 = match exchange_turn_request(&udp_socket, server_addr, &req1, &mut turn_ctrl_rx, allocate_timeout).await {
                 Ok(Some(message)) => message,
                 _ => {
-                    warn!("BYOR TURN Allocate step 1 timed out ({server_addr})");
+                    warn!("BYOR TURN-UDP Allocate step 1 failed ({server_addr})");
+                    if matches!(spec, TurnProviderSpec::Cloudflare { .. }) {
+                        let fallback = tokio::select! {
+                            request = shutdown_rx.recv() => break 'relay request,
+                            _ = relay_enabled.changed() => continue 'relay,
+                            result = install_cloudflare_stream(ice, &turn_mgr, stream_frames.clone()) => result,
+                        };
+                        match fallback {
+                            Ok(()) => refresh_timer.reset(),
+                            Err(error) => warn!("BYOR TURN stream fallback unavailable: {error:#}"),
+                        }
+                    }
                     continue;
                 }
             };
@@ -1151,7 +1338,7 @@ pub(crate) fn spawn_turn_relay_daemon(
                         lifetime_secs,
                     );
                     refresh_timer.reset();
-                    info!("BYOR TURN relay online (unauth): {relayed_addr}");
+                    info!("BYOR TURN-UDP relay online (unauth): {relayed_addr}");
                     continue;
                 }
                 TurnMessage::ErrorResponse {
@@ -1201,7 +1388,7 @@ pub(crate) fn spawn_turn_relay_daemon(
                     );
                     refresh_timer.reset();
                     info!(
-                        "BYOR TURN relay ONLINE via {server_addr} -> relayed={relayed_addr} (lifetime={lifetime_secs}s)"
+                        "BYOR TURN relay ONLINE via TURN-UDP {server_addr} -> relayed={relayed_addr} (lifetime={lifetime_secs}s)"
                     );
                 }
                 Ok(Some(TurnMessage::ErrorResponse { code: 437, .. })) => {
@@ -1219,6 +1406,17 @@ pub(crate) fn spawn_turn_relay_daemon(
                     let _ = exchange_turn_request(
                         &udp_socket, server_addr, &refresh, &mut turn_ctrl_rx, Duration::from_millis(800),
                     ).await;
+                    if matches!(spec, TurnProviderSpec::Cloudflare { .. }) {
+                        let fallback = tokio::select! {
+                            request = shutdown_rx.recv() => break 'relay request,
+                            _ = relay_enabled.changed() => continue 'relay,
+                            result = install_cloudflare_stream(ice, &turn_mgr, stream_frames.clone()) => result,
+                        };
+                        match fallback {
+                            Ok(()) => refresh_timer.reset(),
+                            Err(error) => warn!("BYOR TURN stream fallback unavailable: {error:#}"),
+                        }
+                    }
                 }
             }
         };
@@ -1233,6 +1431,143 @@ pub(crate) fn spawn_turn_relay_daemon(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn udp_timeout_then_tcp_allocation_permission_and_channel_data() -> Result<()> {
+        exercise_stream_fallback(false).await
+    }
+
+    #[tokio::test]
+    async fn udp_timeout_then_tls_allocation_permission_and_channel_data() -> Result<()> {
+        exercise_stream_fallback(true).await
+    }
+
+    async fn exercise_stream_fallback(tls: bool) -> Result<()> {
+        use base64::Engine;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        trait TestStream: Read + Write {}
+        impl<T: Read + Write> TestStream for T {}
+        fn der(fixture: &str) -> Result<Vec<u8>> {
+            Ok(base64::engine::general_purpose::STANDARD.decode(fixture.trim())?)
+        }
+
+        let root = der(include_str!("../../lumadesk-proto/src/turn/fixtures/root.der.b64"))?;
+        let leaf = der(include_str!("../../lumadesk-proto/src/turn/fixtures/leaf.der.b64"))?;
+        let key = der(include_str!("../../lumadesk-proto/src/turn/fixtures/leaf-pkcs8.der.b64"))?;
+
+        // Bind the two transports to the same port and deliberately leave the UDP side silent.
+        let tcp = TcpListener::bind("127.0.0.1:0")?;
+        let server = tcp.local_addr()?;
+        let _silent = UdpSocket::bind(server).await?;
+        let udp = DualUdpSocket::from_v4(Arc::new(UdpSocket::bind("127.0.0.1:0").await?));
+        let (_reply_tx, mut replies) = tokio::sync::mpsc::channel(1);
+        let allocate = build_allocate_request(&new_tx_id(), 600, None);
+        assert!(exchange_turn_request(&udp, server, &allocate, &mut replies, Duration::from_millis(40)).await?.is_none());
+
+        let fixture = std::thread::spawn(move || -> Result<()> {
+            let (tcp, _) = tcp.accept()?;
+            tcp.set_read_timeout(Some(Duration::from_secs(3)))?;
+            let mut stream: Box<dyn TestStream> = if tls {
+                let config = rustls::ServerConfig::builder().with_no_client_auth().with_single_cert(
+                    vec![leaf.into()], rustls::pki_types::PrivatePkcs8KeyDer::from(key).into(),
+                )?;
+                Box::new(rustls::StreamOwned::new(rustls::ServerConnection::new(Arc::new(config))?, tcp))
+            } else {
+                Box::new(tcp)
+            };
+            fn read_frame(stream: &mut dyn TestStream) -> Result<Vec<u8>> {
+                let mut header = [0; 4];
+                stream.read_exact(&mut header)?;
+                let length = u16::from_be_bytes([header[2], header[3]]) as usize;
+                let prefix = if header[0] & 0xc0 == 0 { 20 } else { 4 };
+                let mut frame = vec![0; prefix + length.next_multiple_of(4)];
+                frame[..4].copy_from_slice(&header);
+                stream.read_exact(&mut frame[4..])?;
+                frame.truncate(prefix + length);
+                Ok(frame)
+            }
+
+            let request = read_frame(&mut stream)?;
+            let id: [u8; 12] = request[8..20].try_into()?;
+            assert_eq!(request, build_allocate_request(&id, 600, None));
+            // ERROR-CODE 401, REALM "test", NONCE "abcd".
+            let mut reply = build_allocate_request(&id, 600, None);
+            reply.truncate(20);
+            reply[..4].copy_from_slice(&[1, 0x13, 0, 24]);
+            reply.extend_from_slice(&[0, 9, 0, 4, 0, 0, 4, 1, 0, 0x14, 0, 4, b't', b'e', b's', b't', 0, 0x15, 0, 4, b'a', b'b', b'c', b'd']);
+            stream.write_all(&reply)?;
+
+            let request = read_frame(&mut stream)?;
+            let id: [u8; 12] = request[8..20].try_into()?;
+            let ha1 = compute_turn_ha1("local", "test", "password");
+            let auth = TurnAuthContext { username: "local", realm: "test", nonce: "abcd", ha1_key: &ha1 };
+            assert_eq!(request, build_allocate_request(&id, 600, Some(&auth)));
+
+            let mut reply = request[..20].to_vec();
+            reply[..4].copy_from_slice(&[1, 3, 0, 20]);
+            reply.extend_from_slice(&[0, 0x16, 0, 8, 0, 1]);
+            reply.extend_from_slice(&(50000u16 ^ 0x2112).to_be_bytes());
+            reply.extend_from_slice(&(0x7f000001u32 ^ STUN_MAGIC_COOKIE).to_be_bytes());
+            reply.extend_from_slice(&[0, 0x0d, 0, 4, 0, 0, 2, 88]);
+            stream.write_all(&reply)?;
+
+            let request = read_frame(&mut stream)?;
+            let id: [u8; 12] = request[8..20].try_into()?;
+            assert_eq!(request, build_create_permission_request(&id, "127.0.0.1".parse()?, &auth));
+            let mut reply = request[..20].to_vec();
+            reply[..4].copy_from_slice(&[1, 8, 0, 0]);
+            stream.write_all(&reply)?;
+
+            let request = read_frame(&mut stream)?;
+            let id: [u8; 12] = request[8..20].try_into()?;
+            assert_eq!(request, build_channel_bind_request(&id, 0x4000, "127.0.0.1:50000".parse()?, &auth));
+            let mut reply = request[..20].to_vec();
+            reply[..4].copy_from_slice(&[1, 9, 0, 0]);
+            stream.write_all(&reply)?;
+
+            let frame = read_frame(&mut stream)?;
+            assert_eq!(parse_channel_data(&frame), Some((0x4000, b"data!".as_slice())));
+            stream.write_all(&encode_turn_tcp_frame(&frame))?;
+            Ok(())
+        });
+        let client = tokio::task::spawn_blocking(move || -> Result<()> {
+            let ice = TurnIceCredentials { turn_url: String::new(), username: "local".into(), credential: "password".into() };
+            let socket = if tls {
+                let mut roots = rustls::RootCertStore::empty();
+                roots.add(root.into())?;
+                TurnSocket::tls_with_roots(server, "localhost", roots, &|| false)?
+            } else {
+                TurnSocket::tcp(server, &|| false)?
+            };
+            let (mut socket, relayed, _, realm, nonce, ha1) = allocate_stream(socket, &ice)?;
+            assert_eq!(relayed, "127.0.0.1:50000".parse()?);
+            let auth = TurnAuthContext { username: &ice.username, realm: &realm, nonce: &nonce, ha1_key: &ha1 };
+            let tx = new_tx_id();
+            socket.send(&build_create_permission_request(&tx, relayed.ip(), &auth))?;
+            let mut buffer = [0; 1024];
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let bind_tx = new_tx_id();
+            let mut sent = false;
+            while Instant::now() < deadline {
+                if let Some(n) = socket.recv(&mut buffer)? {
+                    if matches!(parse_turn_message(&buffer[..n]), Some(TurnMessage::CreatePermissionSuccess { tx_id }) if tx_id == tx) {
+                        socket.send(&build_channel_bind_request(&bind_tx, 0x4000, relayed, &auth))?;
+                    } else if matches!(parse_turn_message(&buffer[..n]), Some(TurnMessage::ChannelBindSuccess { tx_id }) if tx_id == bind_tx) {
+                        socket.send(&wrap_channel_data(0x4000, b"data!"))?;
+                        sent = true;
+                    } else if sent && parse_channel_data(&buffer[..n]) == Some((0x4000, b"data!".as_slice())) {
+                        return Ok(());
+                    }
+                }
+            }
+            Err(anyhow!("TURN stream forwarding timed out"))
+        });
+        client.await??;
+        fixture.join().unwrap()?;
+        Ok(())
+    }
 
     fn live_relay() -> (TurnRelayManager, SocketAddr) {
         let manager = TurnRelayManager::new();

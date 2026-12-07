@@ -23,7 +23,8 @@ use crate::{MAX_UDP_DATAGRAM, MIN_SUPPORTED_VERSION, PROTOCOL_VERSION};
 
 pub mod session;
 pub mod turn_relay;
-pub(crate) mod turn_socket;
+#[doc(hidden)]
+pub mod turn_socket;
 #[cfg(feature = "controller-wan")]
 pub mod wan;
 #[cfg(feature = "controller-wan")]

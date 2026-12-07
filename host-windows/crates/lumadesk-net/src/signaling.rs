@@ -22,7 +22,7 @@ use tracing::{debug, info, warn};
 use crate::discovery::collect_host_ip_inventory;
 use crate::state::HostStateStore;
 use crate::stun::{send_udp_hole_punch_with_prediction, DualUdpSocket};
-use crate::turn::{send_normalized, TurnRelayManager};
+use crate::turn::TurnRelayManager;
 
 pub use lumadesk_proto::signaling::*;
 
@@ -273,7 +273,7 @@ async fn run_signaling_session(
                 }
                 for cand in &candidates {
                     if let Some((turn_srv, perm_pkt)) = turn_mgr.build_permission_packet(cand.ip()) {
-                        let _ = send_normalized(udp_socket, turn_srv, &perm_pkt).await;
+                        let _ = turn_mgr.send_relay(udp_socket, turn_srv, &perm_pkt).await;
                     }
                 }
                 let sock = udp_socket.clone();

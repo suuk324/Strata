@@ -136,6 +136,7 @@ impl UiShared {
             snap.network_health.wan_verification = lumadesk_net::state::WanVerification::Verified;
             snap.network_health.ipv6_diagnostic = format!("已通过真实外部连接验证（{route}）。");
         }
+        snap.network_health.turn_transport = self.server.turn_mgr.active_transport().map(str::to_owned);
         snap.network_health.turn_relay_active = relay_addr.is_some();
         snap.network_health.turn_relay_addr = relay_addr;
         snap.network_health.tun_bypass_active = self.server.is_tun_bypass_active();
@@ -231,6 +232,7 @@ fn build_snapshot(shared: &UiShared) -> HostRuntimeSnapshot {
         server.live_nat_type(),
         server.signaling_online.load(Ordering::Relaxed),
     );
+    network_health.turn_transport = server.turn_mgr.active_transport().map(str::to_owned);
     network_health.turn_relay_active = turn_relay_addr.is_some();
     network_health.turn_relay_addr = turn_relay_addr;
     network_health.supports_hdr10 = nv_caps.supports_hdr10();

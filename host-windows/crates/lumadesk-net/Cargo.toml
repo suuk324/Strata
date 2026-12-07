@@ -28,6 +28,7 @@ windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
@@ -45,11 +46,12 @@ windows = { version = "0.58", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
-lumadesk-proto = { path = "../lumadesk-proto" }
+lumadesk-proto = { path = "../lumadesk-proto", features = ["controller-wan"] }
 lumadesk-capture = { path = "../lumadesk-capture" }
 lumadesk-encode = { path = "../lumadesk-encode" }
 lumadesk-audio = { path = "../lumadesk-audio" }
 lumadesk-input = { path = "../lumadesk-input" }
 
 [dev-dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "tls12"] }
 tracing-subscriber.workspace = true

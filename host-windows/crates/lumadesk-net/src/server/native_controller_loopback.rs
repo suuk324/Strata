@@ -190,7 +190,7 @@ async fn paired_native_controller_server() {
         let server = server.clone();
         tokio::spawn(async move {
             server
-                .run_udp_loop(socket, stun_tx, Arc::default(), turn_tx)
+                .run_udp_loop(socket, stun_tx, Arc::default(), turn_tx, mpsc::channel(1).1)
                 .await
         })
     };

@@ -18,6 +18,7 @@ pub struct HostIpInventory {
     pub lan_ipv4s: Vec<String>,
     pub stable_ipv6s: Vec<String>,
     pub mesh_ipv4s: Vec<String>,
+    pub ipv6_bypass_if: Option<u32>,
     pub tun_proxy_detected: bool,
     pub primary_mac: Option<String>,
 }
@@ -54,6 +55,7 @@ pub fn detect_primary_mac_address() -> Option<String> {
 /// VMware, Hyper-V, and loopback adapters.
 pub fn collect_host_ip_inventory() -> HostIpInventory {
     let mut ipv4_candidates: Vec<(u8, String)> = Vec::new();
+    let mut ipv6_bypass_if = None;
     let mut ipv6s: Vec<String> = Vec::new();
     let mut mesh_ipv4s: Vec<String> = Vec::new();
     let mut tun_proxy_detected = false;
@@ -80,6 +82,7 @@ pub fn collect_host_ip_inventory() -> HostIpInventory {
                 || lower.contains("mihomo")
                 || lower.contains("sing-box")
                 || lower.contains("hyper-v")
+                || lower.contains("vbox")
                 || lower.contains("wsl");
 
             match iface.ip() {
@@ -116,7 +119,8 @@ pub fn collect_host_ip_inventory() -> HostIpInventory {
                     }
                 }
                 IpAddr::V6(ip) => {
-                    if !is_virtual && is_global_ipv6(ip) {
+                    if !is_virtual && !is_mesh_iface && is_global_ipv6(ip) {
+                        ipv6_bypass_if = ipv6_bypass_if.or_else(|| iface.index.filter(|index| is_up_physical_interface(*index)));
                         let s = ip.to_string();
                         if !ipv6s.contains(&s) {
                             ipv6s.push(s);
@@ -141,6 +145,7 @@ pub fn collect_host_ip_inventory() -> HostIpInventory {
     HostIpInventory {
         lan_ipv4s,
         stable_ipv6s: ipv6s,
+        ipv6_bypass_if,
         mesh_ipv4s,
         tun_proxy_detected,
         primary_mac: detect_primary_mac_address(),
@@ -152,12 +157,21 @@ pub fn collect_host_ips() -> (Vec<String>, Vec<String>) {
     (inv.lan_ipv4s, inv.stable_ipv6s)
 }
 
-fn is_global_ipv6(ip: Ipv6Addr) -> bool {
-    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
-        return false;
-    }
-    let seg0 = ip.segments()[0];
-    (seg0 & 0xffc0) != 0xfe80 && (seg0 & 0xfe00) != 0xfc00
+fn is_up_physical_interface(index: u32) -> bool {
+    use windows::Win32::NetworkManagement::{
+        IpHelper::{GetIfEntry2, MIB_IF_ROW2},
+        Ndis::IfOperStatusUp,
+    };
+
+    let mut row = MIB_IF_ROW2 { InterfaceIndex: index, ..Default::default() };
+    // HardwareInterface is the first bit of MIB_IF_ROW2.InterfaceAndOperStatusFlags.
+    index != 0 && unsafe { GetIfEntry2(&mut row) }.is_ok()
+        && row.OperStatus == IfOperStatusUp
+        && row.InterfaceAndOperStatusFlags._bitfield & 1 != 0
+}
+
+pub(crate) fn is_global_ipv6(ip: Ipv6Addr) -> bool {
+    ip.segments()[0] & 0xe000 == 0x2000
 }
 
 pub fn detect_virtual_audio_sink() -> Option<String> {
@@ -210,6 +224,7 @@ pub fn evaluate_network_health(
         mesh_ips: inv.mesh_ipv4s.clone(),
         primary_mac: inv.primary_mac.clone(),
         turn_relay_active: false,
+        turn_transport: None,
         turn_relay_addr: None,
         supports_hdr10: false,
         supports_yuv444: false,
@@ -226,8 +241,19 @@ mod network_health_tests {
     use crate::state::WanVerification;
 
     #[test]
+    fn ipv6_tun_bypass_applies_only_to_global_unicast() {
+        for address in ["2000::1", "2409::1", "3fff::1"] {
+            assert!(is_global_ipv6(address.parse().unwrap()));
+        }
+        for address in ["::", "::1", "::ffff:192.0.2.1", "fe80::1", "fd00::1", "ff02::1", "4000::1"] {
+            assert!(!is_global_ipv6(address.parse().unwrap()));
+        }
+    }
+
+    #[test]
     fn route_discovery_does_not_verify_external_reachability() {
         let inventory = HostIpInventory {
+            ipv6_bypass_if: None,
             lan_ipv4s: Vec::new(),
             stable_ipv6s: vec!["2001:db8::1".into()],
             mesh_ipv4s: vec!["100.64.0.2".into()],

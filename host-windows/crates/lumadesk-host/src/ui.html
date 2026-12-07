@@ -1913,7 +1913,7 @@ async function refreshAll(forceThumb) {
         turnTag.textContent = '已关闭（仅直连）';
         turnTag.className = 'tag tag-amber';
       } else if (nh.turn_relay_active && nh.turn_relay_addr) {
-        turnTag.textContent = '中继在线 · ' + nh.turn_relay_addr;
+        turnTag.textContent = (nh.turn_transport || '中继在线') + ' · ' + nh.turn_relay_addr;
         turnTag.className = 'tag tag-green';
       } else {
         turnTag.textContent = '正在建立中继...';

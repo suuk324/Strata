@@ -126,7 +126,7 @@ async fn production_controller_pairs_and_reconnects_with_the_verified_host() {
     let (stun_tx, _stun_rx) = mpsc::channel(1);
     let (turn_tx, _turn_rx) = mpsc::channel(1);
     let task = tokio::spawn(async move {
-        server.run_udp_loop(socket, stun_tx, Arc::default(), turn_tx).await
+        server.run_udp_loop(socket, stun_tx, Arc::default(), turn_tx, mpsc::channel(1).1).await
     });
     let fingerprint = store.identity().fingerprint();
 
@@ -185,7 +185,7 @@ async fn production_stream_client_receives_synthetic_video_from_the_paired_host(
     let task = tokio::spawn({
         let server = server.clone();
         let socket = socket.clone();
-        async move { server.run_udp_loop(socket, stun_tx, Arc::default(), turn_tx).await }
+        async move { server.run_udp_loop(socket, stun_tx, Arc::default(), turn_tx, mpsc::channel(1).1).await }
     });
     let pin = store.state().pin;
     let fingerprint = store.identity().fingerprint();
@@ -284,7 +284,7 @@ async fn client_close_retries_and_late_receipts_leave_new_session_connected() {
     let (stun_tx, _stun_rx) = mpsc::channel(1);
     let (turn_tx, _turn_rx) = mpsc::channel(1);
     let task = tokio::spawn(async move {
-        server.run_udp_loop(socket, stun_tx, Arc::default(), turn_tx).await
+        server.run_udp_loop(socket, stun_tx, Arc::default(), turn_tx, mpsc::channel(1).1).await
     });
 
     let client_id = "close-confirmation-test";
@@ -363,7 +363,7 @@ async fn total_packet_loss_still_releases_session_input() {
     let (stun_tx, _stun_rx) = mpsc::channel(1);
     let (turn_tx, _turn_rx) = mpsc::channel(1);
     let task = tokio::spawn(async move {
-        server.run_udp_loop(socket, stun_tx, Arc::default(), turn_tx).await
+        server.run_udp_loop(socket, stun_tx, Arc::default(), turn_tx, mpsc::channel(1).1).await
     });
 
     let (mut client, _) = TestUdpClient::handshake(addr, "idle-release-test").await;
@@ -392,7 +392,7 @@ async fn microphone_status_matches_capture_generation_and_rejects_disabled_host(
     let (stun_tx, _stun_rx) = mpsc::channel(1);
     let (turn_tx, _turn_rx) = mpsc::channel(1);
     let task = tokio::spawn(async move {
-        server.run_udp_loop(socket, stun_tx, Arc::default(), turn_tx).await
+        server.run_udp_loop(socket, stun_tx, Arc::default(), turn_tx, mpsc::channel(1).1).await
     });
     let (mut client, _) = TestUdpClient::handshake(addr, "microphone-status-test").await;
     let auth = authenticate(&mut client, Some(store.state().pin), None).await;
@@ -457,7 +457,7 @@ async fn terminal_status_and_permission_revocation_keep_control_responsive() {
     let (turn_tx, _turn_rx) = mpsc::channel(1);
     let task = tokio::spawn({
         let server = server.clone();
-        async move { server.run_udp_loop(socket, stun_tx, Arc::default(), turn_tx).await }
+        async move { server.run_udp_loop(socket, stun_tx, Arc::default(), turn_tx, mpsc::channel(1).1).await }
     });
 
     let (mut client, _) = TestUdpClient::handshake(addr, "terminal-permission-test").await;
@@ -547,7 +547,7 @@ async fn host_state_sync_reports_authorized_settings_and_live_changes() {
     let (turn_tx, _turn_rx) = mpsc::channel(1);
     let task = tokio::spawn({
         let server = server.clone();
-        async move { server.run_udp_loop(socket, stun_tx, Arc::default(), turn_tx).await }
+        async move { server.run_udp_loop(socket, stun_tx, Arc::default(), turn_tx, mpsc::channel(1).1).await }
     });
 
     let (mut client, _) = TestUdpClient::handshake_with_host_state(addr, "host-state-test", true).await;
@@ -621,7 +621,7 @@ async fn disconnect_confirmation_from_live_idle_host() {
     let (turn_tx, _turn_rx) = mpsc::channel(1);
     let task = tokio::spawn({
         let server = server.clone();
-        async move { server.run_udp_loop(socket, stun_tx, Arc::default(), turn_tx).await }
+        async move { server.run_udp_loop(socket, stun_tx, Arc::default(), turn_tx, mpsc::channel(1).1).await }
     });
     tokio::task::yield_now().await;
     let result = tokio::task::spawn_blocking(move || server.disconnect_and_confirm(Duration::from_secs(1)))
@@ -804,7 +804,7 @@ async fn revoke_ends_only_the_target_pairing_and_session() {
     let (turn_tx, _turn_rx) = mpsc::channel(1);
     let task = tokio::spawn({
         let server = server.clone();
-        async move { server.run_udp_loop(socket, stun_tx, Arc::default(), turn_tx).await }
+        async move { server.run_udp_loop(socket, stun_tx, Arc::default(), turn_tx, mpsc::channel(1).1).await }
     });
     let (mut client, _) = TestUdpClient::handshake(addr, "active").await;
     let token = authenticate(&mut client, Some(pin), None).await.auth_token.unwrap();
@@ -867,7 +867,7 @@ async fn local_disconnect_allows_the_same_paired_device_to_reconnect() {
     let (turn_tx, _turn_rx) = mpsc::channel(1);
     let task = tokio::spawn({
         let server = server.clone();
-        async move { server.run_udp_loop(socket, stun_tx, Arc::default(), turn_tx).await }
+        async move { server.run_udp_loop(socket, stun_tx, Arc::default(), turn_tx, mpsc::channel(1).1).await }
     });
 
     const CLIENT_ID: &str = "reconnect-test";
@@ -957,7 +957,7 @@ async fn relay_reconnect_replaces_the_direct_session_status() {
     let (stun_tx, _stun_rx) = mpsc::channel(1);
     let (turn_tx, _turn_rx) = mpsc::channel(1);
     let host_task = tokio::spawn(async move {
-        server.run_udp_loop(socket, stun_tx, Arc::default(), turn_tx).await
+        server.run_udp_loop(socket, stun_tx, Arc::default(), turn_tx, mpsc::channel(1).1).await
     });
     let relay_task = tokio::spawn(async move {
         let mut buffer = vec![0; 65_536];
@@ -1048,7 +1048,7 @@ async fn graceful_exit_waits_for_upload_cleanup_and_preserves_pairing() {
         let (stun_tx, _stun_rx) = mpsc::channel(1);
         let (turn_tx, _turn_rx) = mpsc::channel(1);
         let work = tokio::spawn(async move {
-            server.run_udp_loop(socket, stun_tx, Arc::default(), turn_tx).await
+            server.run_udp_loop(socket, stun_tx, Arc::default(), turn_tx, mpsc::channel(1).1).await
         });
         (addr, work)
     };
@@ -1173,7 +1173,7 @@ async fn disabling_control_releases_session_input_during_an_active_connection() 
     let (stun_tx, _stun_rx) = mpsc::channel(1);
     let (turn_tx, _turn_rx) = mpsc::channel(1);
     let task = tokio::spawn(async move {
-        server.run_udp_loop(socket, stun_tx, Arc::default(), turn_tx).await
+        server.run_udp_loop(socket, stun_tx, Arc::default(), turn_tx, mpsc::channel(1).1).await
     });
 
     let (mut client, _) = TestUdpClient::handshake(addr, "input-toggle-test").await;
@@ -1323,7 +1323,7 @@ async fn paired_file_roundtrip_on_loopback() {
     let (turn_tx, _turn_rx) = mpsc::channel(1);
     let task = tokio::spawn(async move {
         server
-            .run_udp_loop(socket, stun_tx, Arc::default(), turn_tx)
+            .run_udp_loop(socket, stun_tx, Arc::default(), turn_tx, mpsc::channel(1).1)
             .await
             .unwrap();
     });
@@ -1475,7 +1475,7 @@ async fn paired_download_pauses_and_resumes_from_committed_offset() {
     let (turn_tx, _turn_rx) = mpsc::channel(1);
     let host_task = tokio::spawn(async move {
         server
-            .run_udp_loop(socket, stun_tx, Arc::default(), turn_tx)
+            .run_udp_loop(socket, stun_tx, Arc::default(), turn_tx, mpsc::channel(1).1)
             .await
             .unwrap();
     });
@@ -1661,7 +1661,7 @@ async fn paired_synthetic_media_survives_one_missing_video_shard() {
     let (stun_tx, _stun_rx) = mpsc::channel(1);
     let (turn_tx, _turn_rx) = mpsc::channel(1);
     let host_task = tokio::spawn(async move {
-        host.run_udp_loop(host_socket, stun_tx, Arc::default(), turn_tx)
+        host.run_udp_loop(host_socket, stun_tx, Arc::default(), turn_tx, mpsc::channel(1).1)
             .await
             .unwrap();
     });
@@ -2157,7 +2157,7 @@ async fn paired_file_roundtrip_with_retry(
     let (turn_tx, _turn_rx) = mpsc::channel(1);
     let task = tokio::spawn(async move {
         host
-            .run_udp_loop(host_socket, stun_tx, Arc::default(), turn_tx)
+            .run_udp_loop(host_socket, stun_tx, Arc::default(), turn_tx, mpsc::channel(1).1)
             .await
             .unwrap();
     });

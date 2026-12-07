@@ -180,23 +180,14 @@ pub fn is_public_wan_ipv4(ip: Ipv4Addr) -> bool {
         || is_cgnat)
 }
 
-/// Resolves the Windows physical interface index for `local_ipv4` via `GetBestInterface`.
+/// Resolves the interface index belonging to the local IPv4 address.
 pub fn resolve_ipv4_if_index(local_ipv4: Ipv4Addr) -> Option<u32> {
-    #[cfg(target_os = "windows")]
-    unsafe {
-        use windows::Win32::NetworkManagement::IpHelper::GetBestInterface;
-        let dest_ip = u32::from_ne_bytes(local_ipv4.octets());
-        let mut if_idx = 0u32;
-        if GetBestInterface(dest_ip, &mut if_idx) == 0 && if_idx != 0 {
-            return Some(if_idx);
-        }
-        None
+    if local_ipv4.is_loopback() {
+        return None;
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = local_ipv4;
-        None
-    }
+    if_addrs::get_if_addrs().ok()?.into_iter()
+        .find(|interface| interface.ip() == IpAddr::V4(local_ipv4))?
+        .index.filter(|index| *index != 0)
 }
 
 /// Sets `IP_UNICAST_IF` (in network byte order, `0` clears) directly on a Windows IPv4 UDP socket.
@@ -231,7 +222,7 @@ pub fn pin_raw_udp_to_if(raw_socket: usize, local_ipv4: Option<Ipv4Addr>) -> Opt
     }
 }
 
-/// Resolves the Windows physical interface index for `local_ipv4` via `GetBestInterface`
+/// Resolves the Windows physical interface index for `local_ipv4`
 /// and applies `IP_UNICAST_IF` so outbound packets bypass active VPN/Clash TUN default routes!
 pub fn pin_std_udp_to_physical_ipv4(sock: &std::net::UdpSocket, local_ipv4: Ipv4Addr) -> bool {
     #[cfg(target_os = "windows")]
@@ -246,6 +237,28 @@ pub fn pin_std_udp_to_physical_ipv4(sock: &std::net::UdpSocket, local_ipv4: Ipv4
     }
 }
 
+#[cfg(target_os = "windows")]
+fn set_ipv6_unicast_interface(socket: &UdpSocket, index: u32) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    use windows::Win32::Networking::WinSock::{
+        setsockopt, WSAGetLastError, IPPROTO_IPV6, IPV6_UNICAST_IF, SOCKET,
+    };
+    // Winsock takes a host-order DWORD for IPv6, unlike IP_UNICAST_IF.
+    let result = unsafe {
+        setsockopt(
+            SOCKET(socket.as_raw_socket() as usize),
+            IPPROTO_IPV6.0,
+            IPV6_UNICAST_IF,
+            Some(&index.to_ne_bytes()),
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::from_raw_os_error(unsafe { WSAGetLastError() }.0))
+    }
+}
+
 /// Tailscale-inspired Dual Independent UDP Socket (`v4: 0.0.0.0:port`, `v6: [::]:port` with `IPV6_V6ONLY = true`).
 /// Splitting IPv4 and IPv6 allows `IP_UNICAST_IF` physical-NIC TUN bypass directly on the live `:47990`
 /// IPv4 socket so STUN, punching, handshake, TURN, and video share the exact same live NAT mapping.
@@ -254,6 +267,8 @@ pub struct DualUdpSocket {
     pub v6: Option<Arc<UdpSocket>>,
     bypass_v4_if: AtomicU32,
     applied_v4_if: Mutex<u32>,
+    bypass_v6_if: AtomicU32,
+    applied_v6_if: Mutex<u32>,
 }
 
 impl DualUdpSocket {
@@ -292,6 +307,8 @@ impl DualUdpSocket {
             v6,
             bypass_v4_if: AtomicU32::new(0),
             applied_v4_if: Mutex::new(0),
+            bypass_v6_if: AtomicU32::new(0),
+            applied_v6_if: Mutex::new(0),
         });
         dual.apply_tun_bypass_if_needed();
         Ok(dual)
@@ -303,6 +320,8 @@ impl DualUdpSocket {
             v6: None,
             bypass_v4_if: AtomicU32::new(0),
             applied_v4_if: Mutex::new(0),
+            bypass_v6_if: AtomicU32::new(0),
+            applied_v6_if: Mutex::new(0),
         })
     }
 
@@ -358,6 +377,11 @@ impl DualUdpSocket {
                 None => {}
             }
         }
+        let ipv6_bypass_if = inv.ipv6_bypass_if.filter(|_| inv.tun_proxy_detected && self.v6.is_some());
+        let previous = self.bypass_v6_if.swap(ipv6_bypass_if.unwrap_or(0), Ordering::Relaxed);
+        if previous != ipv6_bypass_if.unwrap_or(0) {
+            info!(port = self.local_port(), ?ipv6_bypass_if, "Updated IPv6 UDP TUN bypass");
+        }
         (inv.tun_proxy_detected, next_if)
     }
 
@@ -379,6 +403,21 @@ impl DualUdpSocket {
         self.v4.try_send_to(data, dst)
     }
 
+    fn try_send_v6_routed(&self, socket: &UdpSocket, data: &[u8], target: std::net::SocketAddrV6) -> std::io::Result<usize> {
+        let mut applied = self.applied_v6_if.lock().unwrap();
+        let wanted = if crate::discovery::is_global_ipv6(*target.ip()) {
+            self.bypass_v6_if.load(Ordering::Relaxed)
+        } else {
+            0
+        };
+        if *applied != wanted {
+            #[cfg(target_os = "windows")]
+            set_ipv6_unicast_interface(socket, wanted)?;
+            *applied = wanted;
+        }
+        socket.try_send_to(data, SocketAddr::V6(target))
+    }
+
     pub async fn send_to(&self, data: &[u8], raw_target: SocketAddr) -> std::io::Result<usize> {
         let target = canonical_socket_addr(raw_target);
         match target {
@@ -396,9 +435,14 @@ impl DualUdpSocket {
                     }
                 }
             }
-            SocketAddr::V6(_) => {
+            SocketAddr::V6(dst) => {
                 if let Some(ref v6) = self.v6 {
-                    v6.send_to(data, target).await
+                    loop {
+                        match self.try_send_v6_routed(v6, data, dst) {
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => v6.writable().await?,
+                            result => return result,
+                        }
+                    }
                 } else {
                     Err(std::io::Error::new(
                         std::io::ErrorKind::AddrNotAvailable,
@@ -413,9 +457,9 @@ impl DualUdpSocket {
         let target = canonical_socket_addr(raw_target);
         match target {
             SocketAddr::V4(v4_dst) => self.try_send_v4_routed(data, target, *v4_dst.ip()),
-            SocketAddr::V6(_) => {
+            SocketAddr::V6(dst) => {
                 if let Some(ref v6) = self.v6 {
-                    v6.try_send_to(data, target)
+                    self.try_send_v6_routed(v6, data, dst)
                 } else {
                     Err(std::io::Error::new(
                         std::io::ErrorKind::AddrNotAvailable,
@@ -622,6 +666,39 @@ pub async fn send_udp_hole_punch_with_prediction(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn winsock_ipv6_unicast_interface_uses_host_byte_order() -> Result<()> {
+        use anyhow::Context;
+        use windows::core::PSTR;
+        use std::os::windows::io::AsRawSocket;
+        use windows::Win32::Networking::WinSock::{getsockopt, IPPROTO_IPV6, IPV6_UNICAST_IF, SOCKET};
+
+        let index = if_addrs::get_if_addrs()?
+            .iter()
+            .find_map(|iface| (iface.ip() == IpAddr::V6(Ipv6Addr::LOCALHOST)).then_some(iface.index).flatten())
+            .context("IPv6 loopback interface missing")?;
+        let socket = UdpSocket::bind("[::]:0").await?;
+        for expected in [index, 0] {
+            set_ipv6_unicast_interface(&socket, expected)?;
+            let mut actual = [0; 4];
+            let mut length = actual.len() as i32;
+            let result = unsafe {
+                getsockopt(
+                    SOCKET(socket.as_raw_socket() as usize),
+                    IPPROTO_IPV6.0,
+                    IPV6_UNICAST_IF,
+                    PSTR(actual.as_mut_ptr()),
+                    &mut length,
+                )
+            };
+            assert_eq!(result, 0);
+            assert_eq!(length, 4);
+            assert_eq!(u32::from_ne_bytes(actual), expected);
+        }
+        Ok(())
+    }
 
     #[test]
     fn stun_xor_mapped_ipv4_and_nat_classifier() {

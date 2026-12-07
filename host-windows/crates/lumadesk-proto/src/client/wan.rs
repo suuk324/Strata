@@ -1,7 +1,7 @@
 //! Optional controller fallback through the host's existing paired signaling route.
 
 use std::io;
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -49,8 +49,8 @@ pub fn connect_with_fallback(
     let Some(code) = relay_device_code else {
         return Err(unavailable);
     };
-    notice("直连不可用，正在读取已配对电脑的中继");
-    connect_using_relay(identity, credential, code, stopped, notice)
+    notice("正在读取已配对电脑的外网地址");
+    connect_from_beacon(identity, credential, code, stopped, notice, true)
 }
 
 pub(crate) fn connect_using_relay(
@@ -58,7 +58,18 @@ pub(crate) fn connect_using_relay(
     credential: Credential<'_>,
     code: &str,
     stopped: impl Fn() -> bool,
+    notice: impl FnMut(&str),
+) -> Result<StreamClient> {
+    connect_from_beacon(identity, credential, code, stopped, notice, false)
+}
+
+fn connect_from_beacon(
+    identity: ConnectionIdentity<'_>,
+    credential: Credential<'_>,
+    code: &str,
+    stopped: impl Fn() -> bool,
     mut notice: impl FnMut(&str),
+    try_ipv6: bool,
 ) -> Result<StreamClient> {
     let Some(host_key) = identity.pinned_host_identity else {
         return Err(anyhow!("请先在局域网配对，再使用中继"));
@@ -72,6 +83,28 @@ pub(crate) fn connect_using_relay(
     let mut broker = Broker::connect(DEFAULT_EMQX_WSS_URL, &stopped)?;
     let topic = derive_hidden_topic(&host_key, code);
     let beacon = broker.read_beacon(&topic, &host_key, code, &stopped)?;
+    if try_ipv6 {
+        let public_ipv6 = |ip: &std::net::Ipv6Addr| ip.segments()[0] & 0xe000 == 0x2000;
+        for ip in beacon.ipv6_addrs.iter().filter_map(|address| address.parse().ok()).filter(public_ipv6).take(2) {
+            ensure!(!stopped(), "连接已取消");
+            let Ok(socket) = UdpSocket::bind("[::]:0") else { break };
+            if socket.connect((ip, beacon.media_port)).is_err() {
+                continue;
+            }
+            let Ok(source) = socket.local_addr() else { continue };
+            if !matches!(source.ip(), IpAddr::V6(ip) if public_ipv6(&ip)) {
+                continue;
+            }
+
+            notice("正在尝试公网 IPv6 双向直连");
+            broker.announce(&topic, &host_key, code, identity.client_id, source)?;
+            match StreamClient::connect_direct_socket(socket, identity, credential, &stopped, &mut notice) {
+                Ok(client) => return Ok(client),
+                Err(error) if error.downcast_ref::<HostUnreachable>().is_some() => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
     let relay = open_relay(&beacon, &stopped, &mut notice)?;
     broker.announce(
         &topic,
