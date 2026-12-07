@@ -110,7 +110,8 @@ final class WanSignalingClient {
     ) -> SignalEndpointBeacon? {
         let now = UInt64(Date().timeIntervalSince1970)
         // Allow up to 120s freshness for retained MQTT beacons (host republishes every 20s)
-        guard abs(Int64(now) - Int64(envelope.ts)) <= 120,
+        let envelopeAge = envelope.ts > now ? envelope.ts - now : now - envelope.ts
+        guard envelopeAge <= 120,
               let ct = Data(base64Encoded: envelope.ctB64),
               let sig = Data(base64Encoded: envelope.sigB64),
               let pubKey = try? Curve25519.Signing.PublicKey(rawRepresentation: hostEd25519Pub),
@@ -130,7 +131,10 @@ final class WanSignalingClient {
         ) else {
             return nil
         }
-        return try? JSONDecoder().decode(SignalEndpointBeacon.self, from: pt)
+        guard let beacon = try? JSONDecoder().decode(SignalEndpointBeacon.self, from: pt),
+              beacon.deviceCode == deviceCode else { return nil }
+        let age = beacon.timestampUnix > now ? beacon.timestampUnix - now : now - beacon.timestampUnix
+        return age <= 120 ? beacon : nil
     }
 
     static func sealClientPunchOffer(

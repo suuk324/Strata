@@ -32,6 +32,12 @@ CI 使用 `STRATA_ANDROID_KEYSTORE_BASE64` 和三个同名密码/别名 Secret �
 - Apple：56 个 Swift 源文件语法扫描通过；日常工程仍是 iOS 16、单 Target、零第三方 Swift 依赖；隔离工程保留 ReplayKit。Rust native-assist 的 2 项 ABI 测试通过。真机 iOS、5G 和发布证书覆盖安装由后续设备验收确认。
 - 工作区保持在本地 `main`。阶段 1 分为宿主 TURN、宿主色彩/iOS 协议返回、iOS 和 Android 四个实现提交。
 
-## 阶段 2 和阶段 3
+## 阶段 2
 
-阶段 1 本机自动验证已通过。后续阶段待推进。
+- 2.1 已实现。iOS 主页只对有设备码及固定身份公钥的已绑定设备轮询 EMQX 保留心跳，验签解密后按 120 秒窗口显示外网在线，Bonjour 优先显示局域网在线。Cloudflare 自定义信令使用独立的加密文本 WebSocket 帧，Worker 按房间保留宿主信标并将打洞请求交给宿主。Cloudflare 部署及客户端选用自定义服务仍待后续接入。
+- 本机验证：Rust 信令单测 3 项通过（含现有真实 EMQX WSS 往返），模拟 Worker 房间路由、保留消息、打洞转发和到期清理通过，Swift 56 个源文件的语法扫描通过。尚无 iOS 真机外网验证。
+- 2.2 窗口全屏、2.3 外设补全待推进。
+
+## 阶段 3
+
+待推进。

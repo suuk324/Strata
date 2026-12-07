@@ -26,6 +26,17 @@ use crate::turn::{send_normalized, TurnRelayManager};
 
 pub use lumadesk_proto::signaling::*;
 
+fn cloudflare_room_url(base: &str, hidden_topic: &str) -> Result<String> {
+    let mut url = reqwest::Url::parse(base)?;
+    anyhow::ensure!(matches!(url.scheme(), "ws" | "wss"), "signaling URL must use WebSocket");
+    let room = hidden_topic.rsplit('/').next().expect("hidden topic suffix");
+    url.path_segments_mut()
+        .map_err(|_| anyhow!("invalid signaling room path"))?
+        .pop_if_empty()
+        .push(room);
+    Ok(url.to_string())
+}
+
 /// Spawns the persistent zero-server E2EE WAN signaling daemon (MQTT 3.1.1 over EMQX WSS):
 /// - Publishes retained AES-256-GCM + Ed25519 signed `SignalEndpointBeacon` on `{hidden_topic}` every 20s
 /// - Subscribes to `{hidden_topic}/punch` for client `SignalPunchOffer`s and fires simultaneous UDP `PunchProbe`s
@@ -48,16 +59,16 @@ pub fn spawn_emqx_signaling_daemon(
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 continue;
             }
-            let url = if settings.signaling_mode == "cloudflare_custom"
-                && !settings.custom_signaling_url.trim().is_empty()
-            {
-                settings.custom_signaling_url.trim().to_string()
+            let cloudflare = settings.signaling_mode == "cloudflare_custom";
+            let url = if cloudflare {
+                settings.custom_signaling_url.trim()
             } else {
-                DEFAULT_EMQX_WSS_URL.to_string()
+                DEFAULT_EMQX_WSS_URL
             };
 
-            match run_emqx_session(
-                &url,
+            match run_signaling_session(
+                url,
+                cloudflare,
                 &store,
                 &udp_socket,
                 &stun_public_addr,
@@ -82,8 +93,9 @@ pub fn spawn_emqx_signaling_daemon(
     });
 }
 
-async fn run_emqx_session(
+async fn run_signaling_session(
     url: &str,
+    cloudflare: bool,
     store: &HostStateStore,
     udp_socket: &Arc<DualUdpSocket>,
     stun_public_addr: &Arc<Mutex<Option<String>>>,
@@ -92,11 +104,23 @@ async fn run_emqx_session(
     signaling_online: &Arc<AtomicBool>,
     turn_mgr: &TurnRelayManager,
 ) -> Result<()> {
-    let mut req = url.into_client_request()?;
-    req.headers_mut().insert(
-        "Sec-WebSocket-Protocol",
-        HeaderValue::from_static("mqtt"),
-    );
+    let st = store.state();
+    let identity = store.identity();
+    let hidden_topic = derive_hidden_topic(&identity.public_bytes(), &st.device_code);
+    let punch_topic = format!("{hidden_topic}/punch");
+    let mut req = if cloudflare {
+        cloudflare_room_url(url, &hidden_topic)?.into_client_request()?
+    } else {
+        let mut request = url.into_client_request()?;
+        request.headers_mut().insert(
+            "Sec-WebSocket-Protocol",
+            HeaderValue::from_static("mqtt"),
+        );
+        request
+    };
+    if cloudflare {
+        req.headers_mut().insert("X-Strata-Signal-Role", HeaderValue::from_static("host"));
+    }
 
     let (ws_stream, _) =
         tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(req))
@@ -104,30 +128,23 @@ async fn run_emqx_session(
             .map_err(|_| anyhow!("WSS connect timeout"))??;
 
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
-    let st = store.state();
-    let identity = store.identity();
-    let hidden_topic = derive_hidden_topic(&identity.public_bytes(), &st.device_code);
-    let punch_topic = format!("{hidden_topic}/punch");
-    let nonce_bytes: [u8; 4] = random_bytes();
-    let client_id = format!(
-        "strata-host-{}-{:02x}{:02x}{:02x}{:02x}",
-        &st.device_code, nonce_bytes[0], nonce_bytes[1], nonce_bytes[2], nonce_bytes[3]
-    );
-
-    ws_tx
-        .send(WsMessage::Binary(mqtt311::build_connect(&client_id)))
-        .await?;
-
-    // Wait briefly for CONNACK (0x20)
-    match tokio::time::timeout(Duration::from_secs(6), ws_rx.next()).await {
-        Ok(Some(Ok(WsMessage::Binary(b)))) if b.len() >= 2 && b[0] == 0x20 => {}
-        Ok(Some(Ok(_))) => {}
-        other => return Err(anyhow!("MQTT CONNACK failed: {other:?}")),
+    if !cloudflare {
+        let nonce_bytes: [u8; 4] = random_bytes();
+        let client_id = format!(
+            "strata-host-{}-{:02x}{:02x}{:02x}{:02x}",
+            &st.device_code, nonce_bytes[0], nonce_bytes[1], nonce_bytes[2], nonce_bytes[3]
+        );
+        ws_tx
+            .send(WsMessage::Binary(mqtt311::build_connect(&client_id)))
+            .await?;
+        match tokio::time::timeout(Duration::from_secs(6), ws_rx.next()).await {
+            Ok(Some(Ok(WsMessage::Binary(ack)))) if ack.as_slice() == [0x20, 0x02, 0, 0] => {}
+            _ => return Err(anyhow!("MQTT CONNACK failed")),
+        }
+        ws_tx
+            .send(WsMessage::Binary(mqtt311::build_subscribe(1, &punch_topic)))
+            .await?;
     }
-
-    ws_tx
-        .send(WsMessage::Binary(mqtt311::build_subscribe(1, &punch_topic)))
-        .await?;
 
     signaling_online.store(true, Ordering::Relaxed);
     info!(
@@ -135,7 +152,7 @@ async fn run_emqx_session(
         &hidden_topic[..hidden_topic.len().min(18)]
     );
 
-    let build_beacon_pkt = || -> Result<Vec<u8>> {
+    let build_beacon_pkt = || -> Result<WsMessage> {
         let cur_st = store.state();
         let inv = collect_host_ip_inventory();
         let upnp_addr = upnp_public_addr.lock().unwrap().clone();
@@ -162,14 +179,18 @@ async fn run_emqx_session(
             timestamp_unix: now_unix(),
         };
         let env = seal_signal_envelope(&identity, &cur_st.device_code, &beacon)?;
-        let json = serde_json::to_vec(&env)?;
-        Ok(mqtt311::build_publish(&hidden_topic, &json, true))
+        if cloudflare {
+            Ok(WsMessage::Text(serde_json::to_string(&env)?))
+        } else {
+            let json = serde_json::to_vec(&env)?;
+            Ok(WsMessage::Binary(mqtt311::build_publish(&hidden_topic, &json, true)))
+        }
     };
 
     let mut allocation_changed = turn_mgr.watch_allocation();
 
     // Immediate initial retained beacon publish
-    ws_tx.send(WsMessage::Binary(build_beacon_pkt()?)).await?;
+    ws_tx.send(build_beacon_pkt()?).await?;
 
     let mut beacon_tick = tokio::time::interval(Duration::from_secs(20));
     beacon_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -183,73 +204,82 @@ async fn run_emqx_session(
     loop {
         tokio::select! {
             _ = allocation_changed.changed() => {
-                ws_tx.send(WsMessage::Binary(build_beacon_pkt()?)).await?;
+                ws_tx.send(build_beacon_pkt()?).await?;
             }
             _ = relay_enabled.changed() => {
-                ws_tx.send(WsMessage::Binary(build_beacon_pkt()?)).await?;
+                ws_tx.send(build_beacon_pkt()?).await?;
             }
             _ = beacon_tick.tick() => {
-                if store.state().settings.signaling_mode == "direct_only" {
+                let current = store.state();
+                if current.settings.signaling_mode == "direct_only"
+                    || (current.settings.signaling_mode == "cloudflare_custom") != cloudflare
+                    || (cloudflare && current.settings.custom_signaling_url.trim() != url)
+                    || current.device_code != st.device_code
+                {
                     signaling_online.store(false, Ordering::Relaxed);
                     return Ok(());
                 }
-                ws_tx.send(WsMessage::Binary(build_beacon_pkt()?)).await?;
+                ws_tx.send(build_beacon_pkt()?).await?;
                 debug!("Published refreshed E2EE WAN endpoint beacon");
             }
             _ = ping_tick.tick() => {
-                ws_tx.send(WsMessage::Binary(mqtt311::build_pingreq().to_vec())).await?;
+                let ping = if cloudflare {
+                    WsMessage::Ping(Vec::new())
+                } else {
+                    WsMessage::Binary(mqtt311::build_pingreq().to_vec())
+                };
+                ws_tx.send(ping).await?;
             }
             msg = ws_rx.next() => {
-                match msg {
-                    Some(Ok(WsMessage::Binary(raw))) => {
-                        if let Some((topic, payload)) = mqtt311::extract_publish_payload(&raw) {
-                            if topic == punch_topic {
-                                if let Ok(env) = serde_json::from_slice::<EncryptedSignalEnvelope>(&payload) {
-                                    let cur_code = store.state().device_code;
-                                    if let Ok(offer) = open_client_punch_offer(&identity.public_bytes(), &cur_code, &env) {
-                                        let candidates = parse_candidate_addrs(&offer.client_candidates);
-                                        if !candidates.is_empty() {
-                                            let host_nat = nat_type.lock().unwrap().clone();
-                                            let predict = offer.client_symmetric
-                                                || host_nat.contains("Symmetric")
-                                                || host_nat.contains("未知")
-                                                || host_nat.contains("受限");
-                                            info!(
-                                                "Received E2EE punch offer from client {} (targets={:?}, client_sym={}, predict={})",
-                                                offer.client_id, candidates, offer.client_symmetric, predict
-                                            );
-                                            // Instant PunchAck: refresh live beacon immediately so client gets fresh endpoints
-                                            if let Ok(ack_pkt) = build_beacon_pkt() {
-                                                let _ = ws_tx.send(WsMessage::Binary(ack_pkt)).await;
-                                            }
-                                            // Stage 4 (Route 3A): Also authorize client public IPs on our active BYOR TURN relay!
-                                            for cand in &candidates {
-                                                if let Some((turn_srv, perm_pkt)) = turn_mgr.build_permission_packet(cand.ip()) {
-                                                    let _ = send_normalized(udp_socket, turn_srv, &perm_pkt).await;
-                                                    info!("Issued TURN CreatePermission for client IP {}", cand.ip());
-                                                }
-                                            }
-                                            let sock = udp_socket.clone();
-                                            tokio::spawn(async move {
-                                                send_udp_hole_punch_with_prediction(&sock, &candidates, predict).await;
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                let envelope = match msg {
+                    Some(Ok(WsMessage::Binary(raw))) if !cloudflare => {
+                        mqtt311::extract_publish_payload(&raw)
+                            .filter(|(topic, _)| *topic == punch_topic)
+                            .and_then(|(_, payload)| serde_json::from_slice::<EncryptedSignalEnvelope>(&payload).ok())
+                    }
+                    Some(Ok(WsMessage::Text(raw))) if cloudflare => {
+                        serde_json::from_str::<EncryptedSignalEnvelope>(&raw).ok()
                     }
                     Some(Ok(WsMessage::Ping(p))) => {
-                        let _ = ws_tx.send(WsMessage::Pong(p)).await;
+                        ws_tx.send(WsMessage::Pong(p)).await?;
+                        None
                     }
                     Some(Ok(WsMessage::Close(_))) | None => {
                         return Err(anyhow!("WSS stream closed by broker"));
                     }
-                    Some(Err(e)) => {
-                        return Err(anyhow!("WSS read error: {e}"));
-                    }
-                    _ => {}
+                    Some(Err(e)) => return Err(anyhow!("WSS read error: {e}")),
+                    _ => None,
+                };
+                let Some(env) = envelope else { continue };
+                let cur_code = store.state().device_code;
+                let Ok(offer) = open_client_punch_offer(&identity.public_bytes(), &cur_code, &env) else {
+                    continue;
+                };
+                let candidates = parse_candidate_addrs(&offer.client_candidates);
+                if candidates.is_empty() {
+                    continue;
                 }
+                let host_nat = nat_type.lock().unwrap().clone();
+                let predict = offer.client_symmetric
+                    || host_nat.contains("Symmetric")
+                    || host_nat.contains("未知")
+                    || host_nat.contains("受限");
+                info!(
+                    "Received E2EE punch offer from client {} (targets={:?}, client_sym={}, predict={})",
+                    offer.client_id, candidates, offer.client_symmetric, predict
+                );
+                if let Ok(ack_pkt) = build_beacon_pkt() {
+                    let _ = ws_tx.send(ack_pkt).await;
+                }
+                for cand in &candidates {
+                    if let Some((turn_srv, perm_pkt)) = turn_mgr.build_permission_packet(cand.ip()) {
+                        let _ = send_normalized(udp_socket, turn_srv, &perm_pkt).await;
+                    }
+                }
+                let sock = udp_socket.clone();
+                tokio::spawn(async move {
+                    send_udp_hole_punch_with_prediction(&sock, &candidates, predict).await;
+                });
             }
         }
     }
@@ -266,6 +296,20 @@ pub fn parse_candidate_addrs(strings: &[String]) -> Vec<SocketAddr> {
 mod tests {
     use super::*;
     use lumadesk_proto::crypto::HostIdentity;
+
+    #[test]
+    fn cloudflare_room_url_uses_the_hidden_topic_suffix() {
+        let hidden = "lumadesk/v2/e19a055364c2c620a1792ab1";
+        assert_eq!(
+            cloudflare_room_url("wss://relay.example/", hidden).unwrap(),
+            "wss://relay.example/e19a055364c2c620a1792ab1"
+        );
+        assert_eq!(
+            cloudflare_room_url("wss://relay.example/signal/?network=test", hidden).unwrap(),
+            "wss://relay.example/signal/e19a055364c2c620a1792ab1?network=test"
+        );
+        assert!(cloudflare_room_url("https://relay.example", hidden).is_err());
+    }
 
     #[test]
     fn signal_envelope_e2ee_signature_and_replay_guard() {

@@ -9,8 +9,8 @@ struct DeviceCardView: View {
     let title: String
     let subtitle: String
     let deviceCode: String?
-    let routeBadge: String
     let isLanOnline: Bool
+    let wanHeartbeat: Date?
     let hasMac: Bool
     let thumbnailB64: String?
     let onConnect: () -> Void
@@ -23,6 +23,13 @@ struct DeviceCardView: View {
     let onDelete: (() -> Void)?
 
     @Environment(\.colorScheme) private var scheme
+    @State private var isWanOnline = false
+
+    private var isOnline: Bool { isLanOnline || isWanOnline }
+    private var statusText: String {
+        if isLanOnline { return "局域网在线" }
+        return isWanOnline ? "外网在线" : "离线"
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -35,9 +42,9 @@ struct DeviceCardView: View {
 
                     HStack(spacing: 4) {
                         Circle()
-                            .fill(isLanOnline ? LumaTheme.onlineGreen : Color.white.opacity(0.55))
+                            .fill(isOnline ? LumaTheme.onlineGreen : Color.white.opacity(0.55))
                             .frame(width: 6, height: 6)
-                        Text(isLanOnline ? "在线" : "已绑定")
+                        Text(statusText)
                             .font(.system(size: 9.5, weight: .bold))
                             .foregroundStyle(.white)
                     }
@@ -53,15 +60,7 @@ struct DeviceCardView: View {
                             .font(.system(size: 16, weight: .bold))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
-                        Text(routeBadge)
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(isLanOnline ? LumaTheme.brandBlue : .secondary)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(
-                                (isLanOnline ? LumaTheme.brandBlue : Color.secondary).opacity(0.12),
-                                in: Capsule()
-                            )
+
                     }
 
                     Text(subtitle)
@@ -97,7 +96,7 @@ struct DeviceCardView: View {
                     StrataHaptics.light()
                     onConnect()
                 } label: {
-                    Label(isLanOnline ? "进入桌面" : "尝试连接", systemImage: "play.fill")
+                    Label(isOnline ? "进入桌面" : "尝试连接", systemImage: "play.fill")
                         .font(.system(size: 13.5, weight: .semibold))
                         .frame(maxWidth: .infinity)
                         .frame(height: 37)
@@ -106,7 +105,7 @@ struct DeviceCardView: View {
                 }
                 .buttonStyle(.plain)
 
-                if !isLanOnline, let onWake = onWakeOnLan {
+                if !isOnline, let onWake = onWakeOnLan {
                     Button {
                         StrataHaptics.medium()
                         onWake()
@@ -162,6 +161,19 @@ struct DeviceCardView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
+        }
+        .task(id: wanHeartbeat) {
+            guard !Task.isCancelled, let stamp = wanHeartbeat else {
+                if !Task.isCancelled { isWanOnline = false }
+                return
+            }
+            let remaining = stamp.addingTimeInterval(120).timeIntervalSinceNow
+            isWanOnline = remaining > 0
+            guard remaining > 0 else { return }
+            do {
+                try await Task.sleep(nanoseconds: UInt64(min(remaining, 120) * 1_000_000_000))
+                if !Task.isCancelled { isWanOnline = false }
+            } catch {}
         }
         .background(LumaTheme.card(scheme), in: RoundedRectangle(cornerRadius: 17, style: .continuous))
         .overlay(

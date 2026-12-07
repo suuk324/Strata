@@ -24,13 +24,42 @@ enum MainTab: String, CaseIterable, Identifiable {
     }
 }
 
+private struct WanHeartbeatTarget: Hashable {
+    let id: String
+    let publicKey: Data
+    let deviceCode: String
+
+    init?(host: SavedHost) {
+        guard let code = host.deviceCode, !code.isEmpty,
+              let encodedKey = host.pinnedIdentityPubB64,
+              let key = Data(base64Encoded: encodedKey), key.count == 32 else { return nil }
+        id = host.id
+        publicKey = key
+        deviceCode = code
+    }
+
+    func fetch() async -> Date? {
+        guard !Task.isCancelled else { return nil }
+        let client = WanSignalingClient()
+        return await withCheckedContinuation { continuation in
+            client.fetchHostBeaconViaEmqx(hostEd25519Pub: publicKey, deviceCode: deviceCode) { beacon in
+                continuation.resume(returning: beacon.map {
+                    Date(timeIntervalSince1970: TimeInterval($0.timestampUnix))
+                })
+            }
+        }
+    }
+}
+
 struct HomeView: View {
     @ObservedObject var appState: AppState
     @StateObject private var discovery = LanDiscoveryService()
 
     @Environment(\.horizontalSizeClass) private var hSizeClass
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.scenePhase) private var scenePhase
 
+    @State private var wanHeartbeats: [WanHeartbeatTarget: Date] = [:]
     @State private var selectedTab: MainTab = .devices
     @State private var deviceNavPath: [String] = [] // NavigationStack push IDs -> DeviceDetailView (M03)
     @State private var searchText = ""
@@ -91,6 +120,37 @@ struct HomeView: View {
         isCompact && !(selectedTab == .devices && !deviceNavPath.isEmpty)
     }
 
+    private var heartbeatTargets: [WanHeartbeatTarget] {
+        guard scenePhase == .active else { return [] }
+        return appState.savedHosts.compactMap(WanHeartbeatTarget.init(host:))
+    }
+
+    @MainActor
+    private func trackWanHeartbeats(for targets: [WanHeartbeatTarget]) async {
+        wanHeartbeats = wanHeartbeats.filter { targets.contains($0.key) }
+        guard !targets.isEmpty else { return }
+        while !Task.isCancelled {
+            await withTaskGroup(of: (WanHeartbeatTarget, Date?).self) { group in
+                var waiting = targets.makeIterator()
+                for _ in 0..<min(targets.count, 6) {
+                    if let target = waiting.next() { group.addTask { (target, await target.fetch()) } }
+                }
+                for await (target, stamp) in group {
+                    if Task.isCancelled { group.cancelAll(); return }
+                    if let stamp = stamp, stamp > (wanHeartbeats[target] ?? .distantPast) {
+                        wanHeartbeats[target] = stamp
+                    }
+                    if let next = waiting.next() { group.addTask { (next, await next.fetch()) } }
+                }
+            }
+            do {
+                try await Task.sleep(nanoseconds: 20_000_000_000)
+            } catch {
+                return
+            }
+        }
+    }
+
     var body: some View {
         ZStack(alignment: .bottom) {
             Group {
@@ -135,6 +195,9 @@ struct HomeView: View {
             }
         }
         .onDisappear { discovery.stop() }
+        .task(id: heartbeatTargets) {
+            await trackWanHeartbeats(for: heartbeatTargets)
+        }
         .onChange(of: selectedTab) { _ in StrataHaptics.selection() }
         .sheet(isPresented: $showOnboarding, onDismiss: {
             if !appState.preferences.hasCompletedOnboarding {
@@ -432,8 +495,8 @@ struct HomeView: View {
                                         title: merged.name,
                                         subtitle: "\(merged.gpuName) · \(merged.resolutionText ?? "高清桌面")",
                                         deviceCode: merged.deviceCode,
-                                        routeBadge: liveLan != nil ? "局域网直连" : (merged.isIpv6 ? "IPv6 / 外网" : "外网就绪"),
                                         isLanOnline: liveLan != nil,
+                                        wanHeartbeat: WanHeartbeatTarget(host: saved).flatMap { wanHeartbeats[$0] },
                                         hasMac: !(merged.macAddress ?? "").isEmpty,
                                         thumbnailB64: merged.thumbnailJpegB64,
                                         onConnect: {
