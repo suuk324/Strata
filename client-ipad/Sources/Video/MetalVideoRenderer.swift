@@ -608,6 +608,7 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
 
         enc.endEncoding()
         if let generation = pendingPresentation, let presentationHandler = onFirstPresentedFrame {
+            #if !targetEnvironment(simulator)
             drawable.addPresentedHandler { [weak self] presented in
                 guard let self = self, presented.presentedTime > 0 else { return }
                 self.lock.lock()
@@ -616,6 +617,17 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
                 self.lock.unlock()
                 if shouldReport { presentationHandler(generation, presented.presentedTime) }
             }
+            #else
+            cmdBuf.addCompletedHandler { [weak self] _ in
+                guard let self = self else { return }
+                let now = CACurrentMediaTime()
+                self.lock.lock()
+                let shouldReport = self.videoGeneration == generation && self.generationReportedAsPresented != generation
+                if shouldReport { self.generationReportedAsPresented = generation }
+                self.lock.unlock()
+                if shouldReport { presentationHandler(generation, now) }
+            }
+            #endif
         }
         cmdBuf.present(drawable)
         cmdBuf.commit()
