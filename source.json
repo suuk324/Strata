@@ -15,6 +15,15 @@
       "tintColor": "#007AFF",
       "versions": [
         {
+          "version": "3.1.0",
+          "buildVersion": "16",
+          "date": "2026-12-07T13:16:00Z",
+          "localizedDescription": "Strata 叠境 v3.1.0 (Build 16) — 外网稳态、窗口级采集、全外设与跨平台主控全面升级：TURN 权限/438/401/10 小时凭证轮换与 iOS 双栈 STUN + 并行预热 + 外网在线心跳；Windows WGC 独立应用窗口采集与 iOS 窗口切换；iPadOS 外接键鼠/手柄/Apple Pencil 完整透传与自定义键位方案管理；真实 HDR/SDR 色彩状态反馈；Android 降至 API 26 起步并支持三 ABI + 16 KiB 对齐、音频播放、扫码/NSD/WOL 与操作抽屉；Windows 主控新增全屏自动隐藏工具栏、PCM 音频、多屏切换与剪贴板。日常主包保持单 Target、零第三方依赖、最低支持 iOS 16.0（SideStore 免费签名兼容）。",
+          "downloadURL": "https://github.com/suuk324/Strata/releases/download/v3.1.0/Strata.ipa",
+          "size": 4784192,
+          "minOSVersion": "16.0"
+        },
+        {
           "version": "3.0.1",
           "buildVersion": "15",
           "date": "2026-12-07T11:21:00Z",
