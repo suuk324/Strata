@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="assist_accessibility_description">仅在你明确允许的屏幕协助会话中执行对方此刻的触控操作。关闭远程操作或停止共享即可结束。</string>
+</resources>
