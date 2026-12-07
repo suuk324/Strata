@@ -2695,11 +2695,15 @@ async fn send_udp_or_turn(
 ) {
     if let Some((destination, packet)) = peer_datagram(turn_mgr, peer, via_turn, payload) {
         if via_turn {
-            let _ = turn_mgr.send_relay(udp_socket, destination, &packet).await;
+            let _ = turn_mgr.send_relay_packet(udp_socket, destination, &packet, is_video_datagram(payload)).await;
         } else {
             let _ = send_normalized(udp_socket, destination, &packet).await;
         }
     }
+}
+
+fn is_video_datagram(payload: &[u8]) -> bool {
+    UdpEnvelopeHeader::from_bytes(payload).is_ok_and(|header| header.channel == UdpChannel::Video)
 }
 
 fn peer_datagram<'a>(
@@ -3049,7 +3053,7 @@ fn start_stream_pipeline(
                 let send_now = |pkt: &[u8], peer: SocketAddr| {
                     let Some((destination, packet)) = peer_datagram(&pacer_turn, peer, s_ref.via_turn, pkt) else { return; };
                     if s_ref.via_turn {
-                        if pacer_turn.try_send_stream(destination, &packet).is_some() { return; }
+                        if pacer_turn.try_send_stream(destination, &packet, is_video_datagram(pkt)).is_some() { return; }
                     }
                     if let Err(e) = try_send_normalized(&sock, destination, &packet) {
                         if e.kind() == std::io::ErrorKind::WouldBlock {

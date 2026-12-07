@@ -15,14 +15,42 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::net::UdpSocket;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpStream, UdpSocket};
+use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-use lumadesk_proto::client::turn_socket::TurnSocket;
 pub use lumadesk_proto::turn::*;
 
 pub(crate) type StreamFrames = tokio::sync::mpsc::Sender<(SocketAddr, Vec<u8>)>;
-type StreamSender = tokio::sync::mpsc::Sender<Vec<u8>>;
+const STREAM_VIDEO_CAPACITY: usize = 64;
+const STREAM_WRITE_STALL: Duration = Duration::from_secs(10);
+
+struct StreamSender {
+    high_tx: mpsc::UnboundedSender<Vec<u8>>,
+    video_tx: mpsc::Sender<Vec<u8>>,
+}
+
+impl StreamSender {
+    fn is_closed(&self) -> bool {
+        self.high_tx.is_closed()
+    }
+
+    fn send(&self, packet: &[u8], video: bool) -> std::io::Result<usize> {
+        if video {
+            self.video_tx.try_send(packet.to_vec()).map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => std::io::ErrorKind::WouldBlock,
+                mpsc::error::TrySendError::Closed(_) => std::io::ErrorKind::BrokenPipe,
+            })?;
+        } else {
+            self.high_tx.send(packet.to_vec()).map_err(|_| std::io::ErrorKind::BrokenPipe)?;
+        }
+        Ok(packet.len())
+    }
+}
+
+trait TurnStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> TurnStream for T {}
 
 
 use crate::discovery::collect_host_ip_inventory;
@@ -716,21 +744,18 @@ impl TurnRelayManager {
         self.inner.lock().unwrap().as_ref().is_some_and(|a| a.server_addr == server && a.stream.is_some())
     }
 
-    pub(crate) fn try_send_stream(&self, server: SocketAddr, packet: &[u8]) -> Option<std::io::Result<usize>> {
+    pub(crate) fn try_send_stream(&self, server: SocketAddr, packet: &[u8], video: bool) -> Option<std::io::Result<usize>> {
         let guard = self.inner.lock().unwrap();
         let allocation = guard.as_ref().filter(|a| a.server_addr == server)?;
-        let stream = allocation.stream.as_ref()?;
-        Some(stream.try_send(packet.to_vec()).map(|_| packet.len()).map_err(|err| {
-            use tokio::sync::mpsc::error::TrySendError;
-            match err {
-                TrySendError::Full(_) => std::io::ErrorKind::WouldBlock.into(),
-                TrySendError::Closed(_) => std::io::ErrorKind::BrokenPipe.into(),
-            }
-        }))
+        Some(allocation.stream.as_ref()?.send(packet, video))
     }
 
     pub(crate) async fn send_relay(&self, socket: &DualUdpSocket, server: SocketAddr, packet: &[u8]) -> std::io::Result<usize> {
-        match self.try_send_stream(server, packet) {
+        self.send_relay_packet(socket, server, packet, false).await
+    }
+
+    pub(crate) async fn send_relay_packet(&self, socket: &DualUdpSocket, server: SocketAddr, packet: &[u8], video: bool) -> std::io::Result<usize> {
+        match self.try_send_stream(server, packet, video) {
             Some(result) => result,
             None => send_normalized(socket, server, packet).await,
         }
@@ -1028,7 +1053,7 @@ async fn release_live_allocation(
         if turn_mgr.active_stream(server) {
             for _ in 0..2 {
                 let Some((_, request)) = turn_mgr.build_refresh_packet(0) else { break };
-                if !turn_mgr.try_send_stream(server, &request).is_some_and(|result| result.is_ok()) {
+                if !turn_mgr.try_send_stream(server, &request, false).is_some_and(|result| result.is_ok()) {
                     released = false;
                     break;
                 }
@@ -1072,34 +1097,62 @@ async fn release_live_allocation(
     released
 }
 
-fn allocate_stream(
-    mut socket: TurnSocket, ice: &TurnIceCredentials,
-) -> Result<(TurnSocket, SocketAddr, u32, String, String, [u8; 16])> {
+async fn read_stream_frame(input: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
+    let mut header = [0; 8];
+    input.read_exact(&mut header[..4]).await?;
+    let header_len = if header[0] & 0xc0 == 0 { 8 } else { 4 };
+    input.read_exact(&mut header[4..header_len]).await?;
+    let (length, padded) = turn_tcp_frame_extent(&header[..header_len])?
+        .context("incomplete TURN frame header")?;
+    let mut frame = vec![0; padded];
+    frame[..header_len].copy_from_slice(&header[..header_len]);
+    input.read_exact(&mut frame[header_len..]).await?;
+    frame.truncate(length);
+    Ok(frame)
+}
+
+async fn write_stream_frame(output: &mut (impl AsyncWrite + Unpin), packet: &[u8]) -> Result<()> {
+    let frame = encode_turn_tcp_frame(packet);
+    let mut remaining = frame.as_slice();
+    while !remaining.is_empty() {
+        let written = tokio::time::timeout(STREAM_WRITE_STALL, output.write(remaining))
+            .await.context("TURN stream write stalled")??;
+        anyhow::ensure!(written != 0, "TURN stream stopped accepting bytes");
+        remaining = &remaining[written..];
+    }
+    tokio::time::timeout(STREAM_WRITE_STALL, output.flush())
+        .await.context("TURN stream flush stalled")??;
+    Ok(())
+}
+
+async fn allocate_async_stream(
+    io: &mut Box<dyn TurnStream>, ice: &TurnIceCredentials,
+) -> Result<(SocketAddr, u32, String, String, [u8; 16])> {
     let mut realm = String::new();
     let mut nonce = String::new();
     let mut ha1 = [0; 16];
-    let mut buffer = [0u8; 65556];
     for _ in 0..4 {
         let tx = new_tx_id();
         let auth = TurnAuthContext { username: &ice.username, realm: &realm, nonce: &nonce, ha1_key: &ha1 };
-        socket.send(&build_allocate_request(&tx, 600, (!nonce.is_empty()).then_some(&auth)))?;
-        let deadline = Instant::now() + Duration::from_millis(2500);
-        let response = loop {
-            anyhow::ensure!(Instant::now() < deadline, "stream TURN Allocate timed out");
-            if let Some(n) = socket.recv(&mut buffer)? {
-                match parse_turn_message(&buffer[..n]) {
-                    Some(msg @ TurnMessage::AllocateSuccess { tx_id, .. }) if tx_id == tx => break msg,
-                    Some(msg @ TurnMessage::ErrorResponse { tx_id, msg_type: MSG_ALLOCATE_ERR, .. }) if tx_id == tx => break msg,
+        let packet = build_allocate_request(&tx, 600, (!nonce.is_empty()).then_some(&auth));
+        let response = tokio::time::timeout(Duration::from_millis(2500), async {
+            write_stream_frame(io, &packet).await?;
+            loop {
+                match parse_turn_message(&read_stream_frame(io).await?) {
+                    Some(msg @ TurnMessage::AllocateSuccess { tx_id, .. }) if tx_id == tx => break Ok::<_, anyhow::Error>(msg),
+                    Some(msg @ TurnMessage::ErrorResponse { tx_id, msg_type: MSG_ALLOCATE_ERR, .. }) if tx_id == tx => break Ok(msg),
                     _ => {}
                 }
             }
-        };
+        }).await.context("stream TURN Allocate timed out")??;
         match response {
             TurnMessage::AllocateSuccess { relayed_addr, lifetime_secs, .. } => {
-                return Ok((socket, relayed_addr, lifetime_secs, realm, nonce, ha1));
+                return Ok((relayed_addr, lifetime_secs, realm, nonce, ha1));
             }
             TurnMessage::ErrorResponse { code: 401 | 438, realm: new_realm, nonce: Some(new_nonce), .. } => {
-                if let Some(new_realm) = new_realm { realm = new_realm; }
+                if let Some(new_realm) = new_realm {
+                    realm = new_realm;
+                }
                 anyhow::ensure!(!realm.is_empty(), "TURN challenge missing realm");
                 nonce = new_nonce;
                 ha1 = compute_turn_ha1(&ice.username, &realm, &ice.credential);
@@ -1110,61 +1163,86 @@ fn allocate_stream(
     Err(anyhow!("stream TURN authentication retry limit reached"))
 }
 
+async fn run_turn_stream(
+    io: impl TurnStream + 'static, server: SocketAddr, frames: StreamFrames,
+    mut high_rx: mpsc::UnboundedReceiver<Vec<u8>>, mut video_rx: mpsc::Receiver<Vec<u8>>,
+) -> Result<()> {
+    let (mut input, mut output) = tokio::io::split(io);
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(async move {
+        loop {
+            let packet = read_stream_frame(&mut input).await?;
+            if frames.send((server, packet)).await.is_err() {
+                return Ok(());
+            }
+        }
+    });
+    tasks.spawn(async move {
+        loop {
+            let packet = tokio::select! {
+                biased;
+                packet = high_rx.recv() => packet,
+                packet = video_rx.recv() => packet,
+            };
+            let Some(packet) = packet else { return Ok(()); };
+            write_stream_frame(&mut output, &packet).await?;
+        }
+    });
+    // EOF or a stalled writer invalidates both halves of this allocation.
+    let result = tasks.join_next().await.context("TURN stream tasks missing")?;
+    tasks.shutdown().await;
+    result?
+}
+
 async fn install_cloudflare_stream(
-    ice: TurnIceCredentials, manager: &TurnRelayManager, frames: StreamFrames,
+    mut ice: TurnIceCredentials, manager: &TurnRelayManager, frames: StreamFrames,
 ) -> Result<()> {
     let (host, _) = parse_turn_udp_host_port(&ice.turn_url)?;
-    let (server, transport, ice, (mut socket, relayed, lifetime, realm, nonce, ha1)) =
-        tokio::task::spawn_blocking(move || {
-            use std::net::ToSocketAddrs;
-            let mut last_error = anyhow!("no TURN stream endpoint");
-            for (port, tls, transport) in [(443, true, "TURN-TLS443"), (3478, false, "TURN-TCP3478")] {
-                let attempt = (|| {
-                    let server = (host.as_str(), port).to_socket_addrs()?
-                        .min_by_key(|addr| addr.is_ipv6()).context("TURN DNS returned no address")?;
-                    let socket = if tls { TurnSocket::tls(server, &host, &|| false)? }
-                        else { TurnSocket::tcp(server, &|| false)? };
-                    let mut credentials = ice.clone();
-                    let scheme = if tls { "turns" } else { "turn" };
-                    credentials.turn_url = format!("{scheme}:{host}:{port}?transport=tcp");
-                    let allocation = allocate_stream(socket, &credentials)?;
-                    Ok((server, transport, credentials, allocation))
-                })();
-                match attempt {
-                    Ok(allocation) => return Ok(allocation),
-                    Err(error) => {
-                        warn!("BYOR {transport} attempt failed: {error:#}");
-                        last_error = error;
-                    }
-                }
+    let mut last_error = anyhow!("no TURN stream endpoint");
+    for (port, tls, transport) in [(443, true, "TURN-TLS443"), (3478, false, "TURN-TCP3478")] {
+        let attempt = async {
+            let tcp = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect((host.as_str(), port))).await??;
+            tcp.set_nodelay(true)?;
+            let server = canonical_socket_addr(tcp.peer_addr()?);
+            let mut io: Box<dyn TurnStream> = if tls {
+                let connector = tokio_native_tls::TlsConnector::from(native_tls::TlsConnector::new()?);
+                Box::new(tokio::time::timeout(Duration::from_secs(3), connector.connect(&host, tcp)).await??)
+            } else {
+                Box::new(tcp)
+            };
+            let allocation = allocate_async_stream(&mut io, &ice).await?;
+            Ok::<_, anyhow::Error>((server, io, allocation))
+        }.await;
+        let (server, io, (relayed, lifetime, realm, nonce, ha1)) = match attempt {
+            Ok(allocation) => allocation,
+            Err(error) => {
+                warn!("BYOR {transport} attempt failed: {error:#}");
+                last_error = error;
+                continue;
             }
-            Err(last_error)
-        }).await??;
-    anyhow::ensure!(manager.is_enabled(), "TURN relay disabled");
-    let (send, mut outgoing) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
-    manager.install_with_transport(server, relayed, ice, realm, nonce, ha1, lifetime, Some(send), transport);
-    tokio::task::spawn_blocking(move || {
-        let mut buffer = [0; 65556];
-        let result = (|| -> Result<()> {
-            loop {
-                for _ in 0..32 {
-                    match outgoing.try_recv() {
-                        Ok(packet) => socket.send(&packet)?,
-                        Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
-                        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return Ok(()),
-                    }
-                }
-                if let Some(n) = socket.recv(&mut buffer)? {
-                    if frames.try_send((server, buffer[..n].to_vec())).is_err() && frames.is_closed() {
-                        return Ok(());
-                    }
-                }
+        };
+        anyhow::ensure!(manager.is_enabled(), "TURN relay disabled");
+        let scheme = if tls { "turns" } else { "turn" };
+        ice.turn_url = format!("{scheme}:{host}:{port}?transport=tcp");
+        let (high_tx, high_rx) = mpsc::unbounded_channel();
+        let (video_tx, video_rx) = mpsc::channel(STREAM_VIDEO_CAPACITY);
+        manager.install_with_transport(server, relayed, ice, realm, nonce, ha1, lifetime,
+            Some(StreamSender { high_tx, video_tx }), transport);
+        tokio::spawn(async move {
+            if let Err(error) = run_turn_stream(io, server, frames, high_rx, video_rx).await {
+                warn!("BYOR {transport} stream ended: {error:#}");
             }
-        })();
-        if let Err(error) = result { warn!("BYOR {transport} stream ended: {error:#}"); }
-    });
-    info!("BYOR TURN relay ONLINE via {transport} {server} -> relayed={relayed}");
-    Ok(())
+        });
+        info!("BYOR TURN relay ONLINE via {transport} {server} -> relayed={relayed}");
+        return Ok(());
+    }
+    Err(last_error)
+}
+
+const UDP_FAILURE_MEMORY: Duration = Duration::from_secs(30 * 60);
+
+fn prefer_tls_turn(until: Option<Instant>, now: Instant) -> bool {
+    until.is_some_and(|until| now < until)
 }
 
 /// Spawns the shared-socket BYOR TURN lifecycle manager:
@@ -1186,6 +1264,7 @@ pub(crate) fn spawn_turn_relay_daemon(
         refresh_timer.reset();
         let mut next_attempt = Instant::now();
         let mut allocation_conflict = None;
+        let mut prefer_tls_turn_until = None;
         let conflict_backoff = Duration::from_secs(120);
         let allocate_timeout = Duration::from_millis(2500);
 
@@ -1233,6 +1312,7 @@ pub(crate) fn spawn_turn_relay_daemon(
 
             if fp != last_cfg_fingerprint {
                 last_cfg_fingerprint = fp;
+                prefer_tls_turn_until = None;
                 release_live_allocation(&udp_socket, &turn_mgr, &mut turn_ctrl_rx).await;
                 next_attempt = Instant::now();
             }
@@ -1243,6 +1323,9 @@ pub(crate) fn spawn_turn_relay_daemon(
             }
 
             if matches!(spec, TurnProviderSpec::Cloudflare { .. }) && turn_mgr.credentials_due() {
+                if matches!(turn_mgr.active_transport(), Some("TURN-TLS443" | "TURN-TCP3478")) {
+                    prefer_tls_turn_until = Some(Instant::now() + UDP_FAILURE_MEMORY);
+                }
                 release_live_allocation(&udp_socket, &turn_mgr, &mut turn_ctrl_rx).await;
                 next_attempt = Instant::now();
             }
@@ -1287,6 +1370,21 @@ pub(crate) fn spawn_turn_relay_daemon(
                 TurnProviderSpec::Off => continue,
             };
 
+            if matches!(spec, TurnProviderSpec::Cloudflare { .. })
+                && prefer_tls_turn(prefer_tls_turn_until, Instant::now())
+            {
+                let fallback = tokio::select! {
+                    request = shutdown_rx.recv() => break 'relay request,
+                    _ = relay_enabled.changed() => continue 'relay,
+                    result = install_cloudflare_stream(ice, &turn_mgr, stream_frames.clone()) => result,
+                };
+                match fallback {
+                    Ok(()) => refresh_timer.reset(),
+                    Err(error) => warn!("BYOR TURN stream fallback unavailable: {error:#}"),
+                }
+                continue;
+            }
+
             let Ok(server_addr) = resolve_turn_server_addr(&ice.turn_url) else {
                 warn!("BYOR TURN DNS resolve failed for {}", ice.turn_url);
                 continue;
@@ -1305,9 +1403,12 @@ pub(crate) fn spawn_turn_relay_daemon(
             let req1 = build_allocate_request(&tx1, 600, None);
             let resp1 = match exchange_turn_request(&udp_socket, server_addr, &req1, &mut turn_ctrl_rx, allocate_timeout).await {
                 Ok(Some(message)) => message,
-                _ => {
+                failure => {
                     warn!("BYOR TURN-UDP Allocate step 1 failed ({server_addr})");
                     if matches!(spec, TurnProviderSpec::Cloudflare { .. }) {
+                        if matches!(failure, Ok(None)) {
+                            prefer_tls_turn_until = Some(Instant::now() + UDP_FAILURE_MEMORY);
+                        }
                         let fallback = tokio::select! {
                             request = shutdown_rx.recv() => break 'relay request,
                             _ = relay_enabled.changed() => continue 'relay,
@@ -1399,7 +1500,7 @@ pub(crate) fn spawn_turn_relay_daemon(
                 Ok(Some(TurnMessage::ErrorResponse { code, .. })) => {
                     warn!("BYOR TURN Allocate auth failed ({code})");
                 }
-                _ => {
+                failure => {
                     warn!("BYOR TURN Allocate auth timed out ({server_addr})");
                     // The request may have succeeded even though its response was lost.
                     let refresh = build_refresh_request(&new_tx_id(), 0, &auth);
@@ -1407,6 +1508,9 @@ pub(crate) fn spawn_turn_relay_daemon(
                         &udp_socket, server_addr, &refresh, &mut turn_ctrl_rx, Duration::from_millis(800),
                     ).await;
                     if matches!(spec, TurnProviderSpec::Cloudflare { .. }) {
+                        if matches!(failure, Ok(None)) {
+                            prefer_tls_turn_until = Some(Instant::now() + UDP_FAILURE_MEMORY);
+                        }
                         let fallback = tokio::select! {
                             request = shutdown_rx.recv() => break 'relay request,
                             _ = relay_enabled.changed() => continue 'relay,
@@ -1527,46 +1631,106 @@ mod tests {
             reply[..4].copy_from_slice(&[1, 9, 0, 0]);
             stream.write_all(&reply)?;
 
-            let frame = read_frame(&mut stream)?;
-            assert_eq!(parse_channel_data(&frame), Some((0x4000, b"data!".as_slice())));
-            stream.write_all(&encode_turn_tcp_frame(&frame))?;
+            for i in 0..128 {
+                let payload = vec![i; 1101];
+                let frame = read_frame(&mut stream)?;
+                assert_eq!(parse_channel_data(&frame), Some((0x4000, payload.as_slice())));
+                if i == 0 {
+                    std::thread::sleep(Duration::from_millis(350));
+                }
+                stream.write_all(&encode_turn_tcp_frame(&frame))?;
+            }
             Ok(())
         });
-        let client = tokio::task::spawn_blocking(move || -> Result<()> {
+        let client = async {
             let ice = TurnIceCredentials { turn_url: String::new(), username: "local".into(), credential: "password".into() };
-            let socket = if tls {
-                let mut roots = rustls::RootCertStore::empty();
-                roots.add(root.into())?;
-                TurnSocket::tls_with_roots(server, "localhost", roots, &|| false)?
+            let tcp = TcpStream::connect(server).await?;
+            tcp.set_nodelay(true)?;
+            let mut socket: Box<dyn TurnStream> = if tls {
+                let connector = native_tls::TlsConnector::builder()
+                    .add_root_certificate(native_tls::Certificate::from_der(&root)?)
+                    .build()?;
+                Box::new(tokio_native_tls::TlsConnector::from(connector).connect("localhost", tcp).await?)
             } else {
-                TurnSocket::tcp(server, &|| false)?
+                Box::new(tcp)
             };
-            let (mut socket, relayed, _, realm, nonce, ha1) = allocate_stream(socket, &ice)?;
+            let (relayed, _, realm, nonce, ha1) = allocate_async_stream(&mut socket, &ice).await?;
             assert_eq!(relayed, "127.0.0.1:50000".parse()?);
             let auth = TurnAuthContext { username: &ice.username, realm: &realm, nonce: &nonce, ha1_key: &ha1 };
             let tx = new_tx_id();
-            socket.send(&build_create_permission_request(&tx, relayed.ip(), &auth))?;
-            let mut buffer = [0; 1024];
-            let deadline = Instant::now() + Duration::from_secs(2);
-            let bind_tx = new_tx_id();
-            let mut sent = false;
-            while Instant::now() < deadline {
-                if let Some(n) = socket.recv(&mut buffer)? {
-                    if matches!(parse_turn_message(&buffer[..n]), Some(TurnMessage::CreatePermissionSuccess { tx_id }) if tx_id == tx) {
-                        socket.send(&build_channel_bind_request(&bind_tx, 0x4000, relayed, &auth))?;
-                    } else if matches!(parse_turn_message(&buffer[..n]), Some(TurnMessage::ChannelBindSuccess { tx_id }) if tx_id == bind_tx) {
-                        socket.send(&wrap_channel_data(0x4000, b"data!"))?;
-                        sent = true;
-                    } else if sent && parse_channel_data(&buffer[..n]) == Some((0x4000, b"data!".as_slice())) {
-                        return Ok(());
-                    }
-                }
+            write_stream_frame(&mut socket, &build_create_permission_request(&tx, relayed.ip(), &auth)).await?;
+            let reply = read_stream_frame(&mut socket).await?;
+            assert!(matches!(parse_turn_message(&reply), Some(TurnMessage::CreatePermissionSuccess { tx_id }) if tx_id == tx));
+            let tx = new_tx_id();
+            write_stream_frame(&mut socket, &build_channel_bind_request(&tx, 0x4000, relayed, &auth)).await?;
+            let reply = read_stream_frame(&mut socket).await?;
+            assert!(matches!(parse_turn_message(&reply), Some(TurnMessage::ChannelBindSuccess { tx_id }) if tx_id == tx));
+
+            let (high_tx, high_rx) = mpsc::unbounded_channel();
+            let (_video_tx, video_rx) = mpsc::channel(1);
+            let (frames, mut incoming) = mpsc::channel(1);
+            let relay = tokio::spawn(run_turn_stream(socket, server, frames, high_rx, video_rx));
+            for i in 0..128 {
+                high_tx.send(wrap_channel_data(0x4000, &vec![i; 1101]))?;
             }
-            Err(anyhow!("TURN stream forwarding timed out"))
-        });
-        client.await??;
+            for i in 0..128 {
+                let (_, frame) = incoming.recv().await.context("relay closed")?;
+                assert_eq!(parse_channel_data(&frame), Some((0x4000, vec![i; 1101].as_slice())));
+            }
+            relay.abort();
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::time::timeout(Duration::from_secs(8), client).await??;
         fixture.join().unwrap()?;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn saturated_video_queue_delivers_priority_frames_and_reads_during_write_stall() -> Result<()> {
+        use lumadesk_proto::media::{build_plain_udp_packet, UdpChannel};
+
+        let (relay, peer) = tokio::io::duplex(32);
+        let (mut peer_read, mut peer_write) = tokio::io::split(peer);
+        let (high_tx, high_rx) = mpsc::unbounded_channel();
+        let (video_tx, video_rx) = mpsc::channel(1);
+        let sender = StreamSender { high_tx, video_tx };
+        let video = wrap_channel_data(0x4000, &[7; 128]);
+        sender.send(&video, true)?;
+        assert_eq!(sender.send(&video, true).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        let mut priority = Vec::new();
+        for seq in 0..64 {
+            let channel = if seq % 2 == 0 { UdpChannel::UdpPong } else { UdpChannel::ReliableControl };
+            let frame = wrap_channel_data(0x4000, &build_plain_udp_packet(1, channel, seq, &[0; 32]));
+            sender.send(&frame, false)?;
+            priority.push(frame);
+        }
+        let (frames, mut incoming) = mpsc::channel(1);
+        let server = "127.0.0.1:443".parse()?;
+        let task = tokio::spawn(run_turn_stream(relay, server, frames, high_rx, video_rx));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            // No peer reads occur for longer than the old 250 ms write deadline.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let probe = wrap_channel_data(0x4000, b"inbound");
+            write_stream_frame(&mut peer_write, &probe).await?;
+            assert_eq!(incoming.recv().await, Some((server, probe)));
+            for frame in priority {
+                assert_eq!(read_stream_frame(&mut peer_read).await?, frame);
+            }
+            assert_eq!(read_stream_frame(&mut peer_read).await?, video);
+            Ok::<_, anyhow::Error>(())
+        }).await??;
+        drop(sender);
+        task.await??;
+        Ok(())
+    }
+
+    #[test]
+    fn udp_timeout_preference_bypasses_udp_until_memory_expires() {
+        let now = Instant::now();
+        let until = now + UDP_FAILURE_MEMORY;
+        assert!(!prefer_tls_turn(None, now));
+        assert!(prefer_tls_turn(Some(until), now + Duration::from_secs(15)));
+        assert!(!prefer_tls_turn(Some(until), until));
     }
 
     fn live_relay() -> (TurnRelayManager, SocketAddr) {

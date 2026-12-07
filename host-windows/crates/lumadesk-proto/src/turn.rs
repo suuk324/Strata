@@ -641,7 +641,7 @@ pub fn extract_turn_tcp_frame(buf: &[u8]) -> Option<(Vec<u8>, usize)> {
     (buf.len() >= consumed).then(|| (buf[..frame].to_vec(), consumed))
 }
 
-pub(crate) fn turn_tcp_frame_extent(buf: &[u8]) -> std::io::Result<Option<(usize, usize)>> {
+pub fn turn_tcp_frame_extent(buf: &[u8]) -> std::io::Result<Option<(usize, usize)>> {
     use std::io::{Error, ErrorKind};
 
     if buf.len() < 4 {
