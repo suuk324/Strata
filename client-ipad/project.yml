@@ -64,3 +64,6 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: ""
         SWIFT_EMIT_LOC_STRINGS: NO
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/CoreFFI/StrataCoreFFI.h
+        LIBRARY_SEARCH_PATHS: "$(inherited) $(SRCROOT)/Libs/$(PLATFORM_NAME)"
+        OTHER_LDFLAGS: "$(inherited) -lstrata_core_ffi -framework Security"

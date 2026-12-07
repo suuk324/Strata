@@ -17,6 +17,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Build Strata core archives for iOS and Simulator
+        run: |
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
+          cargo test --locked --manifest-path host-windows/Cargo.toml -p strata-core-ffi
+          sh client-ipad/Scripts/build-strata-core-ios.sh all
+          xcrun lipo client-ipad/Libs/iphoneos/libstrata_core_ffi.a -verify_arch arm64
+          xcrun lipo client-ipad/Libs/iphonesimulator/libstrata_core_ffi.a -verify_arch arm64 x86_64
+
+      - name: Test the iOS archive build script
+        run: sh client-ipad/Scripts/test-build-strata-core-ios.sh
+
       - name: Gate 1 — Verify the Swift and Rust protocol and Swift client tests
         run: |
           cargo test --locked --manifest-path host-windows/Cargo.toml -p lumadesk-proto --features controller-wan
@@ -47,6 +58,19 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Verify the app links against the Simulator archive
+        working-directory: client-ipad
+        run: |
+          xcodebuild \
+            -project Strata.xcodeproj \
+            -scheme Strata \
+            -configuration Release \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build/DerivedDataSimulator \
+            CODE_SIGNING_ALLOWED=NO \
             build
 
       - name: Gate 4 — Verify bundle identity, release version and iOS deployment target
@@ -143,6 +167,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Build Strata core archives for iOS and Simulator
+        run: |
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
+          cargo test --locked --manifest-path host-windows/Cargo.toml -p strata-core-ffi
+          sh client-ipad/Scripts/build-strata-core-ios.sh all
+          xcrun lipo client-ipad/Libs/iphoneos/libstrata_core_ffi.a -verify_arch arm64
+          xcrun lipo client-ipad/Libs/iphonesimulator/libstrata_core_ffi.a -verify_arch arm64 x86_64
+
       - name: Install Rust iOS target and run Apple assist ABI tests
         run: |
           rustup target add aarch64-apple-ios
@@ -192,6 +224,14 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Build Strata core archives for iOS and Simulator
+        run: |
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
+          cargo test --locked --manifest-path host-windows/Cargo.toml -p strata-core-ffi
+          sh client-ipad/Scripts/build-strata-core-ios.sh all
+          xcrun lipo client-ipad/Libs/iphoneos/libstrata_core_ffi.a -verify_arch arm64
+          xcrun lipo client-ipad/Libs/iphonesimulator/libstrata_core_ffi.a -verify_arch arm64 x86_64
 
       - name: Verify Xcode 26 toolchain and Swift protocol tests
         run: |
