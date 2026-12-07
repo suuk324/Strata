@@ -211,7 +211,16 @@ impl Default for HostSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceGroupConfig {
+    pub secret_dpapi: String,
+    pub worker: String,
+    pub allow_direct: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedHostState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_group: Option<DeviceGroupConfig>,
     #[serde(default = "default_schema_ver")]
     pub schema_version: u32,
     pub host_id: String,
@@ -363,6 +372,7 @@ impl HostStateStore {
             .ok()
             .and_then(|s| serde_json::from_str::<PersistedHostState>(&s).ok())
             .unwrap_or_else(|| PersistedHostState {
+                device_group: None,
                 schema_version: 3,
                 host_id: Uuid::new_v4().to_string(),
                 device_code: generate_device_code(),
@@ -433,6 +443,15 @@ impl HostStateStore {
 
     pub fn state(&self) -> PersistedHostState {
         self.inner.read().unwrap().clone()
+    }
+
+    pub fn save_device_group(&self, group: Option<DeviceGroupConfig>) -> Result<()> {
+        let mut current = self.inner.write().unwrap();
+        let mut updated = current.clone();
+        updated.device_group = group;
+        self.write_state(&updated)?;
+        *current = updated;
+        Ok(())
     }
 
     pub fn settings(&self) -> HostSettings {

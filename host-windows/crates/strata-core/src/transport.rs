@@ -1,4 +1,5 @@
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{ensure, Result};
@@ -9,12 +10,12 @@ use crate::rtc::{Candidate, Peer};
 /// Holds each address family's socket for the lifetime of the transport.
 /// The embedding process owns interface selection and socket options.
 pub struct UdpSockets {
-    v4: Option<UdpSocket>,
-    v6: Option<UdpSocket>,
+    v4: Option<Arc<UdpSocket>>,
+    v6: Option<Arc<UdpSocket>>,
 }
 
 impl UdpSockets {
-    pub fn new(v4: Option<UdpSocket>, v6: Option<UdpSocket>) -> Result<Self> {
+    pub fn new(v4: Option<Arc<UdpSocket>>, v6: Option<Arc<UdpSocket>>) -> Result<Self> {
         ensure!(v4.is_some() || v6.is_some(), "no UDP socket");
         if let Some(socket) = &v4 {
             ensure!(socket.local_addr()?.is_ipv4(), "expected IPv4 socket");
@@ -27,9 +28,9 @@ impl UdpSockets {
 
     pub fn socket(&self, addr: SocketAddr) -> Option<&UdpSocket> {
         if addr.is_ipv4() {
-            self.v4.as_ref()
+            self.v4.as_deref()
         } else {
-            self.v6.as_ref()
+            self.v6.as_deref()
         }
     }
 

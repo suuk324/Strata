@@ -57,7 +57,9 @@ impl GroupSecret {
                 },
             )
             .map_err(|_| anyhow!("could not encrypt group envelope"))?;
-        Ok(URL_SAFE_NO_PAD.encode([nonce.as_slice(), &ciphertext].concat()))
+        let envelope = URL_SAFE_NO_PAD.encode([nonce.as_slice(), &ciphertext].concat());
+        ensure!(envelope.len() <= 65536, "group envelope too large");
+        Ok(envelope)
     }
 
     pub fn open<T: DeserializeOwned>(
@@ -171,10 +173,7 @@ mod tests {
         assert_eq!(decoded.room_id().len(), 32);
         assert!(GroupSecret::from_code("STRATA-GRP-invalid").is_err());
         let zero = GroupSecret(Zeroizing::new([0; 32]));
-        assert_eq!(
-            zero.room_id(),
-            hex::encode(&zero.derive_hmac(b"strata-group-room-v1")[..16])
-        );
+        assert_eq!(zero.room_id(), "2469f3baf551c2fdc4faa837ed3f60fc");
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
@@ -114,6 +115,21 @@ impl GroupHubClient {
         })
     }
 
+    #[allow(deprecated)] // Use the workspace's ring provider without a process-global TLS default.
+    fn tls_config() -> Arc<rustls::ClientConfig> {
+        let roots = rustls::RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        };
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("ring supports default TLS versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        Arc::new(config)
+    }
+
     pub async fn run(
         self,
         mut commands: mpsc::Receiver<HubCommand>,
@@ -123,6 +139,7 @@ impl GroupHubClient {
         let maximum = Duration::from_secs(30);
         let mut delay = minimum;
         let mut card = None;
+        let tls = Self::tls_config();
         loop {
             let Ok(mut request) = self.endpoint.as_str().into_client_request() else {
                 return;
@@ -134,7 +151,12 @@ impl GroupHubClient {
             }
             let connect = tokio::time::timeout(
                 Duration::from_secs(10),
-                tokio_tungstenite::connect_async(request),
+                tokio_tungstenite::connect_async_tls_with_config(
+                    request,
+                    None,
+                    false,
+                    Some(tokio_tungstenite::Connector::Rustls(tls.clone())),
+                ),
             );
             let connection = tokio::select! {
                 result = connect => result,

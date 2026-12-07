@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -801,4 +802,63 @@ fn save_book(path: &PathBuf, book: &DeviceBook) -> Result<()> {
         return Err(error.into());
     }
     Ok(())
+}
+
+pub(crate) struct GroupViewer {
+    _webview: wry::WebView,
+    _context: WebContext,
+    pub window: tao::window::Window,
+    group: Arc<crate::device_group::DeviceGroup>,
+    session: String,
+}
+
+impl GroupViewer {
+    pub fn close(self) {
+        let payload = serde_json::json!({"session":self.session,"signal":{"type":"close"}});
+        let _ = self.group.api("signal", &serde_json::to_vec(&payload).unwrap());
+    }
+}
+
+pub(crate) fn open_group_viewer<T: 'static>(
+    event_loop: &tao::event_loop::EventLoopWindowTarget<T>,
+    group: Arc<crate::device_group::DeviceGroup>,
+    session: &str,
+) -> Result<GroupViewer> {
+    let window = WindowBuilder::new()
+        .with_title("Strata 叠境 · WebRTC 极速连接")
+        .with_inner_size(LogicalSize::new(1100, 700))
+        .with_min_inner_size(LogicalSize::new(560, 360))
+        .build(event_loop)?;
+    let mut context = WebContext::new(Some(crate::webview_data_dir("group-controller")));
+    let access = group.clone();
+    let url = format!("strata-webrtc://localhost/?session={session}");
+    let webview = WebViewBuilder::with_web_context(&mut context)
+        .with_https_scheme(true)
+        .with_url(&url)
+        .with_clipboard(true)
+        .with_autoplay(true)
+        .with_custom_protocol("strata-webrtc".into(), move |_id, request| {
+            match (request.method().as_str(), request.uri().path()) {
+                ("GET", "/") => Response::builder()
+                    .header("Content-Type", "text/html; charset=utf-8")
+                    .header("Cache-Control", "no-store")
+                    .header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; media-src 'self' blob:")
+                    .body(Cow::Borrowed(include_bytes!("group_controller.html").as_slice()))
+                    .unwrap(),
+                ("POST", path) if request.body().len() <= 262_144 => {
+                    let result = path.strip_prefix("/api/group/").filter(|action| matches!(*action, "events" | "signal" | "proof" | "verify"))
+                        .context("未知 WebRTC 请求")
+                        .and_then(|action| {
+                            let origin = request.headers().get("origin").and_then(|value| value.to_str().ok());
+                            let mime = request.headers().get("content-type").and_then(|value| value.to_str().ok());
+                            ensure!(origin.is_none_or(|origin| origin == "https://strata-webrtc.localhost") && mime == Some("application/json"), "无效 WebRTC 请求");
+                            access.api(action, request.body())
+                        });
+                    crate::group_response(result)
+                }
+                _ => Response::builder().status(404).body(Cow::Borrowed([].as_slice())).unwrap(),
+            }
+        })
+        .build(&window)?;
+    Ok(GroupViewer { _webview: webview, _context: context, window, group, session: session.into() })
 }

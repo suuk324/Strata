@@ -70,6 +70,7 @@ impl Drop for SingleInstanceGuard {
 }
 
 struct UiShared {
+    device_group: Arc<device_group::DeviceGroup>,
     server: Arc<HostServer>,
     thumb_bytes: Mutex<Vec<u8>>,
     snapshot: Mutex<Option<HostRuntimeSnapshot>>,
@@ -298,6 +299,19 @@ fn respond_custom_protocol(
     }
 }
 
+fn group_response(result: Result<serde_json::Value>) -> wry::http::Response<Cow<'static, [u8]>> {
+    let (status, body) = match result {
+        Ok(body) => (200, body),
+        Err(error) => (400, serde_json::json!({"error": error.to_string()})),
+    };
+    wry::http::Response::builder().status(status)
+        .header("Content-Type", "application/json; charset=utf-8")
+        .header("Cache-Control", "no-store")
+        .header("X-Content-Type-Options", "nosniff")
+        .body(Cow::Owned(serde_json::to_vec(&body).unwrap()))
+        .unwrap()
+}
+
 fn handle_custom_protocol(
     shared: &Arc<UiShared>,
     request: wry::http::Request<Vec<u8>>,
@@ -321,6 +335,22 @@ fn handle_custom_protocol(
     }
     if method == "GET" && path == "/api/brand-icon.png" {
         return build_resp(200, "image/png", BRAND_ICON_64_PNG.to_vec());
+    }
+
+    if let Some(action) = path.strip_prefix("/api/group/") {
+        let valid_method = match action {
+            "status" | "code" => method == "GET",
+            _ => method == "POST",
+        };
+        let json_type = request.headers().get("content-type")
+            .and_then(|value| value.to_str().ok()).is_some_and(|value| value.starts_with("application/json"));
+        let origin = request.headers().get("origin").and_then(|value| value.to_str().ok());
+        let local_origin = origin.is_none_or(|origin| matches!(origin, "http://lumadesk.localhost" | "https://strata-webrtc.localhost"));
+        return group_response(if valid_method && local_origin && (method == "GET" || json_type) && request.body().len() <= 262_144 {
+            shared.device_group.api(action, request.body())
+        } else {
+            Err(anyhow::anyhow!("无效设备组请求"))
+        });
     }
 
     let server = &shared.server;
@@ -1095,6 +1125,9 @@ fn webview_data_dir(subdir: &str) -> PathBuf {
 }
 
 mod controller;
+mod device_group;
+mod group_capture;
+mod group_session;
 
 fn main() {
     if std::env::args_os().any(|arg| arg == "--controller") {
@@ -1138,6 +1171,7 @@ fn run_app(headless: bool) -> Result<()> {
     let server = Arc::new(HostServer::new(store));
 
     let shared = Arc::new(UiShared {
+        device_group: device_group::DeviceGroup::new(server.clone()),
         server: server.clone(),
         thumb_bytes: Mutex::new(Vec::new()),
         snapshot: Mutex::new(None),
@@ -1178,6 +1212,8 @@ fn run_app(headless: bool) -> Result<()> {
         .enable_all()
         .build()
         .context("初始化 Tokio 异步运行时失败")?;
+
+    rt.spawn(shared.device_group.clone().run());
 
     let srv_bg = server.clone();
     rt.spawn(async move {
@@ -1343,8 +1379,9 @@ fn run_app(headless: bool) -> Result<()> {
     let srv_ev = server.clone();
     let shared_ev = shared.clone();
     let mut tray_disconnect_pending = false;
+    let mut group_windows: std::collections::HashMap<_, controller::GroupViewer> = std::collections::HashMap::new();
 
-    event_loop.run(move |event, _, control_flow| {
+    event_loop.run(move |event, event_target, control_flow| {
         let _ = (&tray_icon, &main_webview, &_instance_guard);
         *control_flow = ControlFlow::Wait;
         let set_host_visible = |visible: bool| {
@@ -1381,6 +1418,12 @@ fn run_app(headless: bool) -> Result<()> {
             }
         };
         match event {
+            Event::WindowEvent { window_id, event: WindowEvent::CloseRequested, .. }
+                if group_windows.contains_key(&window_id) => {
+                    if let Some(view) = group_windows.remove(&window_id) {
+                        view.close();
+                    }
+                }
             Event::UserEvent(ev) => match ev {
                 AppEvent::Ipc(cmd) => match cmd.as_str() {
                     "drag" => {
@@ -1390,6 +1433,15 @@ fn run_app(headless: bool) -> Result<()> {
                     "maximize" => main_window.set_maximized(!main_window.is_maximized()),
                     "show_main" => {
                         set_host_visible(true);
+                    }
+                    group if group.starts_with("open_group_controller:") => {
+                        let session = group.trim_start_matches("open_group_controller:");
+                        if session.len() == 32 && session.bytes().all(|value| value.is_ascii_hexdigit()) {
+                            match controller::open_group_viewer(event_target, shared_ev.device_group.clone(), session) {
+                                Ok(view) => { group_windows.insert(view.window.id(), view); }
+                                Err(error) => show_error_dialog(&format!("无法启动 WebRTC 主控：{error:#}")),
+                            }
+                        }
                     }
                     "controller_devices" => {
                         if let Ok(devices) = controller::saved_devices() {
@@ -1560,6 +1612,7 @@ mod turn_status_tests {
             600,
         );
         let shared = Arc::new(UiShared {
+            device_group: device_group::DeviceGroup::new(server.clone()),
             server,
             thumb_bytes: Mutex::new(Vec::new()),
             snapshot: Mutex::new(None),

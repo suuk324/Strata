@@ -3,6 +3,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
+pub use str0m::bwe::BweKind;
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
 pub use str0m::channel::ChannelId;
 use str0m::channel::{ChannelConfig, Reliability};
@@ -32,7 +33,7 @@ pub struct Route {
 impl Peer {
     pub fn new(now: Instant, hevc: bool) -> Self {
         let rtc = Rtc::builder()
-            .set_crypto_provider(str0m::crypto::from_feature_flags().into())
+            .set_crypto_provider(strata_webrtc_crypto::default_provider().into())
             .clear_codecs()
             .enable_h264(true)
             .enable_h265(hevc)
@@ -158,6 +159,14 @@ impl Peer {
         Ok(channel.write(binary, data)?)
     }
 
+    pub fn supports_codec(&mut self, mid: Mid, codec: Codec) -> bool {
+        self.rtc.writer(mid).is_some_and(|writer| {
+            writer
+                .payload_params()
+                .any(|params| params.spec().codec == codec)
+        })
+    }
+
     pub fn write_media(
         &mut self,
         mid: Mid,
@@ -209,6 +218,7 @@ mod tests {
         peer: Peer,
         socket: UdpSocket,
         events: VecDeque<Event>,
+        nat_mapping: Option<UdpSocket>,
     }
 
     impl Endpoint {
@@ -219,6 +229,7 @@ mod tests {
                 peer: Peer::new(now, false),
                 socket,
                 events: VecDeque::new(),
+                nat_mapping: None,
             }
         }
 
@@ -229,8 +240,9 @@ mod tests {
         fn tick(&mut self, now: Instant) {
             let mut packet = [0; 2048];
             let destination = self.socket.local_addr().unwrap();
+            let wire = self.nat_mapping.as_ref().unwrap_or(&self.socket);
             self.peer.timeout(now).unwrap();
-            while let Ok((len, source)) = self.socket.recv_from(&mut packet) {
+            while let Ok((len, source)) = wire.recv_from(&mut packet) {
                 self.peer
                     .receive(now, source, destination, &packet[..len])
                     .unwrap();
@@ -239,7 +251,7 @@ mod tests {
                 match self.peer.poll().unwrap() {
                     Output::Timeout(_) => break,
                     Output::Transmit(tx) => {
-                        self.socket.send_to(&tx.contents, tx.destination).unwrap();
+                        wire.send_to(&tx.contents, tx.destination).unwrap();
                     }
                     Output::Event(event) => self.events.push_back(event),
                 }
@@ -348,6 +360,16 @@ mod tests {
                 && route.remote == CandidateKind::Host
                 && route.rtt.is_some()));
 
+        // The application socket remains bound to the same local address.
+        // Only the external UDP mapping changes during network handover.
+        let original_client = client.socket.local_addr().unwrap();
+        let mapping = UdpSocket::bind("127.0.0.1:0").unwrap();
+        mapping.set_nonblocking(true).unwrap();
+        let remapped_client = mapping.local_addr().unwrap();
+        client.nat_mapping = Some(mapping);
+        assert!(client.peer.add_local(
+            Candidate::server_reflexive(remapped_client, original_client, "udp").unwrap()
+        ));
         let offer = client.peer.restart().unwrap();
         let answer = host.peer.answer(&offer).unwrap();
         client.peer.accept_answer(&answer).unwrap();
@@ -358,5 +380,10 @@ mod tests {
             .unwrap());
         drive(&mut now, &mut host, &mut client, Duration::from_secs(1));
         assert!(host.data(hc[CONTROL], b"after restart"));
+        assert_eq!(client.socket.local_addr().unwrap(), original_client);
+        assert!(host.events.iter().any(|event| {
+            matches!(event, Event::PeerStats(stats) if stats.selected_candidate_pair.as_ref()
+                .is_some_and(|pair| pair.remote.addr == remapped_client))
+        }));
     }
 }

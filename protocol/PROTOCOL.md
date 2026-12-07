@@ -210,3 +210,36 @@ Ciphertexts are limited to 65,536 characters. Clients must independently
 validate the authenticated payload and bind it to the expected sender,
 recipient and session. GroupHub sees routing identifiers and presence.
 Device metadata and signaling content stay encrypted by the endpoints.
+
+### Group payloads and native WebRTC control
+
+The sync code is `STRATA-GRP-` followed by unpadded URL-safe Base64 of a
+32-byte random group secret. Room IDs use the first 16 bytes of
+HMAC-SHA256 keyed by the secret over `strata-group-room-v1`. The AES-256-GCM
+key is SHA256 of `strata-group-aead-v1` concatenated with the secret.
+Ciphertexts are unpadded URL-safe Base64 of a 12-byte random nonce followed
+by the encrypted UTF-8 JSON and its 16-byte authentication tag. The
+additional authenticated data is compact UTF-8 JSON for
+`["card-v1", device_id]` or `["signal-v1", sender, recipient, session_id]`.
+
+Signaling payloads use a `type` field. `offer`, `answer` and `restart`
+carry `sdp`. `candidate` carries `candidate` and optional `sdp_mid` and
+`username_fragment`. `prepare` can request ICE servers from the receiving
+host before negotiation. `ice_servers` returns standard
+`RTCIceServer` objects. `close` ends a session and `reject` carries a
+`message`. Without a Worker URL, MQTT over WSS uses the opaque room prefix
+`strata/group/v1/<room_id>`. Cards are retained on `card/<device_id>`.
+Live clients republish every 15 seconds and expire presence after 45 seconds.
+Directed RTC messages use `rtc/<target_device_id>` without retention.
+
+The independent Windows WebRTC viewer uses the reliable ordered
+`strata-control` channel to prove group membership before the host starts
+capture or accepts control. The host sends a random 32-byte challenge and
+each endpoint proves knowledge of the HMAC-SHA256 key derived with
+`strata-group-auth-v1`. The proof message is the challenge followed by
+sender ID, recipient ID and the session ID in that order. Prefix each
+UTF-8 field with its eight-byte big-endian length. Challenge and proof are
+encoded in unpadded URL-safe Base64 when carried in JSON. The endpoints
+verify separate proofs with the sender and recipient reversed. The
+unordered `strata-input` channel uses zero retransmissions. Key and button
+transitions use the reliable channel so losses cannot leave a control held.

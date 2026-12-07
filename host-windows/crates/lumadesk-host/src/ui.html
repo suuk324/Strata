@@ -594,6 +594,10 @@
           <div class="section-title">我的远控设备</div>
           <div id="controller-saved-devices"></div>
         </section>
+        <section id="group-device-section" hidden>
+          <div class="section-title">叠境设备组</div>
+          <div id="group-device-list"></div>
+        </section>
         <div class="init-banner" id="netInitBanner">
           <div class="init-banner-text">
             <strong>外网连接配置：</strong><span id="netInitDesc">检测到防火墙或本机 IPv6 有待配置。完成后请从外部网络试连。</span>
@@ -931,6 +935,33 @@
             <!-- 网络与同步 -->
             <div class="set-pane" id="sub-network">
               <div class="panel-title">网络与无服务器同步</div>
+              <section id="device-group-settings" class="health-box">
+                <div class="row-title">叠境设备组</div>
+                <div id="group-state" class="row-desc" role="status"></div>
+                <div class="row" style="gap:8px;flex-wrap:wrap">
+                  <label>Cloudflare Worker 地址 <input type="url" id="group-worker" placeholder="可选，留空使用 EMQX"></label>
+                  <label>同组设备免验证码直连 <input type="checkbox" id="group-direct"></label>
+                </div>
+                <div id="group-unconfigured" hidden>
+                  <label>同步码 <input type="password" id="group-join-code" placeholder="STRATA-GRP-…" autocomplete="off" spellcheck="false"></label>
+                  <button class="btn btn-primary" id="group-create">创建设备组</button>
+                  <button class="btn" id="group-join">加入</button>
+                </div>
+                <div id="group-configured" hidden>
+                  <button class="btn" id="group-save">保存设备组设置</button>
+                  <button class="btn" id="group-show-code">查看同步码和二维码</button>
+                  <button class="btn" id="group-leave">退出设备组</button>
+                  <button class="btn" id="group-disconnect-host" hidden>断开 WebRTC 远控</button>
+                </div>
+                <dialog id="group-code-dialog" style="max-width:min(90vw,465px);color:var(--text-1);background:var(--surface-2);border:1px solid var(--border);border-radius:12px">
+                  <h2 class="row-title">设备组同步码</h2>
+                  <p class="row-desc">持有同步码即可加入此设备组。</p>
+                  <img id="group-code-qr" width="192" height="192" alt="设备组同步二维码" style="display:block;margin:12px auto">
+                  <input id="group-sync-code" aria-label="设备组同步码" readonly style="width:100%;box-sizing:border-box;margin:8px 0">
+                  <button class="btn btn-primary" id="group-copy-code">复制</button>
+                  <form method="dialog" style="display:inline"><button class="btn">关闭</button></form>
+                </dialog>
+              </section>
               <div class="row">
                 <div><div class="row-title">弱网抗丢包优化</div><div class="row-desc">Wi-Fi 或 5G 波动时自动瞬时恢复画面不花屏</div></div>
                 <label class="sw"><input type="checkbox" id="sFec" onchange="saveSettingPatch({fec_enabled: this.checked})"><span class="sw-track"></span></label>
@@ -2049,6 +2080,139 @@ refreshMicStatus(false);
 startStatusPolling();
 window.addEventListener("focus", () => hostIpc("controller_devices"));
 hostIpc("controller_devices");
+</script>
+<script>
+(() => {
+  'use strict';
+  const el = id => document.getElementById(id);
+  const state = el('group-state');
+  const dialog = el('group-code-dialog');
+  let initial = true;
+  let lastConfigured;
+  let lastDevices = '';
+  let message = '';
+  let requesting = false;
+
+  async function groupApi(action, value) {
+    const options = value === undefined ? {} : {
+      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(value)
+    };
+    const response = await fetch('/api/group/' + action, options);
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || '设备组请求失败');
+    return result;
+  }
+
+  async function start(device_id) {
+    const {session} = await groupApi('start', {device_id});
+    hostIpc('open_group_controller:' + session);
+  }
+
+  function renderDevices(devices) {
+    const fingerprint = JSON.stringify(devices);
+    if (fingerprint === lastDevices) return;
+    lastDevices = fingerprint;
+    const rows = devices.map(device => {
+      const row = document.createElement('div');
+      row.className = 'row';
+      const description = document.createElement('div');
+      const title = document.createElement('div');
+      title.className = 'row-title';
+      const dot = document.createElement('span');
+      dot.style.cssText = 'display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:7px;background:' +
+        (device.online ? '#2ccb82' : '#818da1');
+      title.append(dot, document.createTextNode(device.card.name));
+      const detail = document.createElement('div');
+      detail.className = 'row-desc';
+      detail.textContent = [device.online ? '在线' : '离线', device.card.os, device.card.gpu, device.card.resolution].filter(Boolean).join(' · ');
+      description.append(title, detail);
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'btn btn-primary';
+      button.textContent = 'WebRTC 极速连接';
+      button.disabled = !device.online || !device.card.allow_direct;
+      button.onclick = () => start(device.device_id).catch(error => {
+        message = error.message;
+        detail.textContent = message;
+      });
+      row.append(description, button);
+      return row;
+    });
+    el('group-device-list').replaceChildren(...rows);
+    el('group-device-section').hidden = !rows.length;
+  }
+
+  async function refreshGroup() {
+    if (document.hidden || requesting) return;
+    try {
+      const result = await groupApi('status');
+      el('group-unconfigured').hidden = result.configured;
+      el('group-configured').hidden = !result.configured;
+      el('group-disconnect-host').hidden = !result.host_active;
+      if (initial || lastConfigured !== result.configured) {
+        el('group-worker').value = result.worker;
+        el('group-direct').checked = result.allow_direct;
+        lastConfigured = result.configured;
+        initial = false;
+      }
+      state.textContent = message || (!result.configured ? '尚未加入设备组' :
+        result.connected ? '设备组信令已连接' : '正在连接设备组信令…');
+      renderDevices(result.devices);
+    } catch {
+      state.textContent = '无法读取设备组状态';
+    }
+  }
+
+  async function configure(action) {
+    if (requesting) return;
+    requesting = true;
+    message = '';
+    try {
+      await groupApi(action, {worker:el('group-worker').value,
+        allow_direct:el('group-direct').checked, code:el('group-join-code').value});
+      el('group-join-code').value = '';
+      initial = true;
+    } catch (error) { message = error.message; }
+    finally { requesting = false; await refreshGroup(); }
+  }
+
+  el('group-disconnect-host').onclick = async () => {
+    try { await groupApi('disconnect', {}); await refreshGroup(); }
+    catch (error) { state.textContent = error.message; }
+  };
+  el('group-create').onclick = () => configure('create');
+  el('group-join').onclick = () => configure('join');
+  el('group-save').onclick = () => configure('configure');
+  el('group-leave').onclick = () => {
+    if (confirm('退出叠境设备组？')) configure('leave');
+  };
+  el('group-show-code').onclick = async () => {
+    try {
+      const {code, qr} = await groupApi('code');
+      el('group-sync-code').value = code;
+      el('group-code-qr').src = URL.createObjectURL(new Blob([qr], {type:'image/svg+xml'}));
+      dialog.showModal();
+    } catch (error) { state.textContent = error.message; }
+  };
+  dialog.addEventListener('close', () => {
+    URL.revokeObjectURL(el('group-code-qr').src);
+    el('group-code-qr').removeAttribute('src');
+    el('group-sync-code').value = '';
+    el('group-copy-code').textContent = '复制';
+  });
+  el('group-copy-code').onclick = async () => {
+    const input = el('group-sync-code');
+    try {
+      await navigator.clipboard.writeText(input.value);
+      el('group-copy-code').textContent = '已复制';
+    } catch {
+      input.select();
+      if (document.execCommand('copy')) el('group-copy-code').textContent = '已复制';
+    }
+  };
+  refreshGroup();
+  setInterval(refreshGroup, 1000);
+})();
 </script>
 </body>
 </html>

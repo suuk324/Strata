@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["vendor/str0m-rust-crypto"]
 members = [
     "crates/lumadesk-proto",
     "crates/lumadesk-capture",
