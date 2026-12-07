@@ -61,9 +61,36 @@ pub(super) async fn connected<S: AsyncRead + AsyncWrite + Unpin>(
             .await?;
     }
     events.send(HubEvent::Cards { cards: Vec::new() }).await?;
+    let mut online = HashMap::new();
+    // Wait for both SUBACKs before draining outbound commands so immediate
+    // Offer/Prepare bursts cannot race ahead of our `rtc/<device>` subscription.
+    let mut subacked = [false, false];
+    let suback_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while (!subacked[0] || !subacked[1]) && tokio::time::Instant::now() < suback_deadline {
+        let rem = suback_deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, socket.next()).await {
+            Ok(Some(Ok(Message::Binary(bytes)))) if bytes.len() <= 70_000 => {
+                for pkt in mqtt311::parse_packets(&bytes) {
+                    match pkt {
+                        mqtt311::MqttPacket::SubAck { packet_id: 1 } => subacked[0] = true,
+                        mqtt311::MqttPacket::SubAck { packet_id: 2 } => subacked[1] = true,
+                        mqtt311::MqttPacket::Publish { topic, payload } => {
+                            if let Some(event) = decode(topics, &topic, &payload, &mut online) {
+                                events.send(event).await?;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Some(Ok(Message::Ping(_)))) => socket.flush().await?,
+            Ok(Some(Ok(Message::Close(_)))) | Ok(None) => return Ok(()),
+            Ok(Some(Err(err))) => return Err(err.into()),
+            _ => break,
+        }
+    }
     let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
     let mut leases = tokio::time::interval(Duration::from_secs(1));
-    let mut online = HashMap::new();
     let mut awaiting_pong = false;
     loop {
         tokio::select! {
@@ -103,11 +130,16 @@ pub(super) async fn connected<S: AsyncRead + AsyncWrite + Unpin>(
                 None => return Ok(()),
             },
             message = socket.next() => match message.context("MQTT WebSocket ended")?? {
-                Message::Binary(bytes) if bytes == [0xD0, 0] => awaiting_pong = false,
                 Message::Binary(bytes) if bytes.len() <= 70_000 => {
-                    if let Some((topic, payload)) = mqtt311::extract_publish_payload(&bytes) {
-                        if let Some(event) = decode(topics, &topic, &payload, &mut online) {
-                            events.send(event).await?;
+                    for pkt in mqtt311::parse_packets(&bytes) {
+                        match pkt {
+                            mqtt311::MqttPacket::PingResp => awaiting_pong = false,
+                            mqtt311::MqttPacket::Publish { topic, payload } => {
+                                if let Some(event) = decode(topics, &topic, &payload, &mut online) {
+                                    events.send(event).await?;
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }

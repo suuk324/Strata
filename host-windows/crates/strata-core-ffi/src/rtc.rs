@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
@@ -72,6 +72,12 @@ struct Session {
     relay: Option<turn::Relay>,
     control_queue: VecDeque<Vec<u8>>,
     stats: std::collections::HashMap<strata_core::rtc::Mid, (u64, Instant)>,
+    got_answer: bool,
+    got_ice_servers: bool,
+    sent_srflx: bool,
+    sent_relay: bool,
+    udp_rx: u32,
+    udp_tx_err: u32,
 }
 
 impl Session {
@@ -96,18 +102,30 @@ impl Session {
             relay: None,
             control_queue: VecDeque::new(),
             stats: Default::default(),
+            got_answer: false,
+            got_ice_servers: false,
+            sent_srflx: false,
+            sent_relay: false,
+            udp_rx: 0,
+            udp_tx_err: 0,
         }
     }
 
-    fn gather(&mut self, port: u16, link: &Link<'_>) -> Result<()> {
+    fn gather(&mut self, port_v4: u16, port_v6: Option<u16>, link: &Link<'_>) -> Result<()> {
         self.bases = if_addrs::get_if_addrs()?
             .iter()
             .map(|iface| iface.ip())
-            .filter(|ip| match ip {
-                IpAddr::V4(ip) => !ip.is_unspecified() && !ip.is_link_local(),
-                IpAddr::V6(ip) => ip.is_loopback() || (ip.segments()[0] & 0xe000) == 0x2000,
+            .filter_map(|ip| match ip {
+                IpAddr::V4(v4) if !v4.is_unspecified() && !v4.is_link_local() => {
+                    Some(SocketAddr::new(IpAddr::V4(v4), port_v4))
+                }
+                IpAddr::V6(v6)
+                    if v6.is_loopback() || (v6.segments()[0] & 0xe000) == 0x2000 =>
+                {
+                    port_v6.map(|p6| SocketAddr::new(IpAddr::V6(v6), p6))
+                }
+                _ => None,
             })
-            .map(|ip| SocketAddr::new(ip, port))
             .collect();
         self.bases.sort();
         self.bases.dedup();
@@ -142,9 +160,16 @@ impl Session {
         Ok(())
     }
 
-    fn signal(&mut self, signal: Signal, port: u16, link: &Link<'_>) -> Result<()> {
+    fn signal(
+        &mut self,
+        signal: Signal,
+        port_v4: u16,
+        port_v6: Option<u16>,
+        link: &Link<'_>,
+    ) -> Result<()> {
         match signal {
             Signal::IceServers { servers } if self.relay.is_none() => {
+                self.got_ice_servers = true;
                 self.relay = servers.into_iter().find_map(|server| {
                     if !server
                         .urls
@@ -159,10 +184,11 @@ impl Session {
             Signal::Answer { sdp } if self.waiting_answer => {
                 self.peer.accept_answer(&sdp)?;
                 self.waiting_answer = false;
+                self.got_answer = true;
                 if self.refresh_candidates {
                     self.refresh_candidates = false;
                     self.relay = None;
-                    self.gather(port, link)?;
+                    self.gather(port_v4, port_v6, link)?;
                     link.send(self, Signal::Prepare)?;
                 }
             }
@@ -184,6 +210,7 @@ impl Session {
     }
 
     fn receive(&mut self, from: SocketAddr, data: &[u8], link: &Link<'_>) -> Result<()> {
+        self.udp_rx = self.udp_rx.saturating_add(1);
         if let Some(probe) = self.stun.as_mut() {
             if let Some(base) = probe.resolve_response(from, data) {
                 if let Ok(mapped) = parse_stun_binding_response(data, Some(&probe.transaction)) {
@@ -191,6 +218,7 @@ impl Session {
                     if mapped != base && mapped.is_ipv4() == base.is_ipv4() {
                         let candidate = Candidate::server_reflexive(mapped, base, "udp")?;
                         if self.peer.add_local(candidate.clone()) {
+                            self.sent_srflx = true;
                             link.send(
                                 self,
                                 Signal::Candidate {
@@ -217,17 +245,23 @@ impl Session {
         Ok(())
     }
 
-    async fn tick(&mut self, socket: &UdpSocket, link: &Link<'_>) -> Result<()> {
+    async fn tick(&mut self, sockets: &DualUdp, link: &Link<'_>) -> Result<()> {
         ensure!(
             self.deadline
                 .is_none_or(|deadline| Instant::now() < deadline),
-            "WebRTC timeout"
+            "WebRTC timeout (ans={}, ice={}, srflx={}, relay={}, rx={}, tx_err={})",
+            self.got_answer as u8,
+            self.got_ice_servers as u8,
+            self.sent_srflx as u8,
+            self.sent_relay as u8,
+            self.udp_rx,
+            self.udp_tx_err
         );
         if self.restart_pending {
             self.restart(link)?;
         }
         if let Some(probe) = &mut self.stun {
-            probe.tick(socket, &self.bases).await;
+            probe.tick(sockets, &self.bases).await;
         }
         let mut candidate = None;
         if let Some(relay) = &mut self.relay {
@@ -252,6 +286,7 @@ impl Session {
         }
         if let Some(candidate) = candidate {
             if self.peer.add_local(candidate.clone()) {
+                self.sent_relay = true;
                 link.send(
                     self,
                     Signal::Candidate {
@@ -274,8 +309,9 @@ impl Session {
                     {
                         relay.send(tx.destination, &tx.contents);
                     } else if self.bases.contains(&tx.source) {
-                        let to = mapped_destination(tx.destination);
-                        let _ = socket.send_to(&tx.contents, to).await;
+                        if sockets.send_to(&tx.contents, tx.destination).await.is_err() {
+                            self.udp_tx_err = self.udp_tx_err.saturating_add(1);
+                        }
                     }
                 }
                 Output::Event(event) => self.event(event, link)?,
@@ -466,10 +502,64 @@ impl Session {
     }
 }
 
-fn mapped_destination(address: SocketAddr) -> SocketAddr {
-    match address {
-        SocketAddr::V4(v4) => SocketAddr::new(v4.ip().to_ipv6_mapped().into(), v4.port()),
-        v6 => v6,
+struct DualUdp {
+    v4: UdpSocket,
+    port_v4: u16,
+    v6: Option<UdpSocket>,
+    port_v6: Option<u16>,
+}
+
+impl DualUdp {
+    /// Uses separate native `AF_INET` and `AF_INET6 (IPV6_V6ONLY=1)` UDP sockets
+    /// so iOS cellular CLAT (464XLAT) never black-holes `::ffff:` mapped sends.
+    fn bind() -> Result<Self> {
+        let s4 = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+        s4.set_nonblocking(true)?;
+        s4.bind(&SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0).into())?;
+        let v4 = UdpSocket::from_std(s4.into())?;
+        let port_v4 = v4.local_addr()?.port();
+
+        let (v6, port_v6) = (|| -> Result<(UdpSocket, u16)> {
+            let s6 = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+            s6.set_only_v6(true)?;
+            s6.set_nonblocking(true)?;
+            s6.bind(&SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0).into())?;
+            let sock = UdpSocket::from_std(s6.into())?;
+            let port = sock.local_addr()?.port();
+            Ok((sock, port))
+        })()
+        .map(|(s, p)| (Some(s), Some(p)))
+        .unwrap_or((None, None));
+
+        Ok(Self {
+            v4,
+            port_v4,
+            v6,
+            port_v6,
+        })
+    }
+
+    async fn send_to(&self, data: &[u8], dst: SocketAddr) -> std::io::Result<usize> {
+        match dst {
+            SocketAddr::V4(_) => self.v4.send_to(data, dst).await,
+            SocketAddr::V6(_) => match &self.v6 {
+                Some(v6) => v6.send_to(data, dst).await,
+                None => Err(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    "IPv6 UDP socket unavailable",
+                )),
+            },
+        }
+    }
+}
+
+async fn recv_v6(
+    socket: &Option<UdpSocket>,
+    buf: &mut [u8],
+) -> std::io::Result<(usize, SocketAddr)> {
+    match socket {
+        Some(v6) => v6.recv_from(buf).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -523,7 +613,7 @@ impl StunProbe {
         }
     }
 
-    async fn tick(&mut self, socket: &UdpSocket, bases: &[SocketAddr]) {
+    async fn tick(&mut self, sockets: &DualUdp, bases: &[SocketAddr]) {
         if self.attempts == 0 && self.dns.is_finished() {
             let fallback_v4 = bases
                 .iter()
@@ -550,9 +640,7 @@ impl StunProbe {
         }
         if self.attempts < 6 && Instant::now() >= self.next_send && !self.targets.is_empty() {
             for &(server, _) in &self.targets {
-                let _ = socket
-                    .send_to(&self.packet, mapped_destination(server))
-                    .await;
+                let _ = sockets.send_to(&self.packet, server).await;
             }
             self.attempts += 1;
             self.next_send = Instant::now() + Duration::from_millis(200 << self.attempts.min(3));
@@ -600,14 +688,6 @@ impl Link<'_> {
     }
 }
 
-fn bind() -> Result<UdpSocket> {
-    let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
-    socket.set_only_v6(false)?;
-    socket.set_nonblocking(true)?;
-    socket.bind(&SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0).into())?;
-    Ok(UdpSocket::from_std(socket.into())?)
-}
-
 pub(super) async fn run(
     hub: GroupHubClient,
     secret: GroupSecret,
@@ -616,14 +696,15 @@ pub(super) async fn run(
     mut commands: mpsc::Receiver<Command>,
     mut stop: oneshot::Receiver<()>,
 ) {
-    let socket = match bind() {
-        Ok(socket) => socket,
+    let sockets = match DualUdp::bind() {
+        Ok(sockets) => sockets,
         Err(error) => {
             sink.state("failed", Some(&error.to_string()));
             return;
         }
     };
-    let port = socket.local_addr().expect("bound UDP socket").port();
+    let port_v4 = sockets.port_v4;
+    let port_v6 = sockets.port_v6;
     let (out, outgoing) = mpsc::channel(128);
     let (incoming, mut events) = mpsc::channel(128);
     let hub_task = tokio::spawn(hub.run(outgoing, incoming));
@@ -635,7 +716,8 @@ pub(super) async fn run(
     };
     let mut devices = BTreeMap::new();
     let mut active: Option<Session> = None;
-    let mut packets = vec![0; 65536];
+    let mut packets_v4 = vec![0; 65536];
+    let mut packets_v6 = vec![0; 65536];
     let mut timer = tokio::time::interval(Duration::from_millis(10));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -651,7 +733,7 @@ pub(super) async fn run(
                     let mut session = Session::new(target, hevc);
                     let result = session.peer.offer(Direction::RecvOnly)
                         .and_then(|sdp| link.send(&session, Signal::Offer { sdp }))
-                        .and_then(|()| session.gather(port, &link))
+                        .and_then(|()| session.gather(port_v4, port_v6, &link))
                         .and_then(|()| link.send(&session, Signal::Prepare));
                     active = Some(session);
                     result
@@ -678,7 +760,7 @@ pub(super) async fn run(
                 if let HubEvent::RtcSignal { device_id, target_device_id, session_id, ciphertext } = signal {
                     if let Some(session) = active.as_mut().filter(|s| s.target == device_id && s.id == session_id && target_device_id == local) {
                         let context = EnvelopeContext::Signal { sender: &device_id, recipient: &local, session: &session_id };
-                        secret.open::<Signal>(&context, &ciphertext).map_or(Ok(()), |signal| session.signal(signal, port, &link))
+                        secret.open::<Signal>(&context, &ciphertext).map_or(Ok(()), |signal| session.signal(signal, port_v4, port_v6, &link))
                     } else { Ok(()) }
                 } else {
                     match signal {
@@ -702,16 +784,15 @@ pub(super) async fn run(
                     Ok(())
                 }
             },
-            packet = socket.recv_from(&mut packets), if active.is_some() => match packet {
-                Ok((len, mut source)) => {
-                    if let IpAddr::V6(ip) = source.ip() {
-                        if let Some(v4) = ip.to_ipv4_mapped() { source = SocketAddr::new(v4.into(), source.port()); }
-                    }
-                    active.as_mut().unwrap().receive(source, &packets[..len], &link)
-                }
+            packet = sockets.v4.recv_from(&mut packets_v4), if active.is_some() => match packet {
+                Ok((len, source)) => active.as_mut().unwrap().receive(source, &packets_v4[..len], &link),
                 Err(_) => Ok(()),
             },
-            _ = timer.tick(), if active.is_some() => active.as_mut().unwrap().tick(&socket, &link).await,
+            packet = recv_v6(&sockets.v6, &mut packets_v6), if active.is_some() && sockets.v6.is_some() => match packet {
+                Ok((len, source)) => active.as_mut().unwrap().receive(source, &packets_v6[..len], &link),
+                Err(_) => Ok(()),
+            },
+            _ = timer.tick(), if active.is_some() => active.as_mut().unwrap().tick(&sockets, &link).await,
         };
         if let Err(error) = result {
             if let Some(session) = active.take() {

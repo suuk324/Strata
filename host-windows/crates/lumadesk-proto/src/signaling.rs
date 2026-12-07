@@ -221,36 +221,116 @@ pub mod mqtt311 {
         [0xC0, 0x00]
     }
 
-    pub fn extract_publish_payload(raw: &[u8]) -> Option<(String, Vec<u8>)> {
-        if raw.len() < 4 || (raw[0] & 0xF0) != 0x30 {
-            return None;
-        }
-        let qos = (raw[0] >> 1) & 0x03;
-        let mut idx = 1usize;
-        while idx < raw.len() {
-            let b = raw[idx];
-            idx += 1;
-            if (b & 0x80) == 0 {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum MqttPacket {
+        Publish { topic: String, payload: Vec<u8> },
+        SubAck { packet_id: u16 },
+        PingResp,
+        Other(u8),
+    }
+
+    /// Parses one or more MQTT 3.1.1 packets from a single WebSocket binary frame,
+    /// strictly honoring each packet's variable-length `Remaining Length` field so
+    /// broker-coalesced `[SUBACK][PUBLISH]` or `[PUBLISH][PUBLISH]` frames never
+    /// corrupt JSON payloads or drop trailing packets.
+    pub fn parse_packets(raw: &[u8]) -> Vec<MqttPacket> {
+        let mut packets = Vec::new();
+        let mut pos = 0usize;
+        while pos < raw.len() {
+            let header = raw[pos];
+            let pkt_type = header & 0xF0;
+            pos += 1;
+            let mut rem_len = 0usize;
+            let mut shift = 0u32;
+            let mut len_ok = false;
+            while pos < raw.len() && shift <= 21 {
+                let b = raw[pos];
+                pos += 1;
+                rem_len |= ((b & 0x7F) as usize) << shift;
+                if (b & 0x80) == 0 {
+                    len_ok = true;
+                    break;
+                }
+                shift += 7;
+            }
+            if !len_ok || pos + rem_len > raw.len() {
                 break;
             }
+            let body = &raw[pos..pos + rem_len];
+            pos += rem_len;
+            match pkt_type {
+                0x30 => {
+                    let qos = (header >> 1) & 0x03;
+                    if body.len() < 2 {
+                        continue;
+                    }
+                    let topic_len = u16::from_be_bytes([body[0], body[1]]) as usize;
+                    let mut idx = 2 + topic_len;
+                    if idx > body.len() {
+                        continue;
+                    }
+                    let topic = String::from_utf8_lossy(&body[2..idx]).to_string();
+                    if qos > 0 {
+                        idx += 2;
+                        if idx > body.len() {
+                            continue;
+                        }
+                    }
+                    packets.push(MqttPacket::Publish {
+                        topic,
+                        payload: body[idx..].to_vec(),
+                    });
+                }
+                0x90 => {
+                    if body.len() >= 2 {
+                        let packet_id = u16::from_be_bytes([body[0], body[1]]);
+                        packets.push(MqttPacket::SubAck { packet_id });
+                    }
+                }
+                0xD0 => packets.push(MqttPacket::PingResp),
+                other => packets.push(MqttPacket::Other(other)),
+            }
         }
-        if idx + 2 > raw.len() {
-            return None;
-        }
-        let topic_len = u16::from_be_bytes([raw[idx], raw[idx + 1]]) as usize;
-        idx += 2;
-        if idx + topic_len > raw.len() {
-            return None;
-        }
-        let topic = String::from_utf8_lossy(&raw[idx..idx + topic_len]).to_string();
-        idx += topic_len;
-        if qos > 0 {
-            idx += 2;
-        }
-        if idx > raw.len() {
-            return None;
-        }
-        Some((topic, raw[idx..].to_vec()))
+        packets
+    }
+
+    pub fn extract_publish_payload(raw: &[u8]) -> Option<(String, Vec<u8>)> {
+        parse_packets(raw).into_iter().find_map(|pkt| match pkt {
+            MqttPacket::Publish { topic, payload } => Some((topic, payload)),
+            _ => None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod mqtt_framing_tests {
+    use super::mqtt311::{self, MqttPacket};
+
+    #[test]
+    fn parse_packets_splits_coalesced_suback_and_multiple_publishes() {
+        let mut frame = Vec::new();
+        // SUBACK for packet_id = 2 (type=0x90, rem_len=3, id=0x0002, granted_qos=0x00)
+        frame.extend_from_slice(&[0x90, 0x03, 0x00, 0x02, 0x00]);
+        frame.extend_from_slice(&mqtt311::build_publish("t/1", br#"{"type":"candidate"}"#, false));
+        frame.extend_from_slice(&mqtt311::build_publish("t/2", br#"{"type":"prepare"}"#, false));
+        frame.extend_from_slice(&[0xD0, 0x00]); // PINGRESP
+
+        let parsed = mqtt311::parse_packets(&frame);
+        assert_eq!(
+            parsed,
+            vec![
+                MqttPacket::SubAck { packet_id: 2 },
+                MqttPacket::Publish {
+                    topic: "t/1".into(),
+                    payload: br#"{"type":"candidate"}"#.to_vec(),
+                },
+                MqttPacket::Publish {
+                    topic: "t/2".into(),
+                    payload: br#"{"type":"prepare"}"#.to_vec(),
+                },
+                MqttPacket::PingResp,
+            ]
+        );
     }
 }
 
