@@ -4185,6 +4185,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "strata-core-ffi"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "futures-util",
+ "if-addrs",
+ "lumadesk-proto",
+ "rustls",
+ "serde",
+ "serde_json",
+ "socket2 0.5.10",
+ "strata-core",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "uuid",
+ "webpki-roots 0.26.11",
+]
+
+[[package]]
 name = "strata-webrtc-crypto"
 version = "0.7.0"
 dependencies = [

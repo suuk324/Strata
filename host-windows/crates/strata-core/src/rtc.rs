@@ -82,8 +82,12 @@ impl Peer {
     }
 
     pub fn restart(&mut self) -> Result<String> {
+        self.restart_with_candidates(true)
+    }
+
+    pub fn restart_with_candidates(&mut self, keep_local_candidates: bool) -> Result<String> {
         let mut sdp = self.rtc.sdp_api();
-        sdp.ice_restart(true);
+        sdp.ice_restart(keep_local_candidates);
         let (offer, pending) = sdp
             .apply()
             .ok_or_else(|| anyhow!("no ICE restart changes"))?;

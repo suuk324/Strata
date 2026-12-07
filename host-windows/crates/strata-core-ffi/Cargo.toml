@@ -1,0 +1,26 @@
+[package]
+name = "strata-core-ffi"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+if-addrs.workspace = true
+lumadesk-proto = { path = "../lumadesk-proto" }
+serde.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
+strata-core = { path = "../strata-core" }
+tokio.workspace = true
+uuid.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "0.26"
+
+[dev-dependencies]
+futures-util.workspace = true
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }

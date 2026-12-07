@@ -8,6 +8,7 @@ pub mod fec;
 pub mod media;
 pub mod ratelimit;
 pub mod signaling;
+pub mod stun;
 pub mod turn;
 
 /// V5 Single-UDP Multiplexed Wire Protocol version

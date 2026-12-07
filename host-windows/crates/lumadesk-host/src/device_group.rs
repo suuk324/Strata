@@ -25,6 +25,8 @@ struct DeviceCard {
     gpu: String,
     resolution: String,
     fingerprint: String,
+    #[serde(default)]
+    identity_pub_b64: Option<String>,
     mac: Option<String>,
     allow_direct: bool,
 }
@@ -337,6 +339,10 @@ impl DeviceGroup {
                 gpu: server.gpu_name.clone(),
                 resolution,
                 fingerprint: server.store.identity().fingerprint(),
+                identity_pub_b64: Some(
+                    base64::engine::general_purpose::STANDARD
+                        .encode(server.store.identity().public_bytes()),
+                ),
                 mac: lumadesk_net::discovery::detect_primary_mac_address(),
                 allow_direct,
             }
@@ -584,6 +590,7 @@ mod tests {
                     gpu: String::new(),
                     resolution: String::new(),
                     fingerprint: String::new(),
+                    identity_pub_b64: None,
                     mac: None,
                     allow_direct: true,
                 },
