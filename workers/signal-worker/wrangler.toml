@@ -4,9 +4,14 @@ compatibility_date = "2026-01-01"
 
 [durable_objects]
 bindings = [
-  { name = "SIGNAL_ROOM", class_name = "SignalRoom" }
+  { name = "SIGNAL_ROOM", class_name = "SignalRoom" },
+  { name = "GROUP_HUB", class_name = "GroupHub" }
 ]
 
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["SignalRoom"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["GroupHub"]

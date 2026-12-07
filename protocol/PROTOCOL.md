@@ -182,3 +182,31 @@ repeated event_count times:
   - 5 = KeyEvent      { hid_or_vk: u16, scancode: u16, down: u8, flags: u8 (bit0=extended) }
   - 6 = GamepadState  { buttons: u16, lt: u8, rt: u8, lx: i16, ly: i16, rx: i16, ry: i16 }
 ```
+
+## V4 Device Group Signaling
+
+Connect to the configured Worker using
+`WS /group/<room_id>?device_id=<id>&role=host|client`. The room ID is 32
+lowercase hexadecimal digits. Device and session identifiers use 1–128 ASCII
+letters, digits, underscores or hyphens. The existing `/<roomKey>` WebSocket
+retains its V2 single-device protocol.
+
+GroupHub uses SQLite for opaque device cards and WebSocket tags for live
+presence. The first server message is `{"type":"cards","cards":[...]}`.
+Each card has `device_id`, `ciphertext`, `updated_at` (Unix milliseconds),
+and `online`. The timestamp is assigned by the server. Clients can send
+`{"type":"upsert_card","ciphertext":"..."}` or `{"type":"remove_card"}`.
+The server identifies the affected card from the socket tag and sends
+`card_updated` with the card fields or `card_removed` with `device_id` to
+other connections. Presence events carry `device_id` and `online`, changing
+on the first connection and last disconnect for that device. Sending the
+literal text `ping` returns `pong` through the hibernation auto-responder.
+
+For SDP, ICE candidates and ICE restarts, send
+`{"type":"rtc_signal","target_device_id":"...","session_id":"...","ciphertext":"..."}`.
+The hub forwards the envelope to active sockets tagged with the target ID,
+adds the sender tag as `device_id`, and does not store these messages.
+Ciphertexts are limited to 65,536 characters. Clients must independently
+validate the authenticated payload and bind it to the expected sender,
+recipient and session. GroupHub sees routing identifiers and presence.
+Device metadata and signaling content stay encrypted by the endpoints.
