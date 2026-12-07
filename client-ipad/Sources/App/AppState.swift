@@ -88,8 +88,7 @@ struct ClientPreferences: Codable {
     var fecEnabled: Bool = true
     var fnMapsToEsc: Bool = true
     var cmdMapsToWin: Bool = true
-    var hideBallInFullscreen: Bool = false
-    var autoDimFloatingBall: Bool = true
+    var autoCollapseRightRail: Bool = true
     var showStatsOverlay: Bool = true
     var pointerSensitivity: Double = 1.65
     var naturalScrolling: Bool = true
@@ -124,8 +123,7 @@ struct ClientPreferences: Codable {
         fecEnabled = (try? c.decode(Bool.self, forKey: .fecEnabled)) ?? true
         fnMapsToEsc = (try? c.decode(Bool.self, forKey: .fnMapsToEsc)) ?? true
         cmdMapsToWin = (try? c.decode(Bool.self, forKey: .cmdMapsToWin)) ?? true
-        hideBallInFullscreen = (try? c.decode(Bool.self, forKey: .hideBallInFullscreen)) ?? false
-        autoDimFloatingBall = (try? c.decode(Bool.self, forKey: .autoDimFloatingBall)) ?? true
+        autoCollapseRightRail = (try? c.decode(Bool.self, forKey: .autoCollapseRightRail)) ?? true
         showStatsOverlay = (try? c.decode(Bool.self, forKey: .showStatsOverlay)) ?? true
         pointerSensitivity = (try? c.decode(Double.self, forKey: .pointerSensitivity)) ?? 1.65
         naturalScrolling = (try? c.decode(Bool.self, forKey: .naturalScrolling)) ?? true

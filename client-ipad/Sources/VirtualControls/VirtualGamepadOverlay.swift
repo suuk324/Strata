@@ -9,12 +9,17 @@ struct VirtualGamepadOverlayView: View {
     var sensitivity: Double = 1.65
     let isPhoneLandscape: Bool
     let sendInput: ([InputEvent]) -> Void
+    let onProfileNameChanged: (String, String?) -> Void
 
     @State private var selectedItemId: UUID?
     @State private var showAddKeySheet = false
     @State private var showJsonSheet = false
     @State private var jsonDraft = ""
     @State private var jsonStatus: String?
+    @State private var showRename = false
+    @State private var showDelete = false
+    @State private var showInvalidName = false
+    @State private var profileName = ""
 
     private let quickKeyLibrary: [(String, UInt16, Bool)] = [
         ("W", 0x11, false), ("A", 0x1E, false), ("S", 0x1F, false), ("D", 0x20, false),
@@ -50,6 +55,15 @@ struct VirtualGamepadOverlayView: View {
                                     ForEach(store.profiles.indices, id: \.self) { index in
                                         Text(store.profiles[index].name).tag(index)
                                     }
+                                }
+                                Button("新建方案") { store.createProfile(copyCurrent: false) }
+                                Button("复制当前方案") { store.createProfile(copyCurrent: true) }
+                                if !store.currentProfileIsBuiltIn {
+                                    Button("重命名当前方案") {
+                                        profileName = store.currentProfile.name
+                                        showRename = true
+                                    }
+                                    Button("删除当前方案", role: .destructive) { showDelete = true }
                                 }
                                 Button("重置全部内置方案", role: .destructive) {
                                     selectedItemId = nil
@@ -180,6 +194,29 @@ struct VirtualGamepadOverlayView: View {
                         .padding(.bottom, 16)
                     }
                 }
+            }
+        }
+        .alert("重命名方案", isPresented: $showRename) {
+            TextField("方案名称", text: $profileName)
+            Button("保存") {
+                let oldName = store.currentProfile.name
+                if store.renameCurrentProfile(profileName) {
+                    onProfileNameChanged(oldName, store.currentProfile.name)
+                } else {
+                    showInvalidName = true
+                }
+            }
+            Button("取消", role: .cancel) {}
+        }
+        .alert("请输入 1–64 个字符且不重复的方案名称", isPresented: $showInvalidName) {
+            Button("确定") {}
+        }
+        .confirmationDialog("删除当前方案？", isPresented: $showDelete, titleVisibility: .visible) {
+            Button("删除方案", role: .destructive) {
+                let oldName = store.currentProfile.name
+                selectedItemId = nil
+                store.deleteCurrentProfile()
+                onProfileNameChanged(oldName, nil)
             }
         }
         .sheet(isPresented: $showAddKeySheet) {

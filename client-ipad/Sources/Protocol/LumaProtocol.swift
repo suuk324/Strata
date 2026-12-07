@@ -291,6 +291,7 @@ struct StreamStartedResponse: Codable {
     let channels: UInt8
     let encoderName: String?
     let fullRange: Bool?
+    let desktopHdrEnabled: Bool?
     let hdr10: Bool?
     let yuv444: Bool?
     let nativeWidth: UInt32?
@@ -303,6 +304,7 @@ struct StreamStartedResponse: Codable {
         case sampleRate = "sample_rate"
         case encoderName = "encoder_name"
         case fullRange = "full_range"
+        case desktopHdrEnabled = "desktop_hdr_enabled"
         case nativeWidth = "native_width"
         case nativeHeight = "native_height"
         case firstVideoFrameId = "first_video_frame_id"

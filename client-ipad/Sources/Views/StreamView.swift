@@ -34,6 +34,7 @@ struct StreamView: View {
     @State private var showControlCenter = false
     @State private var controlCenterPage: ControlSubpage? = nil
     @State private var rightRailCollapsed = false
+    @State private var rightRailCollapseWork: DispatchWorkItem?
 
     @State private var activeKeyboardMode: ActiveKeyboardMode = .hidden
     @State private var keyboardInsetHeight: CGFloat = 0
@@ -142,6 +143,7 @@ struct StreamView: View {
                 session.requestQuickLaunchApps()
                 triggerInitialPanelIfNeeded()
             } else {
+                editVirtualGamepad = false
                 selectKeyboard(.hidden)
                 releaseAllControlState()
             }
@@ -149,13 +151,17 @@ struct StreamView: View {
         .onChange(of: viewOnly) { locked in
             setForegroundInputEnabled(canControl)
             if locked {
+                editVirtualGamepad = false
                 selectKeyboard(.hidden)
                 releaseAllControlState()
             }
         }
         .onChange(of: showVirtualGamepad) { shown in
-            if shown { rightRailCollapsed = true }
-            else { editVirtualGamepad = false }
+            if !shown { editVirtualGamepad = false }
+            scheduleRightRailCollapse()
+        }
+        .onChange(of: canControl) { allowed in
+            if !allowed { editVirtualGamepad = false }
         }
         .onChange(of: editVirtualGamepad) { editing in
             if editing {
@@ -171,9 +177,20 @@ struct StreamView: View {
                 showControlCenter = false
                 controlCenterPage = nil
             }
+            scheduleRightRailCollapse()
+        }
+        .onChange(of: appState.preferences.autoCollapseRightRail) { _ in scheduleRightRailCollapse() }
+        .onChange(of: profileStore.currentProfile.name) { name in
+            appState.updatePerHostPreference(hostId: host.id) { $0.keymapProfileName = name }
+        }
+        .onChange(of: session.hdrFallbackNoticeGeneration) { _ in
+            showToast(session.hdrFallbackNotice)
         }
         .onChange(of: activeKeyboardMode) { _ in updateHardwareCapture() }
-        .onChange(of: showControlCenter) { _ in updateHardwareCapture() }
+        .onChange(of: showControlCenter) { _ in
+            updateHardwareCapture()
+            scheduleRightRailCollapse()
+        }
         .onChange(of: showRemoteTerminal) { _ in updateHardwareCapture() }
         .onChange(of: showFileTransfer) { _ in updateHardwareCapture() }
         .onChange(of: controlMode) { mode in
@@ -333,7 +350,10 @@ struct StreamView: View {
     }
 
     private func railActionButton(icon: String, label: String, active: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        Button {
+            action()
+            scheduleRightRailCollapse()
+        } label: {
             VStack(spacing: 4) {
                 Image(systemName: icon)
                     .font(.system(size: 18, weight: .semibold))
@@ -431,7 +451,6 @@ struct StreamView: View {
             fillScreen: $fillScreen,
             zoomScale: $zoomScale,
             showStatsOverlay: $appState.preferences.showStatsOverlay,
-            rightRailCollapsed: $rightRailCollapsed,
             activeKeyboardMode: keyboardSelection,
             showVirtualGamepad: $showVirtualGamepad,
             editVirtualGamepad: $editVirtualGamepad,
@@ -706,6 +725,10 @@ struct StreamView: View {
         orientation.onOrientationDenied = { msg in showToast(msg) }
         orientation.enterStream(preferredMode: appState.preferences.streamOrientationMode)
         restorePerHostPreferences()
+        appState.updatePerHostPreference(hostId: host.id) {
+            $0.keymapProfileName = profileStore.currentProfile.name
+        }
+        scheduleRightRailCollapse()
         session.configureClipboardSync(appState.preferences.autoClipboardSync)
 
         pipManager.onPiPError = { msg in showToast(msg) }
@@ -747,7 +770,21 @@ struct StreamView: View {
         }
     }
 
+    private func scheduleRightRailCollapse() {
+        rightRailCollapseWork?.cancel()
+        rightRailCollapseWork = nil
+        guard appState.preferences.autoCollapseRightRail,
+              !rightRailCollapsed, !showControlCenter, !editVirtualGamepad else { return }
+        let work = DispatchWorkItem {
+            withAnimation(.easeInOut(duration: 0.2)) { rightRailCollapsed = true }
+        }
+        rightRailCollapseWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: work)
+    }
+
     private func cleanupOnDisappear() {
+        rightRailCollapseWork?.cancel()
+        rightRailCollapseWork = nil
         setForegroundInputEnabled(false)
         pipManager.setStreamReady(false)
         profileStore.save()
@@ -884,7 +921,15 @@ struct StreamView: View {
                 editMode: $editVirtualGamepad,
                 sensitivity: appState.preferences.pointerSensitivity,
                 isPhoneLandscape: orientation.isPhone && !isIphonePortrait,
-                sendInput: session.sendInput
+                sendInput: session.sendInput,
+                onProfileNameChanged: { oldName, newName in
+                    let matchingHosts = appState.preferences.perHostPreferences.filter {
+                        $0.value.keymapProfileName == oldName
+                    }
+                    for id in matchingHosts.keys {
+                        appState.updatePerHostPreference(hostId: id) { $0.keymapProfileName = newName }
+                    }
+                }
             )
             .zIndex(editVirtualGamepad ? 22 : 8)
         }
@@ -1077,6 +1122,10 @@ struct StreamView: View {
                 controlMode = m
             }
             if let fill = perHost.fillScreen { fillScreen = fill }
+            if let name = perHost.keymapProfileName,
+               let index = profileStore.profiles.firstIndex(where: { $0.name == name }) {
+                profileStore.selectedIndex = index
+            }
         }
     }
 

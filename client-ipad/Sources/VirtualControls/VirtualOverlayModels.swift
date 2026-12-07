@@ -378,7 +378,8 @@ final class VirtualProfileStore: ObservableObject {
         if let data = UserDefaults.standard.data(forKey: key),
            let decoded = try? JSONDecoder().decode([VirtualControlProfile].self, from: data),
            !decoded.isEmpty {
-            self.profiles = decoded
+            let names = Set(decoded.map(\.name))
+            self.profiles = decoded + VirtualControlProfile.allBuiltInPresets.filter { !names.contains($0.name) }
         } else {
             self.profiles = VirtualControlProfile.allBuiltInPresets
         }
@@ -392,6 +393,47 @@ final class VirtualProfileStore: ObservableObject {
             profiles[selectedIndex] = newValue
             scheduleSave()
         }
+    }
+
+    var currentProfileIsBuiltIn: Bool {
+        VirtualControlProfile.allBuiltInPresets.contains { $0.name == currentProfile.name }
+    }
+
+    func createProfile(copyCurrent: Bool) {
+        let name = nextName(copyCurrent ? "\(currentProfile.name) 副本" : "新建方案")
+        var profile = copyCurrent ? currentProfile : VirtualControlProfile(name: name, opacity: 0.68, items: [])
+        profile.id = UUID()
+        profile.name = name
+        profiles.append(profile)
+        selectedIndex = profiles.count - 1
+        save()
+    }
+
+    func renameCurrentProfile(_ name: String) -> Bool {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !currentProfileIsBuiltIn, !trimmed.isEmpty, trimmed.count <= 64,
+              !profiles.enumerated().contains(where: { $0.offset != selectedIndex && $0.element.name == trimmed })
+        else { return false }
+        profiles[selectedIndex].name = trimmed
+        save()
+        return true
+    }
+
+    func deleteCurrentProfile() {
+        guard !currentProfileIsBuiltIn else { return }
+        let index = selectedIndex
+        if index == profiles.count - 1 { selectedIndex = index - 1 }
+        profiles.remove(at: index)
+        save()
+    }
+
+    private func nextName(_ base: String) -> String {
+        let reserved = Set(profiles.map(\.name))
+        let title = String(base.prefix(56))
+        if !reserved.contains(title) { return title }
+        var index = 2
+        while reserved.contains("\(title) \(index)") { index += 1 }
+        return "\(title) \(index)"
     }
 
     func updateItems(forPhoneLandscape: Bool, _ update: (inout [VirtualControlItem]) -> Void) {
@@ -436,6 +478,7 @@ final class VirtualProfileStore: ObservableObject {
             return false
         }
         decoded.id = UUID()
+        decoded.name = nextName(decoded.name.isEmpty ? "导入方案" : decoded.name)
         profiles.insert(decoded, at: 0)
         selectedIndex = 0
         save()
@@ -443,8 +486,11 @@ final class VirtualProfileStore: ObservableObject {
     }
 
     func resetToBuiltInDefaults() {
-        profiles = VirtualControlProfile.allBuiltInPresets
+        let builtIns = VirtualControlProfile.allBuiltInPresets
+        let names = Set(builtIns.map(\.name))
+        let custom = profiles.filter { !names.contains($0.name) }
         selectedIndex = 0
+        profiles = builtIns + custom
         save()
     }
 }

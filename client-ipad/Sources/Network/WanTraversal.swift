@@ -185,35 +185,30 @@ final class WanSignalingClient {
     }
 
     private static func runStunProbe() -> StunProbeResult {
-        let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        let fd = Darwin.socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP)
         guard fd >= 0 else {
             return StunProbeResult(mappedAddrs: [], primaryMappedAddr: nil, localPort: nil, isSymmetricNat: false)
         }
         defer { Darwin.close(fd) }
 
-        var bindAddr = sockaddr_in()
-        bindAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        bindAddr.sin_family = sa_family_t(AF_INET)
-        bindAddr.sin_port = 0
-        bindAddr.sin_addr = in_addr(s_addr: INADDR_ANY.bigEndian)
-
+        var v6Only: Int32 = 0
+        _ = Darwin.setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6Only, socklen_t(MemoryLayout<Int32>.size))
+        var bindAddr = sockaddr_in6()
+        bindAddr.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        bindAddr.sin6_family = sa_family_t(AF_INET6)
+        let size = socklen_t(MemoryLayout<sockaddr_in6>.size)
         let bindOk = withUnsafePointer(to: &bindAddr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, size) }
         }
         guard bindOk == 0 else {
             return StunProbeResult(mappedAddrs: [], primaryMappedAddr: nil, localPort: nil, isSymmetricNat: false)
         }
-
-        var assigned = sockaddr_in()
-        var assignedLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        var assigned = sockaddr_in6()
+        var assignedLen = size
         _ = withUnsafeMutablePointer(to: &assigned) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                Darwin.getsockname(fd, sa, &assignedLen)
-            }
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.getsockname(fd, $0, &assignedLen) }
         }
-        let localPort = UInt16(bigEndian: assigned.sin_port)
+        let localPort = UInt16(bigEndian: assigned.sin6_port)
 
         let flags = Darwin.fcntl(fd, F_GETFL, 0)
         if flags >= 0 {
@@ -225,7 +220,7 @@ final class WanSignalingClient {
         for (host, port) in defaultStunHosts.prefix(4) {
             var hints = addrinfo(
                 ai_flags: 0,
-                ai_family: AF_INET,
+                ai_family: AF_UNSPEC,
                 ai_socktype: SOCK_DGRAM,
                 ai_protocol: IPPROTO_UDP,
                 ai_addrlen: 0,
@@ -236,13 +231,40 @@ final class WanSignalingClient {
             var res: UnsafeMutablePointer<addrinfo>?
             if Darwin.getaddrinfo(host, String(port), &hints, &res) == 0, let first = res {
                 defer { Darwin.freeaddrinfo(res) }
-                var req = Data(count: 20)
-                req[0] = 0x00; req[1] = 0x01
-                req[4] = 0x21; req[5] = 0x12; req[6] = 0xA4; req[7] = 0x42
-                for i in 8..<20 { req[i] = UInt8.random(in: 0...255) }
-                txIds.append(req.subdata(in: 8..<20))
-                _ = req.withUnsafeBytes { rawPtr in
-                    Darwin.sendto(fd, rawPtr.baseAddress, req.count, 0, first.pointee.ai_addr, first.pointee.ai_addrlen)
+                var seenFamilies = Set<Int32>()
+                var address: UnsafeMutablePointer<addrinfo>? = first
+                while let entry = address {
+                    let target = entry.pointee
+                    address = target.ai_next
+                    guard seenFamilies.insert(target.ai_family).inserted else { continue }
+                    var req = Data(count: 20)
+                    req[1] = 0x01
+                    req[4] = 0x21; req[5] = 0x12; req[6] = 0xA4; req[7] = 0x42
+                    for i in 8..<20 { req[i] = UInt8.random(in: 0...255) }
+                    let sent = req.withUnsafeBytes { rawPtr -> Int in
+                        if target.ai_family == AF_INET6 {
+                            return Darwin.sendto(fd, rawPtr.baseAddress, req.count, 0, target.ai_addr, target.ai_addrlen)
+                        }
+                        guard target.ai_family == AF_INET, let addr = target.ai_addr else { return -1 }
+                        let ipv4 = UnsafeRawPointer(addr).assumingMemoryBound(to: sockaddr_in.self).pointee
+                        var mapped = sockaddr_in6()
+                        mapped.sin6_len = UInt8(size)
+                        mapped.sin6_family = sa_family_t(AF_INET6)
+                        mapped.sin6_port = ipv4.sin_port
+                        var ip = ipv4.sin_addr.s_addr
+                        withUnsafeMutableBytes(of: &mapped.sin6_addr) { bytes in
+                            bytes[10] = 0xff; bytes[11] = 0xff
+                            withUnsafeBytes(of: &ip) { ipv4Bytes in
+                                for i in 0..<4 { bytes[12 + i] = ipv4Bytes[i] }
+                            }
+                        }
+                        return withUnsafePointer(to: &mapped) {
+                            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                                Darwin.sendto(fd, rawPtr.baseAddress, req.count, 0, $0, size)
+                            }
+                        }
+                    }
+                    if sent == req.count { txIds.append(req.subdata(in: 8..<20)) }
                 }
             }
         }
@@ -250,7 +272,7 @@ final class WanSignalingClient {
         var mapped: [String] = []
         let deadline = CFAbsoluteTimeGetCurrent() + 0.85
         var recvBuf = [UInt8](repeating: 0, count: 512)
-        while mapped.count < 4 {
+        while !txIds.isEmpty {
             let remMs = Int32((deadline - CFAbsoluteTimeGetCurrent()) * 1000.0)
             if remMs <= 0 { break }
             var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
@@ -264,19 +286,48 @@ final class WanSignalingClient {
                 let rxTx = pkt.subdata(in: 8..<20)
                 guard let txIdx = txIds.firstIndex(of: rxTx) else { continue }
                 txIds.remove(at: txIdx)
-                if let addr = Self.parseStunXorMappedIpv4(pkt) {
+                if let addr = Self.parseStunXorMappedAddress(pkt) {
                     mapped.append(addr)
                 }
             }
         }
 
-        let isSym = mapped.count >= 2 && Set(mapped).count > 1
+        let mappedV4 = mapped.filter { !$0.hasPrefix("[") }
+        let isSym = Set(mappedV4).count > 1
+        var candidates = mapped
+        if localPort > 0 {
+            for endpoint in publicIpv6Candidates(port: localPort) {
+                if !candidates.contains(endpoint) { candidates.append(endpoint) }
+            }
+        }
         return StunProbeResult(
-            mappedAddrs: mapped,
-            primaryMappedAddr: mapped.first,
-            localPort: !mapped.isEmpty && localPort > 0 ? localPort : nil,
+            mappedAddrs: candidates,
+            primaryMappedAddr: mappedV4.first ?? candidates.first,
+            localPort: !candidates.isEmpty && localPort > 0 ? localPort : nil,
             isSymmetricNat: isSym
         )
+    }
+
+    private static func publicIpv6Candidates(port: UInt16) -> [String] {
+        var interfaces: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&interfaces) == 0, let first = interfaces else { return [] }
+        defer { freeifaddrs(first) }
+
+        var endpoints: [String] = []
+        var entry: UnsafeMutablePointer<ifaddrs>? = first
+        while let interface = entry {
+            let info = interface.pointee
+            entry = info.ifa_next
+            guard info.ifa_flags & UInt32(IFF_UP) != 0,
+                  let address = info.ifa_addr, address.pointee.sa_family == sa_family_t(AF_INET6) else { continue }
+            var ipv6 = UnsafeRawPointer(address).assumingMemoryBound(to: sockaddr_in6.self).pointee.sin6_addr
+            // 2000::/3 is global unicast. Exclude link-local and private interface addresses.
+            guard withUnsafeBytes(of: &ipv6, { ($0[0] & 0xe0) == 0x20 }) else { continue }
+            var host = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            guard inet_ntop(AF_INET6, &ipv6, &host, socklen_t(INET6_ADDRSTRLEN)) != nil else { continue }
+            endpoints.append("[\(String(cString: host))]:\(port)")
+        }
+        return endpoints
     }
 
     static func probeStunPublicEndpoint(
@@ -288,7 +339,7 @@ final class WanSignalingClient {
         }
     }
 
-    private static func parseStunXorMappedIpv4(_ buf: Data) -> String? {
+    private static func parseStunXorMappedAddress(_ buf: Data) -> String? {
         guard buf.count >= 28,
               buf[0] == 0x01, buf[1] == 0x01,
               buf[4] == 0x21, buf[5] == 0x12, buf[6] == 0xA4, buf[7] == 0x42 else {
@@ -307,6 +358,16 @@ final class WanSignalingClient {
                 let b2 = buf[pos + 6] ^ 0xA4
                 let b3 = buf[pos + 7] ^ 0x42
                 return "\(b0).\(b1).\(b2).\(b3):\(xport)"
+            }
+            if attrType == 0x0020 && attrLen == 20 && buf[pos + 1] == 0x02 {
+                let port = ((UInt16(buf[pos + 2]) << 8) | UInt16(buf[pos + 3])) ^ 0x2112
+                var address = in6_addr()
+                withUnsafeMutableBytes(of: &address) { bytes in
+                    for i in 0..<16 { bytes[i] = buf[pos + 4 + i] ^ buf[4 + i] }
+                }
+                var host = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                guard inet_ntop(AF_INET6, &address, &host, socklen_t(INET6_ADDRSTRLEN)) != nil else { return nil }
+                return "[\(String(cString: host))]:\(port)"
             }
             pos += (attrLen + 3) & ~3
         }
@@ -350,7 +411,7 @@ final class WanSignalingClient {
             completion(beacon)
         }
 
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3.0) {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5.0) {
             finishOnce(nil)
         }
 
@@ -359,33 +420,41 @@ final class WanSignalingClient {
 
         task.send(.data(connectPkt)) { err in
             if err != nil { finishOnce(nil); return }
-            task.send(.data(subPkt)) { err2 in
-                if err2 != nil { finishOnce(nil); return }
-                // Simultaneously publish encrypted punch offer if we have candidate endpoints
-                if !clientCandidates.isEmpty {
-                    let offer = SignalPunchOffer(
-                        clientId: clientId,
-                        clientCandidates: clientCandidates,
-                        clientSymmetric: clientSymmetric,
-                        timestampUnix: UInt64(Date().timeIntervalSince1970)
-                    )
-                    if let env = Self.sealClientPunchOffer(
-                        hostEd25519Pub: hostEd25519Pub,
-                        deviceCode: deviceCode,
-                        offer: offer
-                    ), let json = try? JSONEncoder().encode(env) {
-                        let pubPkt = Self.buildMqttPublish(topic: punchTopic, payload: json, retain: false)
-                        task.send(.data(pubPkt)) { error in
-                            if error == nil {
-                                Self.readLoop(task: task, hostPub: hostEd25519Pub, deviceCode: deviceCode, completion: finishOnce)
-                            } else {
-                                finishOnce(nil)
-                            }
-                        }
-                        return
-                    }
+            task.receive { result in
+                guard case .success(.data(let ack)) = result,
+                      ack.count == 4, ack[0] == 0x20, ack[1] == 2,
+                      ack[2] == 0, ack[3] == 0 else {
+                    finishOnce(nil)
+                    return
                 }
-                Self.readLoop(task: task, hostPub: hostEd25519Pub, deviceCode: deviceCode, completion: finishOnce)
+                task.send(.data(subPkt)) { err2 in
+                    if err2 != nil { finishOnce(nil); return }
+                    // Simultaneously publish encrypted punch offer if we have candidate endpoints
+                    if !clientCandidates.isEmpty {
+                        let offer = SignalPunchOffer(
+                            clientId: clientId,
+                            clientCandidates: clientCandidates,
+                            clientSymmetric: clientSymmetric,
+                            timestampUnix: UInt64(Date().timeIntervalSince1970)
+                        )
+                        if let env = Self.sealClientPunchOffer(
+                            hostEd25519Pub: hostEd25519Pub,
+                            deviceCode: deviceCode,
+                            offer: offer
+                        ), let json = try? JSONEncoder().encode(env) {
+                            let pubPkt = Self.buildMqttPublish(topic: punchTopic, payload: json, retain: false)
+                            task.send(.data(pubPkt)) { error in
+                                if error == nil {
+                                    Self.readLoop(task: task, hostPub: hostEd25519Pub, deviceCode: deviceCode, completion: finishOnce)
+                                } else {
+                                    finishOnce(nil)
+                                }
+                            }
+                            return
+                        }
+                    }
+                    Self.readLoop(task: task, hostPub: hostEd25519Pub, deviceCode: deviceCode, completion: finishOnce)
+                }
             }
         }
     }

@@ -179,6 +179,10 @@ final class LumaStreamSession: ObservableObject {
     @Published private(set) var authenticatedHostName: String?
     @Published private(set) var actualCodec: String?
     @Published private(set) var actualHdr10 = false
+    @Published private(set) var actualFullRange = false
+    @Published private(set) var hdrFallbackNoticeGeneration: UInt64 = 0
+    private var reportedHdrFallback = false
+    private(set) var hdrFallbackNotice = ""
     @Published private(set) var actualYuv444 = false
     @Published private(set) var activePrivacyMode: String = "off"
     @Published private(set) var activeHostMute: Bool = false
@@ -224,6 +228,8 @@ final class LumaStreamSession: ObservableObject {
     private var heldInputReleases = Set<InputEvent>()
     private var localInputEnabled = false // Accessed only on netQueue.
 
+    private let pathMonitor = NWPathMonitor()
+    private var networkPath: NWPath?
     private let netQueue = DispatchQueue(label: "com.lumadesk.net", qos: .userInteractive)
     private var txSeqByChannel: [UInt8: UInt64] = [:]
     private var rxReplayByChannel: [UInt8: ReplayWindow] = [:]
@@ -303,6 +309,23 @@ final class LumaStreamSession: ObservableObject {
         videoDecoder.onDecodeError = { [weak self] in
             self?.requestKeyframe()
         }
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            guard let self = self else { return }
+            let previous = self.networkPath
+            self.networkPath = path
+            guard let previous = previous, !self.userRequestedDisconnect,
+                  self.arqTimer != nil, self.closeAttempt == nil else { return }
+            if path.status != previous.status
+                || path.usesInterfaceType(.wifi) != previous.usesInterfaceType(.wifi)
+                || path.usesInterfaceType(.cellular) != previous.usesInterfaceType(.cellular) {
+                self.scheduleReconnectOrFail(reason: "网络路径已变化")
+            }
+        }
+        pathMonitor.start(queue: netQueue)
+    }
+
+    deinit {
+        pathMonitor.cancel()
     }
 
     func connect(
@@ -505,6 +528,7 @@ final class LumaStreamSession: ObservableObject {
     private func startFreshUdpHandshake(isReconnect: Bool, tryRelayFirst: Bool = false) {
         teardownTransportOnNetQueue()
         attemptStartedAt = CACurrentMediaTime()
+        reportedHdrFallback = false
 
         DispatchQueue.main.async {
             self.connectStage = .routeDiscovery
@@ -520,7 +544,13 @@ final class LumaStreamSession: ObservableObject {
         let kp = LumaKeyExchange()
         self.pendingKeyExchange = kp
         self.handshakeRetryCount = 0
-        self.handshakeRetryLimit = 18
+        let initialList = candidateEndpoints.isEmpty ? [hostIp] : candidateEndpoints
+        let onlyWan = networkPath?.usesInterfaceType(.cellular) == true
+            || initialList.filter { !$0.isEmpty }.allSatisfy {
+                Self.parseCandidate($0, defaultPort: mediaPort).isWan
+            }
+        let hasWanSignaling = pinnedIdentityPubB64 != nil && hostDeviceCode?.isEmpty == false
+        self.handshakeRetryLimit = hasWanSignaling ? 75 : 18
         let hello = ClientHello(
             protocolVersion: LumaConstants.protocolVersion,
             minSupportedVersion: LumaConstants.minSupportedVersion,
@@ -548,7 +578,6 @@ final class LumaStreamSession: ObservableObject {
             return
         }
         appendProbeLog("开始并发探测：已知节点 \(candidateEndpoints.count) 条")
-        let initialList = candidateEndpoints.isEmpty ? [hostIp] : candidateEndpoints
         for raw in initialList {
             let parsed = Self.parseCandidate(raw, defaultPort: mediaPort)
             launchRacerCandidate(host: parsed.host, port: parsed.port, routeLabel: parsed.routeLabel, sendPunchFirst: parsed.isWan)
@@ -574,21 +603,31 @@ final class LumaStreamSession: ObservableObject {
                       let beacon = fetchedBeacon else { return }
 
                 let localPinPort = fetchedStun?.localPort
-                if localPinPort != nil || allowUnpinnedFallback {
+                if !wanDirectLaunched && (localPinPort != nil || allowUnpinnedFallback) {
                     wanDirectLaunched = true
                     let candidates = [(beacon.upnpPublicAddr, "UPnP 直连"), (beacon.stunPublicAddr, "UDP 打洞直连")]
                     for (raw, label) in candidates {
                         guard let raw = raw, !raw.isEmpty else { continue }
                         let endpoint = Self.parseCandidate(raw, defaultPort: beacon.mediaPort)
-                        if let pin = localPinPort, IPv4Address(endpoint.host) != nil {
-                            self.launchRacerCandidate(host: endpoint.host, port: endpoint.port,
-                                                      routeLabel: label, sendPunchFirst: true, pinnedLocalPort: pin)
-                        }
                         self.launchRacerCandidate(host: endpoint.host, port: endpoint.port,
                                                   routeLabel: label, sendPunchFirst: true)
                     }
                 }
                 if !punchOfferPublished, let stun = fetchedStun, !stun.mappedAddrs.isEmpty {
+                    if let pin = localPinPort {
+                        let ipv4Candidates = [(beacon.upnpPublicAddr, "UPnP 直连"), (beacon.stunPublicAddr, "UDP 打洞直连")]
+                        for (raw, label) in ipv4Candidates {
+                            guard let raw = raw, !raw.isEmpty else { continue }
+                            let endpoint = Self.parseCandidate(raw, defaultPort: beacon.mediaPort)
+                            self.launchRacerCandidate(host: endpoint.host, port: endpoint.port,
+                                                      routeLabel: label, sendPunchFirst: true, pinnedLocalPort: pin)
+                        }
+                        for ip in beacon.ipv6Addrs {
+                            self.launchRacerCandidate(host: ip, port: beacon.mediaPort,
+                                                      routeLabel: "公网 IPv6", sendPunchFirst: true,
+                                                      pinnedLocalPort: pin)
+                        }
+                    }
                     punchOfferPublished = true
                     self.appendProbeLog("已发送打洞候选（\(stun.isSymmetricNat ? "对称型 NAT" : "锥型 NAT")）")
                     sigClient.fetchHostBeaconAndSendPunch(
@@ -599,11 +638,11 @@ final class LumaStreamSession: ObservableObject {
                         clientSymmetric: stun.isSymmetricNat
                     ) { _ in }
                 }
-                if wanDirectLaunched, !relayFallbackScheduled,
+                if (onlyWan || wanDirectLaunched), !relayFallbackScheduled,
                    let relay = beacon.turnRelayAddr, !relay.isEmpty {
                     relayFallbackScheduled = true
-                    self.handshakeRetryLimit = 36
-                    self.netQueue.asyncAfter(deadline: .now() + 2) { [weak self] in
+                    self.handshakeRetryLimit = 75
+                    self.netQueue.asyncAfter(deadline: .now() + (onlyWan ? 0 : 2)) { [weak self] in
                         guard let self = self, self.wanSignaling === sigClient,
                               !self.handshakeCompleted, !self.userRequestedDisconnect,
                               self.turnConn == nil, self.udpConn == nil else { return }
@@ -691,7 +730,7 @@ final class LumaStreamSession: ObservableObject {
                     return
                 }
                 self.handshakeRetryCount = 0
-                self.handshakeRetryLimit = 36
+                self.handshakeRetryLimit = 75
                 self.lastHelloSentTime = CFAbsoluteTimeGetCurrent()
                 self.appendProbeLog("已取得中继候选，本次优先试连中继")
                 self.publishStartup(.handshake, "直连未能出画面，正在试连中继…")
@@ -782,7 +821,8 @@ final class LumaStreamSession: ObservableObject {
         let params = NWParameters.udp
         if let lp = pinnedLocalPort, let np = NWEndpoint.Port(rawValue: lp) {
             params.allowLocalEndpointReuse = true
-            params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.any), port: np)
+            let localHost: NWEndpoint.Host = IPv6Address(trimmed) != nil ? .ipv6(.any) : .ipv4(.any)
+            params.requiredLocalEndpoint = NWEndpoint.hostPort(host: localHost, port: np)
         }
         let conn = NWConnection(to: endpoint, using: params)
         let entry = RacerEntry(routeLabel: routeLabel, conn: conn, usesRelay: usesRelay)
@@ -851,6 +891,16 @@ final class LumaStreamSession: ObservableObject {
         publishStartup(.verifying, "「\(winner.routeLabel)」已收到回应，正在验证电脑身份")
 
         // Continue receiving on the winning socket and process ServerHello immediately
+        winner.conn.stateUpdateHandler = { [weak self, weak connection = winner.conn] state in
+            guard let self = self, let connection = connection,
+                  self.udpConn === connection, self.closeAttempt == nil else { return }
+            switch state {
+            case .failed, .waiting, .cancelled:
+                self.scheduleReconnectOrFail(reason: "直连通道已断开")
+            default:
+                break
+            }
+        }
         receiveUdpLoop(winner.conn)
         handleUdpDatagram(initialDatagram)
     }
@@ -968,7 +1018,7 @@ final class LumaStreamSession: ObservableObject {
 
     private func scheduleReconnectOrFail(reason: String) {
         if userRequestedDisconnect { return }
-        if !hasAuthenticated || reconnectAttempt >= 5 {
+        if reconnectAttempt >= (hasAuthenticated ? 5 : 1) {
             teardownTransportOnNetQueue()
             DispatchQueue.main.async {
                 self.state = .failed(reason)
@@ -1039,8 +1089,11 @@ final class LumaStreamSession: ObservableObject {
             if let data = content, !data.isEmpty {
                 self.handleUdpDatagram(data)
             }
-            if error == nil && self.udpConn === udp {
+            guard self.udpConn === udp else { return }
+            if error == nil {
                 self.receiveUdpLoop(udp)
+            } else if self.closeAttempt == nil {
+                self.scheduleReconnectOrFail(reason: "直连收包中断")
             }
         }
     }
@@ -1289,6 +1342,9 @@ final class LumaStreamSession: ObservableObject {
                 let nativeW = CGFloat((resp.nativeWidth ?? 0) > 0 ? (resp.nativeWidth ?? resp.width) : resp.width)
                 let nativeH = CGFloat((resp.nativeHeight ?? 0) > 0 ? (resp.nativeHeight ?? resp.height) : resp.height)
                 onStreamNativeSize?(CGSize(width: nativeW, height: nativeH))
+                let hdrFallback = self.targetStreamReq?.hdr10 == true && resp.hdr10 != true
+                let showHdrFallback = hdrFallback && !reportedHdrFallback
+                reportedHdrFallback = hdrFallback
                 DispatchQueue.main.async {
                     if resp.firstVideoFrameId != nil {
                         self.sharedFormatRevision &+= 1
@@ -1296,11 +1352,18 @@ final class LumaStreamSession: ObservableObject {
                     self.stats.resolutionText = "\(resp.width)x\(resp.height)"
                     self.actualCodec = resp.codec.lowercased()
                     self.actualHdr10 = resp.hdr10 == true
+                    self.actualFullRange = resp.fullRange == true
+                    if showHdrFallback {
+                        self.hdrFallbackNotice = resp.desktopHdrEnabled == false
+                            ? "电脑端尚未开启 Windows HDR，已保持 SDR"
+                            : "电脑端未能启用 HDR10，已保持 SDR"
+                        self.hdrFallbackNoticeGeneration &+= 1
+                    }
                     self.actualYuv444 = resp.yuv444 == true
                     let codecLabel = resp.codec.lowercased() == "h264" ? "H.264" : resp.codec.uppercased()
                     self.stats.codecText = ([codecLabel]
                         + (resp.hdr10 == true ? ["HDR10"] : [])
-                        + (resp.yuv444 == true ? ["4:4:4"] : [])).joined(separator: " ? ")
+                        + (resp.yuv444 == true ? ["4:4:4"] : [])).joined(separator: " · ")
                 }
                 if startupWait == .streamReply {
                     waitForStartup(.firstFrame)
@@ -1786,6 +1849,7 @@ final class LumaStreamSession: ObservableObject {
     func updateColorMode(hdr10: Bool, yuv444: Bool) {
         netQueue.async { [weak self] in
             guard let self = self, self.authenticated else { return }
+            self.reportedHdrFallback = false
             let nextCodec = hdr10 ? "hevc" : nil
             if let req = self.targetStreamReq {
                 self.targetStreamReq = StartStreamRequest(
@@ -1850,8 +1914,18 @@ final class LumaStreamSession: ObservableObject {
     }
 
     func handleForegroundResume() {
+        let resumingStartup: Bool
+        switch state {
+        case .connecting, .reconnecting: resumingStartup = true
+        default: resumingStartup = false
+        }
         netQueue.async { [weak self] in
-            guard let self = self, !self.userRequestedDisconnect, self.authenticated, (self.udpConn != nil || self.turnConn != nil) else { return }
+            guard let self = self, !self.userRequestedDisconnect else { return }
+            if resumingStartup {
+                self.startFreshUdpHandshake(isReconnect: self.reconnectAttempt > 0)
+                return
+            }
+            guard self.authenticated, self.udpConn != nil || self.turnConn != nil else { return }
             if self.hostSendsAudio || self.desiredMicEnabled {
                 self.audioPlayer.ensureRunningIfNeeded()
             }

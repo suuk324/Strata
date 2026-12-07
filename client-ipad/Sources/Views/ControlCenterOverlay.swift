@@ -35,7 +35,6 @@ struct ControlCenterOverlay: View {
     @Binding var fillScreen: Bool
     @Binding var zoomScale: CGFloat
     @Binding var showStatsOverlay: Bool
-    @Binding var rightRailCollapsed: Bool
     @Binding var activeKeyboardMode: ActiveKeyboardMode
     @Binding var showVirtualGamepad: Bool
     @Binding var editVirtualGamepad: Bool
@@ -342,6 +341,7 @@ struct ControlCenterOverlay: View {
                     }
                 ))
                 .labelsHidden()
+                .disabled(!canChangeHostState)
                 .tint(Color(red: 0.16, green: 0.49, blue: 1.0))
             }
             .padding(.horizontal, 14)
@@ -350,18 +350,27 @@ struct ControlCenterOverlay: View {
             if showVirtualGamepad {
                 Divider().overlay(Color.white.opacity(0.10))
                 HStack {
-                    Text("方案：\(profileStore.currentProfile.name)")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.white.opacity(0.68))
-                    Spacer()
-                    Button {
-                        StrataHaptics.light()
-                        editVirtualGamepad = true
-                        isPresented = false
+                    Menu {
+                        Picker("键位方案", selection: $profileStore.selectedIndex) {
+                            ForEach(profileStore.profiles.indices, id: \.self) { index in
+                                Text(profileStore.profiles[index].name).tag(index)
+                            }
+                        }
                     } label: {
-                        Text("编辑键位 ›")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(Color(red: 0.32, green: 0.65, blue: 1.0))
+                        Label(profileStore.currentProfile.name, systemImage: "chevron.up.chevron.down")
+                            .font(.system(size: 12))
+                    }
+                    Spacer()
+                    if !viewOnly && session.hostState?.allowInputControl != false {
+                        Button {
+                            StrataHaptics.light()
+                            editVirtualGamepad = true
+                            isPresented = false
+                        } label: {
+                            Text("编辑键位 ›")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(Color(red: 0.32, green: 0.65, blue: 1.0))
+                        }
                     }
                 }
                 .padding(.horizontal, 14)
@@ -741,15 +750,22 @@ struct ControlCenterOverlay: View {
                     .tint(Color(red: 0.16, green: 0.49, blue: 1.0))
 
                     Toggle("全范围 SDR（防灰蒙）", isOn: Binding(
-                        get: { appState.preferences.fullRangeSdr },
+                        get: { !session.actualHdr10 && session.actualFullRange },
                         set: { on in
                             appState.preferences.fullRangeSdr = on
                             appState.savePreferences()
                             session.updateFullRangeSdr(on)
                         }
                     ))
+                    .disabled(session.actualHdr10)
                     .font(.system(size: 13.5))
                     .tint(Color(red: 0.16, green: 0.49, blue: 1.0))
+
+                    if session.actualHdr10 {
+                        Text("HDR10 生效时无法调整 SDR 色彩范围")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
 
                     Toggle("丝滑防抖帧 pacing", isOn: Binding(
                         get: { appState.preferences.framePacingMode == .smooth },
@@ -1040,7 +1056,10 @@ struct ControlCenterOverlay: View {
                     .font(.system(size: 13.5))
                     .tint(Color(red: 0.16, green: 0.49, blue: 1.0))
 
-                    Toggle("收起右侧窄栏为边缘细拉条", isOn: $rightRailCollapsed)
+                    Toggle("自动收起右侧窄栏", isOn: Binding(
+                        get: { appState.preferences.autoCollapseRightRail },
+                        set: { appState.preferences.autoCollapseRightRail = $0; appState.savePreferences() }
+                    ))
                         .font(.system(size: 13.5))
                         .tint(Color(red: 0.16, green: 0.49, blue: 1.0))
 
