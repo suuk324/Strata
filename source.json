@@ -15,6 +15,15 @@
       "tintColor": "#007AFF",
       "versions": [
         {
+          "version": "3.1.1",
+          "buildVersion": "17",
+          "date": "2026-12-07T15:13:00Z",
+          "localizedDescription": "Strata 叠境 v3.1.1 (Build 17) — 5G/Wi-Fi 秒连与网络极稳专项重构版：宿主 TURN 升级为异步全双工与心跳/控制/光标优先发送队列，流式中继反压平滑降码率并严格适配 IPv6 MTU（1100 B 分片）；iOS 单 WebSocket 信令复用、350 ms 并行 STUN 探测、2.0 秒直连优先并发打洞，并在中继建立后 15 秒内支持无缝热升级至直连路径；日常主包保持单 Target、零第三方依赖、最低支持 iOS 16.0（SideStore 免费签名兼容）。",
+          "downloadURL": "https://github.com/suuk324/Strata/releases/download/v3.1.1/Strata.ipa",
+          "size": 4799345,
+          "minOSVersion": "16.0"
+        },
+        {
           "version": "3.1.0",
           "buildVersion": "16",
           "date": "2026-12-07T13:16:00Z",
