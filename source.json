@@ -15,6 +15,15 @@
       "tintColor": "#007AFF",
       "versions": [
         {
+          "version": "4.0.1",
+          "buildVersion": "19",
+          "date": "2026-12-07T22:40:00Z",
+          "localizedDescription": "Strata 叠境 v4.0.1 (Build 19) — WebRTC 稳连根治 + 主二维码一步扫码入组 + 主页视觉统一去闪屏 + 断开回执/图片剪贴板/文件传输/远程终端/麦克风回传全接通标准 WebRTC；日常主包保持单 Target、零第三方 Swift 依赖、iOS 16.0+（SideStore 免费签名兼容）。",
+          "downloadURL": "https://github.com/suuk324/Strata/releases/download/v4.0.1/Strata.ipa",
+          "size": 7987155,
+          "minOSVersion": "16.0"
+        },
+        {
           "version": "4.0.0",
           "buildVersion": "18",
           "date": "2026-12-07T20:33:00Z",
