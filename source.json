@@ -15,6 +15,15 @@
       "tintColor": "#007AFF",
       "versions": [
         {
+          "version": "4.0.0",
+          "buildVersion": "18",
+          "date": "2026-12-07T20:33:00Z",
+          "localizedDescription": "Strata 叠境 v4.0.0 (Build 18) — 标准 WebRTC（str0m RFC 8445 Trickle ICE）与零月费叠境设备组大换血首版：iOS 单 Target 主包静态链接纯 Rust strata-core（零 OpenSSL / 零第三方 Swift 依赖 / iOS 16.0+ / SideStore 免费签名兼容），原生支持私网+IPv6+STUN+Cloudflare TURN TLS 443 完整 ICE 探测、48kHz Opus 音频、双 SCTP DataChannel 与切网 ICE Restart；新增「叠境设备组」同步码/扫码加入与主页实时在线绿点一键免密直连。",
+          "downloadURL": "https://github.com/suuk324/Strata/releases/download/v4.0.0/Strata.ipa",
+          "size": 7963762,
+          "minOSVersion": "16.0"
+        },
+        {
           "version": "3.1.1",
           "buildVersion": "17",
           "date": "2026-12-07T15:13:00Z",
