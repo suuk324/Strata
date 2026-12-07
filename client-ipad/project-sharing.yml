@@ -1,0 +1,46 @@
+include:
+  - project.yml
+
+targets:
+  Strata:
+    dependencies:
+      - target: StrataShareBroadcast
+        embed: true
+    settings:
+      base:
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) STRATA_ASSIST_SHARING"
+        CODE_SIGN_ENTITLEMENTS: Broadcast/Share.entitlements
+    info:
+      properties:
+        NSLocalNetworkUsageDescription: 发现并连接获授权的设备，或在机主同意后通过局域网共享屏幕。
+  StrataShareBroadcast:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Broadcast/SampleHandler.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.strata.app.share
+        APPLICATION_EXTENSION_API_ONLY: YES
+        CODE_SIGN_ENTITLEMENTS: Broadcast/Share.entitlements
+        SWIFT_OBJC_BRIDGING_HEADER: Broadcast/StrataShare.h
+        LIBRARY_SEARCH_PATHS: "$(inherited) $(DERIVED_FILE_DIR)/StrataShare"
+        OTHER_LDFLAGS: "$(inherited) -lstrata_apple_assist -framework Security"
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+    info:
+      path: Broadcast/GeneratedInfo.plist
+      properties:
+        CFBundleDisplayName: Strata 屏幕共享
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.broadcast-services-upload
+          NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).StrataBroadcastHandler"
+          RPBroadcastProcessMode: RPBroadcastProcessModeSampleBuffer
+    preBuildScripts:
+      - name: Build Strata sharing transport
+        script: |
+          /bin/sh "$SRCROOT/Broadcast/build-native.sh"
+        outputFiles:
+          - "$(DERIVED_FILE_DIR)/StrataShare/libstrata_apple_assist.a"
+        basedOnDependencyAnalysis: false

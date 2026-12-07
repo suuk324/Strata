@@ -478,20 +478,14 @@ final class TurnRelayConnection {
         receiveLoop(for: activeConn)
     }
 
-    func send(payload: Data, completion: (() -> Void)? = nil) {
+    func send(payload: Data) {
         guard !cancelled, channelBound else { return }
         let wrapped = TurnWire.wrapChannelData(
             channel: channelNum,
             payload: payload,
             padTo4: transport != .udp
         )
-        if let completion = completion {
-            conn.send(content: wrapped, completion: .contentProcessed { error in
-                if error == nil { completion() }
-            })
-        } else {
-            conn.send(content: wrapped, completion: .idempotent)
-        }
+        conn.send(content: wrapped, completion: .idempotent)
     }
 
     func cancel() {

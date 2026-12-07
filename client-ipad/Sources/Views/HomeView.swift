@@ -54,11 +54,20 @@ struct HomeView: View {
     // Remote Assist / Connect page (M07)
     @State private var assistCode = ""
     @State private var assistPin = ""
+    #if STRATA_ASSIST_SHARING
+    @State private var showSupportShare = false
+    #endif
     @State private var showAdvancedDirect = false
     @State private var manualName = ""
     @State private var manualIp = ""
     @State private var manualPort = "47990"
     @State private var manualPin = ""
+    @State private var manualFingerprint = ""
+
+    private var validManualFingerprint: Bool {
+        let value = manualFingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty || value.range(of: "^[0-9A-Fa-f]{16}$", options: .regularExpression) != nil
+    }
 
     // Settings collapsible advanced section
     @State private var showAdvancedSettings = false
@@ -627,6 +636,38 @@ struct HomeView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 16) {
+                    #if STRATA_ASSIST_SHARING
+                    Button {
+                        StrataHaptics.light()
+                        showSupportShare = true
+                    } label: {
+                        HStack(spacing: 14) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .fill(LumaTheme.onlineGreen)
+                                    .frame(width: 52, height: 52)
+                                Image(systemName: "rectangle.on.rectangle")
+                                    .font(.title2.weight(.semibold))
+                                    .foregroundStyle(.white)
+                            }
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("共享这台设备")
+                                    .font(.headline)
+                                    .foregroundStyle(.primary)
+                                Text("发起局域网屏幕共享，供协助人员观看并指导")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                        }
+                        .padding(16)
+                        .background(LumaTheme.card(scheme), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(LumaTheme.border(scheme)))
+                    }
+                    .buttonStyle(.plain)
+                    .sheet(isPresented: $showSupportShare) { SupportShareView(discovery: discovery) }
+                    #endif
                     Button {
                         StrataHaptics.light()
                         showQRScanner = true
@@ -713,11 +754,17 @@ struct HomeView: View {
                                 TextField("6 位验证码 / 固定密码", text: $manualPin)
                                     .textFieldStyle(.roundedBorder)
                             }
+                            TextField("设备指纹（连接手机或平板时必填）", text: $manualFingerprint)
+                                .textFieldStyle(.roundedBorder)
+                                .autocorrectionDisabled()
+                                .textInputAutocapitalization(.characters)
                             Button {
                                 let cleanIp = manualIp.trimmingCharacters(in: .whitespacesAndNewlines)
                                 let port = UInt16(manualPort) ?? LumaConstants.defaultMediaPort
+                                let fingerprint = manualFingerprint.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                                let id = fingerprint.isEmpty ? "manual-\(cleanIp)-\(port)" : "manual-\(cleanIp)-\(port)-\(fingerprint)"
                                 let host = SavedHost(
-                                    id: "manual-\(cleanIp)-\(port)",
+                                    id: id,
                                     deviceCode: nil,
                                     name: manualName.isEmpty ? cleanIp : manualName,
                                     hostIp: cleanIp,
@@ -727,11 +774,14 @@ struct HomeView: View {
                                     authToken: nil,
                                     lastPin: manualPin,
                                     pinnedIdentityPubB64: nil,
-                                    gpuName: "Windows PC",
+                                    pinnedIdentityFingerprint: fingerprint.isEmpty ? nil : fingerprint,
+                                    gpuName: fingerprint.isEmpty ? "Windows PC" : "",
                                     resolutionText: nil,
                                     thumbnailJpegB64: nil
                                 )
-                                appState.upsertHost(host)
+                                if fingerprint.isEmpty {
+                                    appState.upsertHost(host)
+                                }
                                 appState.launchHost(host, panel: .desktop)
                             } label: {
                                 Text("通过指定地址直连")
@@ -741,7 +791,7 @@ struct HomeView: View {
                                     .background(manualIp.trimmingCharacters(in: .whitespaces).isEmpty ? Color.gray.opacity(0.35) : LumaTheme.brandBlue, in: RoundedRectangle(cornerRadius: 10))
                                     .foregroundStyle(.white)
                             }
-                            .disabled(manualIp.trimmingCharacters(in: .whitespaces).isEmpty)
+                            .disabled(manualIp.trimmingCharacters(in: .whitespaces).isEmpty || !validManualFingerprint)
                         }
                         .padding(.top, 10)
                     }

@@ -210,7 +210,7 @@ struct ControlCenterOverlay: View {
                 // Real Bidirectional Microphone Tile (with live animated voice level!)
                 Button {
                     StrataHaptics.light()
-                    let target = !session.micUplinkEnabled
+                    let target = !session.microphoneStatus.isRequested
                     session.setMicUplinkEnabled(target)
                     if !target {
                         onNotice("已关闭麦克风")
@@ -218,23 +218,23 @@ struct ControlCenterOverlay: View {
                 } label: {
                     VStack(spacing: 6) {
                         ZStack {
-                            if session.micUplinkEnabled {
+                            if session.microphoneStatus.showsLocalLevel {
                                 Circle()
                                     .fill(Color.white.opacity(0.22))
                                     .frame(width: 28 + CGFloat(session.micInputLevel) * 14, height: 28 + CGFloat(session.micInputLevel) * 14)
                                     .animation(.easeOut(duration: 0.08), value: session.micInputLevel)
                             }
-                            Image(systemName: session.micUplinkEnabled ? "mic.fill" : "mic.slash.fill")
+                            Image(systemName: session.microphoneStatus.isRequested ? "mic.fill" : "mic.slash.fill")
                                 .font(.system(size: 19, weight: .semibold))
                         }
                         .frame(height: 24)
-                        Text("麦克风")
+                        Text(session.microphoneStatus.label)
                             .font(.system(size: 11, weight: .medium))
                             .lineLimit(1)
                     }
                     .frame(width: 66, height: 64)
                     .background(
-                        session.micUplinkEnabled
+                        session.microphoneStatus == .receiving
                             ? Color(red: 0.16, green: 0.49, blue: 1.0)
                             : Color.white.opacity(0.14),
                         in: RoundedRectangle(cornerRadius: 13, style: .continuous)
@@ -242,6 +242,8 @@ struct ControlCenterOverlay: View {
                     .foregroundStyle(.white)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("麦克风")
+                .accessibilityValue(session.microphoneStatus.detail)
 
                 quickSquareTile(
                     icon: viewOnly ? "eye.fill" : "eye",
@@ -905,10 +907,13 @@ struct ControlCenterOverlay: View {
                         Circle()
                             .fill(ready ? Color.green : Color.orange)
                             .frame(width: 8, height: 8)
-                        Text(ready ? "虚拟麦已就绪：\(name ?? "已连接")" : "电脑端尚未就绪虚拟麦克风")
+                        Text(ready ? "电脑端检测到虚拟麦：\(name ?? "可用设备")" : "电脑端尚未就绪虚拟麦克风")
                             .font(.system(size: 12.5, weight: .medium))
                             .foregroundStyle(.white.opacity(0.9))
                     }
+                    Text(session.microphoneStatus.detail)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.white.opacity(0.85))
                     Text(ready
                          ? "微信 / Discord / 游戏内将录音设备选为该虚拟声卡，点击顶栏「麦克风」即可实时说话。"
                          : "请在电脑端「音频与外设」设置中开启麦克风穿透并安装免费官方 VB-Cable 驱动。")

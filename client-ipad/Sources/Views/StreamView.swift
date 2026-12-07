@@ -12,7 +12,7 @@ struct StreamView: View {
     let host: SavedHost
     let initialPanel: LaunchPanel
     @ObservedObject var appState: AppState
-    let onExit: () -> Void
+    let onExit: (SessionExitOutcome) -> Void
 
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var session = LumaStreamSession()
@@ -48,8 +48,9 @@ struct StreamView: View {
     @State private var sessionStartDate: Date? = nil
     @State private var noticeToast: String? = nil
     @State private var showRouteLogs = false
+    @State private var isExiting = false
 
-    init(host: SavedHost, initialPanel: LaunchPanel = .desktop, appState: AppState, onExit: @escaping () -> Void) {
+    init(host: SavedHost, initialPanel: LaunchPanel = .desktop, appState: AppState, onExit: @escaping (SessionExitOutcome) -> Void) {
         self.host = host
         self.initialPanel = initialPanel
         self.appState = appState
@@ -216,6 +217,14 @@ struct StreamView: View {
         }
         .onReceive(session.$latestHostNotice.compactMap { $0 }) { notice in
             showToast(notice)
+        }
+        .onChange(of: session.microphoneStatus) { status in
+            switch status {
+            case .failed(let reason), .paused(let reason):
+                showToast(reason)
+            default:
+                break
+            }
         }
     }
 
@@ -850,6 +859,14 @@ struct StreamView: View {
         )
         .ignoresSafeArea()
 
+        if session.state == .streaming && session.hostState?.allowInputControl == false && !showControlCenter {
+            ViewerMarkup(safeInsets: safeInsets) { point in
+                surfaceBridge.mapContainerPointToDesktop(point) != nil
+            }
+            .id("\(size.width)-\(size.height)-\(session.sharedFormatRevision)")
+            .zIndex(12)
+        }
+
         // Far-Left Minimal Translucent Vertical HUD (matches UU screenshots 1-4)
         if appState.preferences.showStatsOverlay && session.state == .streaming {
             minimalVerticalHud
@@ -981,6 +998,12 @@ struct StreamView: View {
             }
             .transition(.move(edge: .top).combined(with: .opacity))
             .zIndex(30)
+        } else if session.state == .disconnecting {
+            ProgressView("正在等待电脑端确认退出")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color.black.opacity(0.65))
+                .foregroundStyle(.white)
+                .zIndex(30)
         } else if case .failed(let err) = session.state {
             ScrollView {
                 errorDiagnosticCard(message: err)
@@ -1090,11 +1113,13 @@ struct StreamView: View {
     }
 
     private func disconnectAndExit() {
+        guard !isExiting else { return }
+        isExiting = true
+        showControlCenter = false
         setForegroundInputEnabled(false)
         releaseAllControlState()
         session.setMicUplinkEnabled(false)
-        session.disconnect()
-        onExit()
+        session.disconnect(completion: onExit)
     }
 
     private func showToast(_ text: String) {
@@ -1133,11 +1158,85 @@ struct StreamView: View {
             pin: host.lastPin,
             authToken: host.authToken,
             pinnedIdentityPubB64: host.pinnedIdentityPubB64,
+            pinnedIdentityFingerprint: host.pinnedIdentityFingerprint,
             streamConfig: req
         )
     }
 }
 
+
+private struct ViewerMarkup: View {
+    let safeInsets: EdgeInsets
+    let containsVideo: (CGPoint) -> Bool
+    @State private var enabled = false
+    @State private var strokes: [[CGPoint]] = []
+    @State private var currentStroke: [CGPoint] = []
+
+    var body: some View {
+        Canvas { context, _ in
+            for points in strokes + [currentStroke] {
+                guard let first = points.first else { continue }
+                if points.count == 1 {
+                    let dot = CGRect(x: first.x - 2, y: first.y - 2, width: 4, height: 4)
+                    context.fill(Path(ellipseIn: dot), with: .color(.yellow))
+                } else {
+                    let path = Path { path in
+                        path.move(to: first)
+                        path.addLines(points)
+                    }
+                    context.stroke(path, with: .color(.yellow), style: StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round))
+                }
+            }
+        }
+        .contentShape(Rectangle())
+        .gesture(DragGesture(minimumDistance: 0).onChanged { step in
+            guard containsVideo(step.location), currentStroke.count < 512 else { return }
+            currentStroke.append(step.location)
+        }.onEnded { _ in
+            guard !currentStroke.isEmpty else { return }
+            if strokes.count == 24 { strokes.removeFirst() }
+            strokes.append(currentStroke)
+            currentStroke.removeAll()
+        })
+        .allowsHitTesting(enabled)
+        .overlay(alignment: .topTrailing) {
+            HStack(spacing: 8) {
+                if !strokes.isEmpty {
+                    Button {
+                        strokes.removeAll()
+                        currentStroke.removeAll()
+                    } label: {
+                        Label("清除", systemImage: "eraser")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .strataCapsuleGlass(tint: Color.black.opacity(0.45), interactive: true, dark: true, shadowRadius: 10)
+                    }
+                    .buttonStyle(.plain)
+                }
+                Button {
+                    enabled.toggle()
+                } label: {
+                    Label(enabled ? "停止标注" : "本机标注", systemImage: enabled ? "pencil.slash" : "pencil.tip")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(enabled ? Color(red: 0.08, green: 0.09, blue: 0.13) : .white)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 8)
+                        .strataCapsuleGlass(
+                            tint: enabled ? LumaTheme.warnAmber.opacity(0.88) : LumaTheme.brandBlue.opacity(0.65),
+                            interactive: true,
+                            dark: !enabled,
+                            shadowRadius: 10
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.trailing, max(8, safeInsets.trailing + 8))
+            .padding(.top, max(8, safeInsets.top + 8))
+        }
+    }
+}
 
 private struct StreamElapsedClock: View {
     let start: Date

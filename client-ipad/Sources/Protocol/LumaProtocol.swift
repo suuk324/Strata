@@ -55,6 +55,9 @@ enum ControlMsgType: UInt8 {
     case appListResp = 0x36
     case launchAppReq = 0x37
     case hostStateSync = 0x38
+    case micUplinkStatus = 0x39
+    case micUplinkStop = 0x3A
+    case terminalStatus = 0x3B
 }
 
 struct QuickAppInfo: Codable, Identifiable, Equatable, Hashable {
@@ -91,6 +94,8 @@ enum UdpChannel: UInt8, CaseIterable {
     case udpPong = 0x17
     case punchProbe = 0x18
     case gamepadHaptics = 0x19
+    case sessionClose = 0x1A
+    case microphone = 0x1B
 }
 
 enum VideoCodecId: UInt8 {
@@ -229,6 +234,9 @@ struct AuthResponse: Codable {
     let errorCode: String?
     let retryAfterS: UInt64?
     let error: String?
+    let sessionCloseConfirmation: Bool?
+    let micUplinkStatus: Bool?
+    let terminalStatus: Bool?
 
     enum CodingKeys: String, CodingKey {
         case ok, displays, error
@@ -236,6 +244,9 @@ struct AuthResponse: Codable {
         case sessionId = "session_id"
         case errorCode = "error_code"
         case retryAfterS = "retry_after_s"
+        case sessionCloseConfirmation = "session_close_confirmation"
+        case micUplinkStatus = "mic_uplink_status"
+        case terminalStatus = "terminal_status"
     }
 }
 
@@ -284,6 +295,7 @@ struct StreamStartedResponse: Codable {
     let yuv444: Bool?
     let nativeWidth: UInt32?
     let nativeHeight: UInt32?
+    let firstVideoFrameId: UInt32?
 
     enum CodingKeys: String, CodingKey {
         case width, height, fps, codec, channels, hdr10, yuv444
@@ -293,6 +305,7 @@ struct StreamStartedResponse: Codable {
         case fullRange = "full_range"
         case nativeWidth = "native_width"
         case nativeHeight = "native_height"
+        case firstVideoFrameId = "first_video_frame_id"
     }
 }
 

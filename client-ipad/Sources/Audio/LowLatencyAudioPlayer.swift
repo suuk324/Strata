@@ -2,6 +2,12 @@ import AVFoundation
 import AudioToolbox
 import Foundation
 
+enum MicrophoneCaptureEvent {
+    case starting
+    case interrupted
+    case failed(String)
+}
+
 /// V5 Low-Latency AirPods-Safe Audio Player:
 /// - Default mode uses `.playback` + `.default` + `[.mixWithOthers]` so AirPods/Bluetooth headphones
 ///   STAY in crisp 48kHz stereo A2DP (never degraded into 16kHz HFP voice-call mode!).
@@ -48,6 +54,7 @@ final class LowLatencyAudioPlayer {
     private var micConverter: AVAudioConverter?
     private var micSampleAccum: [Int16] = []
     private var onMicAudioChunk: ((Data, UInt16, Float) -> Void)?
+    private var onMicCaptureEvent: ((MicrophoneCaptureEvent) -> Void)?
 
     deinit {
         NotificationCenter.default.removeObserver(self)
@@ -85,6 +92,7 @@ final class LowLatencyAudioPlayer {
                 guard let self = self else { return }
                 self.interrupted = true
                 self.removeMicTapOnQueue()
+                self.onMicCaptureEvent?(.interrupted)
                 self.resetPlaybackQueue()
                 self.engine.stop()
                 self.isStarted = false
@@ -133,6 +141,7 @@ final class LowLatencyAudioPlayer {
     private func restartOnQueue() {
         guard shouldBePlaying, !interrupted else { return }
         removeMicTapOnQueue()
+        if lastAllowMic && micUplinkEnabled { onMicCaptureEvent?(.starting) }
         resetPlaybackQueue()
         engine.stop()
         isStarted = false
@@ -205,7 +214,11 @@ final class LowLatencyAudioPlayer {
         }
     }
 
-    func setMicUplinkEnabled(_ enabled: Bool, onChunk: ((Data, UInt16, Float) -> Void)?) {
+    func setMicUplinkEnabled(
+        _ enabled: Bool,
+        onEvent: ((MicrophoneCaptureEvent) -> Void)? = nil,
+        onChunk: ((Data, UInt16, Float) -> Void)? = nil
+    ) {
         queue.async { [weak self] in
             guard let self = self else { return }
             self.micUplinkEnabled = enabled
@@ -213,31 +226,39 @@ final class LowLatencyAudioPlayer {
             self.micLock.lock()
             self.onMicAudioChunk = enabled ? onChunk : nil
             self.micLock.unlock()
+            self.onMicCaptureEvent = enabled ? onEvent : nil
             self.lastAllowMic = enabled
             if enabled { self.shouldBePlaying = true }
+            if enabled && self.interrupted {
+                self.onMicCaptureEvent?(.interrupted)
+            }
             self.restartOnQueue()
         }
     }
 
     private func startInternalOnQueue(allowMicPassthrough: Bool) {
         let session = AVAudioSession.sharedInstance()
-        if allowMicPassthrough {
-            // Opt-in mic mode: enable voice chat AEC while keeping Bluetooth A2DP stereo output
-            try? session.setCategory(
-                .playAndRecord,
-                mode: .voiceChat,
-                options: [.mixWithOthers, .defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
-            )
-            try? engine.inputNode.setVoiceProcessingEnabled(true)
-        } else {
-            // V5 Iron Rule: disable voice processing and use .playback so AirPods stay in 48kHz stereo A2DP!
-            try? engine.inputNode.setVoiceProcessingEnabled(false)
-            try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-        }
-        try? session.setPreferredSampleRate(48_000)
-        try? session.setPreferredIOBufferDuration(0.010)
-        try? session.setActive(true)
         do {
+            if allowMicPassthrough {
+                try session.setCategory(
+                    .playAndRecord,
+                    mode: .voiceChat,
+                    options: [.mixWithOthers, .defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
+                )
+            } else {
+                try? engine.inputNode.setVoiceProcessingEnabled(false)
+                try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            }
+            try? session.setPreferredSampleRate(48_000)
+            try? session.setPreferredIOBufferDuration(0.010)
+            try session.setActive(true)
+            if allowMicPassthrough {
+                guard session.isInputAvailable, !session.currentRoute.inputs.isEmpty else {
+                    onMicCaptureEvent?(.failed("当前音频路由没有可用的麦克风输入"))
+                    return
+                }
+                try? engine.inputNode.setVoiceProcessingEnabled(true)
+            }
             try self.engine.start()
             self.playerNode.play()
             self.isStarted = true
@@ -246,6 +267,9 @@ final class LowLatencyAudioPlayer {
             }
         } catch {
             self.isStarted = false
+            if allowMicPassthrough {
+                onMicCaptureEvent?(.failed("无法启动本机麦克风：\(error.localizedDescription)"))
+            }
         }
     }
 
@@ -253,14 +277,19 @@ final class LowLatencyAudioPlayer {
         guard tappedInput == nil else { return }
         let input = engine.inputNode
         let hwFormat = input.outputFormat(forBus: 0)
-        guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else { return }
+        guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
+            onMicCaptureEvent?(.failed("本机麦克风没有有效的输入格式"))
+            return
+        }
         guard let targetFmt = AVAudioFormat(
             commonFormat: .pcmFormatInt16,
             sampleRate: 48_000,
             channels: 2,
             interleaved: true
-        ) else { return }
-        guard let converter = AVAudioConverter(from: hwFormat, to: targetFmt) else { return }
+        ), let converter = AVAudioConverter(from: hwFormat, to: targetFmt) else {
+            onMicCaptureEvent?(.failed("本机麦克风无法转换当前输入格式"))
+            return
+        }
         micLock.lock()
         micConverter = converter
         micSampleAccum.removeAll(keepingCapacity: true)
@@ -327,6 +356,7 @@ final class LowLatencyAudioPlayer {
             self.micLock.lock()
             self.onMicAudioChunk = nil
             self.micLock.unlock()
+            self.onMicCaptureEvent = nil
             self.resetPlaybackQueue()
             self.engine.stop()
             self.isStarted = false

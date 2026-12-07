@@ -21,9 +21,24 @@ struct RemoteTerminalSheet: View {
         let columns = UInt16(max(20, min(240, Int((size.width - 24) / 7.3))))
         let rows = UInt16(max(8, min(120, Int((size.height - 108) / 15))))
         return VStack(spacing: 0) {
+            HStack {
+                Text(session.terminalNotice ?? session.terminalStatus.message)
+                    .font(.caption)
+                    .accessibilityAddTraits(.updatesFrequently)
+                Spacer()
+                if !session.terminalStatus.acceptsOutput && session.state == .streaming {
+                    Button("重试") {
+                        termId = UInt32.random(in: 1...UInt32.max)
+                        session.openRemoteTerminal(termId: termId, cols: columns, rows: rows)
+                    }
+                    .font(.caption.weight(.semibold))
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
             ScrollViewReader { proxy in
                 ScrollView {
-                    Text(session.terminalOutput.isEmpty ? "正在连接 Windows PowerShell 终端...\n" : session.terminalOutput)
+                    Text(session.terminalOutput)
                         .font(.system(size: 12, design: .monospaced))
                         .foregroundStyle(Color(red: 0.85, green: 0.95, blue: 0.88))
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -58,6 +73,7 @@ struct RemoteTerminalSheet: View {
                 .padding(.vertical, 6)
             }
             .background(Color(red: 0.10, green: 0.11, blue: 0.14))
+            .disabled(!session.terminalStatus.acceptsInput)
 
             HStack(spacing: 8) {
                 TextField("输入 PowerShell 命令...", text: $commandText)
@@ -74,6 +90,7 @@ struct RemoteTerminalSheet: View {
             }
             .padding(10)
             .background(Color(red: 0.12, green: 0.13, blue: 0.17))
+            .disabled(!session.terminalStatus.acceptsInput)
         }
         .navigationTitle("远程命令行")
         .navigationBarTitleDisplayMode(.inline)
@@ -118,7 +135,7 @@ struct RemoteTerminalSheet: View {
     }
 
     private func sendCommand() {
-        guard !commandText.isEmpty else { return }
+        guard session.terminalStatus.acceptsInput, !commandText.isEmpty else { return }
         session.sendTerminalInput(termId: termId, text: commandText + "\r\n")
         commandText = ""
     }

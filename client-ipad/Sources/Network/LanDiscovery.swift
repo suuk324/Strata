@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import Network
 
@@ -21,8 +22,14 @@ struct DiscoveredHost: Identifiable, Equatable {
 /// records immediately without fragile connectionless UDP reverse-resolution, and preserves `%en0`
 /// scope on link-local IPv6 addresses when falling back to NWConnection resolution.
 final class LanDiscoveryService: ObservableObject {
+    enum BrowseStatus: Equatable {
+        case checking, ready, localNetworkDenied, unavailable
+    }
+
     @Published var discoveredHosts: [DiscoveredHost] = []
-    @Published var localNetworkDeniedHint: Bool = false
+    @Published private(set) var browseStatus: BrowseStatus = .checking
+
+    var localNetworkDeniedHint: Bool { browseStatus == .localNetworkDenied }
 
     private var browser: NWBrowser?
     private let queue = DispatchQueue(label: "com.lumadesk.bonjour", qos: .utility)
@@ -30,7 +37,8 @@ final class LanDiscoveryService: ObservableObject {
 
     func start() {
         queue.async { [weak self] in
-            self?.startBonjour()
+            guard let self, self.browser == nil else { return }
+            self.startBonjour()
         }
     }
 
@@ -38,6 +46,7 @@ final class LanDiscoveryService: ObservableObject {
         queue.async { [weak self] in
             self?.browser?.cancel()
             self?.browser = nil
+            self?.publishBrowseStatus(.checking)
             self?.activeResolvers.values.forEach { $0.cancel() }
             self?.activeResolvers.removeAll()
         }
@@ -52,27 +61,25 @@ final class LanDiscoveryService: ObservableObject {
 
     private func startBonjour() {
         browser?.cancel()
+        publishBrowseStatus(.checking)
         let descriptor = NWBrowser.Descriptor.bonjourWithTXTRecord(type: "_lumadesk._udp", domain: nil)
         let params = NWParameters.udp
         params.includePeerToPeer = true
         let b = NWBrowser(for: descriptor, using: params)
 
-        b.stateUpdateHandler = { [weak self] st in
-            DispatchQueue.main.async {
-                switch st {
-                case .ready:
-                    self?.localNetworkDeniedHint = false
-                case .waiting(let err):
-                    if case .dns(let code) = err, code == -65570 {
-                        self?.localNetworkDeniedHint = true
-                    } else if err.localizedDescription.lowercased().contains("policy") {
-                        self?.localNetworkDeniedHint = true
-                    }
-                case .failed:
-                    self?.localNetworkDeniedHint = true
-                default:
-                    break
+        b.stateUpdateHandler = { [weak self, weak b] state in
+            guard let self, let b, self.browser === b else { return }
+            switch state {
+            case .ready:
+                self.publishBrowseStatus(.ready)
+            case .waiting(let error), .failed(let error):
+                if case .dns(let code) = error, code == -65570 {
+                    self.publishBrowseStatus(.localNetworkDenied)
+                } else {
+                    self.publishBrowseStatus(.unavailable)
                 }
+            default:
+                break
             }
         }
 
@@ -109,8 +116,14 @@ final class LanDiscoveryService: ObservableObject {
                 }
             }
         }
-        b.start(queue: queue)
         self.browser = b
+        b.start(queue: queue)
+    }
+
+    private func publishBrowseStatus(_ status: BrowseStatus) {
+        DispatchQueue.main.async { [weak self] in
+            self?.browseStatus = status
+        }
     }
 
     private func handleBonjourResult(_ result: NWBrowser.Result) {

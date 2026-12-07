@@ -30,6 +30,7 @@ enum StreamConnectionState: Equatable {
     case connecting(String)
     case streaming
     case reconnecting(Int, String)
+    case disconnecting
     case failed(String)
 }
 
@@ -167,11 +168,14 @@ final class LumaStreamSession: ObservableObject {
     @Published private(set) var fileTransferPaused = false
     private var pendingDownloadQueue: [FileEntryInfo] = []
     @Published var terminalOutput: String = ""
-    private var openTerminalId: UInt32?
-    @Published private(set) var micUplinkEnabled = false
+    @Published private(set) var terminalStatus: RemoteTerminalStatus = .idle
+    @Published private(set) var terminalNotice: String?
+    private var remoteTerminal: RemoteTerminalProgress?
+    private var supportsTerminalStatus = false
+    @Published private(set) var microphoneStatus: MicrophoneStatus = .off
     @Published private(set) var micInputLevel: Float = 0
-    @Published private(set) var micPermissionDenied = false
     @Published private(set) var hostState: HostStateSync?
+    @Published private(set) var sharedFormatRevision: UInt64 = 0
     @Published private(set) var authenticatedHostName: String?
     @Published private(set) var actualCodec: String?
     @Published private(set) var actualHdr10 = false
@@ -185,6 +189,11 @@ final class LumaStreamSession: ObservableObject {
     private var localAudioMuted = false
     private var desiredMicEnabled = false
     private var micPermissionRequest: UInt64 = 0
+    private var activeMicRequest: UInt64?
+    private var micProgress: MicrophoneProgress?
+    private var micGeneration: UInt32 = 0
+    private var supportsMicReceipt = false
+    private var lastMicLevelPublish: TimeInterval = 0
     private var micFrameId: UInt32 = 1
     private var inputPressGeneration: UInt64 = 0
 
@@ -209,7 +218,9 @@ final class LumaStreamSession: ObservableObject {
     private var verifiedHostName: String?
     private var hostAllowsInput = true
     private var receivedHostState = false
-    private var disconnectCompletion: (() -> Void)?
+    private var disconnectCompletion: ((SessionExitOutcome) -> Void)?
+    private var closeAttempt: SessionCloseAttempt?
+    private var supportsSessionClose = false
     private var heldInputReleases = Set<InputEvent>()
     private var localInputEnabled = false // Accessed only on netQueue.
 
@@ -232,6 +243,7 @@ final class LumaStreamSession: ObservableObject {
     private var pin: String?
     private var authToken: String?
     private var pinnedIdentityPubB64: String?
+    private var pinnedIdentityFingerprint: String?
     private var targetStreamReq: StartStreamRequest?
     private var userRequestedDisconnect = false
     private var reconnectAttempt = 0
@@ -240,28 +252,10 @@ final class LumaStreamSession: ObservableObject {
     private var cachedHelloPacket: Data?
     private var lastHelloSentTime: CFAbsoluteTime = 0
     private var lastRxPacketTime: CFAbsoluteTime = 0
-    private enum StartupWait: Equatable {
-        case authorization, streamReply, firstFrame
-
-        var timeout: CFTimeInterval {
-            switch self {
-            case .authorization, .streamReply: return 5
-            case .firstFrame: return 8
-            }
-        }
-
-        var failure: String {
-            switch self {
-            case .authorization: return "等待电脑授权超时，请检查电脑端连接状态"
-            case .streamReply: return "电脑尚未确认启动串流，请检查电脑端采集状态"
-            case .firstFrame: return "电脑已启动串流，但首帧未显示，请检查电脑端采集或降低分辨率后重试"
-            }
-        }
-    }
     // Accessed only on netQueue; each reconnect invalidates the preceding presentation.
     private var connectionGeneration: UInt64 = 0
     private var attemptStartedAt: CFTimeInterval = 0
-    private var startupWait: StartupWait?
+    private var startupWait: StreamStartupWait?
     private var startupDeadline: CFTimeInterval = 0
     private var firstFramePresentedAt: CFTimeInterval?
     private var selectedRouteLabel: String?
@@ -322,6 +316,7 @@ final class LumaStreamSession: ObservableObject {
         pin: String?,
         authToken: String?,
         pinnedIdentityPubB64: String?,
+        pinnedIdentityFingerprint: String? = nil,
         streamConfig: StartStreamRequest
     ) {
         netQueue.async { [weak self] in
@@ -344,30 +339,67 @@ final class LumaStreamSession: ObservableObject {
             self.pin = pin
             self.authToken = authToken
             self.pinnedIdentityPubB64 = pinnedIdentityPubB64
+            self.pinnedIdentityFingerprint = pinnedIdentityFingerprint
             self.targetStreamReq = streamConfig
             self.startFreshUdpHandshake(isReconnect: false)
         }
     }
 
-    func disconnect() {
+    func disconnect(completion: ((SessionExitOutcome) -> Void)? = nil) {
         netQueue.async {
-            guard !self.userRequestedDisconnect else { return }
+            guard !self.userRequestedDisconnect else {
+                if self.closeAttempt == nil, let completion {
+                    DispatchQueue.main.async { completion(.noSession) }
+                }
+                return
+            }
             self.userRequestedDisconnect = true
+            self.disconnectCompletion = completion
+            guard self.authenticated else {
+                let mayHaveSession = self.hasAuthenticated || self.startupWait == .authorization
+                    || self.startupWait == .assistOwner
+                self.finishDisconnect(mayHaveSession ? .unconfirmed : .noSession)
+                return
+            }
             let generation = self.connectionGeneration
-            let finish: () -> Void = { [weak self] in
-                guard let self = self, self.connectionGeneration == generation else { return }
-                self.teardownTransportOnNetQueue()
-                DispatchQueue.main.async { self.state = .idle }
+            let now = CACurrentMediaTime()
+            let attempt = SessionCloseAttempt(supportsConfirmation: self.supportsSessionClose, startedAt: now)
+            self.closeAttempt = attempt
+            DispatchQueue.main.async { self.state = .disconnecting }
+            if !attempt.supportsConfirmation {
+                self.queueHeldInputReleases()
+                self.sendControlMessage(.disconnect, body: [String: String]())
             }
-            guard self.authenticated else { finish(); return }
-            self.disconnectCompletion = finish
-            self.queueHeldInputReleases()
-            self.sendControlMessage(.disconnect, body: [String: String]())
-            self.flushArqOnNetQueue()
-            self.netQueue.asyncAfter(deadline: .now() + .milliseconds(120)) {
-                finish()
-                withExtendedLifetime(self) {}
+            self.pollDisconnect(now: now)
+            self.netQueue.asyncAfter(deadline: .now() + attempt.timeout + 0.02) {
+                guard self.connectionGeneration == generation else { return }
+                self.pollDisconnect(now: CACurrentMediaTime())
             }
+        }
+    }
+
+    private func pollDisconnect(now: TimeInterval) {
+        guard var attempt = closeAttempt else { return }
+        let action = attempt.poll(now: now)
+        closeAttempt = attempt
+        switch action {
+        case .sendRequest:
+            sendEncryptedUdp(channel: .sessionClose, plaintext: SessionCloseMessage.request.payload)
+        case .flushLegacyControl:
+            flushControlArq(now: CFAbsoluteTimeGetCurrent())
+        case .timedOut:
+            finishDisconnect(.unconfirmed)
+        case .wait:
+            break
+        }
+    }
+
+    private func finishDisconnect(_ outcome: SessionExitOutcome) {
+        let completion = disconnectCompletion
+        teardownTransportOnNetQueue()
+        DispatchQueue.main.async {
+            self.state = .idle
+            completion?(outcome)
         }
     }
 
@@ -397,6 +429,8 @@ final class LumaStreamSession: ObservableObject {
     private func teardownTransportOnNetQueue() {
         connectionGeneration &+= 1
         disconnectCompletion = nil
+        closeAttempt = nil
+        supportsSessionClose = false
         heldInputReleases.removeAll()
         hostAllowsInput = true
         receivedHostState = false
@@ -417,12 +451,15 @@ final class LumaStreamSession: ObservableObject {
         telemetryTimer?.cancel()
         telemetryTimer = nil
         hostSendsAudio = false
-        if desiredMicEnabled {
-            desiredMicEnabled = false
-            DispatchQueue.main.async {
-                self.micUplinkEnabled = false
-                self.micInputLevel = 0
-            }
+        desiredMicEnabled = false
+        activeMicRequest = nil
+        micProgress = nil
+        micGeneration = 0
+        supportsMicReceipt = false
+        DispatchQueue.main.async {
+            self.micPermissionRequest &+= 1
+            self.microphoneStatus = .off
+            self.micInputLevel = 0
         }
         audioPlayer.stop()
         videoDecoder.invalidate()
@@ -449,7 +486,14 @@ final class LumaStreamSession: ObservableObject {
             updateFileTransfer("连接已断开，文件传输已结束")
         }
         pendingDownloadQueue.removeAll()
-        openTerminalId = nil
+        if remoteTerminal != nil {
+            remoteTerminal = nil
+            DispatchQueue.main.async {
+                self.terminalStatus = .closed("远控连接已断开")
+                self.terminalNotice = nil
+            }
+        }
+        supportsTerminalStatus = false
         requestedFileListPath = nil
         DispatchQueue.main.async { self.isLoadingFileList = false }
         buckets.removeAll()
@@ -861,6 +905,10 @@ final class LumaStreamSession: ObservableObject {
     }
 
     private func tickArqAndWatchdog() {
+        if closeAttempt != nil {
+            pollDisconnect(now: CACurrentMediaTime())
+            return
+        }
         let now = CFAbsoluteTimeGetCurrent()
 
         if !handshakeCompleted {
@@ -902,6 +950,10 @@ final class LumaStreamSession: ObservableObject {
             return
         }
         flushArqOnNetQueue()
+        if let failure = micProgress?.failure(at: CACurrentMediaTime()) {
+            failMicrophone(failure)
+        }
+        expireRemoteTerminalIfNeeded(now: CACurrentMediaTime())
 
         for bucket in buckets.values {
             sendVideoNackIfNeeded(bucket, now: now)
@@ -945,7 +997,7 @@ final class LumaStreamSession: ObservableObject {
         }
     }
 
-    private func waitForStartup(_ step: StartupWait) {
+    private func waitForStartup(_ step: StreamStartupWait) {
         startupWait = step
         startupDeadline = CACurrentMediaTime() + step.timeout
     }
@@ -1015,6 +1067,19 @@ final class LumaStreamSession: ObservableObject {
         rxReplayByChannel[openedHdr.channel.rawValue] = rw
         lastRxPacketTime = CFAbsoluteTimeGetCurrent()
 
+        if let attempt = closeAttempt {
+            if openedHdr.channel == .sessionClose,
+               let outcome = attempt.receiptOutcome(pt, receivedAt: CACurrentMediaTime()) {
+                finishDisconnect(outcome)
+            } else if !attempt.supportsConfirmation, openedHdr.channel == .reliableControl,
+                      let packet = ArqPacket.decode(pt), packet.streamId == ArqStreamId.control {
+                // Advance the legacy ARQ window, without processing new user commands.
+                _ = arqControl.onReceive(packet)
+                flushControlArq(now: CFAbsoluteTimeGetCurrent())
+            }
+            return
+        }
+
         switch openedHdr.channel {
         case .reliableControl:
             guard let arq = ArqPacket.decode(pt) else { return }
@@ -1031,8 +1096,13 @@ final class LumaStreamSession: ObservableObject {
             }
             for msg in completed {
                 handleControlMessage(msg)
+                if userRequestedDisconnect { return }
             }
             flushArqOnNetQueue()
+
+        case .sessionClose:
+            guard SessionCloseMessage(payload: pt) == .sharingStopped else { return }
+            finishRemoteDisconnect(message: "机主已停止屏幕共享")
 
         case .video:
             if authenticated, let shard = VideoShard.decode(pt) {
@@ -1112,13 +1182,18 @@ final class LumaStreamSession: ObservableObject {
             return
         }
 
-        // 2. Ed25519 TOFU Pinning Check
-        if let pinned = pinnedIdentityPubB64, !pinned.isEmpty, pinned != serverHello.identityPubkeyB64 {
-            let newFp = HostIdentityVerifier.fingerprintHex(hostPubData)
+        let newFp = HostIdentityVerifier.fingerprintHex(hostPubData)
+        let publicKeyChanged = pinnedIdentityPubB64.map {
+            !$0.isEmpty && $0 != serverHello.identityPubkeyB64
+        } ?? false
+        let fingerprintMismatch = pinnedIdentityFingerprint.map {
+            $0.caseInsensitiveCompare(newFp) != .orderedSame
+        } ?? false
+        if publicKeyChanged || fingerprintMismatch {
             userRequestedDisconnect = true
             teardownTransportOnNetQueue()
             DispatchQueue.main.async {
-                self.state = .failed("安全警报：电脑端身份公钥已发生变更（新指纹 \(newFp)），已阻断连接！若已重装系统，请先移除该设备再重新扫码绑定。")
+                self.state = .failed("设备身份与已确认的指纹不符（对方显示为 \(newFp)）。请向机主核对本次邀请。")
             }
             return
         }
@@ -1155,7 +1230,7 @@ final class LumaStreamSession: ObservableObject {
         let body = Data(frame.dropFirst())
         switch msgType {
         case .authResponse:
-            guard startupWait == .authorization,
+            guard startupWait?.acceptsAuthorizationResponse == true,
                   let resp = try? JSONDecoder().decode(AuthResponse.self, from: body) else { return }
             if !resp.ok {
                 userRequestedDisconnect = true
@@ -1166,6 +1241,9 @@ final class LumaStreamSession: ObservableObject {
             }
             self.authenticated = true
             self.hasAuthenticated = true
+            self.supportsSessionClose = resp.sessionCloseConfirmation == true
+            self.supportsMicReceipt = resp.micUplinkStatus == true
+            self.supportsTerminalStatus = resp.terminalStatus == true
             waitForStartup(.streamReply)
             publishStartup(.startingStream, ConnectStage.startingStream.title)
             if let tok = resp.authToken {
@@ -1196,6 +1274,14 @@ final class LumaStreamSession: ObservableObject {
 
         case .streamStarted:
             if authenticated, let resp = try? JSONDecoder().decode(StreamStartedResponse.self, from: body) {
+                if let first = resp.firstVideoFrameId {
+                    buckets.removeAll()
+                    lastDeliveredFrameId = first &- 1
+                    waitingForVideoKeyframe = true
+                    prevFrameSendUs = 0
+                    prevFrameRecvUs = 0
+                    videoDecoder.invalidate()
+                }
                 hostSendsAudio = resp.audioCodec != "none"
                 if hostSendsAudio || desiredMicEnabled {
                     audioPlayer.start(allowMicPassthrough: desiredMicEnabled)
@@ -1204,6 +1290,9 @@ final class LumaStreamSession: ObservableObject {
                 let nativeH = CGFloat((resp.nativeHeight ?? 0) > 0 ? (resp.nativeHeight ?? resp.height) : resp.height)
                 onStreamNativeSize?(CGSize(width: nativeW, height: nativeH))
                 DispatchQueue.main.async {
+                    if resp.firstVideoFrameId != nil {
+                        self.sharedFormatRevision &+= 1
+                    }
                     self.stats.resolutionText = "\(resp.width)x\(resp.height)"
                     self.actualCodec = resp.codec.lowercased()
                     self.actualHdr10 = resp.hdr10 == true
@@ -1239,9 +1328,9 @@ final class LumaStreamSession: ObservableObject {
                 self.hostState = sync
                 self.activePrivacyMode = sync.privacyMode
                 self.activeHostMute = sync.hostMuteEnabled
-                if (!sync.micPassthrough || !sync.virtualMicReady) && self.micUplinkEnabled {
-                    self.setMicUplinkEnabled(false)
-                }
+            }
+            if !sync.micPassthrough || !sync.virtualMicReady {
+                failMicrophone("电脑端麦克风穿透或虚拟音频设备已停用")
             }
 
         case .clipboardSync:
@@ -1328,13 +1417,31 @@ final class LumaStreamSession: ObservableObject {
                 }
             }
 
+        case .terminalStatus:
+            expireRemoteTerminalIfNeeded(now: CACurrentMediaTime())
+            if let status = try? JSONDecoder().decode(TerminalStatusMsg.self, from: body),
+               remoteTerminal?.id == status.termId {
+                if let phase = remoteTerminal?.apply(status) {
+                    DispatchQueue.main.async {
+                        self.terminalStatus = phase
+                        self.terminalNotice = nil
+                    }
+                } else if status.state == .busy, remoteTerminal?.status.acceptsInput == true {
+                    DispatchQueue.main.async { self.terminalNotice = status.message }
+                }
+            }
+
         case .terminalData:
+            expireRemoteTerminalIfNeeded(now: CACurrentMediaTime())
             if let td = try? JSONDecoder().decode(TerminalDataMsg.self, from: body),
-               td.termId == openTerminalId,
-               let raw = Data(base64Encoded: td.dataB64),
-               let str = String(data: raw, encoding: .utf8) ?? String(data: raw, encoding: .ascii) {
+               td.termId == remoteTerminal?.id,
+               remoteTerminal?.status.acceptsOutput == true,
+               let raw = Data(base64Encoded: td.dataB64) {
+                let legacyReady = remoteTerminal?.receivedOutput()
+                let str = String(decoding: raw, as: UTF8.self)
                 let clean = Self.stripAnsiSequences(str)
                 DispatchQueue.main.async {
+                    if let legacyReady { self.terminalStatus = legacyReady }
                     if self.terminalOutput.count > 48_000 {
                         self.terminalOutput = String(self.terminalOutput.suffix(32_000))
                     }
@@ -1342,23 +1449,44 @@ final class LumaStreamSession: ObservableObject {
                 }
             }
 
+        case .micUplinkStatus:
+            if let status = try? JSONDecoder().decode(MicUplinkStatus.self, from: body),
+               let state = micProgress?.receiver(status, at: CACurrentMediaTime()),
+               let request = activeMicRequest {
+                if case .failed(let reason) = state {
+                    failMicrophone(reason)
+                } else {
+                    publishMicrophone(state, request: request)
+                }
+            }
+
         case .hostNotice:
             if let notice = try? JSONDecoder().decode(HostNoticeMsg.self, from: body) {
+                if notice.code == "ASSIST_PENDING", startupWait == .authorization {
+                    hostAllowsInput = false
+                    waitForStartup(.assistOwner)
+                    publishStartup(.verifying, notice.message)
+                }
+                if notice.code == "ERR_MIC_DISABLED" || notice.code == "ERR_MIC_UNAVAILABLE" || notice.code == "ERR_MIC_NO_DRIVER" {
+                    failMicrophone(notice.message)
+                }
                 DispatchQueue.main.async {
                     self.latestHostNotice = notice.message
                 }
             }
 
         case .disconnect:
-            userRequestedDisconnect = true
-            teardownTransportOnNetQueue()
-            DispatchQueue.main.async {
-                self.state = .failed("电脑端已主动断开远程连接")
-            }
+            finishRemoteDisconnect(message: "电脑端已主动断开远程连接")
 
         default:
             break
         }
+    }
+
+    private func finishRemoteDisconnect(message: String) {
+        userRequestedDisconnect = true
+        teardownTransportOnNetQueue()
+        DispatchQueue.main.async { self.state = .failed(message) }
     }
 
     private func processVideoShard(_ shard: VideoShard) {
@@ -1817,91 +1945,144 @@ final class LumaStreamSession: ObservableObject {
         }
     }
 
-    func setMicUplinkEnabled(_ enabled: Bool) {
+func setMicUplinkEnabled(_ enabled: Bool) {
         micPermissionRequest &+= 1
         let request = micPermissionRequest
         guard enabled else {
-            netQueue.async { [weak self] in
-                self?.desiredMicEnabled = false
-            }
-            audioPlayer.setMicUplinkEnabled(false, onChunk: nil)
-            DispatchQueue.main.async {
-                self.micUplinkEnabled = false
-                self.micInputLevel = 0
-            }
+            microphoneStatus = .off
+            micInputLevel = 0
+            netQueue.async { [weak self] in self?.stopMicrophone() }
             return
         }
 
-        // Check host readiness honestly before activating mic capture
         if (hostState?.virtualMicReady ?? hostCapabilities?.virtualMicReady) == false {
-            netQueue.async { [weak self] in
-                self?.desiredMicEnabled = false
-            }
-            DispatchQueue.main.async {
-                self.micUplinkEnabled = false
-                self.latestHostNotice = "电脑端尚未开启麦克风穿透或未安装虚拟声卡（VB-Cable），请在电脑端「音频与外设」设置中开启"
-            }
+            microphoneStatus = .failed("电脑端未开启麦克风穿透或没有可用的虚拟音频设备")
             return
         }
 
         let startCapture = { [weak self] in
-            guard let self = self, self.micPermissionRequest == request, self.state == .streaming else { return }
+            guard let self, self.micPermissionRequest == request, self.state == .streaming else { return }
+            self.microphoneStatus = .startingCapture
             self.netQueue.async { [weak self] in
-                self?.desiredMicEnabled = true
-            }
-            DispatchQueue.main.async {
-                self.micPermissionDenied = false
-                self.micUplinkEnabled = true
-            }
-            self.audioPlayer.setMicUplinkEnabled(true) { [weak self] adpcmChunk, sampleCount, rms in
-                guard let self = self else { return }
-                DispatchQueue.main.async {
-                    self.micInputLevel = rms
-                }
-                self.netQueue.async { [weak self] in
-                    guard let self = self, self.authenticated, self.desiredMicEnabled else { return }
-                    let fid = self.micFrameId
-                    self.micFrameId &+= 1
-                    let pkt = AudioPacket(
-                        frameId: fid,
-                        timestampUs: Self.nowUs(),
-                        codec: .imaAdpcm,
-                        channels: 2,
-                        sampleRate: 48_000,
-                        sampleCount: sampleCount,
-                        data: adpcmChunk
-                    )
-                    self.sendEncryptedUdp(channel: .audio, plaintext: pkt.encode())
-                }
+                guard let self, self.authenticated, !self.userRequestedDisconnect else { return }
+                self.activeMicRequest = request
+                self.desiredMicEnabled = true
+                self.audioPlayer.setMicUplinkEnabled(true, onEvent: { [weak self] event in
+                    self?.netQueue.async { [weak self] in
+                        guard let self, self.activeMicRequest == request else { return }
+                        self.handleMicrophoneCaptureEvent(event, request: request)
+                    }
+                }, onChunk: { [weak self] chunk, count, rms in
+                    self?.netQueue.async { [weak self] in
+                        guard let self, self.activeMicRequest == request else { return }
+                        self.sendMicrophoneSample(chunk, count: count, rms: rms, request: request)
+                    }
+                })
             }
         }
 
+        let permissionError = "麦克风权限未开启，请前往「设置 → 叠境 → 麦克风」开启"
         switch AVAudioSession.sharedInstance().recordPermission {
         case .granted:
             startCapture()
         case .undetermined:
+            microphoneStatus = .waitingForPermission
             AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
                 DispatchQueue.main.async {
-                    guard let self = self, self.micPermissionRequest == request else { return }
+                    guard let self, self.micPermissionRequest == request else { return }
                     if granted {
                         startCapture()
                     } else {
-                        self.micPermissionDenied = true
-                        self.micUplinkEnabled = false
-                        self.latestHostNotice = "未获得麦克风权限，请前往系统「设置 → 叠境 → 麦克风」开启"
+                        self.microphoneStatus = .failed(permissionError)
                     }
                 }
             }
         case .denied:
-            DispatchQueue.main.async {
-                self.micPermissionDenied = true
-                self.micUplinkEnabled = false
-                self.latestHostNotice = "未获得麦克风权限，请前往系统「设置 → 叠境 → 麦克风」开启"
-            }
+            microphoneStatus = .failed(permissionError)
         @unknown default:
-            break
+            microphoneStatus = .failed(permissionError)
         }
     }
+
+    private func handleMicrophoneCaptureEvent(_ event: MicrophoneCaptureEvent, request: UInt64) {
+        switch event {
+        case .starting:
+            stopMicrophoneGeneration()
+            micGeneration += 1
+            micProgress = MicrophoneProgress(generation: micGeneration, supportsReceipt: supportsMicReceipt, now: CACurrentMediaTime())
+            publishMicrophone(.startingCapture, request: request)
+        case .interrupted:
+            stopMicrophoneGeneration()
+            publishMicrophone(.paused("系统暂停了麦克风，正在等待音频恢复"), request: request)
+        case .failed(let reason):
+            failMicrophone(reason)
+        }
+    }
+
+    private func sendMicrophoneSample(_ chunk: Data, count: UInt16, rms: Float, request: UInt64) {
+        guard authenticated, !userRequestedDisconnect, var progress = micProgress else { return }
+        let now = CACurrentMediaTime()
+        if let status = progress.sample(at: now) {
+            publishMicrophone(status, request: request)
+        }
+        micProgress = progress
+        let packet = AudioPacket(
+            frameId: micFrameId,
+            timestampUs: Self.nowUs(),
+            codec: .imaAdpcm,
+            channels: 2,
+            sampleRate: 48_000,
+            sampleCount: count,
+            data: chunk
+        )
+        micFrameId &+= 1
+        if progress.supportsReceipt {
+            var frame = Data()
+            frame.appendLE(progress.generation)
+            frame.append(packet.encode())
+            sendEncryptedUdp(channel: .microphone, plaintext: frame)
+        } else {
+            sendEncryptedUdp(channel: .audio, plaintext: packet.encode())
+        }
+        if now - lastMicLevelPublish >= 0.05 {
+            lastMicLevelPublish = now
+            DispatchQueue.main.async {
+                guard self.micPermissionRequest == request, self.microphoneStatus.showsLocalLevel else { return }
+                self.micInputLevel = rms
+            }
+        }
+    }
+
+    private func stopMicrophoneGeneration() {
+        let progress = micProgress
+        micProgress = nil
+        guard authenticated, !userRequestedDisconnect, let progress, progress.supportsReceipt else { return }
+        sendControlMessage(.micUplinkStop, body: MicUplinkStop(generation: progress.generation))
+        flushControlArq(now: CFAbsoluteTimeGetCurrent())
+    }
+
+    private func stopMicrophone() {
+        stopMicrophoneGeneration()
+        guard activeMicRequest != nil else { return }
+        activeMicRequest = nil
+        desiredMicEnabled = false
+        audioPlayer.setMicUplinkEnabled(false)
+    }
+
+    private func failMicrophone(_ reason: String) {
+        guard let request = activeMicRequest else { return }
+        stopMicrophone()
+        publishMicrophone(.failed(reason), request: request)
+    }
+
+    private func publishMicrophone(_ status: MicrophoneStatus, request: UInt64) {
+        DispatchQueue.main.async {
+            guard self.micPermissionRequest == request else { return }
+            self.microphoneStatus = status
+            if !status.showsLocalLevel { self.micInputLevel = 0 }
+        }
+    }
+
 
     func lockRemotePC() {
         sendPowerAction("lock")
@@ -2231,12 +2412,19 @@ final class LumaStreamSession: ObservableObject {
 
     func openRemoteTerminal(termId: UInt32 = 1, cols: UInt16, rows: UInt16) {
         netQueue.async { [weak self] in
-            guard let self = self, self.authenticated else { return }
-            guard self.openTerminalId != termId else { return }
+            guard let self, self.authenticated, !self.userRequestedDisconnect else { return }
+            if let current = self.remoteTerminal, current.status.acceptsOutput {
+                guard current.id != termId else { return }
+                self.sendTerminalClose(current.id)
+            }
             let req = TerminalOpenMsg(termId: termId, cols: cols, rows: rows, shell: "powershell")
             if let p = try? encodeControlPayload(.terminalOpen, body: req) {
-                self.openTerminalId = termId
-                DispatchQueue.main.async { self.terminalOutput = "" }
+                self.remoteTerminal = RemoteTerminalProgress(id: termId, supportsStatus: self.supportsTerminalStatus, startedAt: CACurrentMediaTime())
+                DispatchQueue.main.async {
+                    self.terminalOutput = ""
+                    self.terminalStatus = .opening
+                    self.terminalNotice = nil
+                }
                 self.arqTerminal.queueMessage(p)
                 self.flushArqOnNetQueue()
             }
@@ -2245,8 +2433,12 @@ final class LumaStreamSession: ObservableObject {
 
     func sendTerminalInput(termId: UInt32 = 1, text: String) {
         netQueue.async { [weak self] in
-            guard let self = self, self.authenticated else { return }
-            guard self.openTerminalId == termId else { return }
+            guard let self, self.authenticated, !self.userRequestedDisconnect,
+                  let terminal = self.remoteTerminal, terminal.id == termId, terminal.status.acceptsInput else { return }
+            guard text.utf8.count <= 64 * 1024 else {
+                DispatchQueue.main.async { self.terminalNotice = "单次终端输入过长，请分段执行" }
+                return
+            }
             let msg = TerminalDataMsg(termId: termId, dataB64: Data(text.utf8).base64EncodedString())
             if let p = try? encodeControlPayload(.terminalData, body: msg) {
                 self.arqTerminal.queueMessage(p)
@@ -2257,20 +2449,38 @@ final class LumaStreamSession: ObservableObject {
 
     func closeRemoteTerminal(termId: UInt32 = 1) {
         netQueue.async { [weak self] in
-            guard let self = self, self.authenticated else { return }
-            guard self.openTerminalId == termId else { return }
-            self.openTerminalId = nil
-            if let p = try? encodeControlPayload(.terminalClose, body: ["term_id": termId]) {
-                self.arqTerminal.queueMessage(p)
-                self.flushArqOnNetQueue()
+            guard let self, let current = self.remoteTerminal, current.id == termId else { return }
+            self.remoteTerminal = nil
+            if current.status.acceptsOutput && self.authenticated && !self.userRequestedDisconnect {
+                self.sendTerminalClose(termId)
             }
+            DispatchQueue.main.async {
+                self.terminalStatus = .idle
+                self.terminalNotice = nil
+            }
+        }
+    }
+
+    private func expireRemoteTerminalIfNeeded(now: TimeInterval) {
+        guard let status = remoteTerminal?.expire(at: now), let terminal = remoteTerminal else { return }
+        sendTerminalClose(terminal.id)
+        DispatchQueue.main.async {
+            self.terminalStatus = status
+            self.terminalNotice = nil
+        }
+    }
+
+    private func sendTerminalClose(_ termId: UInt32) {
+        if let p = try? encodeControlPayload(.terminalClose, body: ["term_id": termId]) {
+            arqTerminal.queueMessage(p)
+            flushArqOnNetQueue()
         }
     }
 
     func resizeRemoteTerminal(termId: UInt32 = 1, cols: UInt16, rows: UInt16) {
         netQueue.async { [weak self] in
-            guard let self = self, self.authenticated else { return }
-            guard self.openTerminalId == termId else { return }
+            guard let self, self.authenticated, !self.userRequestedDisconnect,
+                  let terminal = self.remoteTerminal, terminal.id == termId, terminal.status.acceptsOutput else { return }
             let msg = TerminalResizeMsg(termId: termId, cols: cols, rows: rows)
             if let p = try? encodeControlPayload(.terminalResize, body: msg) {
                 self.arqTerminal.queueMessage(p)
@@ -2307,20 +2517,18 @@ final class LumaStreamSession: ObservableObject {
         return cur
     }
 
-    private func sendEncryptedUdp(channel: UdpChannel, plaintext: Data, completion: (() -> Void)? = nil) {
+    private func sendEncryptedUdp(channel: UdpChannel, plaintext: Data) {
+        if let closeAttempt {
+            let allowed: UdpChannel = closeAttempt.supportsConfirmation ? .sessionClose : .reliableControl
+            guard channel == allowed else { return }
+        }
         guard let cipher = cipher else { return }
         let seq = nextSeq(for: channel)
         if let pkt = try? cipher.sealUdpPacket(sessionId: sessionId, channel: channel, seq: seq, plaintext: plaintext) {
             if let tc = turnConn {
-                tc.send(payload: pkt, completion: completion)
+                tc.send(payload: pkt)
             } else if let udp = udpConn {
-                if let completion = completion {
-                    udp.send(content: pkt, completion: .contentProcessed { error in
-                        if error == nil { completion() }
-                    })
-                } else {
-                    udp.send(content: pkt, completion: .idempotent)
-                }
+                udp.send(content: pkt, completion: .idempotent)
             }
         }
     }
@@ -2331,18 +2539,20 @@ final class LumaStreamSession: ObservableObject {
     }
 
     private func flushArqOnNetQueue() {
-        guard cipher != nil, (udpConn != nil || turnConn != nil) else { return }
+        guard closeAttempt == nil, cipher != nil, (udpConn != nil || turnConn != nil) else { return }
         pumpUpload()
         let now = CFAbsoluteTimeGetCurrent()
-        for pkt in arqControl.pollTransmit(now: now) {
-            let finish = pkt.payload.first == ControlMsgType.disconnect.rawValue
-                && (pkt.arqFlags & ArqFlags.msgStart) != 0 ? disconnectCompletion : nil
-            sendEncryptedUdp(channel: .reliableControl, plaintext: pkt.encode(), completion: finish)
-        }
+        flushControlArq(now: now)
         for pkt in arqTerminal.pollTransmit(now: now) {
             sendEncryptedUdp(channel: .reliableControl, plaintext: pkt.encode())
         }
         for pkt in arqFile.pollTransmit(now: now) {
+            sendEncryptedUdp(channel: .reliableControl, plaintext: pkt.encode())
+        }
+    }
+
+    private func flushControlArq(now: CFAbsoluteTime) {
+        for pkt in arqControl.pollTransmit(now: now) {
             sendEncryptedUdp(channel: .reliableControl, plaintext: pkt.encode())
         }
     }

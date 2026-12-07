@@ -56,6 +56,7 @@ struct SavedHost: Identifiable, Codable, Equatable {
     var lastPin: String?
     /// TOFU-pinned Ed25519 host identity public key (base64, 32 bytes raw) to prevent MITM attacks
     var pinnedIdentityPubB64: String?
+    var pinnedIdentityFingerprint: String? = nil
     var gpuName: String
     var resolutionText: String?
     var thumbnailJpegB64: String?
@@ -193,6 +194,7 @@ final class AppState: ObservableObject {
             if merged.cachedQuickApps == nil { merged.cachedQuickApps = savedHosts[idx].cachedQuickApps }
             if merged.authToken == nil { merged.authToken = savedHosts[idx].authToken }
             if merged.pinnedIdentityPubB64 == nil { merged.pinnedIdentityPubB64 = savedHosts[idx].pinnedIdentityPubB64 }
+            if merged.pinnedIdentityFingerprint == nil { merged.pinnedIdentityFingerprint = savedHosts[idx].pinnedIdentityFingerprint }
             if merged.macAddress == nil { merged.macAddress = savedHosts[idx].macAddress }
             if merged.candidateIps == nil || merged.candidateIps?.isEmpty == true {
                 merged.candidateIps = savedHosts[idx].candidateIps
