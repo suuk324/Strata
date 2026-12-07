@@ -25,7 +25,7 @@ windows = { version = "0.58", features = [
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
 ] }
-lumadesk-proto = { path = "../lumadesk-proto" }
+lumadesk-proto = { path = "../lumadesk-proto", features = ["controller-wan"] }
 lumadesk-capture = { path = "../lumadesk-capture" }
 lumadesk-encode = { path = "../lumadesk-encode" }
 lumadesk-audio = { path = "../lumadesk-audio" }

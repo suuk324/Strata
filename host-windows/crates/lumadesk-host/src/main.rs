@@ -21,7 +21,7 @@ use qrcode::render::svg;
 use qrcode::QrCode;
 use tracing::{error, info, warn};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
@@ -42,19 +42,30 @@ impl SingleInstanceGuard {
     /// Ensures only one Strata Host GUI process runs per user session.
     /// If already running, brings the existing window to the foreground and returns `None`.
     fn acquire() -> Option<Self> {
+        Self::acquire_named(w!("Global\\Strata_SingleInstance_V2"), w!("Strata 叠境")).ok().flatten()
+    }
+
+    fn acquire_named(mutex: PCWSTR, window_title: PCWSTR) -> windows::core::Result<Option<Self>> {
         unsafe {
-            let handle = CreateMutexW(None, false, w!("Global\\Strata_SingleInstance_V2")).ok()?;
+            let handle = CreateMutexW(None, false, mutex)?;
             if GetLastError() == ERROR_ALREADY_EXISTS {
-                if let Ok(hwnd) = FindWindowW(None, w!("Strata 叠境")) {
+                let _ = CloseHandle(handle);
+                if let Ok(hwnd) = FindWindowW(None, window_title) {
                     if !hwnd.0.is_null() {
                         let _ = ShowWindow(hwnd, SW_RESTORE);
                         let _ = SetForegroundWindow(hwnd);
                     }
                 }
-                return None;
+                return Ok(None);
             }
-            Some(Self { _handle: handle })
+            Ok(Some(Self { _handle: handle }))
         }
+    }
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        unsafe { let _ = CloseHandle(self._handle); }
     }
 }
 
@@ -1041,7 +1052,16 @@ fn webview_data_dir(subdir: &str) -> PathBuf {
     dir
 }
 
+mod controller;
+
 fn main() {
+    if std::env::args_os().any(|arg| arg == "--controller") {
+        if let Err(error) = controller::run() {
+            show_error_dialog(&format!("无法启动 Strata 主控：{error:#}"));
+            std::process::exit(1);
+        }
+        return;
+    }
     let headless = std::env::args().any(|a| a == "--headless");
     if let Err(e) = run_app(headless) {
         error!("Strata Host fatal startup error: {e:#}");
@@ -1328,6 +1348,13 @@ fn run_app(headless: bool) -> Result<()> {
                     "maximize" => main_window.set_maximized(!main_window.is_maximized()),
                     "show_main" => {
                         set_host_visible(true);
+                    }
+                    "open_controller" => {
+                        if let Err(error) = std::env::current_exe().and_then(|exe| {
+                            std::process::Command::new(exe).arg("--controller").spawn()
+                        }) {
+                            show_error_dialog(&format!("无法启动 Strata 主控：{error}"));
+                        }
                     }
                     "close" => {
                         if has_tray && srv_ev.store.state().settings.minimize_to_tray {
