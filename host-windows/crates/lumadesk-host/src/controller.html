@@ -315,6 +315,24 @@
     background: var(--brand-soft); border-color: transparent; color: var(--brand);
   }
   .text-input button:hover:not(:disabled) { background: var(--brand); color: #fff; }
+  body.remote-fullscreen { grid-template-rows: minmax(0, 1fr); }
+  body.remote-fullscreen main { grid-template-columns: minmax(0, 1fr); }
+  body.remote-fullscreen aside,
+  body.remote-fullscreen .status,
+  body.remote-fullscreen .text-input { display: none; }
+  body.remote-fullscreen #workspace { grid-template-rows: minmax(0, 1fr); }
+  body.remote-fullscreen header {
+    position: fixed; inset: 0 0 auto; height: 56px;
+    transform: translateY(-100%);
+    visibility: hidden;
+    transition: transform 160ms ease, visibility 160ms;
+  }
+  body.remote-fullscreen.toolbar-visible header,
+  body.remote-fullscreen header:focus-within {
+    transform: translateY(0);
+    visibility: visible;
+  }
+  @media (prefers-reduced-motion: reduce) { body.remote-fullscreen header { transition: none; } }
 </style>
 </head>
 <body>
@@ -335,6 +353,11 @@
     <button id="mark" hidden>本地标注</button>
     <button id="clear-mark" hidden>清除标注</button>
     <button id="theme-toggle" class="icon-btn" type="button" title="切换浅色/深色主题" aria-label="切换浅色或深色主题">◐</button>
+    <button id="audio-toggle" hidden>播放声音</button>
+    <select id="display-switch" aria-label="选择远程显示器" hidden></select>
+    <button id="clip-send" hidden>发送剪贴板</button>
+    <button id="clip-receive" hidden>复制电脑剪贴板</button>
+    <button id="fullscreen-toggle" hidden>全屏</button>
     <button id="disconnect" class="danger-soft" disabled>断开</button>
   </div>
 </header>
@@ -412,6 +435,12 @@ let pointerFrame = 0;
 let pointer = null;
 let transportWarned = false;
 let marking = false;
+let remoteFullscreen = false;
+let toolbarTimer = 0;
+let audioContext, audioGain, nextAudioTime = 0;
+let audioEnabled = false;
+let audioLoopRunning = false;
+let displaySource = "";
 
 function send(action, body = {}) {
   window.ipc?.postMessage(JSON.stringify({action, ...body}));
@@ -429,6 +458,21 @@ function updateControls() {
   for (const id of ["connect","address","fingerprint","pin","quality","relay"]) byId(id).disabled = busy;
   for (const button of byId("devices").querySelectorAll("button")) button.disabled = busy;
   byId("disconnect").disabled = !busy || state.phase === "closing";
+  byId("fullscreen-toggle").hidden = !remoteFullscreen && state.phase !== "streaming";
+  byId("audio-toggle").hidden = !state.audio || state.phase !== "streaming";
+  byId("clip-send").hidden = !inputEnabled() || !navigator.clipboard;
+  byId("clip-receive").hidden = !state.clipboard_available || state.phase !== "streaming" || !navigator.clipboard;
+  const displays = state.displays || [];
+  const signature = JSON.stringify([state.host, displays]);
+  const selector = byId("display-switch");
+  if (signature !== displaySource) {
+    displaySource = signature;
+    selector.replaceChildren(...displays.map(display => new Option(display.name, display.index)));
+    selector.value = String((displays.find(display => display.primary) || displays[0])?.index ?? "");
+  }
+  selector.hidden = displays.length < 2 || !busy;
+  selector.disabled = state.phase !== "streaming";
+  if (remoteFullscreen && !busy) send("fullscreen", { enabled: false });
   byId("text").disabled = byId("send").disabled = !inputEnabled();
   byId("mark").hidden = byId("clear-mark").hidden = state.phase !== "streaming" || state.input || !displayed;
   if (byId("mark").hidden && marking) setMarking(false);
@@ -508,6 +552,127 @@ async function refreshStatus() {
     updateControls();
   } finally {
     setTimeout(refreshStatus, 150);
+  }
+}
+
+function revealToolbar() {
+  document.body.classList.add("toolbar-visible");
+  clearTimeout(toolbarTimer);
+  toolbarTimer = setTimeout(() => {
+    document.body.classList.remove("toolbar-visible");
+    if (remoteFullscreen && document.querySelector("header").contains(document.activeElement)) {
+      canvas.focus();
+    }
+  }, 3500);
+}
+
+window.setRemoteFullscreen = enabled => {
+  remoteFullscreen = enabled;
+  document.body.classList.toggle("remote-fullscreen", enabled);
+  byId("fullscreen-toggle").textContent = enabled ? "退出全屏" : "全屏";
+  if (enabled) revealToolbar();
+  else document.body.classList.remove("toolbar-visible");
+  if (displayed) canvas.focus();
+  updateControls();
+};
+byId("fullscreen-toggle").onclick = () => send("fullscreen", { enabled: !remoteFullscreen });
+window.addEventListener("keydown", event => {
+  if (event.code !== "F11" || (!remoteFullscreen && state.phase !== "streaming")) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  if (!event.repeat) send("fullscreen", { enabled: !remoteFullscreen });
+}, true);
+window.addEventListener("pointermove", event => {
+  if (remoteFullscreen && event.clientY < 56) revealToolbar();
+});
+
+byId("display-switch").onchange = event => {
+  releaseHeld();
+  send("select_display", { generation: state.generation, index: Number(event.target.value) });
+};
+
+async function exchangeClipboard(pull) {
+  const button = byId(pull ? "clip-receive" : "clip-send");
+  const previous = button.textContent;
+  const generation = state.generation;
+  try {
+    if (pull) {
+      // Pass a promised blob so Chromium can associate the write with the click.
+      const contents = fetch("/clipboard?generation=" + generation, {cache:"no-store"})
+        .then(response => response.json()).then(text => {
+          if (!text || state.generation !== generation) throw new Error("clipboard no longer available");
+          return new Blob([text], {type:"text/plain"});
+        });
+      await navigator.clipboard.write([new ClipboardItem({"text/plain": contents})]);
+      button.textContent = "已复制";
+    } else {
+      const text = await navigator.clipboard.readText();
+      const body = {action:"send_clipboard", generation, text};
+      if (!text || new TextEncoder().encode(text).length > 4096 ||
+          new TextEncoder().encode(JSON.stringify(body)).length > 8192 || state.generation !== generation) {
+        throw new Error("unsupported clipboard");
+      }
+      window.ipc?.postMessage(JSON.stringify(body));
+      button.textContent = "已提交";
+    }
+  } catch (_) {
+    button.textContent = "剪贴板操作失败";
+  }
+  setTimeout(() => { button.textContent = previous; }, 1500);
+}
+byId("clip-send").onclick = () => exchangeClipboard(false);
+byId("clip-receive").onclick = () => exchangeClipboard(true);
+
+byId("audio-toggle").onclick = async () => {
+  try {
+    if (!audioContext) {
+      audioContext = new AudioContext({ latencyHint: "interactive" });
+      audioGain = audioContext.createGain();
+      audioGain.connect(audioContext.destination);
+    }
+    audioEnabled = !audioEnabled;
+    await audioContext.resume();
+    audioGain.gain.value = audioEnabled ? 1 : 0;
+    byId("audio-toggle").textContent = audioEnabled ? "静音" : "播放声音";
+    if (audioEnabled && !audioLoopRunning) {
+      audioLoopRunning = true;
+      nextAudioTime = 0;
+      receiveAudio();
+    }
+  } catch (_) {
+    audioEnabled = false;
+    byId("audio-toggle").textContent = "重试播放声音";
+  }
+};
+
+async function receiveAudio() {
+  try {
+    if (!audioEnabled || !state.audio || state.phase !== "streaming") return;
+    const generation = state.generation;
+    const result = await fetch("/audio?generation=" + generation, {cache:"no-store"});
+    const buffer = await result.arrayBuffer();
+    if (!audioEnabled || generation !== state.generation || buffer.byteLength <= 8) return;
+    const input = new DataView(buffer);
+    if (Number(input.getBigUint64(0, true)) !== generation || (buffer.byteLength - 8) % 4 !== 0) return;
+    const count = (buffer.byteLength - 8) / 4;
+    const now = audioContext.currentTime;
+    if (nextAudioTime > now + 0.12) return;
+    const samples = audioContext.createBuffer(2, count, 48000);
+    for (let channel = 0; channel < 2; channel++) {
+      const output = samples.getChannelData(channel);
+      for (let i = 0; i < count; i++) output[i] = input.getInt16(8 + i * 4 + channel * 2, true) / 32768;
+    }
+    const source = audioContext.createBufferSource();
+    source.buffer = samples;
+    source.connect(audioGain);
+    nextAudioTime = Math.max(nextAudioTime, now + 0.015);
+    source.start(nextAudioTime);
+    nextAudioTime += samples.duration;
+  } catch (_) {
+    nextAudioTime = 0;
+  } finally {
+    if (audioEnabled) setTimeout(receiveAudio, 25);
+    else audioLoopRunning = false;
   }
 }
 

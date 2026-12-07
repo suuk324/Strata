@@ -1349,9 +1349,28 @@ fn run_app(headless: bool) -> Result<()> {
                     "show_main" => {
                         set_host_visible(true);
                     }
-                    "open_controller" => {
+                    "controller_devices" => {
+                        if let Ok(devices) = controller::saved_devices() {
+                            if let Ok(json) = serde_json::to_string(&devices) {
+                                let _ = main_webview.evaluate_script(&format!(
+                                    "window.showControllerDevices && window.showControllerDevices({json});"
+                                ));
+                            }
+                        }
+                    }
+                    other if other == "open_controller" || other.starts_with("open_controller:") => {
+                        let fingerprint = other.strip_prefix("open_controller:")
+                            .filter(|value| value.len() == 16 && value.bytes().all(|byte| byte.is_ascii_hexdigit()));
+                        if other != "open_controller" && fingerprint.is_none() {
+                            return;
+                        }
                         if let Err(error) = std::env::current_exe().and_then(|exe| {
-                            std::process::Command::new(exe).arg("--controller").spawn()
+                            let mut process = std::process::Command::new(exe);
+                            process.arg("--controller");
+                            if let Some(fingerprint) = fingerprint {
+                                process.arg(format!("--connect-fingerprint={fingerprint}"));
+                            }
+                            process.spawn()
                         }) {
                             show_error_dialog(&format!("无法启动 Strata 主控：{error}"));
                         }

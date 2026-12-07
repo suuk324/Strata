@@ -590,6 +590,10 @@
     <div class="content">
       <!-- ===== PAGE 1: 我的设备 ===== -->
       <section class="page active" id="page-devices">
+        <section id="controller-saved-card" hidden>
+          <div class="section-title">我的远控设备</div>
+          <div id="controller-saved-devices"></div>
+        </section>
         <div class="init-banner" id="netInitBanner">
           <div class="init-banner-text">
             <strong>外网连接配置：</strong><span id="netInitDesc">检测到防火墙或本机 IPv6 有待配置。完成后请从外部网络试连。</span>
@@ -1071,6 +1075,23 @@ let turnDraftRevision = 0;
 let savedTurnRevision = 0;
 let turnDisableQueued = false;
 const revokingDevices = new Set();
+
+window.showControllerDevices = function(devices) {
+  const section = document.getElementById("controller-saved-card");
+  const list = document.getElementById("controller-saved-devices");
+  list.replaceChildren();
+  for (const device of devices) {
+    if (!/^[0-9a-f]{16}$/i.test(device.fingerprint)) continue;
+    const button = document.createElement("button");
+    button.className = "btn";
+    button.style.margin = "0 8px 8px 0";
+    button.textContent = "连接 " + (device.name || device.address);
+    button.title = device.address;
+    button.onclick = () => hostIpc("open_controller:" + device.fingerprint);
+    list.append(button);
+  }
+  section.hidden = !list.childElementCount;
+};
 
 function hostIpc(cmd) {
   if (window.ipc && window.ipc.postMessage) {
@@ -2003,6 +2024,7 @@ function stopStatusPolling() {
 }
 
 window.__strataSetVisible = (visible) => {
+  if (visible) hostIpc("controller_devices");
   hostWindowVisible = !!visible;
   if (hostWindowVisible) {
     refreshAll(true);
@@ -2025,6 +2047,8 @@ document.addEventListener('visibilitychange', () => {
 refreshAll(true);
 refreshMicStatus(false);
 startStatusPolling();
+window.addEventListener("focus", () => hostIpc("controller_devices"));
+hostIpc("controller_devices");
 </script>
 </body>
 </html>
