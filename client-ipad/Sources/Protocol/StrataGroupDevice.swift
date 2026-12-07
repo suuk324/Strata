@@ -1,6 +1,6 @@
 import Foundation
 
-struct StrataGroupDevice: Decodable, Identifiable {
+struct StrataGroupDevice: Codable, Identifiable, Equatable {
     let deviceID: String
     let deviceCode: String
     let hostName: String

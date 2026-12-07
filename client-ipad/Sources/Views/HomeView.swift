@@ -482,41 +482,24 @@ struct HomeView: View {
                         .background(LumaTheme.warnAmber.opacity(0.14), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
                     }
 
-                    let group = appState.groupDevices.filter {
-                        searchText.isEmpty || $0.hostName.localizedCaseInsensitiveContains(searchText)
-                            || $0.gpuName.localizedCaseInsensitiveContains(searchText)
+                    let unified = unifiedDeviceEntries.filter { entry in
+                        searchText.isEmpty
+                            || entry.effective.name.localizedCaseInsensitiveContains(searchText)
+                            || entry.effective.gpuName.localizedCaseInsensitiveContains(searchText)
+                            || (entry.effective.deviceCode?.localizedCaseInsensitiveContains(searchText) ?? false)
                     }
-                    let groupIDs = Set(appState.groupDevices.map(\.id))
-                    let filteredSaved = appState.savedHosts.filter { h in
-                        !groupIDs.contains(h.id) && (searchText.isEmpty || h.name.localizedCaseInsensitiveContains(searchText)
-                            || h.gpuName.localizedCaseInsensitiveContains(searchText))
-                    }
-                    if !group.isEmpty {
-                        Text("叠境设备组").font(.subheadline.bold()).foregroundStyle(.secondary)
-                        ForEach(group) { device in
-                            let saved = appState.savedHosts.first { $0.id == device.id }
-                            let live = discovery.discoveredHosts.first { $0.id == device.id }
-                            StrataGroupDeviceCard(device: device, lanOnline: live != nil,
-                                                  canUseSavedRoute: saved != nil) {
-                                if device.online && device.allowDirect {
-                                    appState.launchGroupDevice(device)
-                                } else if let saved {
-                                    appState.launchHost(mergeLiveHost(saved: saved, live: live))
-                                }
-                            }
-                        }
-                    }
+                    let knownIDs = Set(unifiedDeviceEntries.map(\.id))
                     let discoveredUnpaired = discovery.discoveredHosts.filter { d in
-                        !groupIDs.contains(d.id) && !appState.savedHosts.contains(where: { $0.id == d.id })
+                        !knownIDs.contains(d.id)
                             && (searchText.isEmpty || d.name.localizedCaseInsensitiveContains(searchText))
                     }
 
-                    if filteredSaved.isEmpty && discoveredUnpaired.isEmpty {
-                        if group.isEmpty { emptyDeviceHero }
+                    if unified.isEmpty && discoveredUnpaired.isEmpty {
+                        emptyDeviceHero
                     } else {
-                        if !filteredSaved.isEmpty {
+                        if !unified.isEmpty {
                             HStack {
-                                Text("已绑定电脑 (\(filteredSaved.count))")
+                                Text("我的设备 (\(unified.count))")
                                     .font(.subheadline.bold())
                                     .foregroundStyle(.secondary)
                                 Spacer()
@@ -527,44 +510,50 @@ struct HomeView: View {
                                 : [GridItem(.adaptive(minimum: 340), spacing: 14)]
 
                             LazyVGrid(columns: cols, spacing: 12) {
-                                ForEach(filteredSaved) { saved in
-                                    let liveLan = discovery.discoveredHosts.first(where: { $0.id == saved.id })
-                                    let merged = mergeLiveHost(saved: saved, live: liveLan)
+                                ForEach(unified) { entry in
+                                    let merged = entry.effective
+                                    let subtitle = [merged.gpuName, merged.resolutionText ?? "高清桌面"]
+                                        .filter { !$0.isEmpty }
+                                        .joined(separator: " · ")
                                     DeviceCardView(
                                         title: merged.name,
-                                        subtitle: "\(merged.gpuName) · \(merged.resolutionText ?? "高清桌面")",
+                                        subtitle: subtitle,
                                         deviceCode: merged.deviceCode,
-                                        isLanOnline: liveLan != nil,
-                                        wanHeartbeat: WanHeartbeatTarget(host: saved).flatMap { wanHeartbeats[$0] },
+                                        isLanOnline: entry.liveLan != nil,
+                                        isGroupOnline: entry.group?.online == true,
+                                        wanHeartbeat: entry.saved.flatMap(WanHeartbeatTarget.init(host:)).flatMap { wanHeartbeats[$0] },
                                         hasMac: !(merged.macAddress ?? "").isEmpty,
                                         thumbnailB64: merged.thumbnailJpegB64,
                                         onConnect: {
-                                            appState.upsertHost(merged)
-                                            appState.launchHost(merged, panel: .desktop)
+                                            launchResolvedEntry(entry, panel: .desktop)
                                         },
                                         onOpenDetail: {
-                                            deviceNavPath.append(saved.id)
+                                            deviceNavPath.append(entry.id)
                                         },
                                         onFiles: {
-                                            appState.upsertHost(merged)
-                                            appState.launchHost(merged, panel: .files)
+                                            launchResolvedEntry(entry, panel: .files)
                                         },
                                         onTerminal: {
-                                            appState.upsertHost(merged)
-                                            appState.launchHost(merged, panel: .terminal)
+                                            launchResolvedEntry(entry, panel: .terminal)
                                         },
                                         onWakeOnLan: { triggerWakeOnLan(for: merged) },
-                                        onRename: {
-                                            renameText = saved.name
-                                            renameTarget = saved
+                                        onRename: entry.saved.map { saved in
+                                            {
+                                                renameText = saved.name
+                                                renameTarget = saved
+                                            }
                                         },
-                                        onEditMac: {
-                                            macText = saved.macAddress ?? ""
-                                            macTarget = saved
+                                        onEditMac: entry.saved.map { saved in
+                                            {
+                                                macText = saved.macAddress ?? ""
+                                                macTarget = saved
+                                            }
                                         },
-                                        onDelete: {
-                                            appState.removeHost(id: saved.id)
-                                            showToast("已移除「\(saved.name)」")
+                                        onDelete: entry.saved.map { saved in
+                                            {
+                                                appState.removeHost(id: saved.id)
+                                                showToast("已移除「\(saved.name)」")
+                                            }
                                         }
                                     )
                                 }
@@ -639,41 +628,39 @@ struct HomeView: View {
                 }
             }
             .navigationDestination(for: String.self) { hostId in
-                if let saved = appState.savedHosts.first(where: { $0.id == hostId }) {
-                    let liveLan = discovery.discoveredHosts.first(where: { $0.id == saved.id })
-                    let effective = mergeLiveHost(saved: saved, live: liveLan)
+                if let entry = resolvedDeviceEntry(for: hostId) {
                     DeviceDetailView(
-                        host: effective,
-                        isLanOnline: liveLan != nil,
+                        host: entry.effective,
+                        isLanOnline: entry.liveLan != nil,
+                        isGroupOnline: entry.group?.online == true,
                         onEnterDesktop: {
-                            appState.upsertHost(effective)
-                            appState.launchHost(effective, panel: .desktop)
+                            launchResolvedEntry(entry, panel: .desktop)
                         },
                         onViewOnly: {
-                            appState.upsertHost(effective)
-                            appState.launchHost(effective, panel: .viewOnly)
+                            launchResolvedEntry(entry, panel: .viewOnly)
                         },
                         onFiles: {
-                            appState.upsertHost(effective)
-                            appState.launchHost(effective, panel: .files)
+                            launchResolvedEntry(entry, panel: .files)
                         },
                         onTerminal: {
-                            appState.upsertHost(effective)
-                            appState.launchHost(effective, panel: .terminal)
+                            launchResolvedEntry(entry, panel: .terminal)
                         },
                         onLaunchApp: { app in
-                            appState.upsertHost(effective)
-                            appState.launchHost(effective, panel: .launchApp(app))
+                            launchResolvedEntry(entry, panel: .launchApp(app))
                         },
-                        onWakeOnLan: { triggerWakeOnLan(for: effective) },
-                        onRename: {
-                            renameText = saved.name
-                            renameTarget = saved
+                        onWakeOnLan: { triggerWakeOnLan(for: entry.effective) },
+                        onRename: entry.saved.map { saved in
+                            {
+                                renameText = saved.name
+                                renameTarget = saved
+                            }
                         },
-                        onDelete: {
-                            deviceNavPath.removeAll()
-                            appState.removeHost(id: saved.id)
-                            showToast("已移除「\(saved.name)」")
+                        onDelete: entry.saved.map { saved in
+                            {
+                                deviceNavPath.removeAll()
+                                appState.removeHost(id: saved.id)
+                                showToast("已移除「\(saved.name)」")
+                            }
                         }
                     )
                 }
@@ -725,6 +712,91 @@ struct HomeView: View {
         .padding(.horizontal, 20)
         .background(LumaTheme.card(scheme), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(LumaTheme.border(scheme)))
+    }
+
+    private struct ResolvedDeviceEntry: Identifiable {
+        let id: String
+        let effective: SavedHost
+        let saved: SavedHost?
+        let group: StrataGroupDevice?
+        let liveLan: DiscoveredHost?
+    }
+
+    private var unifiedDeviceEntries: [ResolvedDeviceEntry] {
+        var entries: [ResolvedDeviceEntry] = []
+        var seen = Set<String>()
+        for saved in appState.savedHosts {
+            seen.insert(saved.id)
+            if let entry = buildResolvedEntry(saved: saved,
+                                              group: appState.groupDevices.first(where: { $0.id == saved.id }),
+                                              liveLan: discovery.discoveredHosts.first(where: { $0.id == saved.id })) {
+                entries.append(entry)
+            }
+        }
+        for group in appState.groupDevices where !seen.contains(group.id) {
+            seen.insert(group.id)
+            if let entry = buildResolvedEntry(saved: nil,
+                                              group: group,
+                                              liveLan: discovery.discoveredHosts.first(where: { $0.id == group.id })) {
+                entries.append(entry)
+            }
+        }
+        return entries
+    }
+
+    private func resolvedDeviceEntry(for id: String) -> ResolvedDeviceEntry? {
+        buildResolvedEntry(
+            saved: appState.savedHosts.first(where: { $0.id == id }),
+            group: appState.groupDevices.first(where: { $0.id == id }),
+            liveLan: discovery.discoveredHosts.first(where: { $0.id == id })
+        )
+    }
+
+    private func buildResolvedEntry(saved: SavedHost?, group: StrataGroupDevice?, liveLan: DiscoveredHost?) -> ResolvedDeviceEntry? {
+        if let saved {
+            var merged = mergeLiveHost(saved: saved, live: liveLan)
+            if let group {
+                if merged.deviceCode == nil, !group.deviceCode.isEmpty { merged.deviceCode = group.deviceCode }
+                if merged.macAddress == nil { merged.macAddress = group.macAddress }
+                if merged.pinnedIdentityPubB64 == nil { merged.pinnedIdentityPubB64 = group.identityPublicKey }
+                if merged.resolutionText == nil, !group.resolution.isEmpty { merged.resolutionText = group.resolution }
+                if group.online && group.allowDirect { merged.groupDeviceId = group.id }
+            }
+            return ResolvedDeviceEntry(id: saved.id, effective: merged, saved: saved, group: group, liveLan: liveLan)
+        }
+        guard let group else { return nil }
+        let synthesized = SavedHost(
+            id: group.id,
+            deviceCode: group.deviceCode.isEmpty ? nil : group.deviceCode,
+            name: group.hostName,
+            hostIp: liveLan?.ip ?? "",
+            candidateIps: liveLan?.candidateIps,
+            macAddress: liveLan?.macAddress ?? group.macAddress,
+            mediaPort: liveLan?.mediaPort ?? 47990,
+            pinnedIdentityPubB64: group.identityPublicKey,
+            gpuName: liveLan?.gpuName ?? (group.gpuName.isEmpty ? "Windows PC" : group.gpuName),
+            resolutionText: liveLan?.resolution ?? (group.resolution.isEmpty ? nil : group.resolution),
+            thumbnailJpegB64: nil,
+            groupDeviceId: (group.online && group.allowDirect) ? group.id : nil
+        )
+        return ResolvedDeviceEntry(id: group.id, effective: synthesized, saved: nil, group: group, liveLan: liveLan)
+    }
+
+    private func launchResolvedEntry(_ entry: ResolvedDeviceEntry, panel: LaunchPanel) {
+        if entry.saved != nil {
+            appState.upsertHost(entry.effective)
+            appState.launchHost(entry.effective, panel: panel)
+            return
+        }
+        if entry.effective.groupDeviceId != nil {
+            appState.upsertHost(entry.effective)
+            appState.launchHost(entry.effective, panel: panel)
+        } else if let live = entry.liveLan {
+            pendingDiscoveredHost = live
+            pendingLaunchPanel = panel
+        } else {
+            showToast("该设备未开启同组直连或暂不在线")
+        }
     }
 
     private func mergeLiveHost(saved: SavedHost, live: DiscoveredHost?) -> SavedHost {
@@ -1100,6 +1172,11 @@ struct HomeView: View {
             appState.launchHost(savedMatch, panel: .desktop)
             return
         }
+        if let groupMatch = appState.groupDevices.first(where: { $0.deviceCode == code }),
+           let entry = resolvedDeviceEntry(for: groupMatch.id) {
+            launchResolvedEntry(entry, panel: .desktop)
+            return
+        }
         showToast("首次连接异地新电脑请先扫一次二维码以安全交换身份密钥")
     }
 
@@ -1355,14 +1432,15 @@ private struct OnboardingWelcomeSheet: View {
 private struct DeviceDetailView: View {
     let host: SavedHost
     let isLanOnline: Bool
+    let isGroupOnline: Bool
     let onEnterDesktop: () -> Void
     let onViewOnly: () -> Void
     let onFiles: () -> Void
     let onTerminal: () -> Void
     let onLaunchApp: (QuickAppInfo) -> Void
     let onWakeOnLan: () -> Void
-    let onRename: () -> Void
-    let onDelete: () -> Void
+    let onRename: (() -> Void)?
+    let onDelete: (() -> Void)?
 
     @Environment(\.colorScheme) private var scheme
 
@@ -1386,9 +1464,9 @@ private struct DeviceDetailView: View {
                         HStack {
                             HStack(spacing: 6) {
                                 Circle()
-                                    .fill(isLanOnline ? LumaTheme.onlineGreen : Color.white.opacity(0.5))
+                                    .fill((isLanOnline || isGroupOnline) ? LumaTheme.onlineGreen : Color.white.opacity(0.5))
                                     .frame(width: 7, height: 7)
-                                Text(isLanOnline ? "局域网高速直连" : "已绑定设备")
+                                Text(isLanOnline ? "局域网高速直连" : isGroupOnline ? "设备组在线直连" : "已绑定设备")
                                     .font(.caption.bold())
                                     .foregroundStyle(.white)
                             }
@@ -1448,9 +1526,13 @@ private struct DeviceDetailView: View {
 
                     Menu {
                         Button("远程开机 (WOL)", systemImage: "power.circle", action: onWakeOnLan)
-                        Button("修改备注名称", systemImage: "pencil", action: onRename)
-                        Divider()
-                        Button("解绑此设备", systemImage: "trash", role: .destructive, action: onDelete)
+                        if let onRename = onRename {
+                            Button("修改备注名称", systemImage: "pencil", action: onRename)
+                        }
+                        if let onDelete = onDelete {
+                            Divider()
+                            Button("解绑此设备", systemImage: "trash", role: .destructive, action: onDelete)
+                        }
                     } label: {
                         VStack(spacing: 6) {
                             Image(systemName: "ellipsis.circle.fill")

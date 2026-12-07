@@ -10,6 +10,7 @@ struct DeviceCardView: View {
     let subtitle: String
     let deviceCode: String?
     let isLanOnline: Bool
+    var isGroupOnline: Bool = false
     let wanHeartbeat: Date?
     let hasMac: Bool
     let thumbnailB64: String?
@@ -25,10 +26,10 @@ struct DeviceCardView: View {
     @Environment(\.colorScheme) private var scheme
     @State private var isWanOnline = false
 
-    private var isOnline: Bool { isLanOnline || isWanOnline }
+    private var isOnline: Bool { isLanOnline || isGroupOnline || isWanOnline }
     private var statusText: String {
         if isLanOnline { return "局域网在线" }
-        return isWanOnline ? "外网在线" : "离线"
+        return (isGroupOnline || isWanOnline) ? "在线" : "离线"
     }
 
     var body: some View {
@@ -206,35 +207,5 @@ struct DeviceCardView: View {
                     .foregroundStyle(.white.opacity(0.36))
             }
         }
-    }
-}
-
-struct StrataGroupDeviceCard: View {
-    let device: StrataGroupDevice
-    let lanOnline: Bool
-    let canUseSavedRoute: Bool
-    let connect: () -> Void
-
-    var body: some View {
-        Button(action: connect) {
-            HStack(spacing: 12) {
-                Image(systemName: "desktopcomputer")
-                    .font(.title2)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(device.hostName).font(.headline)
-                    Text([device.os, device.gpuName, device.resolution].filter { !$0.isEmpty }.joined(separator: " · "))
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Spacer()
-                Label(lanOnline ? "局域网在线" : device.online ? "在线" : "离线", systemImage: "circle.fill")
-                    .font(.caption)
-                    .foregroundStyle(lanOnline || device.online ? Color.green : Color.secondary)
-            }
-            .padding(12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 13))
-        }
-        .buttonStyle(.plain)
-        .disabled(!(device.online && device.allowDirect) && !canUseSavedRoute)
     }
 }

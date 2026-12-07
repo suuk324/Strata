@@ -1,7 +1,7 @@
 import Foundation
 import Security
 
-struct StrataGroupConfiguration: Codable {
+struct StrataGroupConfiguration: Codable, Equatable {
     let code: String
     let worker: String
 

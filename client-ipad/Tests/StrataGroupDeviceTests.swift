@@ -14,6 +14,10 @@ final class StrataGroupDeviceTests: XCTestCase {
         XCTAssertEqual(devices.first?.updatedAt, 1234)
         XCTAssertEqual(devices.first?.online, true)
         XCTAssertNil(devices.first?.identityPublicKey)
+
+        let cached = try JSONEncoder().encode(devices)
+        let restored = try JSONDecoder().decode([StrataGroupDevice].self, from: cached)
+        XCTAssertEqual(restored, devices)
     }
 
     func testPencilEncodingUsesHostFieldNames() throws {

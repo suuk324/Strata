@@ -156,6 +156,7 @@ final class AppState: ObservableObject {
     @Published private(set) var groupDevices: [StrataGroupDevice] = []
     private var groupBridge: StrataCoreBridge?
     private var groupGeneration = UUID()
+    private var groupEmptyClearWork: DispatchWorkItem?
 
     let clientId: String
     let clientName: String
@@ -164,6 +165,7 @@ final class AppState: ObservableObject {
     private let hostsKey = "lumadesk.saved_hosts.v3"
     private let prefsKey = "lumadesk.prefs.v3"
     private let idKey = "lumadesk.client_id.v1"
+    private let cachedGroupDevicesKey = "lumadesk.group_devices_cache.v1"
 
     init() {
         if let existingId = UserDefaults.standard.string(forKey: idKey) {
@@ -185,6 +187,10 @@ final class AppState: ObservableObject {
             self.preferences = decoded
         }
         if let configuration = StrataGroupConfiguration.load() {
+            if let data = UserDefaults.standard.data(forKey: cachedGroupDevicesKey),
+               let cached = try? JSONDecoder().decode([StrataGroupDevice].self, from: data) {
+                self.groupDevices = cached
+            }
             _ = openGroup(configuration, persist: false)
         }
     }
@@ -207,26 +213,50 @@ final class AppState: ObservableObject {
 
     private func openGroup(_ configuration: StrataGroupConfiguration, persist: Bool) -> Bool {
         let generation = UUID()
+        let switchingGroup = groupConfiguration != nil && groupConfiguration != configuration
+        groupEmptyClearWork?.cancel()
+        groupEmptyClearWork = nil
         guard let bridge = StrataCoreBridge(configuration: configuration, id: clientId, queue: .main, receive: { [weak self] message in
             guard let self, self.groupGeneration == generation,
                   case let .event(1, data) = message,
                   let devices = try? JSONDecoder().decode([StrataGroupDevice].self, from: data) else { return }
-            self.groupDevices = devices
+            self.groupEmptyClearWork?.cancel()
+            self.groupEmptyClearWork = nil
+            if !devices.isEmpty {
+                self.groupDevices = devices
+                if let encoded = try? JSONEncoder().encode(devices) {
+                    UserDefaults.standard.set(encoded, forKey: self.cachedGroupDevicesKey)
+                }
+            } else if !self.groupDevices.isEmpty {
+                let clearWork = DispatchWorkItem { [weak self] in
+                    guard let self, self.groupGeneration == generation else { return }
+                    self.groupDevices = []
+                    UserDefaults.standard.removeObject(forKey: self.cachedGroupDevicesKey)
+                }
+                self.groupEmptyClearWork = clearWork
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: clearWork)
+            }
         }) else { return false }
         guard !persist || configuration.store() else { return false }
         groupGeneration = generation
         groupBridge = bridge
         groupConfiguration = configuration
-        groupDevices = []
+        if switchingGroup {
+            groupDevices = []
+            UserDefaults.standard.removeObject(forKey: cachedGroupDevicesKey)
+        }
         return true
     }
 
     func leaveGroup() -> Bool {
         guard StrataGroupConfiguration.remove() else { return false }
+        groupEmptyClearWork?.cancel()
+        groupEmptyClearWork = nil
         groupGeneration = UUID()
         groupBridge = nil
         groupConfiguration = nil
         groupDevices = []
+        UserDefaults.standard.removeObject(forKey: cachedGroupDevicesKey)
         return true
     }
 
