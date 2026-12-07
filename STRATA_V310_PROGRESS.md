@@ -1,0 +1,37 @@
+# Strata v3.1.0 整改进度
+
+## 阶段 1 · P0
+
+| 模块 | 变更 |
+| --- | --- |
+| Windows TURN | 权限成功后才进入 180 秒确认缓存，按事务确认 ChannelBind，收到 438 后带新 nonce 重发所有待确认操作。控制响应由事件循环即时消费。Cloudflare allocation 满 10 小时轮换，匹配的 401 使当前 allocation 立即失效并触发重签。EMQX 立即发布 allocation 变化及与地址对应的 TURN 凭证。 |
+| iOS 外网 | 双栈 STUN、IPv6 打洞候选、严格等待 MQTT CONNACK、5 秒 MQTT 超时、蜂窝和外网并行预热 TURN、约 15 秒握手预算、首次自动重试及换网与前台恢复。 |
+| Android 安装和启动 | API 26 起步、版本 3.1.0（15）、三种 ABI、16 KiB 原生库链接设置、五档品牌图标、通知权限及 API 兼容分支。配对库解密失败时重置并提示，Keystore 持续不可用时降级为内存配对。 |
+| Windows / iOS 色彩 | 采用客户端请求和实际编码能力，宿主报告所选显示器的 Windows HDR 状态。iOS 显示 SDR 回退提示和实际全范围状态，更新 HUD 分隔符。 |
+| iOS 操作 | 抽屉选键位方案，按主机记忆，编辑器可新建、复制、重命名和删除自定义方案。只读退出编辑态。右侧窄栏使用持久偏好，3.5 秒后收起。 |
+
+### Android 签名与覆盖安装
+
+发布构建须连续使用同一签名证书（已有安装包应使用它原来的签名密钥）。本地可以传入如下四个环境变量，或者在用户级 Gradle 配置文件中设置同一行对应的属性。Keystore 与密码留在仓库之外。
+
+| 环境变量 | 用户级 Gradle 属性 |
+| --- | --- |
+| `STRATA_ANDROID_KEYSTORE` | `strataAndroidKeystore` |
+| `STRATA_ANDROID_STORE_PASSWORD` | `strataAndroidStorePassword` |
+| `STRATA_ANDROID_KEY_ALIAS` | `strataAndroidKeyAlias` |
+| `STRATA_ANDROID_KEY_PASSWORD` | `strataAndroidKeyPassword` |
+
+CI 使用 `STRATA_ANDROID_KEYSTORE_BASE64` 和三个同名密码/别名 Secret 生成已签名 Release APK。没有发布密钥时，CI 验证并上传单独标记的 Debug APK。本地重复使用同一个 Gradle Debug keystore 可覆盖安装已有同证书测试包。临时 CI runner 的 Debug APK 适合干净安装测试，需跨 runner 覆盖时应使用配置了同一密钥的 Release。构建步骤不将私钥打包进 APK 或上传为制品。
+
+### 本机验证
+
+- Windows Rust：`cargo test --locked --offline --manifest-path host-windows/Cargo.toml --lib --bins`，107 项通过，0 失败，7 项仓库原有的手动/专项用例保持忽略。包含 438、401、凭证轮换时限及客户端显式关闭色彩模式的回归。
+- Windows DOM：状态页 fixture 在本机 Chrome 执行全部 8 组、43 个场景，主控 fixture 的配对、解码、输入、重连、退出及中继测试通过。
+- Android：SDK 36、Build Tools 35.0.0、NDK 28.2.13676358。缓存预热后执行 `gradlew.bat :app:testDebugUnitTest :app:assembleDebug --offline --no-daemon --rerun-tasks '-Dorg.gradle.jvmargs=-Xmx1g -Dfile.encoding=GBK'`，完整重跑 46 个 Gradle 任务，17 项 JUnit 通过。中文工作区路径沿用既有 GBK 参数，否则 Gradle 测试 worker 找不到已编译类。
+- Android 调试 APK：`client-android/app/build/outputs/apk/debug/app-debug.apk`。apksigner v2、ZIP 16 KiB 对齐及三种 ABI 的 ELF LOAD 16 KiB 对齐通过。SHA-256 为 `890C807CC29EF64739248685B86C26DD3D5DD44B92487C06DA1D685C47EABF63`。
+- Apple：56 个 Swift 源文件语法扫描通过；日常工程仍是 iOS 16、单 Target、零第三方 Swift 依赖；隔离工程保留 ReplayKit。Rust native-assist 的 2 项 ABI 测试通过。真机 iOS、5G 和发布证书覆盖安装由后续设备验收确认。
+- 工作区保持在本地 `main`。阶段 1 分为宿主 TURN、宿主色彩/iOS 协议返回、iOS 和 Android 四个实现提交。
+
+## 阶段 2 和阶段 3
+
+阶段 1 本机自动验证已通过。后续阶段待推进。
