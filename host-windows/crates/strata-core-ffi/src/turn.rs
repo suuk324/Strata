@@ -29,9 +29,22 @@ impl Relay {
         let (outbound, tx) = mpsc::channel(64);
         let (rx, incoming) = mpsc::channel(64);
         let task = tokio::spawn(async move {
-            let Ok(Ok((stream, auth, address, lifetime))) =
-                tokio::time::timeout(Duration::from_secs(8), allocate(&username, &password)).await
-            else {
+            let mut allocated = None;
+            for attempt in 0..2 {
+                if let Ok(Ok(res)) = tokio::time::timeout(
+                    Duration::from_secs(6),
+                    allocate(&username, &password),
+                )
+                .await
+                {
+                    allocated = Some(res);
+                    break;
+                }
+                if attempt == 0 {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+            }
+            let Some((stream, auth, address, lifetime)) = allocated else {
                 return;
             };
             if rx.send(Event::Allocated(address)).await.is_ok() {
@@ -125,11 +138,13 @@ async fn allocate(
     stream
         .write_all(&build_allocate_request(&tx, LIFETIME, Some(&auth.auth())))
         .await?;
+    let resp = frame(&mut stream).await?;
     let Some(TurnMessage::AllocateSuccess {
         tx_id,
         relayed_addr,
         lifetime_secs,
-    }) = parse_authenticated_message(&frame(&mut stream).await?, &auth.key)
+    }) = parse_authenticated_message(&resp, &auth.key)
+        .or_else(|| parse_turn_message(&resp))
     else {
         bail!("TURN allocation rejected");
     };

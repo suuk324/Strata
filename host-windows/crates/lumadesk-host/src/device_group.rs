@@ -466,7 +466,16 @@ impl DeviceGroup {
                             }
                             if !cfg.allow_direct { continue; }
                             if matches!(signal, Signal::Prepare) {
-                                let reply = Signal::IceServers { servers: self.ice_servers() };
+                                let servers = self.ice_servers();
+                                let has_turn = servers.iter().any(|s| s.username.is_some());
+                                tracing::info!(
+                                    "Sending IceServers to {} (session={}, servers={}, has_turn={})",
+                                    device_id,
+                                    session_id,
+                                    servers.len(),
+                                    has_turn
+                                );
+                                let reply = Signal::IceServers { servers };
                                 let _ = commands.try_send(encrypted_signal(&secret, &local, &device_id, &session_id, &reply)?);
                                 continue;
                             }

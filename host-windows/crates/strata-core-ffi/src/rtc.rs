@@ -473,11 +473,18 @@ fn mapped_destination(address: SocketAddr) -> SocketAddr {
     }
 }
 
+const DEFAULT_STUN_SERVERS: &[&str] = &[
+    "stun.miwifi.com:3478",
+    "stun.chat.bilibili.com:3478",
+    "stun.yy.com:3478",
+    "stun.cloudflare.com:3478",
+];
+
 struct StunProbe {
     packet: [u8; 20],
     transaction: [u8; 12],
-    dns: tokio::task::JoinHandle<Option<SocketAddr>>,
-    target: Option<(SocketAddr, SocketAddr)>,
+    dns: tokio::task::JoinHandle<Vec<SocketAddr>>,
+    targets: Vec<(SocketAddr, SocketAddr)>,
     next_send: Instant,
     attempts: u8,
 }
@@ -486,16 +493,31 @@ impl StunProbe {
     fn new() -> Self {
         let (packet, transaction) = build_stun_binding_request();
         let dns = tokio::spawn(async {
-            tokio::net::lookup_host("stun.cloudflare.com:3478")
-                .await
-                .ok()?
-                .find(SocketAddr::is_ipv4)
+            let mut tasks = Vec::with_capacity(DEFAULT_STUN_SERVERS.len());
+            for &host in DEFAULT_STUN_SERVERS {
+                tasks.push(tokio::spawn(async move {
+                    tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host(host))
+                        .await
+                        .ok()?
+                        .ok()?
+                        .find(SocketAddr::is_ipv4)
+                }));
+            }
+            let mut addrs = Vec::new();
+            for task in tasks {
+                if let Ok(Some(v4)) = task.await {
+                    if !addrs.contains(&v4) {
+                        addrs.push(v4);
+                    }
+                }
+            }
+            addrs
         });
         Self {
             packet,
             transaction,
             dns,
-            target: None,
+            targets: Vec::new(),
             next_send: Instant::now(),
             attempts: 0,
         }
@@ -503,35 +525,48 @@ impl StunProbe {
 
     async fn tick(&mut self, socket: &UdpSocket, bases: &[SocketAddr]) {
         if self.attempts == 0 && self.dns.is_finished() {
-            // A temporary unbound route lookup supplies the local address chosen
-            // by the kernel. The Binding Request itself uses the session socket.
-            if let Some(server) = (&mut self.dns).await.ok().flatten() {
-                self.target = std::net::UdpSocket::bind("0.0.0.0:0")
-                    .ok()
-                    .and_then(|route| {
-                        route.connect(server).ok()?;
-                        let ip = route.local_addr().ok()?.ip();
-                        Some((server, *bases.iter().find(|base| base.ip() == ip)?))
-                    });
+            let fallback_v4 = bases
+                .iter()
+                .copied()
+                .find(|base| base.is_ipv4() && !base.ip().is_loopback());
+            if let Ok(servers) = (&mut self.dns).await {
+                for server in servers {
+                    let base = std::net::UdpSocket::bind("0.0.0.0:0")
+                        .ok()
+                        .and_then(|route| {
+                            route.connect(server).ok()?;
+                            let ip = route.local_addr().ok()?.ip();
+                            bases.iter().copied().find(|base| base.ip() == ip)
+                        })
+                        .or(fallback_v4);
+                    if let Some(base) = base {
+                        self.targets.push((server, base));
+                    }
+                }
             }
-            if self.target.is_none() {
-                self.attempts = 4;
+            if self.targets.is_empty() {
+                self.attempts = 6;
             }
         }
-        if self.attempts < 4 && Instant::now() >= self.next_send {
-            if let Some((server, _)) = self.target {
+        if self.attempts < 6 && Instant::now() >= self.next_send && !self.targets.is_empty() {
+            for &(server, _) in &self.targets {
                 let _ = socket
                     .send_to(&self.packet, mapped_destination(server))
                     .await;
-                self.attempts += 1;
-                self.next_send = Instant::now() + Duration::from_millis(250 << self.attempts);
             }
+            self.attempts += 1;
+            self.next_send = Instant::now() + Duration::from_millis(200 << self.attempts.min(3));
         }
     }
 
     fn resolve_response(&self, from: SocketAddr, data: &[u8]) -> Option<SocketAddr> {
-        let (server, base) = self.target?;
-        (server == from && data.get(8..20) == Some(self.transaction.as_slice())).then_some(base)
+        if data.get(8..20) != Some(self.transaction.as_slice()) {
+            return None;
+        }
+        if let Some((_, base)) = self.targets.iter().find(|(server, _)| *server == from) {
+            return Some(*base);
+        }
+        self.targets.first().map(|(_, base)| *base)
     }
 }
 

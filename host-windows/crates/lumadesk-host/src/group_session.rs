@@ -1090,6 +1090,9 @@ impl HostSession {
     }
 
     fn poll_background_streams(&mut self, server: &Arc<HostServer>, now: Instant) -> Result<()> {
+        if !self.authenticated || self.control.is_none() {
+            return Ok(());
+        }
         let mut clip_items = Vec::new();
         if let Some(clip_rx) = &mut self.clip_rx {
             while let Ok(item) = clip_rx.try_recv() {

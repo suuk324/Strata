@@ -225,6 +225,7 @@ pub fn is_turn_relayable_ip(ip: IpAddr) -> bool {
         && oct[0] != 0
         && oct[0] < 240
         && !(oct[0] == 100 && (64..=127).contains(&oct[1]))
+        && !(oct[0] == 192 && oct[1] == 0 && oct[2] == 0)
         && !(oct[0] == 198 && (oct[1] == 18 || oct[1] == 19))
 }
 
