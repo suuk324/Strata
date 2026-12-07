@@ -1,3 +1,4 @@
+use std::sync::OnceLock;
 use anyhow::Result;
 use lumadesk_proto::control::CaptureWindowInfo;
 use windows::core::PWSTR;
@@ -8,6 +9,7 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetAncestor, GetShellWindow, GetWindowLongW, GetWindowRect, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindowVisible, GA_ROOT, GWL_EXSTYLE, WS_EX_APPWINDOW,
@@ -15,7 +17,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 pub fn supports_window_capture() -> bool {
-    windows::Graphics::Capture::GraphicsCaptureSession::IsSupported().unwrap_or(false)
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        std::thread::spawn(|| unsafe {
+            let _ = RoInitialize(RO_INIT_MULTITHREADED);
+            windows::Graphics::Capture::GraphicsCaptureSession::IsSupported().unwrap_or(false)
+        })
+        .join()
+        .unwrap_or(false)
+    })
 }
 
 pub fn enumerate_capture_windows() -> Result<Vec<CaptureWindowInfo>> {
