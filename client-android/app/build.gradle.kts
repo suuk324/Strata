@@ -5,17 +5,43 @@ plugins {
     id("org.jetbrains.kotlin.android") version "2.2.21"
 }
 
+val releaseKeystore = providers.environmentVariable("STRATA_ANDROID_KEYSTORE")
+    .orElse(providers.gradleProperty("strataAndroidKeystore"))
+val releaseStorePassword = providers.environmentVariable("STRATA_ANDROID_STORE_PASSWORD")
+    .orElse(providers.gradleProperty("strataAndroidStorePassword"))
+val releaseKeyAlias = providers.environmentVariable("STRATA_ANDROID_KEY_ALIAS")
+    .orElse(providers.gradleProperty("strataAndroidKeyAlias"))
+val releaseKeyPassword = providers.environmentVariable("STRATA_ANDROID_KEY_PASSWORD")
+    .orElse(providers.gradleProperty("strataAndroidKeyPassword"))
+val signingValues = listOf(releaseKeystore, releaseStorePassword, releaseKeyAlias, releaseKeyPassword)
+require(signingValues.none { it.isPresent } || signingValues.all { it.isPresent }) {
+    "Configure all four Strata Android signing values together."
+}
+
 android {
     namespace = "com.strata.remote"
     compileSdk = 36
+    ndkVersion = "28.2.13676358"
 
     defaultConfig {
         applicationId = "com.strata.remote"
-        minSdk = 31
+        minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
-        ndk { abiFilters += setOf("arm64-v8a", "x86_64") }
+        versionCode = 15
+        versionName = "3.1.0"
+        ndk { abiFilters += setOf("armeabi-v7a", "arm64-v8a", "x86_64") }
+    }
+
+    buildFeatures { buildConfig = true }
+
+    if (releaseKeystore.isPresent) {
+        val stableRelease = signingConfigs.create("stableRelease") {
+            storeFile = rootProject.file(releaseKeystore.get())
+            storePassword = releaseStorePassword.get()
+            keyAlias = releaseKeyAlias.get()
+            keyPassword = releaseKeyPassword.get()
+        }
+        buildTypes.getByName("release").signingConfig = stableRelease
     }
 
     sourceSets.getByName("main").jniLibs.srcDir(layout.buildDirectory.dir("strataJni"))
@@ -34,7 +60,16 @@ val buildStrataNative by tasks.registering(Exec::class) {
     inputs.files(fileTree(nativeDir) { exclude("target/**") })
     inputs.files(fileTree(rootProject.layout.projectDirectory.dir("../host-windows/crates/lumadesk-proto")))
     outputs.dir(output)
-    commandLine("cargo", "ndk", "-t", "arm64-v8a", "-t", "x86_64", "--platform", "31",
+    val pageSizeFlags = listOfNotNull(
+        providers.environmentVariable("RUSTFLAGS").orNull?.takeIf(String::isNotBlank),
+        "-C link-arg=-Wl,-z,max-page-size=16384",
+    ).joinToString(" ")
+    inputs.property("rustflags", pageSizeFlags)
+    inputs.property("nativeAbis", "armeabi-v7a,arm64-v8a,x86_64")
+    inputs.property("nativePlatform", 26)
+    environment("RUSTFLAGS", pageSizeFlags)
+    if (gradle.startParameter.isOffline) environment("CARGO_NET_OFFLINE", "true")
+    commandLine("cargo", "ndk", "-t", "armeabi-v7a", "-t", "arm64-v8a", "-t", "x86_64", "--platform", "26",
         "-o", output.get().asFile.absolutePath, "build", "--locked", "--release")
 }
 

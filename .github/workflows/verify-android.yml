@@ -20,33 +20,87 @@ jobs:
           distribution: temurin
           java-version: "21"
 
+      - name: Install Android SDK and NDK
+        run: |
+          sdkmanager "platforms;android-36" "build-tools;35.0.0" "ndk;28.2.13676358"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+
       - name: Install Rust Android targets and cargo-ndk
         run: |
-          rustup target add aarch64-linux-android x86_64-linux-android
+          rustup target add armv7-linux-androideabi aarch64-linux-android x86_64-linux-android
           cargo install cargo-ndk --locked
 
-      - name: Gate 1 — Build Android Debug APK and run JUnit tests
+      - name: Build Android test APK and run JUnit tests
         working-directory: client-android
         run: |
           chmod +x gradlew
           ./gradlew :app:assembleDebug :app:testDebugUnitTest --no-daemon
 
-      - name: Gate 2 — Verify APK signature, ABI coverage and record manifest
+      - name: Build signed Android release when credentials are available
+        id: release
+        if: github.event_name != 'pull_request'
         working-directory: client-android
+        env:
+          STRATA_ANDROID_KEYSTORE_BASE64: ${{ secrets.STRATA_ANDROID_KEYSTORE_BASE64 }}
+          STRATA_ANDROID_STORE_PASSWORD: ${{ secrets.STRATA_ANDROID_STORE_PASSWORD }}
+          STRATA_ANDROID_KEY_ALIAS: ${{ secrets.STRATA_ANDROID_KEY_ALIAS }}
+          STRATA_ANDROID_KEY_PASSWORD: ${{ secrets.STRATA_ANDROID_KEY_PASSWORD }}
         run: |
-          apk="app/build/outputs/apk/debug/app-debug.apk"
-          test -s "$apk"
-          apksigner=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
-          "$apksigner" verify "$apk"
-          unzip -Z1 "$apk" | grep -Fx "lib/arm64-v8a/libstrata_android_client.so"
-          unzip -Z1 "$apk" | grep -Fx "lib/x86_64/libstrata_android_client.so"
-          sha256sum "$apk" | tee app/build/outputs/apk/debug/apk-sha256.txt
+          if [[ -z "$STRATA_ANDROID_KEYSTORE_BASE64" ]]; then
+            exit 0
+          fi
+          umask 077
+          export STRATA_ANDROID_KEYSTORE="$(mktemp "$RUNNER_TEMP/strata-signing.XXXXXX")"
+          trap 'rm -f "$STRATA_ANDROID_KEYSTORE"' EXIT
+          printf '%s' "$STRATA_ANDROID_KEYSTORE_BASE64" | base64 --decode > "$STRATA_ANDROID_KEYSTORE"
+          ./gradlew :app:assembleRelease --no-daemon
+          echo "signed=true" >> "$GITHUB_OUTPUT"
 
-      - name: Upload Strata Android APK
+      - name: Verify signature, ABI coverage and ZIP alignment
+        working-directory: client-android
+        env:
+          SIGNED_RELEASE: ${{ steps.release.outputs.signed }}
+        run: |
+          build_tools=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1 | xargs dirname)
+          readelf="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          inspect_dir="$(mktemp -d)"
+          trap 'rm -rf "$inspect_dir"' EXIT
+          verify_apk() {
+            apk="$1"
+            test -s "$apk"
+            "$build_tools/apksigner" verify "$apk"
+            "$build_tools/zipalign" -c -P 16 4 "$apk"
+            for abi in armeabi-v7a arm64-v8a x86_64; do
+              lib="lib/$abi/libstrata_android_client.so"
+              unzip -p "$apk" "$lib" > "$inspect_dir/client.so"
+              alignments=$("$readelf" -lW "$inspect_dir/client.so" | awk '$1 == "LOAD" { print $NF }')
+              test -n "$alignments"
+              while IFS= read -r alignment; do
+                (( alignment >= 16384 ))
+              done <<< "$alignments"
+            done
+            sha256sum "$apk" | tee "$apk.sha256"
+          }
+          verify_apk app/build/outputs/apk/debug/app-debug.apk
+          if [[ "$SIGNED_RELEASE" == true ]]; then
+            verify_apk app/build/outputs/apk/release/app-release.apk
+          fi
+
+      - name: Upload Android test APK
         uses: actions/upload-artifact@v4
         with:
-          name: Strata-Android-APK
+          name: Strata-Android-Debug-APK
           path: |
             client-android/app/build/outputs/apk/debug/app-debug.apk
-            client-android/app/build/outputs/apk/debug/apk-sha256.txt
+            client-android/app/build/outputs/apk/debug/app-debug.apk.sha256
+          retention-days: 30
+
+      - name: Upload signed Android release APK
+        if: steps.release.outputs.signed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Strata-Android-Release-APK
+          path: |
+            client-android/app/build/outputs/apk/release/app-release.apk
+            client-android/app/build/outputs/apk/release/app-release.apk.sha256
           retention-days: 30

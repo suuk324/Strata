@@ -31,6 +31,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Switch
+import android.widget.Toast
 import android.widget.TextView
 import org.json.JSONArray
 import org.json.JSONObject
@@ -104,16 +105,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         themeMode = prefs.getString(KEY_THEME_MODE, THEME_SYSTEM) ?: THEME_SYSTEM
         activeTab = savedInstanceState?.getInt(KEY_ACTIVE_TAB, 0) ?: prefs.getInt(KEY_ACTIVE_TAB, 0)
         palette = resolvePalette(themeMode)
-        applySystemBars()
-        book = try { DeviceBook(this) } catch (_: Exception) {
-            setContentView(label("无法读取此设备的配对记录").apply { setPadding(dp(24), dp(32), dp(24), dp(24)) })
-            return
-        }
+        book = DeviceBook(this)
         val root = column().apply {
             setBackgroundColor(palette.bg)
             setOnApplyWindowInsetsListener { view, insets ->
-                val edge = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
-                view.setPadding(edge.left + dp(14), edge.top + dp(10), edge.right + dp(14), edge.bottom + dp(8))
+                if (Build.VERSION.SDK_INT >= 30) {
+                    val edge = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                    view.setPadding(edge.left + dp(14), edge.top + dp(10), edge.right + dp(14), edge.bottom + dp(8))
+                } else {
+                    @Suppress("DEPRECATION")
+                    view.setPadding(insets.systemWindowInsetLeft + dp(14), insets.systemWindowInsetTop + dp(10),
+                        insets.systemWindowInsetRight + dp(14), insets.systemWindowInsetBottom + dp(8))
+                }
                 insets
             }
         }
@@ -129,7 +132,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             setTextColor(palette.text)
         })
         brandRow.addView(TextView(this).apply {
-            text = "3.0.1"
+            text = BuildConfig.VERSION_NAME
             textSize = 11f
             setTypeface(Typeface.DEFAULT_BOLD)
             setTextColor(palette.brand)
@@ -259,9 +262,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         settingsContent.addView(themeCard, marginBottom(12))
 
         val aboutCard = cardContainer()
-        aboutCard.addView(sectionHeader("关于 Strata 叠境", "v3.0.1"))
+        aboutCard.addView(sectionHeader("关于 Strata 叠境", "v${BuildConfig.VERSION_NAME}"))
         aboutCard.addView(TextView(this).apply {
-            text = "零月费跨平台远程桌面与屏幕协助客户端（版本 3.0.1 · Build 15），支持局域网与受权中继连接 Windows / Android / iOS 设备，以及本机屏幕被协助。"
+            text = "零月费跨平台远程桌面与屏幕协助客户端（版本 ${BuildConfig.VERSION_NAME} · Build ${BuildConfig.VERSION_CODE}），支持局域网与受权中继连接 Windows / Android / iOS 设备，以及本机屏幕被协助。"
             textSize = 12.5f
             setTextColor(palette.text2)
             setLineSpacing(dp(3).toFloat(), 1f)
@@ -353,6 +356,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         controls.addView(typing)
         root.addView(controls, marginTop(8))
         setContentView(root)
+        applySystemBars()
+        book.recoveryNotice?.let { Toast.makeText(this, it, Toast.LENGTH_LONG).show() }
         selectTab(activeTab.coerceIn(0, 2))
         refreshDevices()
     }

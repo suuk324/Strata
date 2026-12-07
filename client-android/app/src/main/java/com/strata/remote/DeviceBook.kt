@@ -16,11 +16,33 @@ import javax.crypto.spec.GCMParameterSpec
 
 internal class DeviceBook(context: Context) {
     private val preferences = context.getSharedPreferences("paired_hosts", Context.MODE_PRIVATE)
-    private val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+    private val store by lazy { KeyStore.getInstance("AndroidKeyStore").apply { load(null) } }
+    private var persistent = true
+    val recoveryNotice: String?
     private val alias = "strata-paired-hosts"
-    private val content = preferences.getString("encrypted", null)?.let(::decrypt) ?: JSONObject()
-        .put("id", UUID.randomUUID().toString())
-        .put("hosts", JSONArray())
+    private val content: JSONObject
+
+    init {
+        var notice: String? = null
+        content = try {
+            store.containsAlias(alias)
+            preferences.getString("encrypted", null)?.let(::decrypt)?.also {
+                it.getString("id")
+                it.getJSONArray("hosts")
+            } ?: emptyBook()
+        } catch (_: Exception) {
+            persistent = runCatching {
+                store.deleteEntry(alias)
+                check(preferences.edit().remove("encrypted").commit())
+            }.isSuccess
+            notice = if (persistent) "配对记录已重置，请重新添加设备"
+            else "系统安全存储暂不可用，新配对仅在本次运行中保留"
+            emptyBook()
+        }
+        recoveryNotice = notice
+    }
+
+    private fun emptyBook() = JSONObject().put("id", UUID.randomUUID().toString()).put("hosts", JSONArray())
 
     val clientId: String get() = content.getString("id")
 
@@ -43,12 +65,14 @@ internal class DeviceBook(context: Context) {
     }
 
     private fun save(hosts: JSONArray) {
-        val json = JSONObject().put("id", clientId).put("hosts", hosts)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key(true)) }
-        val encrypted = cipher.doFinal(json.toString().encodeToByteArray())
-        val stored = byteArrayOf(cipher.iv.size.toByte()) + cipher.iv + encrypted
-        check(preferences.edit().putString("encrypted", Base64.encodeToString(stored, Base64.NO_WRAP)).commit()) {
-            "配对记录保存失败"
+        if (persistent) {
+            val json = JSONObject().put("id", clientId).put("hosts", hosts)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key(true)) }
+            val encrypted = cipher.doFinal(json.toString().encodeToByteArray())
+            val stored = byteArrayOf(cipher.iv.size.toByte()) + cipher.iv + encrypted
+            check(preferences.edit().putString("encrypted", Base64.encodeToString(stored, Base64.NO_WRAP)).commit()) {
+                "配对记录保存失败"
+            }
         }
         content.put("hosts", hosts)
     }

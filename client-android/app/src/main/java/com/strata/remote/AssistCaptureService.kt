@@ -93,7 +93,11 @@ class AssistCaptureService : Service() {
         @Suppress("DEPRECATION")
         val token = intent.getParcelableExtra<Intent>("capture_grant")
         if (token == null) { stopSelf(); return START_NOT_STICKY }
-        startForeground(410, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(410, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        } else {
+            startForeground(410, notification())
+        }
         state = AssistView(running = true, message = "正在开启局域网分享")
         worker.post {
             safely {
