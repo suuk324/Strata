@@ -349,7 +349,14 @@ final class LumaStreamSession: ObservableObject {
             self.networkPath = path
             guard let previous, !self.userRequestedDisconnect, self.closeAttempt == nil else { return }
             if let groupRTC = self.groupRTC {
-                if path.status == .satisfied && path != previous { groupRTC.networkChanged() }
+                let interfaceChanged =
+                    path.usesInterfaceType(.wifi) != previous.usesInterfaceType(.wifi)
+                    || path.usesInterfaceType(.cellular) != previous.usesInterfaceType(.cellular)
+                    || path.usesInterfaceType(.wiredEthernet) != previous.usesInterfaceType(.wiredEthernet)
+                let recovered = previous.status != .satisfied && path.status == .satisfied
+                if path.status == .satisfied && (interfaceChanged || recovered) {
+                    groupRTC.networkChanged()
+                }
                 return
             }
             guard self.arqTimer != nil else { return }

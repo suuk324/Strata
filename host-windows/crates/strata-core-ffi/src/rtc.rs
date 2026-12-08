@@ -261,7 +261,35 @@ impl Session {
         Ok(())
     }
 
-    async fn tick(&mut self, sockets: &DualUdp, link: &Link<'_>) -> Result<()> {
+    async fn poll_outputs(&mut self, sockets: &DualUdp, link: &Link<'_>) -> Result<Instant> {
+        self.flush_control_queue()?;
+        let mut next = Instant::now() + Duration::from_millis(10);
+        for _ in 0..2048 {
+            match self.peer.poll()? {
+                Output::Timeout(at) => {
+                    next = at;
+                    break;
+                }
+                Output::Transmit(tx) => {
+                    if let Some(relay) = self
+                        .relay
+                        .as_ref()
+                        .filter(|relay| relay.address == Some(tx.source))
+                    {
+                        relay.send(tx.destination, &tx.contents);
+                    } else if self.bases.contains(&tx.source) {
+                        if sockets.send_to(&tx.contents, tx.destination).await.is_err() {
+                            self.udp_tx_err = self.udp_tx_err.saturating_add(1);
+                        }
+                    }
+                }
+                Output::Event(event) => self.event(event, link)?,
+            }
+        }
+        Ok(next)
+    }
+
+    async fn tick(&mut self, sockets: &DualUdp, link: &Link<'_>) -> Result<Instant> {
         ensure!(
             self.deadline
                 .is_none_or(|deadline| Instant::now() < deadline),
@@ -312,28 +340,8 @@ impl Session {
                 )?;
             }
         }
-        self.flush_control_queue()?;
         self.peer.timeout(Instant::now())?;
-        for _ in 0..256 {
-            match self.peer.poll()? {
-                Output::Timeout(_) => break,
-                Output::Transmit(tx) => {
-                    if let Some(relay) = self
-                        .relay
-                        .as_ref()
-                        .filter(|relay| relay.address == Some(tx.source))
-                    {
-                        relay.send(tx.destination, &tx.contents);
-                    } else if self.bases.contains(&tx.source) {
-                        if sockets.send_to(&tx.contents, tx.destination).await.is_err() {
-                            self.udp_tx_err = self.udp_tx_err.saturating_add(1);
-                        }
-                    }
-                }
-                Output::Event(event) => self.event(event, link)?,
-            }
-        }
-        Ok(())
+        self.poll_outputs(sockets, link).await
     }
 
     fn event(&mut self, event: Event, link: &Link<'_>) -> Result<()> {
@@ -734,9 +742,11 @@ pub(super) async fn run(
     let mut active: Option<Session> = None;
     let mut packets_v4 = vec![0; 65536];
     let mut packets_v6 = vec![0; 65536];
-    let mut timer = tokio::time::interval(Duration::from_millis(10));
-    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut next_wake = Instant::now() + Duration::from_millis(10);
     loop {
+        let wake_at = tokio::time::Instant::from_std(
+            next_wake.min(Instant::now() + Duration::from_millis(10)),
+        );
         let result = tokio::select! {
             _ = &mut stop => break,
             command = commands.recv() => match command {
@@ -756,6 +766,7 @@ pub(super) async fn run(
                         .and_then(|()| session.peer.offer(Direction::RecvOnly))
                         .and_then(|sdp| link.send(&session, Signal::Offer { sdp }));
                     active = Some(session);
+                    next_wake = Instant::now();
                     result
                 }
                 Some(Command::Disconnect) => {
@@ -765,11 +776,16 @@ pub(super) async fn run(
                     sink.state("closed", None);
                     Ok(())
                 }
-                Some(Command::Restart) => active.as_mut().map_or(Ok(()), |s| s.restart(&link)),
+                Some(Command::Restart) => {
+                    next_wake = Instant::now();
+                    active.as_mut().map_or(Ok(()), |s| s.restart(&link))
+                }
                 Some(Command::Send { control, bytes }) => {
                     if let Some(session) = active.as_mut().filter(|s| s.authenticated) {
                         if let Err(error) = session.send(control, &bytes) {
                             if control { sink.event(7, json!({"message":error.to_string()}).to_string().as_bytes()); }
+                        } else if let Ok(next) = session.poll_outputs(&sockets, &link).await {
+                            next_wake = next;
                         }
                     }
                     Ok(())
@@ -780,7 +796,13 @@ pub(super) async fn run(
                 if let HubEvent::RtcSignal { device_id, target_device_id, session_id, ciphertext } = signal {
                     if let Some(session) = active.as_mut().filter(|s| s.target == device_id && s.id == session_id && target_device_id == local) {
                         let context = EnvelopeContext::Signal { sender: &device_id, recipient: &local, session: &session_id };
-                        secret.open::<Signal>(&context, &ciphertext).map_or(Ok(()), |signal| session.signal(signal, port_v4, port_v6, &link))
+                        let res = secret.open::<Signal>(&context, &ciphertext).map_or(Ok(()), |signal| session.signal(signal, port_v4, port_v6, &link));
+                        if res.is_ok() {
+                            if let Ok(next) = session.poll_outputs(&sockets, &link).await {
+                                next_wake = next;
+                            }
+                        }
+                        res
                     } else { Ok(()) }
                 } else {
                     match signal {
@@ -805,14 +827,57 @@ pub(super) async fn run(
                 }
             },
             packet = sockets.v4.recv_from(&mut packets_v4), if active.is_some() => match packet {
-                Ok((len, source)) => active.as_mut().unwrap().receive(source, &packets_v4[..len], &link),
+                Ok((len, source)) => {
+                    let session = active.as_mut().unwrap();
+                    let mut res = session.receive(source, &packets_v4[..len], &link);
+                    for _ in 0..64 {
+                        if res.is_err() { break; }
+                        match sockets.v4.try_recv_from(&mut packets_v4) {
+                            Ok((n, src)) => res = session.receive(src, &packets_v4[..n], &link),
+                            Err(_) => break,
+                        }
+                    }
+                    if res.is_ok() {
+                        match session.poll_outputs(&sockets, &link).await {
+                            Ok(next) => { next_wake = next; Ok(()) }
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        res
+                    }
+                }
                 Err(_) => Ok(()),
             },
             packet = recv_v6(&sockets.v6, &mut packets_v6), if active.is_some() && sockets.v6.is_some() => match packet {
-                Ok((len, source)) => active.as_mut().unwrap().receive(source, &packets_v6[..len], &link),
+                Ok((len, source)) => {
+                    let session = active.as_mut().unwrap();
+                    let mut res = session.receive(source, &packets_v6[..len], &link);
+                    if let Some(v6) = &sockets.v6 {
+                        for _ in 0..64 {
+                            if res.is_err() { break; }
+                            match v6.try_recv_from(&mut packets_v6) {
+                                Ok((n, src)) => res = session.receive(src, &packets_v6[..n], &link),
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    if res.is_ok() {
+                        match session.poll_outputs(&sockets, &link).await {
+                            Ok(next) => { next_wake = next; Ok(()) }
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        res
+                    }
+                }
                 Err(_) => Ok(()),
             },
-            _ = timer.tick(), if active.is_some() => active.as_mut().unwrap().tick(&sockets, &link).await,
+            _ = tokio::time::sleep_until(wake_at), if active.is_some() => {
+                match active.as_mut().unwrap().tick(&sockets, &link).await {
+                    Ok(next) => { next_wake = next; Ok(()) }
+                    Err(e) => Err(e),
+                }
+            },
         };
         if let Err(error) = result {
             if let Some(session) = active.take() {

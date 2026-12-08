@@ -408,9 +408,11 @@ impl DeviceGroup {
         }
         let mut packets = self.server.attach_webrtc_transport();
         let mut active: Option<HostSession> = None;
-        let mut timer = tokio::time::interval(Duration::from_millis(5));
-        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut next_wake = Instant::now() + Duration::from_millis(5);
         loop {
+            let wake_at = tokio::time::Instant::from_std(
+                next_wake.min(Instant::now() + Duration::from_millis(5)),
+            );
             tokio::select! {
                 _ = reload.changed() => {
                     let next = self.settings().ok();
@@ -522,10 +524,11 @@ impl DeviceGroup {
                         }
                     }
                 }
-                _ = timer.tick(), if active.is_some() => {
+                _ = tokio::time::sleep_until(wake_at), if active.is_some() => {
                     let host = active.as_mut().unwrap();
                     match host.tick(&self.server, &secret, &local).await {
-                        Ok(candidates) => {
+                        Ok((candidates, next)) => {
+                            next_wake = next;
                             for signal in candidates {
                                 let _ = commands.try_send(encrypted_signal(&secret, &local, &host.remote, &host.id, &signal)?);
                             }
@@ -541,15 +544,58 @@ impl DeviceGroup {
                         }
                     }
                 }
+                frame = recv_active_capture(&mut active), if active.is_some() => {
+                    if let (Some(host), Some(frame)) = (active.as_mut(), frame) {
+                        match host.ingest_capture_frame(frame, &self.server, &secret, &local).await {
+                            Ok(next) => next_wake = next,
+                            Err(error) => {
+                                tracing::info!("WebRTC host session ended ({}): {error:#}", host.diagnostics_summary());
+                                let signal = Signal::Reject { message: error.to_string() };
+                                if let Ok(command) = encrypted_signal(&secret, &local, &host.remote, &host.id, &signal) {
+                                    let _ = commands.try_send(command);
+                                }
+                                active.take();
+                                self.state.lock().unwrap().host_active = false;
+                            }
+                        }
+                    }
+                }
                 packet = packets.recv() => {
                     if let (Some(host), Some(packet)) = (active.as_mut(), packet) {
                         host.receive(packet);
+                        for _ in 0..64 {
+                            match packets.try_recv() {
+                                Ok(pkt) => host.receive(pkt),
+                                Err(_) => break,
+                            }
+                        }
+                        match host.poll_outputs(&self.server, &secret, &local).await {
+                            Ok(next) => next_wake = next,
+                            Err(error) => {
+                                tracing::info!("WebRTC host session ended ({}): {error:#}", host.diagnostics_summary());
+                                let signal = Signal::Reject { message: error.to_string() };
+                                if let Ok(command) = encrypted_signal(&secret, &local, &host.remote, &host.id, &signal) {
+                                    let _ = commands.try_send(command);
+                                }
+                                active.take();
+                                self.state.lock().unwrap().host_active = false;
+                            }
+                        }
                     }
                 }
             }
         }
         hub_task.abort();
         Ok(())
+    }
+}
+
+async fn recv_active_capture(
+    active: &mut Option<HostSession>,
+) -> Option<crate::group_capture::CaptureFrame> {
+    match active.as_mut() {
+        Some(host) => host.recv_capture_frame().await,
+        None => std::future::pending().await,
     }
 }
 

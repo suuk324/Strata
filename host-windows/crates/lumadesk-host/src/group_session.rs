@@ -469,12 +469,101 @@ impl HostSession {
         signals
     }
 
+    pub async fn recv_capture_frame(&mut self) -> Option<CaptureFrame> {
+        match &mut self.capture {
+            Some(capture) => capture.frames.recv().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    pub async fn poll_outputs(
+        &mut self,
+        server: &Arc<HostServer>,
+        secret: &GroupSecret,
+        local: &str,
+    ) -> Result<Instant> {
+        self.flush_outbound_control()?;
+        let mut next = Instant::now() + Duration::from_millis(5);
+        for _ in 0..2048 {
+            match self.peer.poll()? {
+                Output::Timeout(at) => {
+                    next = at;
+                    break;
+                }
+                Output::Transmit(tx) => {
+                    let _ = server
+                        .send_webrtc_datagram(tx.source, tx.destination, &tx.contents)
+                        .await;
+                }
+                Output::Event(event) => self.event(event, server, secret, local)?,
+            }
+        }
+        Ok(next)
+    }
+
+    pub async fn ingest_capture_frame(
+        &mut self,
+        first: CaptureFrame,
+        server: &Arc<HostServer>,
+        secret: &GroupSecret,
+        local: &str,
+    ) -> Result<Instant> {
+        let now = Instant::now();
+        let audio_enabled = server.store.settings().audio_enabled;
+        let mut capture_controls = Vec::new();
+        let process = |frame: CaptureFrame,
+                           media: &HashMap<MediaKind, Mid>,
+                           peer: &mut Peer,
+                           controls: &mut Vec<Value>|
+         -> Result<()> {
+            match frame {
+                CaptureFrame::Video(codec, ts, bytes) => {
+                    if let Some(&mid) = media.get(&MediaKind::Video) {
+                        let _ = peer.write_media(
+                            mid,
+                            codec,
+                            now,
+                            MediaTime::from_micros(ts),
+                            bytes,
+                        );
+                    }
+                }
+                CaptureFrame::Audio(ts, bytes) => {
+                    if audio_enabled {
+                        if let Some(&mid) = media.get(&MediaKind::Audio) {
+                            let _ = peer.write_media(
+                                mid,
+                                Codec::Opus,
+                                now,
+                                MediaTime::from_micros(ts),
+                                bytes,
+                            );
+                        }
+                    }
+                }
+                CaptureFrame::Control(value) => controls.push(value),
+                CaptureFrame::Failed(error) => anyhow::bail!("{error}"),
+            }
+            Ok(())
+        };
+        process(first, &self.media, &mut self.peer, &mut capture_controls)?;
+        if let Some(capture) = &mut self.capture {
+            while let Ok(frame) = capture.frames.try_recv() {
+                process(frame, &self.media, &mut self.peer, &mut capture_controls)?;
+            }
+        }
+        for value in capture_controls {
+            self.send_control(value)?;
+        }
+        self.poll_outputs(server, secret, local).await
+    }
+
     pub async fn tick(
         &mut self,
         server: &Arc<HostServer>,
         secret: &GroupSecret,
         local: &str,
-    ) -> Result<Vec<Signal>> {
+    ) -> Result<(Vec<Signal>, Instant)> {
         let now = Instant::now();
         let settings = server.store.settings();
         ensure!(
@@ -501,18 +590,8 @@ impl HostSession {
             {
                 anyhow::bail!("客户端主动断开 WebRTC 会话");
             }
-            for _ in 0..256 {
-                match self.peer.poll()? {
-                    Output::Timeout(_) => break,
-                    Output::Transmit(tx) => {
-                        let _ = server
-                            .send_webrtc_datagram(tx.source, tx.destination, &tx.contents)
-                            .await;
-                    }
-                    Output::Event(event) => self.event(event, server, secret, local)?,
-                }
-            }
-            return Ok(candidates);
+            let next = self.poll_outputs(server, secret, local).await?;
+            return Ok((candidates, next));
         }
         self.poll_background_streams(server, now)?;
         let mut capture_controls = Vec::new();
@@ -555,19 +634,8 @@ impl HostSession {
         for value in capture_controls {
             self.send_control(value)?;
         }
-        self.flush_outbound_control()?;
-        for _ in 0..256 {
-            match self.peer.poll()? {
-                Output::Timeout(_) => break,
-                Output::Transmit(tx) => {
-                    let _ = server
-                        .send_webrtc_datagram(tx.source, tx.destination, &tx.contents)
-                        .await;
-                }
-                Output::Event(event) => self.event(event, server, secret, local)?,
-            }
-        }
-        Ok(candidates)
+        let next = self.poll_outputs(server, secret, local).await?;
+        Ok((candidates, next))
     }
 
     fn event(
@@ -1405,11 +1473,19 @@ impl HostSession {
     }
 
     fn update_bitrate(&self) {
+        let is_relayed = matches!(
+            self.selected_route,
+            Some((CandidateKind::Relayed, _)) | Some((_, CandidateKind::Relayed))
+        );
+        let floor = if is_relayed {
+            self.bitrate_limit.min(1_500)
+        } else {
+            self.bitrate_limit.min(3_500)
+        };
         let bitrate = self
             .estimate_kbps
             .unwrap_or(self.bitrate_limit)
-            .min(self.bitrate_limit)
-            .max(500);
+            .clamp(floor.max(500), self.bitrate_limit.max(500));
         self.capture_command(CaptureCommand::Bitrate(bitrate));
     }
 }

@@ -38,7 +38,7 @@ impl Peer {
             .enable_h264(true)
             .enable_h265(hevc)
             .enable_opus(true, false)
-            .enable_bwe(Some(str0m::bwe::Bitrate::kbps(4000)))
+            .enable_bwe(Some(str0m::bwe::Bitrate::kbps(12_000)))
             .set_stats_interval(Some(Duration::from_secs(1)))
             .build(now);
         Self {
