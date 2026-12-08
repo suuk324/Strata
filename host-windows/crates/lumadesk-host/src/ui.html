@@ -1,1091 +1,1439 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="zh-CN" data-theme="light">
 <head>
-<meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Strata 叠境</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Strata Remote</title>
 <style>
-  :root, [data-theme="light"] {
-    --bg: #F5F7FB;
-    --sidebar: #FFFFFF;
-    --surface: #FFFFFF;
-    --surface-2: #F7F9FC;
-    --surface-hover: #EEF3FA;
-    --border: #E5E9F0;
-    --border-strong: #D5DCE8;
-    --text: #141821;
-    --text-2: #5A657A;
-    --text-3: #8C97AC;
-    --brand: #007AFF;
-    --brand-hover: #0066DB;
-    --brand-soft: rgba(0, 122, 255, 0.09);
-    --green: #10B981;
-    --green-soft: rgba(16, 185, 129, 0.11);
-    --amber: #F59E0B;
+  :root {
+    --bg: #f4f6fa;
+    --bg-elevated: rgba(255, 255, 255, 0.88);
+    --surface: #ffffff;
+    --surface-2: #f0f3f8;
+    --surface-hover: #e8edf5;
+    --border: rgba(15, 23, 42, 0.08);
+    --border-strong: rgba(15, 23, 42, 0.14);
+    --text: #0f172a;
+    --text-2: #475569;
+    --text-3: #8391a6;
+    --accent: #2563eb;
+    --accent-hover: #1d4ed8;
+    --accent-soft: rgba(37, 99, 235, 0.1);
+    --green: #10b981;
+    --green-soft: rgba(16, 185, 129, 0.12);
+    --amber: #d97706;
     --amber-soft: rgba(245, 158, 11, 0.12);
-    --red: #EF4444;
-    --red-soft: rgba(239, 68, 68, 0.10);
-    --shadow-sm: 0 2px 8px rgba(15, 23, 42, 0.04);
-    --shadow-md: 0 10px 30px rgba(15, 23, 42, 0.08);
-    --shadow-modal: 0 24px 64px rgba(15, 23, 42, 0.22);
-    --thumb-bg: linear-gradient(135deg, #e2e8f0, #eef2f7);
-  }
-  [data-theme="dark"] {
-    --bg: #111520;
-    --sidebar: #151926;
-    --surface: #1A1F2E;
-    --surface-2: #212738;
-    --surface-hover: #283044;
-    --border: rgba(255, 255, 255, 0.08);
-    --border-strong: rgba(255, 255, 255, 0.15);
-    --text: #F1F5FA;
-    --text-2: #9AA5B8;
-    --text-3: #68748A;
-    --brand: #3B82F6;
-    --brand-hover: #60A5FA;
-    --brand-soft: rgba(59, 130, 246, 0.16);
-    --green: #10B981;
-    --green-soft: rgba(16, 185, 129, 0.16);
-    --amber: #F59E0B;
-    --amber-soft: rgba(245, 158, 11, 0.16);
-    --red: #F87171;
-    --red-soft: rgba(248, 113, 113, 0.16);
-    --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.24);
-    --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.38);
-    --shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.65);
-    --thumb-bg: linear-gradient(135deg, #1b2234, #0f131d);
+    --danger: #dc2626;
+    --danger-soft: rgba(220, 38, 38, 0.1);
+    --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04);
+    --shadow-md: 0 8px 24px rgba(15, 23, 42, 0.06);
+    --shadow-lg: 0 22px 48px rgba(15, 23, 42, 0.16);
+    --font: "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+    --mono: "Cascadia Code", "JetBrains Mono", "Consolas", monospace;
+    --radius: 14px;
   }
 
-  * { box-sizing: border-box; user-select: none; }
+  :root[data-theme="dark"] {
+    --bg: #0c1017;
+    --bg-elevated: rgba(18, 24, 36, 0.88);
+    --surface: #141a24;
+    --surface-2: #1a2230;
+    --surface-hover: #222c3d;
+    --border: rgba(255, 255, 255, 0.08);
+    --border-strong: rgba(255, 255, 255, 0.15);
+    --text: #f1f5f9;
+    --text-2: #94a3b8;
+    --text-3: #64748b;
+    --accent: #3b82f6;
+    --accent-hover: #60a5fa;
+    --accent-soft: rgba(59, 130, 246, 0.16);
+    --green: #22c55e;
+    --green-soft: rgba(34, 197, 94, 0.14);
+    --amber: #f59e0b;
+    --amber-soft: rgba(245, 158, 11, 0.14);
+    --danger: #f87171;
+    --danger-soft: rgba(248, 113, 113, 0.14);
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.25);
+    --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.35);
+    --shadow-lg: 0 24px 56px rgba(0, 0, 0, 0.55);
+  }
+
+  * { box-sizing: border-box; }
   html, body {
-    margin: 0; width: 100%; height: 100%; overflow: hidden;
-    background: var(--bg); color: var(--text);
-    font-family: "Microsoft YaHei UI", "Segoe UI", -apple-system, sans-serif;
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font);
+    font-size: 13.5px;
+    line-height: 1.5;
+    overflow: hidden;
     -webkit-font-smoothing: antialiased;
+    user-select: none;
   }
 
   .app {
-    display: flex; width: 100vw; height: 100vh;
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    width: 100vw;
+  }
+
+  /* Frameless Commercial Titlebar */
+  .titlebar {
+    height: 54px;
+    padding: 0 14px 0 18px;
+    display: grid;
+    grid-template-columns: 1fr auto 1fr;
+    align-items: center;
+    background: var(--bg-elevated);
+    backdrop-filter: blur(18px);
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+  .brand img {
+    width: 24px; height: 24px;
+    border-radius: 7px;
+  }
+  .brand-title {
+    font-size: 14px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    white-space: nowrap;
+  }
+  .brand-dot {
+    width: 7px; height: 7px; border-radius: 50%;
+    background: var(--green);
+    box-shadow: 0 0 0 3px var(--green-soft);
+    margin-left: 2px;
+  }
+  .brand-dot.live {
+    background: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+  .brand-sub {
+    font-size: 11.5px;
+    color: var(--text-3);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* 3-Module Center Navigation */
+  .nav-seg {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px;
+    border-radius: 12px;
+    background: var(--surface-2);
     border: 1px solid var(--border);
   }
-
-  /* ===== Left Sidebar (UU 4.0 style) ===== */
-  .sidebar {
-    width: 212px; flex-shrink: 0;
-    background: var(--sidebar);
-    border-right: 1px solid var(--border);
-    display: flex; flex-direction: column;
-    padding: 0 12px 14px;
-  }
-  .brand-drag {
-    height: 56px; display: flex; align-items: center; gap: 10px;
-    padding: 0 8px; cursor: default;
-  }
-  .brand-mark {
-    width: 34px; height: 34px; border-radius: 9px;
-    overflow: hidden; flex-shrink: 0;
-    display: grid; place-items: center;
-    box-shadow: 0 4px 12px rgba(15, 23, 42, 0.22);
-  }
-  .brand-mark img { width: 100%; height: 100%; display: block; object-fit: cover; }
-  .brand-name { font-size: 15.5px; font-weight: 700; letter-spacing: -0.01em; }
-  .brand-sub { font-size: 11px; color: var(--text-3); margin-top: 1px; }
-
-  .nav-group { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; }
   .nav-item {
-    display: flex; align-items: center; gap: 11px;
-    padding: 10px 12px; border-radius: 10px;
-    font-size: 13.5px; font-weight: 500; color: var(--text-2);
-    cursor: pointer; transition: all 0.14s ease;
-    border: none; background: transparent; width: 100%; text-align: left;
+    appearance: none;
+    border: 0;
+    background: transparent;
+    color: var(--text-2);
+    font-family: var(--font);
+    font-size: 13px;
+    font-weight: 600;
+    padding: 6px 16px;
+    border-radius: 9px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: all .15s ease;
   }
-  .nav-item svg { width: 18px; height: 18px; flex-shrink: 0; stroke-width: 1.85; }
-  .nav-item:hover { background: var(--surface-hover); color: var(--text); }
+  .nav-item:hover { color: var(--text); }
   .nav-item.active {
-    background: var(--brand-soft); color: var(--brand); font-weight: 600;
-  }
-  .nav-badge {
-    margin-left: auto; font-size: 11px; padding: 1px 7px; border-radius: 99px;
-    background: var(--green-soft); color: var(--green); font-weight: 600;
+    background: var(--surface);
+    color: var(--text);
+    box-shadow: var(--shadow-sm);
   }
 
-  .sidebar-spacer { flex: 1; }
-  .sidebar-status {
+  .win-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 4px;
+  }
+  .win-btn {
+    appearance: none;
+    border: 0;
+    background: transparent;
+    color: var(--text-2);
+    width: 32px; height: 32px;
+    border-radius: 8px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background .14s ease, color .14s ease;
+  }
+  .win-btn:hover { background: var(--surface-2); color: var(--text); }
+  .win-btn.close:hover { background: var(--danger); color: #fff; }
+
+  /* Live Remote Session Strip (visible only when another controller is connected) */
+  .live-strip {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 9px 22px;
+    background: var(--accent-soft);
+    border-bottom: 1px solid rgba(59, 130, 246, 0.25);
+    font-size: 12.5px;
+  }
+  .live-strip.show { display: flex; }
+  .live-strip-left {
+    display: flex; align-items: center; gap: 10px; font-weight: 600; color: var(--accent);
+  }
+  .live-strip-meta { color: var(--text-2); font-weight: 500; font-variant-numeric: tabular-nums; }
+
+  /* Main Scroll Canvas */
+  .main {
+    flex: 1;
+    overflow-y: auto;
+    padding: 22px 26px 28px;
+  }
+  .main::-webkit-scrollbar { width: 8px; }
+  .main::-webkit-scrollbar-thumb {
+    background: var(--border-strong);
+    border-radius: 99px;
+  }
+  .page { display: none; max-width: 1020px; margin: 0 auto; }
+  .page.active { display: block; animation: fadeIn .16s ease; }
+  @keyframes fadeIn { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: translateY(0); } }
+
+  /* Cards & Surfaces */
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 18px 20px;
+    box-shadow: var(--shadow-sm);
+  }
+  .card + .card { margin-top: 14px; }
+  .card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 14px;
+  }
+  .card-title {
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
+  .card-sub {
+    font-size: 12px;
+    color: var(--text-2);
+    margin-top: 2px;
+  }
+
+  /* Buttons */
+  .btn {
+    appearance: none;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    font-family: var(--font);
+    font-size: 12.5px;
+    font-weight: 600;
+    height: 34px;
+    padding: 0 14px;
+    border-radius: 9px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: all .14s ease;
+  }
+  .btn:hover:not(:disabled) { background: var(--surface-2); border-color: var(--border-strong); }
+  .btn:active:not(:disabled) { transform: scale(0.98); }
+  .btn:disabled { opacity: 0.48; cursor: not-allowed; }
+  .btn-primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+  }
+  .btn-primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+  .btn-soft {
+    background: var(--surface-2);
+    border-color: transparent;
+  }
+  .btn-soft:hover:not(:disabled) { background: var(--surface-hover); }
+  .btn-danger-soft {
+    background: var(--danger-soft);
+    border-color: transparent;
+    color: var(--danger);
+  }
+  .btn-danger-soft:hover:not(:disabled) { background: rgba(220, 38, 38, 0.18); }
+  .btn-sm { height: 28px; padding: 0 10px; font-size: 12px; border-radius: 7px; }
+  .btn-lg { height: 40px; padding: 0 18px; font-size: 13.5px; border-radius: 10px; }
+
+  /* Tags / Pills */
+  .tag {
+    display: inline-flex; align-items: center; gap: 5px;
+    font-size: 11px; font-weight: 600;
+    padding: 3px 9px; border-radius: 999px;
+    background: var(--surface-2); color: var(--text-2);
+    white-space: nowrap;
+  }
+  .tag-green { background: var(--green-soft); color: var(--green); }
+  .tag-blue { background: var(--accent-soft); color: var(--accent); }
+  .tag-amber { background: var(--amber-soft); color: var(--amber); }
+
+  /* Local Host Bar on My Devices */
+  .host-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 18px;
+    padding: 16px 20px;
+    margin-bottom: 18px;
+  }
+  .host-info {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    min-width: 0;
+  }
+  .thumb-box {
+    width: 84px; height: 50px;
+    border-radius: 9px;
+    overflow: hidden;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .thumb-box img {
+    width: 100%; height: 100%; object-fit: cover; display: block;
+  }
+  .host-name-row {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  }
+  .host-name {
+    font-size: 16px; font-weight: 700; letter-spacing: -0.01em;
+  }
+  .host-meta {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    margin-top: 4px;
+    font-size: 12px; color: var(--text-2);
+  }
+  .space-actions {
+    display: flex; align-items: center; gap: 8px; flex-shrink: 0;
+  }
+
+  .section-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin: 6px 0 12px;
+  }
+  .section-label {
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--text-2);
+  }
+
+  /* Device Cards Grid */
+  .device-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(292px, 1fr));
+    gap: 14px;
+  }
+  .dev-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    box-shadow: var(--shadow-sm);
+    transition: border-color .15s ease, box-shadow .15s ease, transform .15s ease;
+  }
+  .dev-card.online:hover {
+    border-color: var(--border-strong);
+    box-shadow: var(--shadow-md);
+    transform: translateY(-1px);
+  }
+  .dev-card.offline {
+    opacity: 0.78;
+    background: var(--surface);
+  }
+  .dev-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .dev-id-row {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    min-width: 0;
+  }
+  .os-icon {
+    width: 38px; height: 38px;
+    border-radius: 10px;
+    background: var(--surface-2);
+    color: var(--text);
+    display: flex; align-items: center; justify-content: center;
+    flex-shrink: 0;
+  }
+  .dev-card.online .os-icon {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .dev-name {
+    font-size: 14.5px;
+    font-weight: 700;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .dev-spec {
+    font-size: 11.5px;
+    color: var(--text-3);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    margin-top: 2px;
+  }
+  .dev-badges {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  }
+  .dev-foot {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: auto;
+  }
+  .dev-foot .btn-connect { flex: 1; }
+
+  .empty-space {
+    grid-column: 1 / -1;
+    text-align: center;
+    padding: 42px 24px;
+    border: 1px dashed var(--border-strong);
+    border-radius: var(--radius);
+    background: var(--surface);
+  }
+
+  /* Two-Column Remote Assist */
+  .assist-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 16px;
+  }
+  @media (max-width: 780px) { .assist-grid { grid-template-columns: 1fr; } }
+
+  .code-panel {
     background: var(--surface-2);
     border: 1px solid var(--border);
     border-radius: 12px;
-    padding: 11px 12px;
-    display: flex; flex-direction: column; gap: 8px;
+    padding: 16px;
+    margin-bottom: 14px;
   }
-  .st-head { display: flex; align-items: center; gap: 8px; font-size: 12.5px; font-weight: 600; }
-  .dot {
-    width: 8px; height: 8px; border-radius: 50%; background: var(--green);
-    box-shadow: 0 0 0 3px var(--green-soft); flex-shrink: 0;
+  .code-label {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-2);
+    margin-bottom: 4px;
   }
-  .dot.live { background: var(--brand); box-shadow: 0 0 0 3px var(--brand-soft); }
-  .st-pills { display: flex; flex-wrap: wrap; gap: 5px; }
-  .mini-pill {
-    font-size: 10.5px; padding: 2px 7px; border-radius: 6px;
-    background: var(--surface); border: 1px solid var(--border); color: var(--text-2);
+  .code-big {
+    font-family: var(--mono);
+    font-size: 28px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
   }
-  .mini-pill.ok { color: var(--green); border-color: rgba(16,185,129,0.28); background: var(--green-soft); }
-  .mini-pill.warn { color: var(--amber); border-color: rgba(245,158,11,0.28); background: var(--amber-soft); }
+  .pin-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-top: 12px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+  }
+  .pin-big {
+    font-family: var(--mono);
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: 0.14em;
+    font-variant-numeric: tabular-nums;
+  }
 
-  /* ===== Right Main Area ===== */
-  .main {
-    flex: 1; min-width: 0;
-    display: flex; flex-direction: column;
+  /* Form Controls */
+  .field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 12px; }
+  .field label { font-size: 12px; font-weight: 600; color: var(--text-2); }
+  .input, .select {
+    width: 100%;
+    height: 36px;
+    padding: 0 11px;
+    border-radius: 9px;
+    border: 1px solid var(--border-strong);
     background: var(--bg);
+    color: var(--text);
+    font-family: var(--font);
+    font-size: 13px;
+    outline: none;
+    transition: border-color .14s ease, box-shadow .14s ease;
   }
+  .input:focus, .select:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+  .input-mono { font-family: var(--mono); letter-spacing: 0.04em; }
 
-  /* Frameless Top Bar (aligned 56px with brand-drag) */
-  .topbar {
-    height: 56px; flex-shrink: 0;
-    display: flex; align-items: center; justify-content: space-between; gap: 12px;
-    padding: 0 14px 0 24px;
-    border-bottom: 1px solid var(--border);
+  /* Collapsible Accordion for Manual Direct */
+  details.manual-acc {
+    margin-top: 16px;
     background: var(--surface);
-  }
-  .topbar-left { display: flex; align-items: center; gap: 12px; min-width: 0; flex: 1; }
-  .page-title { font-size: 15.5px; font-weight: 700; white-space: nowrap; flex-shrink: 0; }
-  .search-wrap {
-    position: relative; width: 190px; max-width: 220px; min-width: 110px; flex-shrink: 1;
-  }
-  .search-wrap svg {
-    position: absolute; left: 10px; top: 50%; transform: translateY(-50%);
-    width: 14px; height: 14px; color: var(--text-3); pointer-events: none;
-  }
-  .search-input {
-    width: 100%; height: 32px; padding: 0 12px 0 30px;
-    border-radius: 8px; border: 1px solid var(--border);
-    background: var(--surface-2); color: var(--text);
-    font-size: 12.5px; outline: none; transition: border 0.15s;
-  }
-  .search-input:focus { border-color: var(--brand); }
-
-  .topbar-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
-  .icon-btn {
-    width: 32px; height: 32px; border-radius: 8px;
-    border: 1px solid transparent; background: transparent;
-    color: var(--text-2); display: grid; place-items: center;
-    cursor: pointer; transition: all 0.14s;
-  }
-  .icon-btn:hover { background: var(--surface-hover); color: var(--text); }
-  .icon-btn svg { width: 16px; height: 16px; stroke-width: 1.85; }
-  .win-sep { width: 1px; height: 16px; background: var(--border); margin: 0 4px; }
-  .win-btn {
-    width: 34px; height: 30px; border-radius: 7px; border: none;
-    background: transparent; color: var(--text-2);
-    display: grid; place-items: center; cursor: pointer;
-  }
-  .win-btn:hover { background: var(--surface-hover); color: var(--text); }
-  .win-btn.close:hover { background: #ef4444; color: #fff; }
-  .win-btn svg { width: 14px; height: 14px; }
-
-  .btn {
-    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-    height: 32px; padding: 0 13px; border-radius: 8px;
-    font-size: 12.5px; font-weight: 600; cursor: pointer;
-    border: 1px solid var(--border-strong); background: var(--surface); color: var(--text);
-    transition: all 0.14s ease; white-space: nowrap;
-  }
-  .btn:hover { background: var(--surface-hover); }
-  .btn svg { width: 14px; height: 14px; stroke-width: 2; }
-  .btn-primary {
-    background: var(--brand); border-color: var(--brand); color: #fff;
-    box-shadow: 0 2px 8px rgba(22, 119, 255, 0.25);
-  }
-  .btn-primary:hover { background: var(--brand-hover); border-color: var(--brand-hover); }
-  .btn-danger-soft { background: var(--red-soft); border-color: transparent; color: var(--red); }
-  .btn-danger-soft:hover { background: var(--red); color: #fff; }
-
-  /* Content Scroll Area */
-  .content {
-    flex: 1; overflow-y: auto; padding: 20px 24px 28px;
-  }
-  .content::-webkit-scrollbar { width: 6px; }
-  .content::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 99px; }
-
-  .page { display: none; }
-  .page.active { display: block; }
-
-  .init-banner {
-    display: none; align-items: center; justify-content: space-between; gap: 12px;
-    padding: 12px 16px; border-radius: 13px; margin-bottom: 14px;
-    background: var(--brand-soft); border: 1px solid rgba(22, 119, 255, 0.28);
-  }
-  .init-banner.show { display: flex; }
-  .init-banner-text { font-size: 12.5px; color: var(--text); line-height: 1.5; }
-  .init-banner-text strong { color: var(--brand); }
-  .wan-strip {
-    display: flex; align-items: center; justify-content: space-between; gap: 12px;
-    padding: 11px 15px; border-radius: 13px; margin-bottom: 16px;
-    background: var(--surface); border: 1px solid var(--border);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 12px 18px;
     box-shadow: var(--shadow-sm);
   }
-  .wan-strip-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
-  .wan-dot { width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; background: #10B981; }
-  .wan-dot.warn { background: #F59E0B; }
-  .wan-title { font-size: 13px; font-weight: 700; color: var(--text); }
-  .wan-desc { font-size: 11.5px; color: var(--text-2); margin-top: 2px; }
+  details.manual-acc summary {
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-2);
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  details.manual-acc summary::-webkit-details-marker { display: none; }
+  details.manual-acc[open] summary { color: var(--text); margin-bottom: 14px; }
+  .manual-grid {
+    display: grid;
+    grid-template-columns: 1.5fr 1fr 0.9fr auto;
+    gap: 10px;
+    align-items: end;
+  }
+  @media (max-width: 780px) { .manual-grid { grid-template-columns: 1fr; } }
 
-  .section-bar {
+  /* Settings Subtabs & Rows */
+  .sub-tabs {
+    display: inline-flex;
+    gap: 4px;
+    padding: 4px;
+    border-radius: 11px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    margin-bottom: 16px;
+  }
+  .sub-tab {
+    appearance: none;
+    border: 0;
+    background: transparent;
+    color: var(--text-2);
+    font-family: var(--font);
+    font-size: 12.5px;
+    font-weight: 600;
+    padding: 6px 14px;
+    border-radius: 8px;
+    cursor: pointer;
+  }
+  .sub-tab.active {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .sub-pane { display: none; }
+  .sub-pane.active { display: block; }
+
+  .setting-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 12px 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .setting-row:last-child { border-bottom: 0; padding-bottom: 0; }
+  .setting-row:first-child { padding-top: 0; }
+  .setting-label { font-size: 13.5px; font-weight: 600; }
+  .setting-desc { font-size: 12px; color: var(--text-2); margin-top: 2px; }
+  .setting-ctrl { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+
+  /* iOS / Flagship Toggle Switch */
+  .switch {
+    position: relative;
+    display: inline-block;
+    width: 40px; height: 22px;
+    flex-shrink: 0;
+  }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .slider {
+    position: absolute; inset: 0;
+    background: var(--surface-hover);
+    border: 1px solid var(--border-strong);
+    border-radius: 999px;
+    cursor: pointer;
+    transition: .18s ease;
+  }
+  .slider:before {
+    content: "";
+    position: absolute;
+    width: 16px; height: 16px;
+    left: 2px; top: 2px;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+    transition: .18s ease;
+  }
+  .switch input:checked + .slider {
+    background: var(--accent);
+    border-color: var(--accent);
+  }
+  .switch input:checked + .slider:before { transform: translateX(18px); }
+  .switch input:disabled + .slider { opacity: 0.45; cursor: not-allowed; }
+
+  /* Segmented Choices */
+  .seg-choices { display: flex; gap: 8px; flex-wrap: wrap; }
+  .choice-pill {
+    appearance: none;
+    border: 1px solid var(--border-strong);
+    background: var(--bg);
+    color: var(--text-2);
+    font-family: var(--font);
+    font-size: 12px;
+    font-weight: 600;
+    padding: 6px 12px;
+    border-radius: 8px;
+    cursor: pointer;
+  }
+  .choice-pill.selected {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  /* Paired Client Cards */
+  .paired-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+    gap: 10px;
+    margin-top: 12px;
+  }
+  .client-card {
+    display: flex; align-items: center; gap: 11px;
+    padding: 11px 13px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 11px;
+  }
+  .client-icon {
+    width: 34px; height: 34px; border-radius: 9px;
+    background: var(--surface); display: flex; align-items: center; justify-content: center;
+    color: var(--accent);
+  }
+  .client-meta { flex: 1; min-width: 0; }
+  .client-name { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .client-sub { font-size: 11px; color: var(--text-3); }
+  .add-card {
+    display: flex; align-items: center; justify-content: center; gap: 7px;
+    padding: 11px 13px;
+    border: 1px dashed var(--border-strong);
+    border-radius: 11px;
+    color: var(--text-2);
+    font-size: 12.5px; font-weight: 600;
+    cursor: pointer;
+  }
+  .add-card:hover { background: var(--surface-2); color: var(--text); }
+
+  /* Network & Advanced Boxes */
+  .init-banner {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 13px 16px;
+    margin-bottom: 14px;
+    border-radius: 12px;
+    background: var(--amber-soft);
+    border: 1px solid rgba(245, 158, 11, 0.35);
+  }
+  .init-banner.show { display: flex; }
+  .diag-box {
+    margin-top: 10px;
+    padding: 12px 14px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    font-size: 12.5px;
+    line-height: 1.6;
+  }
+  .addr-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+  .addr-chip {
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 5px 10px;
+    border-radius: 8px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    font-family: var(--mono);
+    font-size: 11.5px;
+  }
+  .wan-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--green); flex-shrink: 0; }
+  .wan-dot.warn { background: var(--amber); }
+
+  /* Modals */
+  .modal-backdrop {
+    display: none;
+    position: fixed; inset: 0; z-index: 60;
+    background: rgba(15, 23, 42, 0.52);
+    backdrop-filter: blur(8px);
+    align-items: center; justify-content: center;
+    padding: 20px;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal {
+    width: 100%;
+    max-width: 560px;
+    max-height: 86vh;
+    overflow-y: auto;
+    background: var(--surface);
+    border: 1px solid var(--border-strong);
+    border-radius: 18px;
+    padding: 20px 22px;
+    box-shadow: var(--shadow-lg);
+  }
+  .modal-head {
     display: flex; align-items: center; justify-content: space-between;
     margin-bottom: 14px;
   }
-  .section-title { font-size: 14px; font-weight: 700; color: var(--text); display: flex; align-items: center; gap: 8px; }
-  .section-sub { font-size: 12px; color: var(--text-3); font-weight: 400; }
+  .modal-title { font-size: 16px; font-weight: 700; }
+  .qr-wrap {
+    display: flex; align-items: center; gap: 18px;
+    padding: 14px; border-radius: 12px;
+    background: var(--surface-2);
+    margin-bottom: 14px;
+  }
+  .qr-svg {
+    width: 136px; height: 136px;
+    background: #fff; padding: 8px; border-radius: 10px;
+    display: flex; align-items: center; justify-content: center;
+    flex-shrink: 0;
+  }
+  .qr-svg svg { width: 100%; height: 100%; }
 
-  /* ===== UU 4.0 Horizontal Host Hero Card + Paired Device Cards ===== */
-  .hero-host-card {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 16px;
-    overflow: hidden;
-    box-shadow: var(--shadow-sm);
-    display: grid;
-    grid-template-columns: 356px 1fr;
-    margin-bottom: 24px;
-    transition: box-shadow 0.16s ease, border-color 0.16s ease;
-  }
-  .hero-host-card:hover {
-    box-shadow: var(--shadow-md);
-    border-color: rgba(0, 122, 255, 0.32);
-  }
-  .hero-host-card .thumb-stage {
-    height: 100%; min-height: 200px; aspect-ratio: 16 / 9;
-  }
-  .hero-host-card .card-body {
-    padding: 18px 22px;
-    display: flex; flex-direction: column; justify-content: space-between;
-  }
-  .device-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
-    gap: 16px;
-    margin-bottom: 24px;
-  }
-  .device-card {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 15px;
-    overflow: hidden;
-    box-shadow: var(--shadow-sm);
-    transition: transform 0.16s ease, box-shadow 0.16s ease, border-color 0.16s ease;
-  }
-  .device-card:hover {
-    transform: translateY(-2px);
-    box-shadow: var(--shadow-md);
-    border-color: rgba(22, 119, 255, 0.32);
-  }
-  .thumb-stage {
-    position: relative; width: 100%; aspect-ratio: 16 / 9;
-    background: var(--thumb-bg); overflow: hidden;
-  }
-  .thumb-stage img {
-    width: 100%; height: 100%; object-fit: cover; display: block;
-    transition: transform 0.3s ease;
-  }
-  .device-card:hover .thumb-stage img { transform: scale(1.02); }
-  .thumb-scrim {
-    position: absolute; inset: 0;
-    background: linear-gradient(180deg, rgba(0,0,0,0.28) 0%, transparent 42%, rgba(0,0,0,0.48) 100%);
-    pointer-events: none;
-  }
-  .thumb-top {
-    position: absolute; top: 10px; left: 10px; right: 10px;
-    display: flex; align-items: center; justify-content: space-between;
-  }
-  .glass-pill {
-    display: inline-flex; align-items: center; gap: 6px;
-    padding: 4px 9px; border-radius: 99px;
-    background: rgba(15, 19, 28, 0.62); color: #fff;
-    font-size: 11px; font-weight: 600; backdrop-filter: blur(10px);
-  }
-  .glass-dot { width: 7px; height: 7px; border-radius: 50%; background: #10B981; }
-  .thumb-bottom {
-    position: absolute; bottom: 9px; left: 12px; right: 12px;
-    display: flex; align-items: center; justify-content: space-between;
-    color: rgba(255,255,255,0.92); font-size: 11.5px;
-  }
-  .card-body { padding: 14px 16px 15px; }
-  .card-row-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  .host-title { font-size: 15px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .host-code { font-size: 12px; color: var(--text-3); font-family: Consolas, monospace; margin-top: 3px; user-select: text; }
-  .live-strip {
-    margin-top: 10px; padding: 8px 10px; border-radius: 9px;
-    background: var(--brand-soft); color: var(--brand);
-    font-size: 12px; font-weight: 600;
-    display: none; align-items: center; justify-content: space-between;
-    flex-wrap: wrap; gap: 4px 12px;
-  }
-  .live-strip.show { display: flex; }
-  .card-actions {
-    display: flex; align-items: center; gap: 8px; margin-top: 13px;
-  }
-  .card-actions .btn-primary { flex: 1; }
-
-  /* Paired Client Cards */
-  .client-card {
-    background: var(--surface); border: 1px solid var(--border);
-    border-radius: 14px; padding: 15px 16px;
-    display: flex; align-items: center; gap: 13px;
-    box-shadow: var(--shadow-sm);
-  }
-  .client-icon {
-    width: 42px; height: 42px; border-radius: 11px;
-    background: var(--brand-soft); color: var(--brand);
-    display: grid; place-items: center; flex-shrink: 0;
-  }
-  .client-meta { flex: 1; min-width: 0; }
-  .client-name { font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .client-sub { font-size: 11.5px; color: var(--text-3); margin-top: 2px; }
-
-  .add-card {
-    border: 1.5px dashed var(--border-strong); border-radius: 14px;
-    background: transparent; color: var(--text-2);
-    padding: 18px; display: flex; align-items: center; justify-content: center; gap: 8px;
-    cursor: pointer; font-size: 13px; font-weight: 600; transition: all 0.15s;
-  }
-  .add-card:hover { border-color: var(--brand); color: var(--brand); background: var(--brand-soft); }
-
-  /* ===== Remote Assist Page (1:1 UU 4.0 Split) ===== */
-  .assist-grid { display: grid; grid-template-columns: 1.2fr 1fr; gap: 18px; }
-  .panel {
-    background: var(--surface); border: 1px solid var(--border);
-    border-radius: 15px; padding: 20px 22px; box-shadow: var(--shadow-sm);
-  }
-  .panel-title { font-size: 15px; font-weight: 700; margin-bottom: 16px; display: flex; align-items: center; justify-content: space-between; }
-  .code-block {
-    background: var(--surface-2); border: 1px solid var(--border);
-    border-radius: 12px; padding: 14px 16px; margin-bottom: 12px;
-    display: flex; align-items: center; justify-content: space-between;
-  }
-  .code-label { font-size: 12px; color: var(--text-3); margin-bottom: 4px; }
-  .code-big {
-    font-size: 27px; font-weight: 800; letter-spacing: 2px;
-    font-family: Consolas, "SF Mono", monospace; color: var(--text); user-select: text;
-  }
-  .code-big.brand { color: var(--brand); }
-  .addr-chip {
-    display: flex; align-items: center; justify-content: space-between;
-    padding: 9px 12px; border-radius: 10px;
-    background: var(--surface-2); border: 1px solid var(--border);
-    margin-bottom: 8px; font-size: 12.5px; font-family: Consolas, monospace; user-select: text;
-  }
-  .tag {
-    font-family: "Microsoft YaHei UI", sans-serif; font-size: 11px; font-weight: 600;
-    padding: 2px 8px; border-radius: 6px;
-  }
-  .tag-blue { background: var(--brand-soft); color: var(--brand); }
-  .tag-green { background: var(--green-soft); color: var(--green); }
-  .tag-amber { background: var(--amber-soft); color: var(--amber); }
-
-  .health-box {
-    margin-top: 12px; padding: 11px 13px; border-radius: 11px;
-    background: var(--surface-2); border: 1px solid var(--border);
-    font-size: 12px; color: var(--text-2); line-height: 1.55;
-  }
-
-  /* ===== Settings Center (Win11 Top Horizontal Pill Tabs + Full-Width Form · Figma W02) ===== */
-  .settings-layout {
-    display: flex; flex-direction: column; gap: 14px;
-  }
-  .sub-nav {
-    background: var(--surface); border: 1px solid var(--border);
-    border-radius: 13px; padding: 6px;
-    display: flex; flex-direction: row; flex-wrap: wrap; gap: 5px;
-    box-shadow: var(--shadow-sm);
-  }
-  .sub-tab {
-    padding: 8px 14px; border-radius: 9px; border: none; background: transparent;
-    color: var(--text-2); font-size: 13px; font-weight: 500; text-align: center;
-    cursor: pointer; transition: all 0.14s ease; white-space: nowrap;
-  }
-  .sub-tab:hover { background: var(--surface-hover); color: var(--text); }
-  .sub-tab.active {
-    background: var(--brand); color: #fff; font-weight: 600;
-    box-shadow: 0 2px 8px rgba(0, 122, 255, 0.22);
-  }
-  .set-pane { display: none; }
-  .set-pane.active { display: block; }
-
-  .mic-card {
-    margin-top: 10px; padding: 14px 16px; border-radius: 12px;
-    background: var(--surface-2); border: 1px solid var(--border);
-    display: flex; flex-direction: column; gap: 10px;
-  }
-  .mic-card-summary {
-    font-size: 12.5px; color: var(--text-2); line-height: 1.6;
-  }
-  .mic-card-actions {
-    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
-  }
-
-  /* Responsive breakpoints for 880px minimum window width */
-  @media (max-width: 980px) {
-    .sidebar { width: 184px; padding: 0 9px 12px; }
-    .topbar { padding: 0 10px 0 16px; gap: 8px; }
-    .search-wrap { width: 136px; min-width: 100px; }
-    .content { padding: 16px 16px 24px; }
-    .hero-host-card { grid-template-columns: 1fr; }
-    .hero-host-card .thumb-stage { max-height: 220px; }
-    .assist-grid { grid-template-columns: 1fr; }
-    .card-actions { flex-wrap: wrap; }
-    .choice-row { grid-template-columns: 1fr; }
-    #turnCfFields > div, #turnCustomFields > div { grid-template-columns: 1fr !important; }
-  }
-
-  .row {
-    display: flex; align-items: center; justify-content: space-between; gap: 16px;
-    padding: 13px 0; border-bottom: 1px solid var(--border);
-  }
-  .row:last-child { border-bottom: none; }
-  .row-title { font-size: 13.5px; font-weight: 600; }
-  .row-desc { font-size: 12px; color: var(--text-3); margin-top: 3px; line-height: 1.45; }
-
-  select, .text-input {
-    height: 33px; padding: 0 11px; border-radius: 8px;
-    border: 1px solid var(--border-strong); background: var(--surface-2);
-    color: var(--text); font-size: 12.5px; outline: none;
-  }
-  select:focus, .text-input:focus { border-color: var(--brand); }
-
-  /* Switch */
-  .sw { position: relative; width: 42px; height: 23px; flex-shrink: 0; }
-  .sw input { opacity: 0; width: 0; height: 0; }
-  .sw-track {
-    position: absolute; inset: 0; border-radius: 99px; cursor: pointer;
-    background: var(--border-strong); transition: 0.18s;
-  }
-  .sw-track:before {
-    content: ""; position: absolute; left: 3px; top: 3px;
-    width: 17px; height: 17px; border-radius: 50%; background: #fff;
-    box-shadow: 0 1px 3px rgba(0,0,0,0.2); transition: 0.18s;
-  }
-  .sw input:checked + .sw-track { background: var(--brand); }
-  .sw input:checked + .sw-track:before { transform: translateX(19px); }
-
-  /* Choice Cards (Quality / Privacy) */
-  .choice-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top: 10px; }
-  .choice-card {
-    padding: 12px; border-radius: 11px; border: 1.5px solid var(--border);
-    background: var(--surface-2); cursor: pointer; transition: all 0.14s;
-  }
-  .choice-card:hover { border-color: var(--brand); }
-  .choice-card.selected { border-color: var(--brand); background: var(--brand-soft); }
-  .choice-card b { display: block; font-size: 13px; margin-bottom: 3px; }
-  .choice-card span { font-size: 11.5px; color: var(--text-3); }
-
-  /* QR Modal */
-  .modal-mask {
-    position: fixed; inset: 0; background: rgba(10, 14, 22, 0.52);
-    backdrop-filter: blur(6px); display: none; place-items: center; z-index: 100;
-  }
-  .modal-mask.show { display: grid; }
-  .modal {
-    width: 390px; background: var(--surface); border: 1px solid var(--border);
-    border-radius: 18px; padding: 22px 24px; box-shadow: var(--shadow-modal); text-align: center;
-  }
-  .qr-frame {
-    width: 210px; height: 210px; margin: 14px auto; padding: 14px;
-    background: #fff; border-radius: 14px; border: 1px solid #e5e7eb;
-    display: grid; place-items: center;
-  }
-  .qr-frame svg { width: 100%; height: 100%; display: block; }
-
+  /* Toast */
   .toast {
-    position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%) translateY(10px);
-    background: #181c25; color: #fff; padding: 9px 18px; border-radius: 99px;
-    font-size: 12.5px; font-weight: 500; opacity: 0; pointer-events: none;
-    transition: all 0.2s; z-index: 200; box-shadow: 0 8px 24px rgba(0,0,0,0.28);
+    position: fixed;
+    left: 50%; bottom: 24px;
+    transform: translateX(-50%) translateY(16px);
+    background: #0f172a; color: #f8fafc;
+    padding: 9px 18px;
+    border-radius: 999px;
+    font-size: 12.5px; font-weight: 600;
+    box-shadow: var(--shadow-lg);
+    opacity: 0; pointer-events: none;
+    transition: all .2s ease;
+    z-index: 90;
   }
+  :root[data-theme="dark"] .toast { background: #f8fafc; color: #0f172a; }
   .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+  .warn-panel {
+    margin-top: 12px;
+    padding: 14px;
+    border-radius: 11px;
+    background: var(--amber-soft);
+    border: 1px solid rgba(245, 158, 11, 0.35);
+  }
+  .step-list { margin: 8px 0 0; padding-left: 18px; font-size: 12.5px; color: var(--text-2); line-height: 1.7; }
 </style>
 </head>
 <body>
 <div class="app">
-  <!-- ===== Left Sidebar ===== -->
-  <aside class="sidebar">
-    <div class="brand-drag" onmousedown="if(event.button===0) hostIpc('drag')" ondblclick="hostIpc('maximize')">
-      <div class="brand-mark">
-        <img src="/api/brand-icon.png" alt="Strata" />
-      </div>
-      <div>
-        <div class="brand-name">Strata</div>
-        <div class="brand-sub">叠境 · 4.0.6</div>
-      </div>
+  <!-- Frameless Window Titlebar -->
+  <header class="titlebar" onmousedown="dragWin(event)">
+    <div class="brand">
+      <img src="/api/brand-icon.png" alt="Strata Remote" />
+      <span class="brand-title">Strata Remote</span>
+      <span class="brand-dot" id="sideDot"></span>
+      <span class="brand-sub" id="sideStatusText">等待连接</span>
     </div>
 
-    <div class="nav-group">
-      <button class="nav-item active" data-page="devices" onclick="switchPage('devices', this)">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
-        <span>我的设备</span>
-        <span class="nav-badge" id="navOnlineBadge">在线</span>
-      </button>
-      <button class="nav-item" data-page="assist" onclick="switchPage('assist', this)">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
-        <span>远程协助</span>
-      </button>
-      <button class="nav-item" id="navControllerBtn" onclick="hostIpc('open_controller')">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="2" y="4" width="14" height="10" rx="2"/><rect x="13" y="10" width="9" height="11" rx="2"/><path d="M6 18h4"/></svg>
-        <span>控制其他设备</span>
-        <span class="nav-badge" style="background:var(--brand-soft);color:var(--brand);">多端</span>
-      </button>
-      <button class="nav-item" data-page="settings" onclick="switchPage('settings', this)">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
-        <span>设置</span>
-      </button>
+    <nav class="nav-seg no-drag" onmousedown="event.stopPropagation()">
+      <button type="button" class="nav-item active" data-page="devices" onclick="switchPage('devices', this)">我的设备</button>
+      <button type="button" class="nav-item" data-page="assist" onclick="switchPage('assist', this)">远程协助</button>
+      <button type="button" class="nav-item" data-page="settings" onclick="switchPage('settings', this)">设置</button>
+    </nav>
+
+    <div class="win-actions no-drag" onmousedown="event.stopPropagation()">
+      <button type="button" class="win-btn" id="btnQuickTheme" title="切换深/浅主题" onclick="toggleQuickTheme()">◐</button>
+      <button type="button" class="win-btn" title="最小化" onclick="hostIpc('minimize')">─</button>
+      <button type="button" class="win-btn" title="最大化" onclick="hostIpc('maximize')">□</button>
+      <button type="button" class="win-btn close" title="关闭" onclick="hostIpc('close')">✕</button>
     </div>
+  </header>
 
-    <div class="sidebar-spacer"></div>
-
-    <div class="sidebar-status">
-      <div class="st-head">
-        <div class="dot" id="sideDot"></div>
-        <span id="sideStatusText">等待设备连接</span>
-      </div>
-      <div class="st-pills">
-        <span class="mini-pill ok" id="pillBonjour">局域网就绪</span>
-        <span class="mini-pill" id="pillIpv6">IPv6 检测中</span>
-      </div>
+  <!-- Live Incoming Control Strip (shown only when peer is connected to this host) -->
+  <div class="live-strip" id="heroLiveStrip">
+    <div class="live-strip-left">
+      <span id="heroLiveClient">正在共享本机桌面</span>
+      <span class="live-strip-meta" id="heroLiveMetrics"></span>
+      <span class="live-strip-meta" id="heroLiveRoute"></span>
     </div>
-  </aside>
+    <button type="button" class="btn btn-danger-soft btn-sm" id="heroDiscBtn" style="display:none" onclick="disconnectClient()">断开连接</button>
+  </div>
 
-  <!-- ===== Right Main Area ===== -->
-  <div class="main">
-    <header class="topbar" onmousedown="if(event.button===0 && event.target.closest('button,input,select,a')===null) hostIpc('drag')" ondblclick="if(event.target.closest('button,input,select,a')===null) hostIpc('maximize')">
-      <div class="topbar-left">
-        <div class="page-title" id="topPageTitle">我的设备</div>
-        <div class="search-wrap" id="searchBox">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-          <input class="search-input" id="deviceSearch" placeholder="搜索已绑定设备..." oninput="renderPairedDevices()" />
+  <main class="main">
+    <!-- ==================== 1. 我的设备 ==================== -->
+    <section class="page active" id="page-devices">
+      <div class="card host-banner">
+        <div class="host-info">
+          <div class="thumb-box"><img id="desktopThumb" alt="" /></div>
+          <div style="min-width:0;">
+            <div class="host-name-row">
+              <span class="host-name" id="heroHostName">本机设备</span>
+              <span class="tag tag-green" id="heroConnBadge">在线待命</span>
+            </div>
+            <div class="host-meta">
+              <span id="heroGpuText">显卡硬件就绪</span>
+              <span>·</span>
+              <span id="heroResPill">显示器就绪</span>
+            </div>
+          </div>
+        </div>
+        <div class="space-actions">
+          <span class="tag tag-blue" id="spaceBadge">我的设备空间</span>
+          <button type="button" class="btn btn-primary" onclick="openSpaceModal()">管理设备空间</button>
         </div>
       </div>
 
-      <div class="topbar-right">
-        <button class="btn btn-primary" onclick="openQrModal()">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><path d="M14 14h3v3h-3zM20 14v3h-3M14 20h6"/></svg>
-          <span>扫码绑定 iPad/手机</span>
-        </button>
-        <button class="icon-btn" title="刷新状态与桌面缩略图" onclick="refreshAll(true)">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
-        </button>
-        <button class="icon-btn" title="切换浅色 / 深色主题" onclick="toggleTheme()">
-          <svg id="themeIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
-        </button>
-        <div class="win-sep"></div>
-        <button class="win-btn" title="最小化" onclick="hostIpc('minimize')">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="5" y1="12" x2="19" y2="12"/></svg>
-        </button>
-        <button class="win-btn" title="最大化 / 还原" onclick="hostIpc('maximize')">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>
-        </button>
-        <button class="win-btn close" title="最小化到托盘 / 关闭" onclick="hostIpc('close')">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="6" y1="6" x2="18" y2="18"/><line x1="6" y1="18" x2="18" y2="6"/></svg>
-        </button>
+      <div class="section-bar">
+        <span class="section-label" id="devicesSectionLabel">设备空间与同局域网可连接设备</span>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <button type="button" class="btn btn-soft btn-sm" onclick="refreshAllDevices()">刷新列表</button>
+        </div>
       </div>
-    </header>
 
-    <div class="content">
-      <!-- ===== PAGE 1: 我的设备 ===== -->
-      <section class="page active" id="page-devices">
-        <section id="controller-saved-card" hidden>
-          <div class="section-title">我的远控设备</div>
-          <div id="controller-saved-devices"></div>
-        </section>
-        <section id="group-device-section" hidden>
-          <div class="section-title">叠境设备组</div>
-          <div id="group-device-list"></div>
-        </section>
+      <div class="device-grid" id="spaceDeviceGrid"></div>
+    </section>
+
+    <!-- ==================== 2. 远程协助 ==================== -->
+    <section class="page" id="page-assist">
+      <div class="assist-grid">
+        <!-- Receive Help -->
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="card-title">允许他人协助此电脑</div>
+              <div class="card-sub">将连接码与一次性安全验证码告诉对方即可开始</div>
+            </div>
+          </div>
+
+          <div class="code-panel">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+              <div>
+                <div class="code-label">本机 9 位连接码</div>
+                <div class="code-big" id="assistDeviceCode">--- --- ---</div>
+              </div>
+              <button type="button" class="btn btn-soft btn-sm" onclick="copyDeviceCode()">复制连接码</button>
+            </div>
+            <div class="pin-row">
+              <div>
+                <div class="code-label">一次性 6 位验证码</div>
+                <div class="pin-big" id="assistPinText">••••••</div>
+              </div>
+              <div style="display:flex;gap:6px;">
+                <button type="button" class="btn btn-soft btn-sm" id="btnPinVis" onclick="togglePinMask()">显示</button>
+                <button type="button" class="btn btn-soft btn-sm" onclick="copyCurrentPin()">复制</button>
+                <button type="button" class="btn btn-soft btn-sm" onclick="refreshPin()">换一个</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">允许临时远程协助</div>
+              <div class="setting-desc">关闭后拒绝所有新的临时协助请求</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="aAllowRemote" onchange="saveSettingPatch({allow_remote_control:this.checked})"><span class="slider"></span></label>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">连接前需本机确认</div>
+              <div class="setting-desc">开启后每次连接都需在桌面弹窗同意</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="aRequireApproval" onchange="saveSettingPatch({require_manual_approval:this.checked})"><span class="slider"></span></label>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">使用固定访问密码</div>
+              <div class="setting-desc">适合无人值守电脑；仍建议优先使用我的设备空间</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="aUseFixedPin" onchange="saveSettingPatch({use_fixed_pin:this.checked})"><span class="slider"></span></label>
+          </div>
+
+          <div id="fixedPinRow" style="display:none;gap:8px;padding:10px 0 4px;">
+            <input class="input input-mono" type="password" id="aFixedPinInput" placeholder="输入 6~16 位固定密码" />
+            <button type="button" class="btn btn-primary btn-sm" style="height:36px;" onclick="saveFixedPin()">保存密码</button>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">结束协助后自动锁屏</div>
+              <div class="setting-desc">对方断开后立即回到 Windows 锁屏界面</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="aLockDisc" onchange="saveSettingPatch({lock_on_disconnect:this.checked})"><span class="slider"></span></label>
+          </div>
+
+          <div style="display:flex;gap:8px;margin-top:12px;">
+            <button type="button" class="btn btn-soft btn-sm" onclick="toggleHostInputPause()">暂停对方操作</button>
+            <button type="button" class="btn btn-soft btn-sm" onclick="toggleHostPrivacyNow()">隐私黑屏保护</button>
+          </div>
+        </div>
+
+        <!-- Assist Others -->
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="card-title">协助他人电脑</div>
+              <div class="card-sub">输入对方屏幕上的连接码与一次性验证码，不写入你的设备空间</div>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="assistTargetCode">对方 9 位连接码</label>
+            <input class="input input-mono" id="assistTargetCode" maxlength="13" placeholder="例如 384 920 115" />
+          </div>
+
+          <div class="field">
+            <label for="assistTargetPin">一次性 6 位安全验证码</label>
+            <input class="input input-mono" id="assistTargetPin" maxlength="8" placeholder="例如 492018" />
+          </div>
+
+          <div class="setting-row" style="border-top:1px solid var(--border);margin-top:4px;">
+            <div>
+              <div class="setting-label">仅传文件与终端（免画面模式）</div>
+              <div class="setting-desc">不拉起视频画面，直接高速传输文件或操作命令行</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="assistHeadless"><span class="slider"></span></label>
+          </div>
+
+          <button type="button" class="btn btn-primary btn-lg" id="btnAssistGo" style="width:100%;margin-top:16px;" onclick="connectAssistSession()">立即发起连接</button>
+        </div>
+      </div>
+
+      <!-- Collapsible Manual IP / DDNS Entry (Mode 6) -->
+      <details class="manual-acc" id="manualDirectDetails">
+        <summary>
+          <span>手动 IP / DDNS 地址直连（内网穿透与专线通道）</span>
+          <span class="tag">展开设置</span>
+        </summary>
+        <div class="manual-grid">
+          <div class="field" style="margin:0;">
+            <label for="manualEndpoint">目标主机地址</label>
+            <input class="input input-mono" id="manualEndpoint" placeholder="例如 192.168.1.50 或 studio.example.com" />
+          </div>
+          <div class="field" style="margin:0;">
+            <label for="manualCode">对方连接码（可选）</label>
+            <input class="input input-mono" id="manualCode" placeholder="9 位数字" />
+          </div>
+          <div class="field" style="margin:0;">
+            <label for="manualPin">6 位安全验证码</label>
+            <input class="input input-mono" id="manualPin" placeholder="6 位数字" />
+          </div>
+          <button type="button" class="btn btn-primary" style="height:36px;" onclick="connectManualSession()">直连</button>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;margin-top:10px;">
+          <input type="checkbox" id="manualHeadless" />
+          <label for="manualHeadless" style="font-size:12px;color:var(--text-2);cursor:pointer;">以纯文件/终端模式建立直连</label>
+        </div>
+      </details>
+    </section>
+
+    <!-- ==================== 3. 设置 ==================== -->
+    <section class="page" id="page-settings">
+      <div class="sub-tabs">
+        <button type="button" class="sub-tab active" onclick="switchSubTab('general', this)">常规与交互</button>
+        <button type="button" class="sub-tab" onclick="switchSubTab('media', this)">画质与音频</button>
+        <button type="button" class="sub-tab" onclick="switchSubTab('security', this)">隐私与授权</button>
+        <button type="button" class="sub-tab" onclick="switchSubTab('network', this)">高级网络</button>
+      </div>
+
+      <!-- Subtab: General -->
+      <div class="sub-pane active" id="sub-general">
+        <div class="card">
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">外观主题</div>
+              <div class="setting-desc">支持精致浅色与高对比深色双主题</div>
+            </div>
+            <div class="setting-ctrl">
+              <select class="select" id="sTheme" style="width:140px;" onchange="saveSettingPatch({theme:this.value})">
+                <option value="light">浅色模式</option>
+                <option value="dark">深色模式</option>
+                <option value="system">跟随系统</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">本机显示名称</div>
+              <div class="setting-desc">显示在所有设备空间卡片与扫码页面中</div>
+            </div>
+            <div class="setting-ctrl">
+              <input class="input" id="sHostName" style="width:180px;" />
+              <button type="button" class="btn btn-soft btn-sm" style="height:36px;" onclick="saveHostName()">保存</button>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">开机自动启动 Strata Remote</div>
+              <div class="setting-desc">登录 Windows 桌面后在系统托盘静默待命</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="sAutoStart" onchange="toggleAutoStart(this.checked)"><span class="slider"></span></label>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">关闭主窗口时最小化到系统托盘</div>
+              <div class="setting-desc">关闭窗口后保持后台可唤醒、可连接，不额外占用桌面视觉空间</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="sTray" onchange="saveSettingPatch({minimize_to_tray:this.checked})"><span class="slider"></span></label>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">游戏场景自动切换英文输入法</div>
+              <div class="setting-desc">防止全屏 3A/FPS 游戏时中文输入法候选框弹出打断移动</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="sAutoEnIme" onchange="saveSettingPatch({auto_en_ime_in_game:this.checked})"><span class="slider"></span></label>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">文件保存目录</div>
+              <div class="setting-desc" id="fileSaveDirText">Downloads\Strata</div>
+            </div>
+            <div class="setting-ctrl">
+              <button type="button" class="btn btn-soft btn-sm" onclick="openSaveDir()">打开文件夹</button>
+              <button type="button" class="btn btn-soft btn-sm" onclick="createDesktopShortcut()">桌面快捷方式</button>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">Windows 锁屏与 UAC 管理员弹窗支持</div>
+              <div class="setting-desc">同目录放置 lumadesk-svc.exe 后可安装系统级后台服务以控制锁屏与提权界面</div>
+            </div>
+            <div class="setting-ctrl">
+              <button type="button" class="btn btn-soft btn-sm" onclick="serviceAction('install')">安装服务</button>
+              <button type="button" class="btn btn-soft btn-sm" onclick="serviceAction('uninstall')">卸载</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Subtab: Media & Audio -->
+      <div class="sub-pane" id="sub-media">
+        <div class="card">
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">默认画质预设</div>
+              <div class="setting-desc">决定发起远程控制时的初始分辨率与目标码率</div>
+            </div>
+            <select class="select" id="sQuality" style="width:185px;" onchange="saveSettingPatch({quality_preset:this.value})">
+              <option value="fluent">省流流畅 (720p)</option>
+              <option value="hd">高清标准 (1080p)</option>
+              <option value="uhd">超清锐利 (2K)</option>
+              <option value="bluray">蓝光原画 (4K)</option>
+              <option value="original">极致无损 (原图直出)</option>
+            </select>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">视频硬件编码格式</div>
+              <div class="setting-desc">HEVC 在相同清晰度下省流约 35%</div>
+            </div>
+            <select class="select" id="sCodec" style="width:150px;" onchange="saveSettingPatch({default_codec:this.value})">
+              <option value="hevc">HEVC (H.265)</option>
+              <option value="h264">H.264 (AVC)</option>
+            </select>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">最高传输帧率</div>
+              <div class="setting-desc">搭配原生 D3D11 Flip-Model 可跑满高刷屏幕</div>
+            </div>
+            <select class="select" id="sMaxFps" style="width:150px;" onchange="saveSettingPatch({max_fps:Number(this.value)})">
+              <option value="30">30 FPS</option>
+              <option value="60">60 FPS</option>
+              <option value="120">120 FPS</option>
+              <option value="240">240 FPS</option>
+            </select>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">SDR Full Range (0–255) 全色域输出</div>
+              <div class="setting-desc">修复文字灰蒙对比度损失</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="sFullRange" onchange="saveSettingPatch({full_range_sdr:this.checked})"><span class="slider"></span></label>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">HDR10 10-bit 广色域编码 <span class="tag tag-amber" id="tagHdrCap">检测中</span></div>
+              <div class="setting-desc">与 4:4:4 原彩模式互斥；启用后支持 BT.2020 PQ 高动态画面</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="sHdr10" onchange="toggleHdr10(this.checked)"><span class="slider"></span></label>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">4:4:4 无色度抽样（代码 / 设计像素锐利） <span class="tag tag-amber" id="tag444Cap">检测中</span></div>
+              <div class="setting-desc">NVIDIA 硬件编码与 NVDEC 解码零发虚清晰显示彩边文字</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="sYuv444" onchange="toggleYuv444(this.checked)"><span class="slider"></span></label>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">前向纠错抗丢包 (FEC)</div>
+              <div class="setting-desc">弱网与蜂窝移动网络下平滑补包不卡顿</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="sFec" onchange="saveSettingPatch({fec_enabled:this.checked})"><span class="slider"></span></label>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="card-title">音频与双向语音</div>
+              <div class="card-sub" id="audioSinkDesc">正在检测本机音频环境…</div>
+            </div>
+            <button type="button" class="btn btn-soft btn-sm" onclick="refreshMicStatus(true)">刷新声卡</button>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">传输本机系统声音 (WASAPI + Opus+RED)</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="sAudio" onchange="saveSettingPatch({audio_enabled:this.checked})"><span class="slider"></span></label>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">被控时自动静音本机物理外放</div>
+              <div class="setting-desc">办公室挂机看电脑声音只从远端耳机传出</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="sHostMute" onchange="saveSettingPatch({host_mute_enabled:this.checked})"><span class="slider"></span></label>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">接收远端麦克风上行语音</div>
+              <div class="setting-desc">需本机装有虚拟麦克风（如 VB-Cable）用于开黑/语音会议</div>
+            </div>
+            <div class="setting-ctrl">
+              <select class="select" id="sMicTargetDevice" style="width:170px;" onchange="saveSettingPatch({mic_target_device_id:this.value})">
+                <option value="">自动选择虚拟麦克风</option>
+              </select>
+              <label class="switch"><input type="checkbox" id="sMic" onchange="saveSettingPatch({mic_passthrough:this.checked})"><span class="slider"></span></label>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">接通语音时自动设虚拟麦为默认录音设备</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="sMicAutoDefault" onchange="saveSettingPatch({mic_auto_default:this.checked})"><span class="slider"></span></label>
+          </div>
+        </div>
+      </div>
+
+      <!-- Subtab: Security & Privacy -->
+      <div class="sub-pane" id="sub-security">
+        <div class="card">
+          <div class="card-title" style="margin-bottom:10px;">被控安全能力授权</div>
+          <div class="setting-row">
+            <div><div class="setting-label">允许远程键鼠操作</div></div>
+            <label class="switch"><input type="checkbox" id="sAllowInput" onchange="saveSettingPatch({allow_input_control:this.checked})"><span class="slider"></span></label>
+          </div>
+          <div class="setting-row">
+            <div><div class="setting-label">允许双向剪贴板同步（文本 / 图片）</div></div>
+            <label class="switch"><input type="checkbox" id="sAllowClip" onchange="saveSettingPatch({allow_clipboard:this.checked})"><span class="slider"></span></label>
+          </div>
+          <div class="setting-row">
+            <div><div class="setting-label">允许双向文件传输</div></div>
+            <label class="switch"><input type="checkbox" id="sAllowFile" onchange="saveSettingPatch({allow_file_transfer:this.checked})"><span class="slider"></span></label>
+          </div>
+          <div class="setting-row">
+            <div><div class="setting-label">允许打开远程交互终端</div></div>
+            <label class="switch"><input type="checkbox" id="sAllowTerm" onchange="saveSettingPatch({allow_terminal:this.checked})"><span class="slider"></span></label>
+          </div>
+          <div class="setting-row">
+            <div><div class="setting-label">断开后自动锁屏</div></div>
+            <label class="switch"><input type="checkbox" id="sLockDisc" onchange="saveSettingPatch({lock_on_disconnect:this.checked})"><span class="slider"></span></label>
+          </div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">被控端隐私保护幕布</div>
+              <div class="setting-desc">防止身旁他人看到屏幕内容</div>
+            </div>
+            <div class="seg-choices">
+              <button type="button" class="choice-pill selected" id="pm-off" onclick="setPrivacy('off')">关闭</button>
+              <button type="button" class="choice-pill" id="pm-black" onclick="setPrivacy('black')">纯黑防窥</button>
+              <button type="button" class="choice-pill" id="pm-wallpaper" onclick="setPrivacy('wallpaper')">隐私壁纸</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="card-title">临时配对设备授权列表</div>
+              <div class="card-sub">曾通过一次性扫码绑定过的独立设备，可随时吊销密钥</div>
+            </div>
+            <input class="input" id="deviceSearch" style="width:190px;" placeholder="搜索设备名..." oninput="renderPairedDevices()" />
+          </div>
+          <div class="paired-grid" id="pairedGrid"></div>
+        </div>
+      </div>
+
+      <!-- Subtab: Advanced Network (ALL STUN/TURN/Port/Fingerprint/Worker live strictly here) -->
+      <div class="sub-pane" id="sub-network">
         <div class="init-banner" id="netInitBanner">
-          <div class="init-banner-text">
-            <strong>外网连接配置：</strong><span id="netInitDesc">检测到防火墙或本机 IPv6 有待配置。完成后请从外部网络试连。</span>
+          <div>
+            <div style="font-weight:700;font-size:13px;">系统网络待配置</div>
+            <div style="font-size:12px;color:var(--text-2);" id="netInitDesc">点击右侧一键放行程序端口与启用物理网卡 IPv6。</div>
           </div>
-          <button class="btn btn-primary" onclick="runOneClickNetworkInit()">立即一键初始化</button>
+          <button type="button" class="btn btn-primary btn-sm" onclick="runOneClickNetworkInit()">一键修复</button>
         </div>
 
-        <div class="wan-strip" id="wanReadinessCard">
-          <div class="wan-strip-left">
-            <span class="wan-dot" id="wanDot"></span>
+        <!-- Plain-Language v5 Diagnose + Legacy Self Test -->
+        <div class="card">
+          <div class="card-head">
+            <div style="display:flex;align-items:center;gap:10px;">
+              <span class="wan-dot warn" id="wanDot"></span>
+              <div>
+                <div class="card-title" id="wanReadyTitle">外网未验证</div>
+                <div class="card-sub" id="wanReadyDesc">可通过大白话网络体检全面检测直连、代理旁路与中继情况</div>
+              </div>
+            </div>
+            <div style="display:flex;gap:8px;">
+              <span class="tag tag-amber" id="pillIpv6">外网未验证</span>
+              <span class="tag" id="pillBonjour">局域网广播</span>
+            </div>
+          </div>
+
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+            <button type="button" class="btn btn-primary" id="btnV5Diagnose" onclick="runV5Diagnose()">一键大白话网络诊断</button>
+            <button type="button" class="btn btn-soft" id="btnNetSelfTest" onclick="runNetSelfTest()">连通性一键自检</button>
+            <button type="button" class="btn btn-soft" onclick="setupFirewall()">放行防火墙端口</button>
+            <button type="button" class="btn btn-soft" id="btnAssistIpv6" onclick="enableIpv6()">开启 IPv6</button>
+            <button type="button" class="btn btn-soft" id="wanActionBtn" onclick="exportDiagnostics()">导出脱敏诊断包</button>
+          </div>
+
+          <div class="diag-box" id="v5DiagBox" style="display:none;"></div>
+          <div class="diag-box" id="netSelfTestBox" style="display:none;"></div>
+
+          <div style="margin-top:12px;font-size:12px;color:var(--text-2);" id="assistHealthBox"></div>
+          <div style="display:none;" id="netDiagDesc"></div>
+          <div class="addr-chips" id="assistAddrList"></div>
+        </div>
+
+        <!-- Custom TURN Relay (BYOR) -->
+        <div class="card" id="turnConfigForm">
+          <div class="card-head">
             <div>
-              <div class="wan-title" id="wanReadyTitle">外网未验证</div>
-              <div class="wan-desc" id="wanReadyDesc">正在读取宿主发现的外网候选路径</div>
+              <div class="card-title">个人中继服务器 (STUN / TURN 兜底通道)</div>
+              <div class="card-sub">遇到双对称 NAT 时自动接管；凭据仅在本机通过 Windows DPAPI 硬件加密</div>
             </div>
+            <span class="tag tag-amber" id="turnStatusTag">已关闭（仅直连）</span>
           </div>
-          <button class="btn" id="wanActionBtn" style="display:none" onclick="openNetworkTurnSettings()">查看网络设置</button>
-        </div>
 
-        <div class="section-bar">
-          <div class="section-title">本机电脑 <span class="section-sub">打开手机 / iPad 端扫码或输入设备码即可进入桌面</span></div>
-          <button class="btn btn-primary" onclick="hostIpc('open_controller')">控制其他设备</button>
-        </div>
-
-        <div class="hero-host-card">
-          <div class="thumb-stage" style="cursor:pointer" onclick="openQrModal()" title="点击查看扫码连接二维码">
-            <img id="desktopThumb" src="/api/thumbnail.jpg" alt="" style="opacity:0;transition:opacity 0.25s" onload="this.style.opacity=1" onerror="this.style.opacity=0" />
-            <div class="thumb-scrim"></div>
-            <div class="thumb-top">
-              <span class="glass-pill"><span class="glass-dot"></span> Windows · 本机</span>
-              <span class="glass-pill" id="heroResPill">检测分辨率中</span>
-            </div>
-            <div class="thumb-bottom">
-              <span id="heroGpuText">显卡检测中...</span>
-              <span id="heroEncPill">硬件编码待命</span>
-            </div>
-          </div>
-          <div class="card-body">
+          <div class="setting-row">
             <div>
-              <div class="card-row-head">
-                <div class="host-title" id="heroHostName" style="font-size:18px;">我的 Windows 电脑</div>
-                <span class="tag tag-green" id="heroConnBadge">就绪</span>
-              </div>
-              <div class="host-code" style="font-size:14px; margin-top:8px;">本机设备码：<b id="heroDeviceCode" style="color:var(--brand); font-size:17px; letter-spacing:1.5px;">--- --- ---</b></div>
-              <div style="font-size:12px; color:var(--text-3); margin-top:6px;">支持 4K 120Hz 超清直连、原画全彩输出与跨端文件传输</div>
+              <div class="setting-label">中继工作模式</div>
+              <div class="setting-desc">开启后仍优先尝试毫秒级 P2P 直连，仅直连失败时无缝切入中继</div>
+            </div>
+            <select class="select" id="sTurnMode" style="width:200px;">
+              <option value="off">关闭（仅尝试直连）</option>
+              <option value="cloudflare">Cloudflare Calls TURN</option>
+              <option value="custom">自建 coturn 服务器</option>
+            </select>
+          </div>
 
-              <div class="live-strip" id="heroLiveStrip" style="margin-top:12px;">
-                <span id="heroLiveClient">已连接</span>
-                <span id="heroLiveRoute"></span>
-                <span id="heroLiveMetrics" style="font-family:Consolas,monospace">-- FPS · --ms</span>
+          <div id="turnCfFields" style="display:none;padding-top:10px;">
+            <div class="field">
+              <label for="sCfKeyId">Cloudflare TURN Key ID</label>
+              <input class="input input-mono" id="sCfKeyId" placeholder="输入 Key ID" />
+            </div>
+            <div class="field">
+              <label for="sCfApiToken">Cloudflare API Token</label>
+              <input class="input input-mono" type="password" id="sCfApiToken" placeholder="输入拥有 TURN 管理权限的 API Token" />
+            </div>
+          </div>
+
+          <div id="turnCustomFields" style="display:none;padding-top:10px;">
+            <div class="field">
+              <label for="sTurnUrl">coturn 服务器地址</label>
+              <input class="input input-mono" id="sTurnUrl" placeholder="例如 turn:relay.example.com:3478" />
+            </div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+              <div class="field">
+                <label for="sTurnUser">TURN 用户名</label>
+                <input class="input input-mono" id="sTurnUser" placeholder="username" />
+              </div>
+              <div class="field">
+                <label for="sTurnPass">TURN 密码</label>
+                <input class="input input-mono" type="password" id="sTurnPass" placeholder="输入 TURN Password" />
               </div>
             </div>
+          </div>
 
-            <div class="card-actions">
-              <button class="btn btn-primary" onclick="openQrModal()">iPad / 手机扫码连接</button>
-              <button class="btn" onclick="copyText(formatCode(snapshot?.device_code), '已复制 9 位设备码')">复制设备码</button>
-              <button class="btn btn-danger-soft" id="heroDiscBtn" style="display:none" onclick="disconnectClient()">断开</button>
+          <div style="display:flex;gap:8px;margin-top:8px;">
+            <button type="button" class="btn btn-primary" id="btnTurnSave" onclick="saveTurnConfig()">保存中继配置</button>
+            <button type="button" class="btn btn-soft" id="btnTurnTest" onclick="testTurnConnectivity()">一键测试连通性</button>
+          </div>
+          <div class="diag-box" id="turnTestResultBox" style="display:none;"></div>
+        </div>
+
+        <!-- 3-Minute Free Cloudflare Worker Self-Host Signaling Guide -->
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="card-title">3 分钟免费自建 Cloudflare Worker 私人信令中心</div>
+              <div class="card-sub">每日 10 万次免费请求额度；完全掌控信令中转地址（全链路端到端加密不可窥探）</div>
+            </div>
+            <button type="button" class="btn btn-soft btn-sm" onclick="openExternalUrl('https://dash.cloudflare.com')">打开 Cloudflare</button>
+          </div>
+          <ol class="step-list">
+            <li>登录免费版 Cloudflare Dashboard，进入 Workers &amp; Pages 点击 Create Worker。</li>
+            <li>将 Strata 仓库提供的零数据库 Worker 房间转发脚本粘贴保存并部署（支持多设备名片缓存与信令转发）。</li>
+            <li>将获得的 <code>https://your-strata.workers.dev</code> 域名填入下方「设备空间专属 Worker」或直接写入自定义协助信令。</li>
+          </ol>
+
+          <div style="display:grid;grid-template-columns:1fr 1fr auto;gap:10px;align-items:end;margin-top:14px;">
+            <div class="field" style="margin:0;">
+              <label for="sWorkerCustom">设备空间专属 Worker 地址</label>
+              <input class="input input-mono" id="sWorkerCustom" placeholder="留空使用默认公共 E2EE 信令" />
+            </div>
+            <div class="field" style="margin:0;">
+              <label for="sMediaPort">本机流媒体 UDP 监听端口</label>
+              <input class="input input-mono" id="sMediaPort" type="number" min="1024" max="65535" />
+            </div>
+            <button type="button" class="btn btn-soft" style="height:36px;" onclick="saveAdvancedNetwork()">应用端口 / Worker</button>
+          </div>
+
+          <div class="setting-row" style="margin-top:10px;">
+            <div>
+              <div class="setting-label">UPnP 路由器自动端口映射</div>
+              <div class="setting-desc">开启后尝试自动向家庭光猫/路由器申请外网端口映射</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="sUpnp" onchange="saveSettingPatch({upnp_enabled:this.checked})"><span class="slider"></span></label>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">硬件密码学身份信息</div>
+              <div class="setting-desc" id="idFpDesc">SHA-256 指纹：加载中...</div>
+              <div class="setting-desc" id="macAddrDesc">网卡 MAC：检测中...</div>
             </div>
           </div>
         </div>
+      </div>
+    </section>
+  </main>
+</div>
 
-        <div class="section-bar">
-          <div class="section-title">已绑定的平板与手机 <span class="section-sub">配对后无需重复输入验证码，一键秒连</span></div>
+<!-- ==================== Manage My Device Space Modal ==================== -->
+<div class="modal-backdrop" id="spaceModal">
+  <div class="modal">
+    <div class="modal-head">
+      <div>
+        <div class="modal-title">我的设备空间管理</div>
+        <div class="card-sub">使用同一套同步密钥，跨平台设备免验证码安全直连</div>
+      </div>
+      <button type="button" class="btn btn-soft btn-sm" onclick="closeModal('spaceModal')">关闭</button>
+    </div>
+
+    <div class="qr-wrap">
+      <div class="qr-svg" id="spaceQrBox"></div>
+      <div style="flex:1;min-width:0;">
+        <div class="code-label">空间同步码（全端扫码/粘贴一步入组）</div>
+        <div id="spaceCodeText" style="font-family:var(--mono);font-size:12px;word-break:break-all;margin:4px 0 10px;user-select:text;">加载中...</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-primary btn-sm" onclick="copySpaceCode()">复制同步码</button>
+          <button type="button" class="btn btn-soft btn-sm" onclick="exportSpaceRecovery()">导出恢复码</button>
+          <button type="button" class="btn btn-danger-soft btn-sm" onclick="resetSpaceKeys()">一键重置密钥</button>
         </div>
-        <div class="device-grid" id="pairedGrid"></div>
-      </section>
+      </div>
+    </div>
 
-      <!-- ===== PAGE 2: 远程协助 ===== -->
-      <section class="page" id="page-assist">
-        <div class="panel" style="margin-bottom:18px; display:flex; align-items:center; justify-content:space-between; gap:18px;">
-          <div style="display:flex; align-items:center; gap:14px; min-width:0;">
-            <div class="client-icon" style="width:46px; height:46px; border-radius:12px;">
-              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="14" height="10" rx="2"/><rect x="13" y="10" width="9" height="11" rx="2"/><path d="M6 18h4"/></svg>
-            </div>
-            <div style="min-width:0;">
-              <div style="font-size:15px; font-weight:700; color:var(--text);">主动协助 / 控制其他设备（电脑 / 手机 / 平板）</div>
-              <div style="font-size:12.5px; color:var(--text-2); margin-top:3px;">通过局域网地址或受权中继直连其他 Windows 电脑、Android 与 iOS/iPadOS 设备，支持键鼠操控、中文直输与只读本地标注</div>
-            </div>
-          </div>
-          <button class="btn btn-primary" style="height:36px; padding:0 16px; flex-shrink:0;" onclick="hostIpc('open_controller')">打开控制与协助</button>
+    <div class="card" style="padding:14px 16px;margin-bottom:14px;">
+      <div class="setting-label" style="margin-bottom:6px;">加入 / 合并到其他设备空间</div>
+      <div style="display:flex;gap:8px;">
+        <input class="input input-mono" id="joinSpaceCode" placeholder="粘贴其他设备上显示的同步码..." />
+        <button type="button" class="btn btn-primary" style="height:36px;" onclick="submitJoinSpace()">加入</button>
+      </div>
+      <div class="warn-panel" id="joinOverwritePanel" style="display:none;">
+        <div style="font-weight:700;font-size:13px;margin-bottom:4px;">检测到当前已存在设备空间</div>
+        <div style="font-size:12px;color:var(--text-2);margin-bottom:10px;" id="joinOverwriteDesc">当前空间内有其它设备。请选择合并或完全切换：</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-primary btn-sm" onclick="confirmJoinSpace('merge')">合并（保留已知设备密钥）</button>
+          <button type="button" class="btn btn-danger-soft btn-sm" onclick="confirmJoinSpace('switch')">切换到新空间</button>
+          <button type="button" class="btn btn-soft btn-sm" onclick="cancelJoinPrompt()">取消</button>
         </div>
+      </div>
+    </div>
 
-        <div class="assist-grid">
-          <div class="panel">
-            <div class="panel-title">
-              <span>允许远程控制本机</span>
-              <label class="sw"><input type="checkbox" id="aAllowRemote" onchange="saveSettingPatch({allow_remote_control: this.checked})"><span class="sw-track"></span></label>
-            </div>
-
-            <div class="code-block">
-              <div>
-                <div class="code-label">本机 9 位设备码</div>
-                <div class="code-big brand" id="assistDeviceCode">--- --- ---</div>
-              </div>
-              <button class="btn" onclick="copyText(formatCode(snapshot?.device_code), '已复制设备码')">复制</button>
-            </div>
-
-            <div class="code-block">
-              <div>
-                <div class="code-label" id="pinModeLabel">临时安全验证码</div>
-                <div class="code-big" id="assistPinVal">------</div>
-              </div>
-              <div style="display:flex; gap:6px;">
-                <button class="icon-btn" title="显示 / 隐藏验证码" onclick="togglePinMask()">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
-                </button>
-                <button class="btn" onclick="refreshPin()">刷新</button>
-              </div>
-            </div>
-
-            <div class="row">
-              <div>
-                <div class="row-title">使用固定访问密码</div>
-                <div class="row-desc">适合无人值守电脑，开启后可用固定密码长期直连</div>
-              </div>
-              <label class="sw"><input type="checkbox" id="aUseFixedPin" onchange="toggleFixedPin()"><span class="sw-track"></span></label>
-            </div>
-            <div id="fixedPinRow" style="display:none; padding: 10px 0; gap: 8px; align-items: center;">
-              <input class="text-input" id="aFixedPinInput" type="password" placeholder="输入 6~16 位固定密码" style="flex:1" />
-              <button class="btn btn-primary" onclick="saveFixedPin()">保存密码</button>
-            </div>
-
-            <div class="row">
-              <div>
-                <div class="row-title">远控结束后自动锁屏</div>
-                <div class="row-desc">手机或平板断开后自动锁定 Windows 桌面</div>
-              </div>
-              <label class="sw"><input type="checkbox" id="aLockDisc" onchange="saveSettingPatch({lock_on_disconnect: this.checked})"><span class="sw-track"></span></label>
-            </div>
-          </div>
-
-          <div class="panel">
-            <div class="panel-title">
-              <span>直连地址与网络体检</span>
-              <button class="btn" onclick="openQrModal()">显示二维码</button>
-            </div>
-            <div id="assistAddrList"></div>
-            <div class="health-box" id="assistHealthBox">正在检测局域网与外网直连状态...</div>
-            <div style="margin-top:14px; display:flex; gap:8px;">
-              <button class="btn btn-primary" style="flex:1" onclick="setupFirewall()">一键放行防火墙</button>
-              <button class="btn" id="btnAssistIpv6" style="flex:1" onclick="enableIpv6()">一键开启本机 IPv6</button>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- ===== PAGE 3: 设置中心 ===== -->
-      <section class="page" id="page-settings">
-        <div class="settings-layout">
-          <div class="sub-nav">
-            <button class="sub-tab active" onclick="switchSubTab('general', this)">常规设置</button>
-            <button class="sub-tab" onclick="switchSubTab('display', this)">显示与画质</button>
-            <button class="sub-tab" onclick="switchSubTab('security', this)">安全与权限</button>
-            <button class="sub-tab" onclick="switchSubTab('privacy', this)">隐私与防窥</button>
-            <button class="sub-tab" onclick="switchSubTab('audio', this)">音频与外设</button>
-            <button class="sub-tab" onclick="switchSubTab('network', this)">网络与同步</button>
-          </div>
-
-          <div class="panel">
-            <!-- 常规 -->
-            <div class="set-pane active" id="sub-general">
-              <div class="panel-title">常规设置</div>
-              <div class="row">
-                <div><div class="row-title">外观主题</div><div class="row-desc">支持自动跟随 Windows 深浅色或手动切换</div></div>
-                <select id="sTheme" onchange="applyThemeSetting(this.value)">
-                  <option value="system">跟随系统（推荐）</option>
-                  <option value="light">浅色清爽</option>
-                  <option value="dark">深空石墨</option>
-                </select>
-              </div>
-              <div class="row">
-                <div><div class="row-title">文件传输默认保存目录</div><div class="row-desc" id="fileSaveDirText">--</div></div>
-                <button class="btn" onclick="openSaveDir()">打开文件夹</button>
-              </div>
-              <div class="row">
-                <div><div class="row-title">开机自动启动 Strata</div><div class="row-desc">开机自动在后台静默待命，随时可远程连接（无需管理员）</div></div>
-                <label class="sw"><input type="checkbox" id="sAutoStart" onchange="toggleAutoStart(this.checked)"><span class="sw-track"></span></label>
-              </div>
-              <div class="row">
-                <div><div class="row-title">关闭主窗口时最小化到系统托盘</div><div class="row-desc">保持后台待命，iPad / 手机随时可连，右键托盘可彻底退出</div></div>
-                <label class="sw"><input type="checkbox" id="sTray" onchange="saveSettingPatch({minimize_to_tray: this.checked})"><span class="sw-track"></span></label>
-              </div>
-              <div class="row">
-                <div><div class="row-title">本机设备名称</div><div class="row-desc">在 iPad 和 iPhone 设备卡片上展示的名称</div></div>
-                <div style="display:flex; gap:6px;">
-                  <input class="text-input" id="sHostName" style="width:180px" />
-                  <button class="btn" onclick="saveHostName()">保存</button>
-                </div>
-              </div>
-              <div class="row">
-                <div><div class="row-title">桌面快捷方式</div><div class="row-desc">一键在 Windows 桌面创建带 Strata 图标的启动入口</div></div>
-                <button class="btn" onclick="createDesktopShortcut()">创建桌面快捷方式</button>
-              </div>
-              <div class="row">
-                <div><div class="row-title">锁屏与 UAC 弹窗远程支持（可选系统服务）</div><div class="row-desc">免命令行一键安装或卸载后台服务，支持锁屏界面输入密码与管理员弹窗操作</div></div>
-                <div style="display:flex; gap:6px;">
-                  <button class="btn btn-primary" onclick="serviceAction('install')">安装服务</button>
-                  <button class="btn" onclick="serviceAction('uninstall')">卸载</button>
-                </div>
-              </div>
-            </div>
-
-            <!-- 显示与画质 -->
-            <div class="set-pane" id="sub-display">
-              <div class="panel-title">显示与画质</div>
-              <div class="row">
-                <div><div class="row-title">默认画质档位</div><div class="row-desc">5 档画质标准，默认开放原画级不限速</div></div>
-                <select id="sQuality" onchange="saveSettingPatch({quality_preset: this.value})">
-                  <option value="original">原画（无损高码率推荐）</option>
-                  <option value="bluray">蓝光（高帧游戏）</option>
-                  <option value="uhd">超清（日常办公）</option>
-                  <option value="hd">高清（均衡）</option>
-                  <option value="fluent">流畅（弱网省流）</option>
-                </select>
-              </div>
-              <div class="row">
-                <div><div class="row-title">默认硬件编码格式</div><div class="row-desc">GPU 显存零拷贝硬编，HEVC 同画质更省 40% 带宽</div></div>
-                <select id="sCodec" onchange="saveSettingPatch({default_codec: this.value})">
-                  <option value="hevc">HEVC / H.265（推荐）</option>
-                  <option value="h264">H.264（极速兼容）</option>
-                </select>
-              </div>
-              <div class="row">
-                <div><div class="row-title">最高帧率上限</div><div class="row-desc">配合 iPad Pro / iPhone ProMotion 丝滑高刷</div></div>
-                <select id="sMaxFps" onchange="saveSettingPatch({max_fps: parseInt(this.value,10)})">
-                  <option value="144">144 FPS（电竞极限）</option>
-                  <option value="120">120 FPS（ProMotion）</option>
-                  <option value="60">60 FPS</option>
-                </select>
-              </div>
-              <div class="row">
-                <div><div class="row-title">原画全彩输出</div><div class="row-desc">暗部通透、文字锐利不发灰，推荐办公与游戏全程开启</div></div>
-                <label class="sw"><input type="checkbox" id="sFullRange" onchange="saveSettingPatch({full_range_sdr: this.checked})"><span class="sw-track"></span></label>
-              </div>
-              <div class="row" id="rowHdr10">
-                <div>
-                  <div class="row-title">HDR 高动态光影串流 <span class="tag tag-green" id="tagHdrCap">检测显卡中</span></div>
-                  <div class="row-desc">配合 iPad Pro / iPhone 屏幕呈现更真实的明暗对比光影</div>
-                </div>
-                <label class="sw"><input type="checkbox" id="sHdr10" onchange="toggleHdr10(this.checked)"><span class="sw-track"></span></label>
-              </div>
-              <div class="row" id="rowYuv444">
-                <div>
-                  <div class="row-title">文字超清锐利模式（设计/编程） <span class="tag tag-blue" id="tag444Cap">检测显卡中</span></div>
-                  <div class="row-desc">代码、表格与红字边缘清晰无色边（与 HDR 互斥）</div>
-                </div>
-                <label class="sw"><input type="checkbox" id="sYuv444" onchange="toggleYuv444(this.checked)"><span class="sw-track"></span></label>
-              </div>
-              <div class="health-box" style="border-color: rgba(16,185,129,0.3); background: var(--green-soft); color: var(--text);">
-                <b>显示安全守护已启用：</b>全程零侵入硬件抓屏，绝不改动电脑显示器配置，重启永不黑屏。
-              </div>
-            </div>
-
-            <!-- 安全与权限 -->
-            <div class="set-pane" id="sub-security">
-              <div class="panel-title">安全与权限</div>
-              <div class="row">
-                <div><div class="row-title">允许远程键鼠与手柄操作</div><div class="row-desc">关闭后远端仅可观看屏幕，无法操作</div></div>
-                <label class="sw"><input type="checkbox" id="sAllowInput" onchange="saveSettingPatch({allow_input_control: this.checked})"><span class="sw-track"></span></label>
-              </div>
-              <div class="row">
-                <div><div class="row-title">允许双向剪贴板同步</div><div class="row-desc">在电脑与 iPad/手机之间直接复制粘贴文字</div></div>
-                <label class="sw"><input type="checkbox" id="sAllowClip" onchange="saveSettingPatch({allow_clipboard: this.checked})"><span class="sw-track"></span></label>
-              </div>
-              <div class="row">
-                <div><div class="row-title">允许双向文件传输</div><div class="row-desc">允许已授权设备浏览与收发电脑文件</div></div>
-                <label class="sw"><input type="checkbox" id="sAllowFile" onchange="saveSettingPatch({allow_file_transfer: this.checked})"><span class="sw-track"></span></label>
-              </div>
-              <div class="row">
-                <div><div class="row-title">允许远程终端（PowerShell）</div><div class="row-desc">弱网下直接从手机/平板执行命令行操作</div></div>
-                <label class="sw"><input type="checkbox" id="sAllowTerm" onchange="saveSettingPatch({allow_terminal: this.checked})"><span class="sw-track"></span></label>
-              </div>
-            </div>
-
-            <!-- 隐私与防窥 -->
-            <div class="set-pane" id="sub-privacy">
-              <div class="panel-title">隐私与防窥模式</div>
-              <div class="row-desc">基于系统原生隐私防窥层，旁人看不到电脑真实桌面，断开或重启自动恢复。在电脑前按 <b>Ctrl + Alt + Home</b> 可随时解除。</div>
-              <div class="choice-row">
-                <div class="choice-card" id="pm-off" onclick="setPrivacyMode('off')"><b>不启用</b><span>电脑屏幕正常显示</span></div>
-                <div class="choice-card" id="pm-black" onclick="setPrivacyMode('black')"><b>纯黑防窥</b><span>电脑屏幕显示纯黑防护</span></div>
-                <div class="choice-card" id="pm-wallpaper" onclick="setPrivacyMode('wallpaper')"><b>隐私屏保</b><span>显示商务防窥壁纸遮挡</span></div>
-              </div>
-              <div class="row" style="margin-top:10px;">
-                <div><div class="row-title">远控结束后自动锁定 Windows</div><div class="row-desc">防止离开后他人操作你的电脑</div></div>
-                <label class="sw"><input type="checkbox" id="sLockDisc" onchange="saveSettingPatch({lock_on_disconnect: this.checked})"><span class="sw-track"></span></label>
-              </div>
-            </div>
-
-            <!-- 音频与外设 -->
-            <div class="set-pane" id="sub-audio">
-              <div class="panel-title">音频与外设</div>
-              <div class="row">
-                <div><div class="row-title">传输电脑声音至 iPad / 手机</div><div class="row-desc">零驱动 WASAPI 低延迟内录</div></div>
-                <label class="sw"><input type="checkbox" id="sAudio" onchange="saveSettingPatch({audio_enabled: this.checked})"><span class="sw-track"></span></label>
-              </div>
-              <div class="row">
-                <div>
-                  <div class="row-title">远控时被控端自动静音（不外放）</div>
-                  <div class="row-desc" id="audioSinkDesc">检测虚拟声卡状态中...</div>
-                </div>
-                <label class="sw"><input type="checkbox" id="sHostMute" onchange="saveSettingPatch({host_mute_enabled: this.checked})"><span class="sw-track"></span></label>
-              </div>
-              <div class="row">
-                <div>
-                  <div class="row-title">允许手机 / 平板麦克风回传 <span class="tag tag-amber" id="micStatusTag">检测声卡中</span></div>
-                  <div class="row-desc">将 iPad / iPhone 麦克风实时注入本机虚拟声卡，支持微信语音、腾讯会议与游戏开黑（内置进程级回声消除）</div>
-                </div>
-                <label class="sw"><input type="checkbox" id="sMic" onchange="saveSettingPatch({mic_passthrough: this.checked})"><span class="sw-track"></span></label>
-              </div>
-              <div class="mic-card" id="micConfigCard">
-                <div class="mic-card-summary" id="micDriverSummary">正在检测本机免费虚拟声卡驱动（VB-Cable / VoiceMeeter）…</div>
-                <div class="mic-card-actions">
-                  <button class="btn btn-primary" id="btnInstallVbCable" onclick="openExternalUrl('https://vb-audio.com/Cable/')">获取免费官方驱动 (VB-Cable) ↗</button>
-                  <button class="btn" id="btnRefreshMic" onclick="refreshMicStatus(true)">重新检测声卡</button>
-                </div>
-                <div class="row" style="padding: 8px 0 6px; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border);">
-                  <div>
-                    <div class="row-title" style="font-size: 13px;">虚拟麦克风注入目标设备</div>
-                    <div class="row-desc">默认自动匹配 VB-Cable（CABLE Input）或 VoiceMeeter，也可手动指定任意输出端点</div>
-                  </div>
-                  <select id="sMicTargetDevice" style="max-width: 240px;" onchange="saveSettingPatch({mic_target_device_id: this.value})">
-                    <option value="">自动识别虚拟声卡（推荐）</option>
-                  </select>
-                </div>
-                <div class="row" style="padding: 6px 0 0; border-bottom: none;">
-                  <div>
-                    <div class="row-title" style="font-size: 13px;">开麦时自动设为默认通信麦克风</div>
-                    <div class="row-desc">远控开启麦克风时自动切换系统默认通信麦克风至虚拟声卡录音端，关麦或断开后自动还原</div>
-                  </div>
-                  <label class="sw"><input type="checkbox" id="sMicAutoDefault" onchange="saveSettingPatch({mic_auto_default: this.checked})"><span class="sw-track"></span></label>
-                </div>
-              </div>
-            </div>
-
-            <!-- 网络与同步 -->
-            <div class="set-pane" id="sub-network">
-              <div class="panel-title">网络与无服务器同步</div>
-              <section id="device-group-settings" class="health-box">
-                <div class="row-title">叠境设备组</div>
-                <div id="group-state" class="row-desc" role="status"></div>
-                <div class="row" style="gap:8px;flex-wrap:wrap">
-                  <label>Cloudflare Worker 地址 <input type="url" id="group-worker" placeholder="可选，留空使用 EMQX"></label>
-                  <label>同组设备免验证码直连 <input type="checkbox" id="group-direct"></label>
-                </div>
-                <div id="group-unconfigured" hidden>
-                  <label>同步码 <input type="password" id="group-join-code" placeholder="STRATA-GRP-…" autocomplete="off" spellcheck="false"></label>
-                  <button class="btn btn-primary" id="group-create">创建设备组</button>
-                  <button class="btn" id="group-join">加入</button>
-                </div>
-                <div id="group-configured" hidden>
-                  <button class="btn" id="group-save">保存设备组设置</button>
-                  <button class="btn" id="group-show-code">查看同步码和二维码</button>
-                  <button class="btn" id="group-leave">退出设备组</button>
-                  <button class="btn" id="group-disconnect-host" hidden>断开 WebRTC 远控</button>
-                </div>
-                <dialog id="group-code-dialog" style="max-width:min(90vw,465px);color:var(--text-1);background:var(--surface-2);border:1px solid var(--border);border-radius:12px">
-                  <h2 class="row-title">设备组同步码</h2>
-                  <p class="row-desc">持有同步码即可加入此设备组。</p>
-                  <img id="group-code-qr" width="192" height="192" alt="设备组同步二维码" style="display:block;margin:12px auto">
-                  <input id="group-sync-code" aria-label="设备组同步码" readonly style="width:100%;box-sizing:border-box;margin:8px 0">
-                  <button class="btn btn-primary" id="group-copy-code">复制</button>
-                  <form method="dialog" style="display:inline"><button class="btn">关闭</button></form>
-                </dialog>
-              </section>
-              <div class="row">
-                <div><div class="row-title">弱网抗丢包优化</div><div class="row-desc">Wi-Fi 或 5G 波动时自动瞬时恢复画面不花屏</div></div>
-                <label class="sw"><input type="checkbox" id="sFec" onchange="saveSettingPatch({fec_enabled: this.checked})"><span class="sw-track"></span></label>
-              </div>
-              <div class="row">
-                <div><div class="row-title">路由器 UPnP 自动端口映射</div><div class="row-desc">家用路由器开启 UPnP 时自动映射外网直连端口，关闭后立即撤销映射</div></div>
-                <label class="sw"><input type="checkbox" id="sUpnp" onchange="saveSettingPatch({upnp_enabled: this.checked})"><span class="sw-track"></span></label>
-              </div>
-              <div class="row">
-                <div>
-                  <div class="row-title">网络连通性体检</div>
-                  <div class="row-desc" id="netDiagDesc">检测中...</div>
-                </div>
-                <div style="display:flex; gap:6px; flex-wrap:wrap; justify-content:flex-end;">
-                  <button class="btn btn-primary" id="btnNetSelfTest" onclick="runNetSelfTest()">连通性一键自检</button>
-                  <button class="btn" onclick="setupFirewall()">放行防火墙</button>
-                  <button class="btn" onclick="exportDiagnostics()">导出诊断包</button>
-                </div>
-              </div>
-              <div class="health-box" id="netSelfTestBox" style="display:none; margin:4px 0 12px 0; line-height:1.75; font-size:12.5px;"></div>
-
-              <details id="advancedNetDetails" style="margin-top:14px; border:1px solid var(--border); border-radius:12px; padding:10px 14px; background:var(--surface-2);">
-                <summary style="cursor:pointer; font-weight:700; font-size:13.5px; color:var(--text-1); display:flex; align-items:center; justify-content:space-between; list-style:none;">
-                  <span>高级网络、安全指纹与外网中继（BYOR TURN）</span>
-                  <span class="tag tag-amber" id="turnStatusTag">未启用</span>
-                </summary>
-                <div style="margin-top:10px;">
-                  <div class="row">
-                    <div><div class="row-title">本机安全身份指纹（防伪装连接）</div><div class="row-desc" id="idFpDesc" style="font-family:Consolas,monospace">加载中...</div></div>
-                    <span class="tag tag-green">硬件加密保护</span>
-                  </div>
-                  <div class="row">
-                    <div><div class="row-title">网卡 MAC 地址（局域网 WOL 远程开机）</div><div class="row-desc" id="macAddrDesc" style="font-family:Consolas,monospace">检测中...</div></div>
-                    <div style="display:flex; gap:6px; align-items:center;">
-                      <button class="btn" onclick="enableIpv6()">一键开 IPv6</button>
-                      <span class="tag tag-blue">自动同步给 iPad</span>
-                    </div>
-                  </div>
-
-                  <!-- Stage 4 Route 3A (BYOR): User-owned free 1TB/mo Cloudflare TURN or self-hosted coturn -->
-                  <div id="turnConfigForm" style="margin-top:12px; padding-top:12px; border-top:1px solid var(--border);">
-                    <div style="margin-bottom:8px;">
-                      <div class="row-title">外网中继（BYOR 可选 · 兜底极端双对称 NAT）</div>
-                      <div class="row-desc">默认优先局域网 / IPv6 / STUN 直连；仅在双对称 NAT 阻断直连时自动走你自己的中继（全程 AES-256-GCM 端到端加密，扫码自动同步至平板/手机）</div>
-                    </div>
-
-                    <div class="row" style="padding:10px 0;">
-                      <div class="row-title" style="font-size:13px;">中继模式</div>
-                      <select id="sTurnMode">
-                        <option value="off">关闭（仅直连，默认）</option>
-                        <option value="cloudflare">Cloudflare Realtime TURN（免费 1TB/月，推荐）</option>
-                        <option value="custom">自建 TURN / coturn 服务器</option>
-                      </select>
-                    </div>
-
-                    <div id="turnCfFields" style="display:none; padding:10px 12px; border-radius:10px; background:var(--surface); border:1px solid var(--border); margin-bottom:10px;">
-                      <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
-                        <div>
-                          <div class="code-label">Cloudflare TURN Key ID</div>
-                          <input class="text-input" id="sCfKeyId" style="width:100%" placeholder="粘贴 32 位 Key ID" />
-                        </div>
-                        <div>
-                          <div class="code-label">Cloudflare API Token（DPAPI 加密保存）</div>
-                          <input class="text-input" id="sCfApiToken" type="password" style="width:100%" placeholder="粘贴 API Token" />
-                        </div>
-                      </div>
-                    </div>
-
-                    <div id="turnCustomFields" style="display:none; padding:10px 12px; border-radius:10px; background:var(--surface); border:1px solid var(--border); margin-bottom:10px;">
-                      <div style="display:grid; grid-template-columns:1.4fr 1fr 1fr; gap:8px;">
-                        <div>
-                          <div class="code-label">TURN 地址（UDP）</div>
-                          <input class="text-input" id="sTurnUrl" style="width:100%" placeholder="turn:your-server:3478" />
-                        </div>
-                        <div>
-                          <div class="code-label">用户名</div>
-                          <input class="text-input" id="sTurnUser" style="width:100%" placeholder="username" />
-                        </div>
-                        <div>
-                          <div class="code-label">密码（DPAPI 加密）</div>
-                          <input class="text-input" id="sTurnPass" type="password" style="width:100%" placeholder="credential" />
-                        </div>
-                      </div>
-                    </div>
-
-                    <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:6px;">
-                      <button class="btn btn-primary" id="btnTurnSave" onclick="saveTurnConfig()">保存中继配置</button>
-                      <button class="btn" id="btnTurnTest" onclick="testTurnConnectivity()">一键测试连通性</button>
-                    </div>
-                    <div class="health-box" id="turnTestResultBox" style="display:none; margin-top:10px;"></div>
-
-                    <details style="margin-top:10px; font-size:12px; color:var(--text-2); background:var(--surface); border:1px solid var(--border); border-radius:10px; padding:9px 12px;">
-                      <summary style="cursor:pointer; font-weight:600; color:var(--brand);">1 分钟免费领取 1TB/月 Cloudflare TURN 图文向导（0 元/月，永久防盗刷）</summary>
-                      <ol style="margin:8px 0 2px 18px; line-height:1.7;">
-                        <li>免费登录 <a href="#" style="color:var(--brand); font-weight:700; text-decoration:underline;" onclick="openExternalUrl('https://dash.cloudflare.com'); return false;">dash.cloudflare.com ↗</a>，左侧进入 <b>Realtime → TURN Keys</b>；</li>
-                        <li>点击 <b>Create TURN Key</b>，输入名称（如 <code>Strata</code>）后确认创建；</li>
-                        <li>复制页面显示的 <b>TURN Token ID (Key ID)</b> 与 <b>API Token</b>，粘贴到上方输入框并点击「保存中继配置」；</li>
-                        <li>点击「一键测试连通性」看到绿色延迟提示后即就绪！之后电脑会自动通过端到端加密信令将中继同步给你的 iPad / iPhone，每月独享 1,000 GB 免费高速流量。</li>
-                      </ol>
-                    </details>
-                  </div>
-                </div>
-              </details>
-            </div>
-          </div>
-        </div>
-      </section>
+    <div>
+      <div class="setting-label" style="margin-bottom:8px;">设备成员与丢失设备清理</div>
+      <div id="spaceMemberManageList" style="display:flex;flex-direction:column;gap:8px;"></div>
     </div>
   </div>
 </div>
 
-<!-- ===== QR Pair Modal ===== -->
-<div class="modal-mask" id="qrModal" onclick="if(event.target===this) closeQrModal()">
-  <div class="modal">
-    <div style="font-size:16px; font-weight:700;">iPad / iPhone 扫码一键连接</div>
-    <div style="font-size:12.5px; color:var(--text-3); margin-top:4px;">打开「叠境 (Strata)」App 点右上角扫码即可自动绑定与直连</div>
-    <div class="qr-frame" id="modalQrBox"></div>
-    <div style="font-family:Consolas,monospace; font-size:13px; color:var(--text-2); margin-bottom:14px;">
-      设备码 <b id="modalCode" style="color:var(--brand)">--- --- ---</b> · 验证码 <b id="modalPin">------</b>
+<!-- ==================== Inline 6-Digit PIN Modal for LAN mDNS Peer ==================== -->
+<div class="modal-backdrop" id="lanPinModal">
+  <div class="modal" style="max-width:400px;">
+    <div class="modal-head">
+      <div class="modal-title" id="lanPinTitle">输入局域网设备验证码</div>
+      <button type="button" class="btn btn-soft btn-sm" onclick="closeModal('lanPinModal')">取消</button>
     </div>
-    <div style="display:flex; gap:8px; justify-content:center;">
-      <button class="btn" onclick="refreshPin()">刷新验证码</button>
-      <button class="btn btn-primary" onclick="closeQrModal()">完成</button>
+    <div style="font-size:12.5px;color:var(--text-2);margin-bottom:12px;" id="lanPinDesc"></div>
+    <div class="field">
+      <label for="lanPinInput">目标电脑当前显示的 6 位验证码</label>
+      <input class="input input-mono" id="lanPinInput" maxlength="8" placeholder="6 位数字" />
     </div>
+    <button type="button" class="btn btn-primary btn-lg" style="width:100%;" onclick="confirmLanConnect()">立即直连</button>
+  </div>
+</div>
+
+<!-- ==================== Legacy Pairing QR Modal ==================== -->
+<div class="modal-backdrop" id="qrModal">
+  <div class="modal" style="max-width:420px;text-align:center;">
+    <div class="modal-head">
+      <div class="modal-title">扫码建立独立设备授权</div>
+      <button type="button" class="btn btn-soft btn-sm" onclick="closeModal('qrModal')">关闭</button>
+    </div>
+    <div class="qr-svg" id="modalQrBox" style="margin:0 auto 12px;width:184px;height:184px;"></div>
+    <div class="code-big" id="modalCode" style="font-size:20px;">--- --- ---</div>
   </div>
 </div>
 
@@ -1093,9 +1441,8 @@
 
 <script>
 let snapshot = null;
-let pinMasked = false;
-let lastThumbTick = 0;
-let toastTimer;
+let groupStatus = null;
+let lanPeers = [];
 let statusRequestId = 0;
 let appliedStatusId = 0;
 let settingsEpoch = 0;
@@ -1105,242 +1452,487 @@ let queuedSettings = {};
 let turnDraftRevision = 0;
 let savedTurnRevision = 0;
 let turnDisableQueued = false;
-const revokingDevices = new Set();
+let revokingDevices = new Set();
+let lastThumbTick = 0;
+let pinVisible = false;
+let currentSpaceCode = '';
+let pendingJoinCode = '';
+let pendingLanTarget = null;
 
-window.showControllerDevices = function(devices) {
-  const section = document.getElementById("controller-saved-card");
-  const list = document.getElementById("controller-saved-devices");
-  list.replaceChildren();
-  for (const device of devices) {
-    if (!/^[0-9a-f]{16}$/i.test(device.fingerprint)) continue;
-    const button = document.createElement("button");
-    button.className = "btn";
-    button.style.margin = "0 8px 8px 0";
-    button.textContent = "连接 " + (device.name || device.address);
-    button.title = device.address;
-    button.onclick = () => hostIpc("open_controller:" + device.fingerprint);
-    list.append(button);
-  }
-  section.hidden = !list.childElementCount;
-};
-
-function hostIpc(cmd) {
-  if (window.ipc && window.ipc.postMessage) {
-    window.ipc.postMessage(cmd);
-  } else if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
-    window.chrome.webview.postMessage(cmd);
-  }
+function hostIpc(msg) {
+  try { window.ipc && window.ipc.postMessage(msg); } catch (_) {}
 }
-
-window.addEventListener('error', (ev) => {
-  hostIpc('js_err:' + (ev.message || 'unknown') + '@' + (ev.lineno || 0));
-});
-window.addEventListener('unhandledrejection', (ev) => {
-  hostIpc('js_err:promise:' + String(ev.reason));
-});
-
+function dragWin(ev) {
+  if (ev.button === 0 && !ev.target.closest('.no-drag')) hostIpc('drag');
+}
 function toast(msg) {
   const el = document.getElementById('toast');
   el.textContent = msg;
   el.classList.add('show');
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => el.classList.remove('show'), 2600);
 }
-
 function escapeHtml(s) {
-  return String(s || '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
-
 function formatCode(c) {
-  if (!c || c.length !== 9) return c || '--- --- ---';
-  return `${c.slice(0,3)} ${c.slice(3,6)} ${c.slice(6,9)}`;
+  const d = String(c || '').replace(/\D/g, '');
+  return d.length === 9 ? `${d.slice(0,3)} ${d.slice(3,6)} ${d.slice(6,9)}` : (c || '--- --- ---');
 }
-
-async function copyText(text, label) {
-  try {
-    await navigator.clipboard.writeText(text);
-    toast(label || '已复制到剪贴板');
-  } catch (e) { toast('复制失败'); }
+function setThemeDom(theme) {
+  let effective = theme;
+  if (theme === 'system') {
+    effective = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  }
+  document.documentElement.setAttribute('data-theme', effective === 'dark' ? 'dark' : 'light');
+}
+function toggleQuickTheme() {
+  const cur = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+  const next = cur === 'dark' ? 'light' : 'dark';
+  setThemeDom(next);
+  saveSettingPatch({ theme: next });
 }
 
 function switchPage(pageId, btn) {
-  document.querySelectorAll('.nav-item').forEach(b => b.classList.remove('active'));
-  if (btn) btn.classList.add('active');
   document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
-  const targetPage = document.getElementById('page-' + pageId);
-  if (targetPage) targetPage.classList.add('active');
-  const titles = { devices: '我的设备', assist: '远程协助', settings: '设置中心' };
-  document.getElementById('topPageTitle').textContent = titles[pageId] || 'Strata 叠境';
-  document.getElementById('searchBox').style.display = pageId === 'devices' ? 'block' : 'none';
-}
-
-function switchSubTab(id, btn) {
-  document.querySelectorAll('.sub-tab').forEach(b => b.classList.remove('active'));
+  document.querySelectorAll('.nav-item').forEach(b => b.classList.remove('active'));
+  const target = document.getElementById('page-' + pageId);
+  if (target) target.classList.add('active');
   if (btn) btn.classList.add('active');
-  document.querySelectorAll('.set-pane').forEach(p => p.classList.remove('active'));
-  document.getElementById('sub-' + id).classList.add('active');
-  if (id === 'audio') refreshMicStatus(false);
 }
-
-let cachedMicOutputs = [];
-
-async function refreshMicStatus(userTriggered) {
-  const tag = document.getElementById('micStatusTag');
-  const summary = document.getElementById('micDriverSummary');
-  const select = document.getElementById('sMicTargetDevice');
-  const installBtn = document.getElementById('btnInstallVbCable');
-  const refreshBtn = document.getElementById('btnRefreshMic');
-  if (!tag || !summary) return;
-  if (userTriggered && refreshBtn) {
-    refreshBtn.disabled = true;
-    refreshBtn.textContent = '正在检测…';
-  }
-  try {
-    const res = await fetch('/api/mic-status');
-    if (!res.ok) return;
-    const info = await res.json();
-    cachedMicOutputs = Array.isArray(info.available_outputs) ? info.available_outputs : [];
-
-    if (select) {
-      const currentVal = (snapshot && snapshot.settings && snapshot.settings.mic_target_device_id) || select.value || '';
-      const opts = ['<option value="">自动识别虚拟声卡（推荐 VB-Cable）</option>'];
-      cachedMicOutputs.forEach(ep => {
-        const suffix = ep.is_virtual_cable ? '（推荐 · 虚拟声卡）' : '';
-        opts.push(`<option value="${escapeHtml(ep.id)}">${escapeHtml(ep.name + suffix)}</option>`);
-      });
-      select.innerHTML = opts.join('');
-      select.value = currentVal;
-    }
-
-    if (info.ready && info.using_virtual_cable) {
-      tag.textContent = '虚拟声卡已就绪';
-      tag.className = 'tag tag-green';
-      const capText = info.capture_device_name
-        ? `，会议/游戏选择麦克风「${info.capture_device_name}」即可发言`
-        : '';
-      summary.textContent = `已自动就绪：写入「${info.render_device_name || 'CABLE Input'}」${capText}。Win10/11 进程级回声隔离已开启，防啸叫零回音。`;
-      if (installBtn) {
-        installBtn.className = 'btn';
-        installBtn.textContent = 'VB-Cable 官网 ↗';
-      }
-      if (userTriggered) toast('虚拟麦克风已就绪：' + (info.capture_device_name || info.render_device_name || '虚拟声卡'));
-    } else if (info.ready && info.render_device_name) {
-      tag.textContent = '已选自定义输出';
-      tag.className = 'tag tag-blue';
-      summary.textContent = `当前指向「${info.render_device_name}」。如需被微信/会议识别为系统麦克风，建议安装免费的 WHQL 签名驱动 VB-Cable。`;
-      if (installBtn) {
-        installBtn.className = 'btn btn-primary';
-        installBtn.textContent = '获取免费官方驱动 (VB-Cable) ↗';
-      }
-      if (userTriggered) toast('已刷新音频设备列表');
-    } else {
-      tag.textContent = '需安装虚拟声卡';
-      tag.className = 'tag tag-amber';
-      summary.textContent = '未检测到虚拟声卡驱动。点击下方按钮免费下载 WHQL 官方签名驱动 VB-Cable（安装仅需 10 秒，免重启），再点「重新检测声卡」即可在远控中真实开麦！';
-      if (installBtn) {
-        installBtn.className = 'btn btn-primary';
-        installBtn.textContent = '获取免费官方驱动 (VB-Cable) ↗';
-      }
-      if (userTriggered) toast('尚未检测到虚拟声卡，安装 VB-Cable 后请再点重新检测');
-    }
-  } catch {
-    // Silently ignore in isolated test fixtures where /api/mic-status is unmocked
-  } finally {
-    if (userTriggered && refreshBtn) {
-      refreshBtn.disabled = false;
-      refreshBtn.textContent = '重新检测声卡';
-    }
-  }
+function switchSubTab(subId, btn) {
+  document.querySelectorAll('.sub-pane').forEach(p => p.classList.remove('active'));
+  document.querySelectorAll('.sub-tab').forEach(b => b.classList.remove('active'));
+  const target = document.getElementById('sub-' + subId);
+  if (target) target.classList.add('active');
+  if (btn) btn.classList.add('active');
 }
-
-const sysDarkMedia = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
-if (sysDarkMedia) {
-  sysDarkMedia.addEventListener('change', () => {
-    if (snapshot && snapshot.settings && snapshot.settings.theme === 'system') {
-      setThemeDom('system');
-    }
-  });
+function openNetworkTurnSettings() {
+  const navBtn = Array.from(document.querySelectorAll('.nav-item')).find(b => b.dataset.page === 'settings');
+  switchPage('settings', navBtn);
+  const subBtn = Array.from(document.querySelectorAll('.sub-tab')).find(b => (b.getAttribute('onclick') || '').includes("'network'"));
+  switchSubTab('network', subBtn);
 }
-
-function setThemeDom(theme) {
-  const effective = theme === 'system'
-    ? (sysDarkMedia && sysDarkMedia.matches ? 'dark' : 'light')
-    : (theme === 'dark' ? 'dark' : 'light');
-  document.documentElement.setAttribute('data-theme', effective);
-}
-
-function toggleTheme() {
-  const cur = document.documentElement.getAttribute('data-theme');
-  const next = cur === 'dark' ? 'light' : 'dark';
-  applyThemeSetting(next);
-}
-
-function applyThemeSetting(val) {
-  setThemeDom(val);
-  document.getElementById('sTheme').value = val;
-  saveSettingPatch({ theme: val });
-}
-
-function openQrModal() { document.getElementById('qrModal').classList.add('show'); }
-function closeQrModal() { document.getElementById('qrModal').classList.remove('show'); }
-
-function togglePinMask() {
-  pinMasked = !pinMasked;
-  renderPin();
-}
+function closeModal(id) { document.getElementById(id).classList.remove('open'); }
+function openQrModal() { document.getElementById('qrModal').classList.add('open'); }
 
 function renderPin() {
   if (!snapshot) return;
-  const val = snapshot.pin || '------';
-  document.getElementById('assistPinVal').textContent = pinMasked ? '••••••' : val;
-  document.getElementById('pinModeLabel').textContent =
-    (snapshot.settings.use_fixed_pin && snapshot.has_fixed_pin)
-      ? '临时安全验证码（同时支持已设固定密码）'
-      : '临时安全验证码';
-  document.getElementById('modalPin').textContent = val;
+  const el = document.getElementById('assistPinText');
+  el.textContent = pinVisible ? (snapshot.pin || '------') : '••••••';
+  document.getElementById('btnPinVis').textContent = pinVisible ? '隐藏' : '显示';
+}
+function togglePinMask() {
+  pinVisible = !pinVisible;
+  renderPin();
+}
+async function copyText(text, label) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(`已复制${label}`);
+  } catch {
+    toast(`复制${label}失败`);
+  }
+}
+function copyDeviceCode() {
+  if (snapshot) copyText(formatCode(snapshot.device_code), '本机 9 位连接码');
+}
+function copyCurrentPin() {
+  if (snapshot && snapshot.pin) copyText(snapshot.pin, '6 位验证码');
 }
 
-function toggleFixedPin() {
-  const checked = document.getElementById('aUseFixedPin').checked;
-  document.getElementById('fixedPinRow').style.display = checked ? 'flex' : 'none';
-  saveSettingPatch({ use_fixed_pin: checked });
+function osIconSvg(os) {
+  const lower = String(os || '').toLowerCase();
+  if (lower.includes('ipad') || lower.includes('ios') || lower.includes('mac') || lower.includes('darwin')) {
+    return `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="5" y="2" width="14" height="20" rx="2.5"/><circle cx="12" cy="18" r="1"/></svg>`;
+  }
+  if (lower.includes('android')) {
+    return `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="6" y="4" width="12" height="16" rx="2"/><line x1="9" y1="2" x2="10.5" y2="4"/><line x1="15" y1="2" x2="13.5" y2="4"/></svg>`;
+  }
+  return `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="3" width="20" height="14" rx="2.2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>`;
 }
 
-async function saveFixedPin() {
-  const v = document.getElementById('aFixedPinInput').value.trim();
-  if (v.length < 4) { toast('固定密码至少 4 位'); return; }
-  const r = await fetch('/api/fixed-pin', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ pin: v })
-  });
-  if (r.ok) {
-    document.getElementById('aFixedPinInput').value = '';
-    toast('固定访问密码已 PBKDF2 加密保存');
-    refreshAll(false);
-  } else {
-    toast('保存失败，请检查密码长度');
+function renderMergedDevices() {
+  const grid = document.getElementById('spaceDeviceGrid');
+  const devices = (groupStatus && Array.isArray(groupStatus.devices)) ? groupStatus.devices : [];
+  const lans = Array.isArray(lanPeers) ? lanPeers : [];
+  const usedLanIds = new Set();
+
+  const cards = [];
+  for (const d of devices) {
+    const c = d.card || {};
+    const lanMatch = lans.find(p =>
+      p.host_id === d.device_id || (c.identity_pub_b64 && p.pubkey_b64 && c.identity_pub_b64 === p.pubkey_b64)
+    );
+    if (lanMatch) usedLanIds.add(lanMatch.host_id);
+
+    const isOnline = Boolean(d.online || lanMatch);
+    const meta = [c.os || '设备', c.gpu, c.resolution].filter(Boolean).join(' · ');
+    const badges = [];
+    if (isOnline) {
+      badges.push('<span class="tag tag-green">在线可连</span>');
+      if (lanMatch) {
+        badges.push(`<span class="tag tag-blue">${lanMatch.usb_direct ? 'USB 有线直连' : '同局域网直连'}</span>`);
+      }
+    } else {
+      badges.push('<span class="tag">离线</span>');
+    }
+
+    let footHtml = '';
+    if (isOnline) {
+      const idJson = JSON.stringify(d.device_id);
+      const nameJson = JSON.stringify(c.name || d.device_id);
+      footHtml = `
+        <button type="button" class="btn btn-primary btn-connect" onclick='connectSpaceDevice(${idJson}, false, ${nameJson})'>远程控制</button>
+        <button type="button" class="btn btn-soft" onclick='connectSpaceDevice(${idJson}, true, ${nameJson})'>文件 / 终端</button>
+        <button type="button" class="btn btn-soft" title="踢出设备空间" onclick='removeSpaceDevice(${idJson}, ${nameJson})'>✕</button>
+      `;
+    } else {
+      const idJson = JSON.stringify(d.device_id);
+      const nameJson = JSON.stringify(c.name || d.device_id);
+      const wolBtn = d.wol_eligible
+        ? `<button type="button" class="btn btn-soft" onclick='wakeDevice(${idJson}, ${nameJson})'>唤醒开机</button>`
+        : '';
+      footHtml = `
+        <button type="button" class="btn btn-soft btn-connect" disabled>离线</button>
+        ${wolBtn}
+        <button type="button" class="btn btn-soft" title="踢出丢失设备" onclick='removeSpaceDevice(${idJson}, ${nameJson})'>✕</button>
+      `;
+    }
+
+    cards.push(`
+      <div class="dev-card ${isOnline ? 'online' : 'offline'}">
+        <div class="dev-top">
+          <div class="dev-id-row">
+            <div class="os-icon">${osIconSvg(c.os)}</div>
+            <div style="min-width:0;">
+              <div class="dev-name">${escapeHtml(c.name || d.device_id)}</div>
+              <div class="dev-spec">${escapeHtml(meta || '个人设备空间')}</div>
+            </div>
+          </div>
+        </div>
+        <div class="dev-badges">${badges.join('')}</div>
+        <div class="dev-foot">${footHtml}</div>
+      </div>
+    `);
+  }
+
+  for (const p of lans) {
+    if (usedLanIds.has(p.host_id)) continue;
+    const peerJson = JSON.stringify({ host_id: p.host_id, endpoint: p.endpoint, name: p.name });
+    cards.push(`
+      <div class="dev-card online">
+        <div class="dev-top">
+          <div class="dev-id-row">
+            <div class="os-icon">${osIconSvg(p.os)}</div>
+            <div style="min-width:0;">
+              <div class="dev-name">${escapeHtml(p.name || p.host_id)}</div>
+              <div class="dev-spec">${escapeHtml(p.os || 'Windows')} · 局域网自动发现</div>
+            </div>
+          </div>
+        </div>
+        <div class="dev-badges">
+          <span class="tag tag-green">离线可用 · 免互联网</span>
+          <span class="tag tag-blue">${p.usb_direct ? 'USB 直连' : '局域网直连'}</span>
+        </div>
+        <div class="dev-foot">
+          <button type="button" class="btn btn-primary btn-connect" onclick='promptLanConnect(${peerJson}, false)'>输入验证码连接</button>
+          <button type="button" class="btn btn-soft" onclick='promptLanConnect(${peerJson}, true)'>文件 / 终端</button>
+        </div>
+      </div>
+    `);
+  }
+
+  if (!cards.length) {
+    cards.push(`
+      <div class="empty-space">
+        <div style="font-size:15px;font-weight:700;margin-bottom:6px;">尚未关联其他设备</div>
+        <div style="font-size:12.5px;color:var(--text-2);margin-bottom:14px;">
+          点击上方「管理设备空间」，在其他电脑或平板上扫码加入即可实现免验证码一键秒连；同一局域网设备也会在此自动出现。
+        </div>
+        <button type="button" class="btn btn-primary" onclick="openSpaceModal()">立即添加设备</button>
+      </div>
+    `);
+  }
+
+  grid.innerHTML = cards.join('');
+
+  const onlineCount = devices.filter(d => d.online).length + lans.filter(p => !usedLanIds.has(p.host_id)).length;
+  const totalCount = devices.length + lans.filter(p => !usedLanIds.has(p.host_id)).length;
+  document.getElementById('spaceBadge').textContent = totalCount > 0
+    ? `设备空间 · ${onlineCount}/${totalCount} 在线`
+    : '我的设备空间';
+
+  renderSpaceMemberManageList(devices);
+}
+
+function renderSpaceMemberManageList(devices) {
+  const box = document.getElementById('spaceMemberManageList');
+  if (!box) return;
+  if (!devices || !devices.length) {
+    box.innerHTML = '<div style="font-size:12px;color:var(--text-3);padding:8px 0;">空间内暂无其它关联设备。</div>';
+    return;
+  }
+  box.innerHTML = devices.map(d => {
+    const c = d.card || {};
+    const idJson = JSON.stringify(d.device_id);
+    const nameJson = JSON.stringify(c.name || d.device_id);
+    return `
+      <div class="client-card">
+        <div class="client-icon">${osIconSvg(c.os)}</div>
+        <div class="client-meta">
+          <div class="client-name">${escapeHtml(c.name || d.device_id)} <span class="tag ${d.online ? 'tag-green' : ''}">${d.online ? '在线' : '离线'}</span></div>
+          <div class="client-sub">${escapeHtml([c.os, c.mac].filter(Boolean).join(' · ') || '已信任设备')}</div>
+        </div>
+        <button type="button" class="btn btn-danger-soft btn-sm" onclick='removeSpaceDevice(${idJson}, ${nameJson})'>踢出</button>
+      </div>
+    `;
+  }).join('');
+}
+
+async function connectSpaceDevice(deviceId, headless, name) {
+  toast(`正在连接 ${name}...`);
+  try {
+    const res = await fetch('/api/v5/connect', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'group', device_id: deviceId, headless: Boolean(headless) }),
+    });
+    const j = await res.json();
+    if (!res.ok || j.error) throw new Error(j.error || '无法建立连接');
+  } catch (e) {
+    toast(e.message || '连接发起失败');
   }
 }
 
-async function exportDiagnostics() {
-  const res = await fetch('/api/export-diagnostics', { method: 'POST' });
-  const j = await res.json();
-  toast(j.message || '脱敏诊断包已导出');
+function promptLanConnect(peer, headless) {
+  pendingLanTarget = Object.assign({}, peer, { headless: Boolean(headless) });
+  document.getElementById('lanPinTitle').textContent = `连接 ${peer.name || peer.host_id}`;
+  document.getElementById('lanPinDesc').textContent = headless
+    ? '将建立局域网免画面文件与终端连接。'
+    : '将通过局域网毫秒级直连打开对方桌面。';
+  document.getElementById('lanPinInput').value = '';
+  document.getElementById('lanPinModal').classList.add('open');
+  setTimeout(() => document.getElementById('lanPinInput').focus(), 40);
 }
 
-function setPrivacyMode(mode) {
-  ['off','black','wallpaper'].forEach(m => {
-    document.getElementById('pm-' + m).classList.toggle('selected', m === mode);
-  });
-  saveSettingPatch({ privacy_mode: mode });
+async function confirmLanConnect() {
+  if (!pendingLanTarget) return;
+  const pin = document.getElementById('lanPinInput').value.replace(/\D/g, '');
+  if (pin.length !== 6) { toast('请输入完整的 6 位验证码'); return; }
+  const target = pendingLanTarget;
+  closeModal('lanPinModal');
+  try {
+    const res = await fetch('/api/v5/connect', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'lan',
+        host_id: target.host_id,
+        endpoint: target.endpoint,
+        pin,
+        headless: target.headless,
+      }),
+    });
+    const j = await res.json();
+    if (!res.ok || j.error) throw new Error(j.error || '连接失败');
+  } catch (e) {
+    toast(e.message || '直连发起失败');
+  }
 }
 
+async function wakeDevice(deviceId, name) {
+  toast(`正在向 ${name} 发送唤醒包...`);
+  try {
+    const res = await fetch('/api/v5/wol', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ device_id: deviceId }),
+    });
+    const j = await res.json();
+    if (!res.ok || j.error) throw new Error(j.error || '发送唤醒失败');
+    toast(j.message || `已向 ${name} 发送唤醒魔术包`);
+  } catch (e) {
+    toast(e.message || '唤醒请求失败');
+  }
+}
+
+async function removeSpaceDevice(deviceId, name) {
+  if (!confirm(`确定从「我的设备空间」移除「${name}」？移除后该设备将立即失去免密访问权限。`)) return;
+  try {
+    const res = await fetch('/api/v5/group/remove-device', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ device_id: deviceId }),
+    });
+    const j = await res.json();
+    if (!res.ok || j.error) throw new Error(j.error || '移除失败');
+    toast(`已移出设备 ${name}`);
+    refreshAllDevices();
+  } catch (e) {
+    toast(e.message || '移出设备失败');
+  }
+}
+
+async function openSpaceModal() {
+  document.getElementById('spaceModal').classList.add('open');
+  document.getElementById('joinOverwritePanel').style.display = 'none';
+  try {
+    const res = await fetch('/api/group/code');
+    const j = await res.json();
+    if (res.ok && j.code) {
+      currentSpaceCode = j.code;
+      document.getElementById('spaceCodeText').textContent = j.code;
+      document.getElementById('spaceQrBox').innerHTML = j.qr || '';
+    }
+  } catch (_) {}
+}
+
+function copySpaceCode() {
+  if (currentSpaceCode) copyText(currentSpaceCode, '设备空间同步码');
+}
+
+async function exportSpaceRecovery() {
+  try {
+    const res = await fetch('/api/group/export');
+    const j = await res.json();
+    if (!res.ok || !j.code) throw new Error(j.error || '暂无设备空间密钥');
+    await copyText(JSON.stringify({ code: j.code, worker: j.worker || '', exported_at: new Date().toISOString() }, null, 2), '空间恢复码');
+  } catch (e) {
+    toast(e.message || '导出失败');
+  }
+}
+
+async function resetSpaceKeys() {
+  if (!confirm('重置密钥会生成全新的设备空间密码本，旧空间中的所有设备需要重新扫码加入。确定重置吗？')) return;
+  try {
+    const res = await fetch('/api/group/reset', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ allow_direct: true }),
+    });
+    const j = await res.json();
+    if (!res.ok || j.error) throw new Error(j.error || '重置失败');
+    currentSpaceCode = j.code || '';
+    document.getElementById('spaceCodeText').textContent = currentSpaceCode;
+    document.getElementById('spaceQrBox').innerHTML = j.qr || '';
+    toast('已重置空间密钥，旧设备权限已失效');
+    refreshAllDevices();
+  } catch (e) {
+    toast(e.message || '重置密钥失败');
+  }
+}
+
+async function submitJoinSpace() {
+  const code = document.getElementById('joinSpaceCode').value.trim();
+  if (!code) { toast('请先粘贴设备空间同步码'); return; }
+  pendingJoinCode = code;
+  try {
+    const worker = (document.getElementById('sWorkerCustom').value || '').trim();
+    const res = await fetch('/api/group/join', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code, worker, allow_direct: true }),
+    });
+    const j = await res.json();
+    if (j.confirm_required) {
+      document.getElementById('joinOverwriteDesc').textContent =
+        `当前空间已绑定 ${j.existing_count || 0} 台设备。切换将脱离原空间；合并将保留当前已知设备公钥并迁入新空间。`;
+      document.getElementById('joinOverwritePanel').style.display = 'block';
+      return;
+    }
+    if (!res.ok || j.error) throw new Error(j.error || '加入失败');
+    finishJoinSpace(j);
+  } catch (e) {
+    toast(e.message || '加入设备空间失败');
+  }
+}
+
+async function confirmJoinSpace(mode) {
+  if (!pendingJoinCode) return;
+  try {
+    const worker = (document.getElementById('sWorkerCustom').value || '').trim();
+    const res = await fetch('/api/group/join', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: pendingJoinCode, worker, allow_direct: true, mode }),
+    });
+    const j = await res.json();
+    if (!res.ok || j.error) throw new Error(j.error || '操作失败');
+    document.getElementById('joinOverwritePanel').style.display = 'none';
+    finishJoinSpace(j);
+  } catch (e) {
+    toast(e.message || '加入操作失败');
+  }
+}
+
+function cancelJoinPrompt() {
+  document.getElementById('joinOverwritePanel').style.display = 'none';
+}
+
+function finishJoinSpace(j) {
+  document.getElementById('joinSpaceCode').value = '';
+  if (j.code) {
+    currentSpaceCode = j.code;
+    document.getElementById('spaceCodeText').textContent = j.code;
+    document.getElementById('spaceQrBox').innerHTML = j.qr || '';
+  }
+  toast(j.merged ? '已成功合并并同步至新设备空间' : '已加入目标设备空间');
+  refreshAllDevices();
+}
+
+async function connectAssistSession() {
+  const code = document.getElementById('assistTargetCode').value.replace(/\D/g, '');
+  const pin = document.getElementById('assistTargetPin').value.replace(/\D/g, '');
+  const headless = document.getElementById('assistHeadless').checked;
+  if (code.length !== 9) { toast('请输入对方完整的 9 位连接码'); return; }
+  if (pin.length !== 6) { toast('请输入 6 位一次性安全验证码'); return; }
+  try {
+    const res = await fetch('/api/v5/connect', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'assist', code, pin, headless }),
+    });
+    const j = await res.json();
+    if (!res.ok || j.error) throw new Error(j.error || '发起协助连接失败');
+  } catch (e) {
+    toast(e.message || '连接发起失败');
+  }
+}
+
+async function connectManualSession() {
+  const endpoint = document.getElementById('manualEndpoint').value.trim();
+  const code = document.getElementById('manualCode').value.replace(/\D/g, '');
+  const pin = document.getElementById('manualPin').value.replace(/\D/g, '');
+  const headless = document.getElementById('manualHeadless').checked;
+  if (!endpoint) { toast('请输入目标主机 IP 或域名'); return; }
+  if (pin.length !== 6) { toast('请输入目标设备的 6 位验证码'); return; }
+  try {
+    const res = await fetch('/api/v5/connect', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'manual', endpoint, code, pin, headless }),
+    });
+    const j = await res.json();
+    if (!res.ok || j.error) throw new Error(j.error || '直连失败');
+  } catch (e) {
+    toast(e.message || '手动直连失败');
+  }
+}
+
+async function toggleHostInputPause() {
+  const res = await fetch('/api/toggle-input-pause', { method: 'POST' });
+  const j = await res.json().catch(() => ({}));
+  toast(j.allow_input_control === false ? '已暂停远端控制输入' : '已恢复远端控制输入');
+}
+async function toggleHostPrivacyNow() {
+  const res = await fetch('/api/toggle-privacy', { method: 'POST' });
+  const j = await res.json().catch(() => ({}));
+  toast(j.privacy_mode === 'off' ? '已关闭隐私防窥黑屏' : '已启用本机隐私黑屏保护');
+  refreshAll(false);
+}
+
+/* ==================== Settings & Network Logic (Reconciled) ==================== */
 async function readHostSettings() {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 4000);
@@ -1350,17 +1942,12 @@ async function readHostSettings() {
       const data = await response.json();
       if (data && typeof data.minimize_to_tray === 'boolean') return data;
     }
-  } catch {} finally {
-    clearTimeout(timeout);
-  }
+  } catch {} finally { clearTimeout(timeout); }
   return null;
 }
 
 async function saveSettingPatch(patch) {
-  if (!snapshot) {
-    toast('宿主设置尚未读取，请刷新后重试');
-    return;
-  }
+  if (!snapshot) { toast('宿主设置尚未读取，请刷新后重试'); return; }
   Object.assign(queuedSettings, patch);
   settingsEpoch++;
   if (settingsSaving) return;
@@ -1375,12 +1962,10 @@ async function saveSettingPatch(patch) {
       const response = await fetch('/api/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(savingPatch)
+        body: JSON.stringify(savingPatch),
       });
       accepted = response.ok && (await response.json()).ok === true;
     } catch {}
-
-    // Read back the live settings even when a save failed or its reply was lost.
     const actual = await readHostSettings();
     settingsEpoch++;
     if (actual) snapshot.settings = actual;
@@ -1394,15 +1979,10 @@ async function saveSettingPatch(patch) {
     renderPin();
   }
   settingsSaving = false;
-  if (!unconfirmed.size) {
-    toast('设置已保存');
-  } else if (!readBackAvailable) {
-    toast('无法确认保存结果，暂用上次确认的设置');
-  } else if ([...unconfirmed].some(([key, value]) => snapshot.settings[key] !== value)) {
-    toast('设置未保存，已恢复宿主设置');
-  } else {
-    toast('保存请求未确认，已同步宿主设置');
-  }
+  if (!unconfirmed.size) toast('设置已保存');
+  else if (!readBackAvailable) toast('无法确认保存结果，暂用上次确认的设置');
+  else if ([...unconfirmed].some(([key, value]) => snapshot.settings[key] !== value)) toast('设置未保存，已恢复宿主设置');
+  else toast('保存请求未确认，已同步宿主设置');
   refreshAll(false);
 }
 
@@ -1412,16 +1992,78 @@ async function saveHostName() {
   await fetch('/api/hostname', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ host_name: name })
+    body: JSON.stringify({ host_name: name }),
   });
   toast('设备名称已更新');
   refreshAll(false);
 }
-
 async function refreshPin() {
   await fetch('/api/refresh-pin', { method: 'POST' });
   toast('已刷新临时验证码');
   refreshAll(false);
+}
+async function saveFixedPin() {
+  const pin = document.getElementById('aFixedPinInput').value.trim();
+  if (pin.length < 4) { toast('固定密码至少 4 位'); return; }
+  const r = await fetch('/api/fixed-pin', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pin }),
+  });
+  if (r.ok) {
+    document.getElementById('aFixedPinInput').value = '';
+    toast('固定访问密码已更新');
+    refreshAll(false);
+  } else toast('固定密码过短');
+}
+function setPrivacy(mode) { saveSettingPatch({ privacy_mode: mode }); }
+function toggleHdr10(checked) {
+  const patch = { hdr_enabled: checked };
+  if (checked) { patch.true_color_444 = false; const el444 = document.getElementById('sYuv444'); if (el444) el444.checked = false; }
+  saveSettingPatch(patch);
+}
+function toggleYuv444(checked) {
+  const patch = { true_color_444: checked };
+  if (checked) { patch.hdr_enabled = false; const elHdr = document.getElementById('sHdr10'); if (elHdr) elHdr.checked = false; }
+  saveSettingPatch(patch);
+}
+
+async function saveAdvancedNetwork() {
+  const worker = (document.getElementById('sWorkerCustom').value || '').trim();
+  const port = Number(document.getElementById('sMediaPort').value);
+  if (port >= 1024 && port <= 65535) {
+    await saveSettingPatch({ media_port: port, custom_signaling_url: worker });
+  }
+  await fetch('/api/group/configure', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ worker, allow_direct: true }),
+  }).catch(() => {});
+  toast('端口与专属 Worker 设置已应用');
+  refreshAllDevices();
+}
+
+async function runV5Diagnose() {
+  const btn = document.getElementById('btnV5Diagnose');
+  const box = document.getElementById('v5DiagBox');
+  btn.disabled = true;
+  btn.textContent = '正在全面诊断...';
+  box.style.display = 'block';
+  box.textContent = '正在分析物理网卡、NAT 类型、IPv6 通道与中继可达性…';
+  try {
+    const res = await fetch('/api/v5/diagnose', { method: 'POST' });
+    const d = await res.json();
+    if (!res.ok || d.error) throw new Error(d.error || '诊断失败');
+    const recs = Array.isArray(d.recommendations) && d.recommendations.length
+      ? '<ul class="step-list">' + d.recommendations.map(r => `<li>${escapeHtml(r)}</li>`).join('') + '</ul>'
+      : '';
+    box.innerHTML = `<div style="font-weight:700;margin-bottom:4px;">${escapeHtml(d.summary || '诊断完成')}</div>${recs}`;
+  } catch (e) {
+    box.textContent = '诊断异常：' + (e.message || '请稍候重试');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '一键大白话网络诊断';
+  }
 }
 
 async function revokeDevice(id) {
@@ -1435,18 +2077,13 @@ async function revokeDevice(id) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ client_id: id }),
-      signal: controller.signal
+      signal: controller.signal,
     });
     const result = await response.json().catch(() => null);
-    if (response.ok && result?.ok === true && result.revoked === true) {
-      toast('已移除设备授权');
-    } else {
-      toast(result?.message || '宿主未确认撤销，请刷新设备列表核对');
-    }
+    if (response.ok && result?.ok === true && result.revoked === true) toast('已移除设备授权');
+    else toast(result?.message || '宿主未确认撤销，请刷新设备列表核对');
   } catch (error) {
-    toast(error.name === 'AbortError'
-      ? '等待宿主确认撤销超时，请刷新设备列表核对'
-      : '撤销请求未确认，请刷新设备列表核对');
+    toast(error.name === 'AbortError' ? '等待宿主确认撤销超时，请刷新设备列表核对' : '撤销请求未确认，请刷新设备列表核对');
   } finally {
     clearTimeout(timeout);
     await refreshAll(false);
@@ -1476,7 +2113,7 @@ async function disconnectClient() {
   } finally {
     clearTimeout(timeout);
     button.disabled = false;
-    button.textContent = '断开';
+    button.textContent = '断开连接';
   }
 }
 
@@ -1485,83 +2122,67 @@ async function setupFirewall() {
   const j = await res.json();
   toast(j.message || '防火墙规则已处理');
 }
-
 async function runOneClickNetworkInit() {
   const res = await fetch('/api/network-init', { method: 'POST' });
   const j = await res.json();
   toast(j.message || '正在执行一键网络初始化');
   setTimeout(() => refreshAll(false), 2600);
 }
-
-function openNetworkTurnSettings() {
-  const navBtn = Array.from(document.querySelectorAll('.nav-item')).find(b => (b.getAttribute('onclick') || '').includes("'settings'"));
-  switchPage('settings', navBtn);
-  const subBtn = Array.from(document.querySelectorAll('.sub-tab')).find(b => (b.getAttribute('onclick') || '').includes("'network'"));
-  switchSubTab('network', subBtn);
-}
-
 async function enableIpv6() {
   const res = await fetch('/api/enable-ipv6', { method: 'POST' });
   const j = await res.json();
   toast(j.message || '正在开启物理网卡 IPv6');
 }
-
 async function toggleAutoStart(enabled) {
   const res = await fetch('/api/autostart', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ enabled })
+    body: JSON.stringify({ enabled }),
   });
   const j = await res.json();
   toast(j.message || '开机自启状态已更新');
 }
-
 async function createDesktopShortcut() {
   const res = await fetch('/api/create-shortcut', { method: 'POST' });
   const j = await res.json();
   toast(j.message || '快捷方式已创建');
 }
-
 async function serviceAction(action) {
   const res = await fetch('/api/service-action', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ action })
+    body: JSON.stringify({ action }),
   });
   const j = await res.json();
   toast(j.message || '系统服务命令已执行');
 }
-
-async function openSaveDir() {
-  await fetch('/api/open-save-dir', { method: 'POST' });
+async function openSaveDir() { await fetch('/api/open-save-dir', { method: 'POST' }); }
+async function exportDiagnostics() {
+  const res = await fetch('/api/export-diagnostics', { method: 'POST' });
+  const j = await res.json().catch(() => ({}));
+  toast(j.message || '已导出脱敏诊断包');
 }
-
 async function openExternalUrl(url) {
   await fetch('/api/open-url', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ url })
+    body: JSON.stringify({ url }),
   });
 }
 
-function toggleHdr10(checked) {
-  const patch = { hdr_enabled: checked };
-  if (checked) {
-    patch.true_color_444 = false;
-    const el444 = document.getElementById('sYuv444');
-    if (el444) el444.checked = false;
-  }
-  saveSettingPatch(patch);
-}
-
-function toggleYuv444(checked) {
-  const patch = { true_color_444: checked };
-  if (checked) {
-    patch.hdr_enabled = false;
-    const elHdr = document.getElementById('sHdr10');
-    if (elHdr) elHdr.checked = false;
-  }
-  saveSettingPatch(patch);
+async function refreshMicStatus(userTriggered) {
+  try {
+    const res = await fetch('/api/mic-status');
+    const s = await res.json();
+    const sel = document.getElementById('sMicTargetDevice');
+    if (sel && Array.isArray(s.devices)) {
+      const cur = sel.value;
+      sel.innerHTML = '<option value="">自动选择虚拟麦克风</option>' +
+        s.devices.map(d => `<option value="${escapeHtml(d.id)}">${escapeHtml(d.name)}</option>`).join('');
+      if (cur) sel.value = cur;
+    }
+    if (userTriggered) toast(s.found ? `已就绪虚拟麦：${s.selected_name || '虚拟设备'}` : '未检测到虚拟麦克风驱动');
+  } catch (_) {}
 }
 
 function onTurnModeChange(mode) {
@@ -1583,7 +2204,6 @@ async function saveTurnConfig() {
   const button = document.getElementById('btnTurnSave');
   if (button.disabled) return;
   turnDisableQueued = false;
-
   const revision = turnDraftRevision;
   const mode = document.getElementById('sTurnMode').value;
   const fields = mode === 'off' ? { turn_mode: mode } : {
@@ -1607,21 +2227,18 @@ async function saveTurnConfig() {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
-      signal: controller.signal
+      signal: controller.signal,
     });
     const result = await res.json();
     accepted = res.ok && result?.ok === true;
     if (typeof result?.message === 'string' && result.message) message = result.message;
     else message = accepted ? '中继配置已保存' : '中继配置未保存，请重试';
-  } catch {} finally {
-    clearTimeout(timeout);
-  }
+  } catch {} finally { clearTimeout(timeout); }
   try {
     const settings = await readHostSettings();
     const actual = settings && ['off', 'cloudflare', 'custom'].includes(settings.turn_mode) ? settings : null;
     settingsEpoch += 1;
     if (actual && snapshot) {
-      // Other settings can be saved while the relay form is being edited.
       for (const key of ['turn_mode', 'cf_turn_key_id', 'turn_server_url', 'turn_username',
                           'cf_turn_api_token_dpapi_b64', 'turn_credential_dpapi_b64']) {
         snapshot.settings[key] = actual[key];
@@ -1656,7 +2273,7 @@ async function testTurnConnectivity() {
   btn.disabled = true;
   btn.textContent = '正在测速...';
   box.style.display = 'block';
-  box.textContent = '正在向 TURN 服务器发起 RFC 5766 Allocate 连通性测试...';
+  box.textContent = '正在向 TURN 服务器发起连通性测试...';
   try {
     const payload = {
       turn_mode: document.getElementById('sTurnMode').value,
@@ -1669,7 +2286,7 @@ async function testTurnConnectivity() {
     const res = await fetch('/api/turn-test', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
+      body: JSON.stringify(payload),
     });
     const j = await res.json();
     box.style.borderColor = j.ok ? 'rgba(16,185,129,0.4)' : 'rgba(239,68,68,0.4)';
@@ -1698,22 +2315,18 @@ async function runNetSelfTest() {
     const res = await fetch('/api/net-self-test', { method: 'POST', signal: controller.signal });
     const d = await res.json().catch(() => null);
     if (!res.ok || d?.ok !== true || !Array.isArray(d.lan_ipv4s) || !Number.isInteger(d.media_port)) {
-      const message = typeof d?.error === 'string' ? d.error : '宿主未返回有效自检结果，请重试';
-      throw new Error(message);
+      throw new Error(typeof d?.error === 'string' ? d.error : '宿主未返回有效自检结果，请重试');
     }
     const nat = String(d.nat_type || '');
-    const natLabel = nat.includes('Cone') ? '探测为全锥型'
-      : nat.includes('Symmetric') ? '探测为对称型' : '类型待确认';
+    const natLabel = nat.includes('Cone') ? '探测为全锥型' : nat.includes('Symmetric') ? '探测为对称型' : '类型待确认';
     const tunLine = d.tun_proxy_detected
       ? (d.tun_bypass_active
-        ? '已检测到代理虚拟网卡（TUN），实时端口 :' + d.media_port + ' 已强制走物理网卡直出（if=' + d.pinned_if_index + '）'
+        ? `已检测到代理虚拟网卡（TUN），实时端口 :${d.media_port} 已强制走物理网卡直出（if=${d.pinned_if_index}）`
         : '检测到代理虚拟网卡（TUN），暂未绑定物理直出接口')
       : '未检测到 TUN 代理网卡';
-    const upnpLine = d.upnp_public_addr
-      ? '发现映射地址：' + d.upnp_public_addr
-      : '未发现映射';
+    const upnpLine = d.upnp_public_addr ? `发现映射地址：${d.upnp_public_addr}` : '未发现映射';
     const turnLine = d.turn_active && d.turn_relayed_addr
-      ? '已分配中继地址：' + d.turn_relayed_addr
+      ? `已分配中继地址：${d.turn_relayed_addr}`
       : (d.turn_mode === 'off' || !d.turn_mode ? '未启用' : '已配置，待分配');
     const lines = [
       '外网未验证。请用已配对的设备从目标外网试连，看到桌面并能操作后再确认。',
@@ -1722,11 +2335,11 @@ async function runNetSelfTest() {
       '• STUN 公网映射：' + (d.stun_public_addr || '未获取到') + '（有效回包 ' + (d.stun_reply_count || 0) + ' 个 · ' + natLabel + '）',
       '• UPnP 自动映射：' + upnpLine,
       '• 端到端加密信令：' + (d.signaling_online ? '在线（EMQX WSS 已连接）' : '离线 / 重连中'),
-      '• 外网中继兜底：' + turnLine
+      '• 外网中继兜底：' + turnLine,
     ];
     box.style.borderColor = 'rgba(245,158,11,0.45)';
     box.style.background = 'rgba(245,158,11,0.08)';
-    box.innerHTML = lines.map(l => '<div>' + escapeHtml(l) + '</div>').join('');
+    box.innerHTML = lines.map(l => `<div>${escapeHtml(l)}</div>`).join('');
     refreshAll(false);
   } catch (e) {
     box.style.borderColor = 'rgba(239,68,68,0.4)';
@@ -1743,32 +2356,40 @@ function renderPairedDevices() {
   const q = (document.getElementById('deviceSearch').value || '').trim().toLowerCase();
   const list = (snapshot.paired_devices || []).filter(d => !q || d.client_name.toLowerCase().includes(q));
   const grid = document.getElementById('pairedGrid');
-
-  let html = list.map(d => {
-    const isPhone = d.client_name.toLowerCase().includes('iphone');
-    const iconSvg = isPhone
-      ? `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="6" y="2" width="12" height="20" rx="2.5"/><line x1="11" y1="18" x2="13" y2="18"/></svg>`
-      : `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="4" width="18" height="16" rx="2.5"/><line x1="12" y1="17" x2="12" y2="17.01"/></svg>`;
-    return `
-      <div class="client-card">
-        <div class="client-icon">${iconSvg}</div>
-        <div class="client-meta">
-          <div class="client-name">${escapeHtml(d.client_name)}</div>
-          <div class="client-sub">已信任 · 免验证码一键直连</div>
-        </div>
-        <button type="button" class="btn btn-danger-soft" data-revoke-device="${escapeHtml(d.client_id)}"
-          ${revokingDevices.has(d.client_id) ? 'disabled' : ''}>${revokingDevices.has(d.client_id) ? '正在移除…' : '移除'}</button>
+  let html = list.map(d => `
+    <div class="client-card">
+      <div class="client-icon">${osIconSvg(d.client_name)}</div>
+      <div class="client-meta">
+        <div class="client-name">${escapeHtml(d.client_name)}</div>
+        <div class="client-sub">独立扫码授权 · 可随时吊销</div>
       </div>
-    `;
-  }).join('');
-
-  html += `
-    <div class="add-card" onclick="openQrModal()">
-      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-      <span>扫码绑定新的 iPad / iPhone</span>
+      <button type="button" class="btn btn-danger-soft btn-sm" data-revoke-device="${escapeHtml(d.client_id)}"
+        ${revokingDevices.has(d.client_id) ? 'disabled' : ''}>${revokingDevices.has(d.client_id) ? '正在移除…' : '移除'}</button>
     </div>
-  `;
+  `).join('');
+  html += `<div class="add-card" onclick="openQrModal()"><span>+ 查看独立扫码配对二维码</span></div>`;
   grid.innerHTML = html;
+}
+
+document.getElementById('pairedGrid').addEventListener('click', event => {
+  const button = event.target.closest('button[data-revoke-device]');
+  if (button && !button.disabled) revokeDevice(button.dataset.revokeDevice);
+});
+
+async function refreshAllDevices() {
+  try {
+    const [gRes, lRes] = await Promise.all([
+      fetch('/api/group/status').then(r => r.ok ? r.json() : null).catch(() => null),
+      fetch('/api/v5/lan-peers').then(r => r.ok ? r.json() : null).catch(() => null),
+    ]);
+    if (gRes) {
+      groupStatus = gRes;
+      const wInp = document.getElementById('sWorkerCustom');
+      if (wInp && document.activeElement !== wInp) wInp.value = gRes.worker || '';
+    }
+    if (lRes && Array.isArray(lRes.peers)) lanPeers = lRes.peers;
+    renderMergedDevices();
+  } catch (_) {}
 }
 
 async function refreshAll(forceThumb) {
@@ -1786,7 +2407,6 @@ async function refreshAll(forceThumb) {
     }
     snapshot = data;
 
-    // Refresh live desktop thumbnail every 5 seconds or when forced
     const now = Date.now();
     if (forceThumb || now - lastThumbTick > 5000) {
       document.getElementById('desktopThumb').src = '/api/thumbnail.jpg?t=' + now;
@@ -1795,12 +2415,11 @@ async function refreshAll(forceThumb) {
 
     const codeFmt = formatCode(data.device_code);
     document.getElementById('heroHostName').textContent = data.host_name;
-    document.getElementById('heroDeviceCode').textContent = codeFmt;
     document.getElementById('assistDeviceCode').textContent = codeFmt;
     document.getElementById('modalCode').textContent = codeFmt;
-    document.getElementById('modalQrBox').innerHTML = data.qr_svg;
-    document.getElementById('heroGpuText').textContent = data.gpu_name;
-    document.getElementById('fileSaveDirText').textContent = data.settings.file_save_dir;
+    document.getElementById('modalQrBox').innerHTML = data.qr_svg || '';
+    document.getElementById('heroGpuText').textContent = data.gpu_name || '硬件编码器';
+    document.getElementById('fileSaveDirText').textContent = data.settings.file_save_dir || '';
 
     const disp0 = (data.displays || [])[0];
     document.getElementById('heroResPill').textContent = disp0
@@ -1809,7 +2428,6 @@ async function refreshAll(forceThumb) {
     renderPin();
     renderPairedDevices();
 
-    // Telemetry & Status
     const tel = data.telemetry || {};
     const sideDot = document.getElementById('sideDot');
     const strip = document.getElementById('heroLiveStrip');
@@ -1818,31 +2436,25 @@ async function refreshAll(forceThumb) {
 
     if (tel.connected) {
       sideDot.classList.add('live');
-      document.getElementById('sideStatusText').textContent = `被控中：${tel.client_name || '移动设备'}`;
-      document.getElementById('navOnlineBadge').textContent = '被控中';
-      connBadge.textContent = '远程连接中';
+      document.getElementById('sideStatusText').textContent = `被控中：${tel.client_name || '远端设备'}`;
+      connBadge.textContent = '正在被控';
       connBadge.className = 'tag tag-blue';
       strip.classList.add('show');
       discBtn.style.display = 'inline-flex';
-      document.getElementById('heroLiveClient').textContent = `已连入：${tel.client_name || 'iPad'}`;
-      document.getElementById('heroLiveMetrics').textContent =
-        `${tel.fps.toFixed(0)} FPS · ${tel.bitrate_mbps.toFixed(1)} Mbps · ${tel.rtt_ms.toFixed(0)}ms`;
+      document.getElementById('heroLiveClient').textContent = `正在共享本机画面给 ${tel.client_name || '远端设备'}`;
+      document.getElementById('heroLiveMetrics').textContent = `${tel.fps.toFixed(0)} FPS · ${tel.bitrate_mbps.toFixed(1)} Mbps · ${tel.rtt_ms.toFixed(0)}ms`;
       const route = tel.transport === 'direct' ? '直连' : tel.transport === 'relay' ? 'TURN 中继' : '线路未识别';
       document.getElementById('heroLiveRoute').textContent = `会话线路：${route}`;
-      document.getElementById('heroEncPill').textContent = `${tel.codec || 'HEVC'} · ${tel.encode_ms.toFixed(1)}ms`;
     } else {
       sideDot.classList.remove('live');
-      document.getElementById('sideStatusText').textContent = '等待设备连接';
-      document.getElementById('navOnlineBadge').textContent = '在线';
+      document.getElementById('sideStatusText').textContent = '等待连接';
       connBadge.textContent = '在线待命';
       connBadge.className = 'tag tag-green';
       strip.classList.remove('show');
       document.getElementById('heroLiveRoute').textContent = '';
       discBtn.style.display = 'none';
-      document.getElementById('heroEncPill').textContent = '硬件编码就绪';
     }
 
-    // Network health & addresses
     const nh = data.network_health || {};
     const pV6 = document.getElementById('pillIpv6');
     const hasMesh = (nh.mesh_ips || []).length > 0;
@@ -1850,23 +2462,20 @@ async function refreshAll(forceThumb) {
     const failedWan = nh.wan_verification === 'failed';
     const wanStatus = verifiedWan ? '外网已验证' : failedWan ? '外网试连失败' : '外网未验证';
     pV6.textContent = wanStatus;
-    pV6.className = verifiedWan ? 'mini-pill ok' : 'mini-pill warn';
+    pV6.className = verifiedWan ? 'tag tag-green' : 'tag tag-amber';
     document.getElementById('pillBonjour').textContent = nh.bonjour_active ? '局域网已就绪' : '局域网广播';
 
-    // First-launch / Auto-check Init Banner & Out-of-Home WAN Readiness Card (P5)
     const initBanner = document.getElementById('netInitBanner');
     const initDesc = document.getElementById('netInitDesc');
-    const needFw = nh.firewall_rule_ok === false;
-    const needV6 = nh.ipv6_binding_disabled === true;
     if (initBanner) {
+      const needFw = nh.firewall_rule_ok === false;
+      const needV6 = nh.ipv6_binding_disabled === true;
       if (needFw || needV6) {
         initBanner.classList.add('show');
-        if (initDesc) {
-          const missing = [];
-          if (needV6) missing.push('开启物理网卡 IPv6');
-          if (needFw) missing.push('放行当前 Strata 程序及 UDP 媒体端口');
-          initDesc.textContent = `检测到待配置项：${missing.join('、')}。完成配置后请从外部网络试连。`;
-        }
+        const missing = [];
+        if (needV6) missing.push('开启物理网卡 IPv6');
+        if (needFw) missing.push('放行防火墙 UDP 媒体端口');
+        if (initDesc) initDesc.textContent = `检测到待配置项：${missing.join('、')}。`;
       } else {
         initBanner.classList.remove('show');
       }
@@ -1879,11 +2488,9 @@ async function refreshAll(forceThumb) {
     if (wanDot && wanTitle && wanDesc && wanBtn) {
       wanDot.className = verifiedWan ? 'wan-dot' : 'wan-dot warn';
       wanTitle.textContent = wanStatus;
-      if (verifiedWan) {
-        wanDesc.textContent = '最近一次外网试连成功。网络变化后请重新验证。';
-      } else if (failedWan) {
-        wanDesc.textContent = '上一次外网试连未成功。可检查网络设置后重试。';
-      } else {
+      if (verifiedWan) wanDesc.textContent = '最近一次外网试连成功。网络变化后请重新验证。';
+      else if (failedWan) wanDesc.textContent = '上一次外网试连未成功。可检查网络设置后重试。';
+      else {
         const candidates = [];
         if (nh.has_global_ipv6) candidates.push('公网 IPv6 地址');
         if (nh.turn_relay_active) candidates.push('在线的自定义中继');
@@ -1891,7 +2498,7 @@ async function refreshAll(forceThumb) {
         if (nh.stun_public_addr) candidates.push('STUN 映射地址');
         if (nh.signaling_online) candidates.push('在线的信令服务');
         wanDesc.textContent = candidates.length
-          ? `发现${candidates.join('、')}。请从计划使用的外部网络试连。`
+          ? `发现${candidates.join('、')}。请从目标外网试连或运行诊断。`
           : '尚未发现外网候选路径。请核对网络设置，再从外部网络试连。';
       }
       wanBtn.style.display = verifiedWan ? 'none' : 'inline-flex';
@@ -1899,31 +2506,16 @@ async function refreshAll(forceThumb) {
 
     let addrHtml = '';
     const uport = escapeHtml(String(data.settings.media_port || 47990));
-    (data.lan_ips || []).forEach(ip => {
-      addrHtml += `<div class="addr-chip"><span>${escapeHtml(ip)}:${uport}</span><span class="tag tag-blue">局域网直连</span></div>`;
-    });
-    (data.ipv6_addrs || []).forEach(ip => {
-      addrHtml += `<div class="addr-chip"><span>[${escapeHtml(ip)}]:${uport}</span><span class="tag tag-green">公网 IPv6</span></div>`;
-    });
-    (nh.mesh_ips || []).forEach(ip => {
-      addrHtml += `<div class="addr-chip"><span>${escapeHtml(ip)}:${uport}</span><span class="tag tag-green">虚拟组网</span></div>`;
-    });
-    if (nh.turn_relay_addr) {
-      addrHtml += `<div class="addr-chip"><span>${escapeHtml(nh.turn_relay_addr)}</span><span class="tag tag-green">自定义中继</span></div>`;
-    }
-    if (nh.upnp_public_addr) {
-      addrHtml += `<div class="addr-chip"><span>${escapeHtml(nh.upnp_public_addr)}</span><span class="tag tag-green">UPnP 直连</span></div>`;
-    }
-    if (nh.stun_public_addr) {
-      const natTag = (nh.nat_type || '').includes('Symmetric') ? '对称 NAT' : 'STUN 映射';
-      const bypassBadge = nh.tun_bypass_active ? ' · TUN 旁路' : '';
-      addrHtml += `<div class="addr-chip"><span>${escapeHtml(nh.stun_public_addr)}</span><span class="tag tag-blue">${escapeHtml(natTag + bypassBadge)}</span></div>`;
-    }
+    (data.lan_ips || []).forEach(ip => { addrHtml += `<div class="addr-chip"><span>${escapeHtml(ip)}:${uport}</span><span class="tag tag-blue">局域网</span></div>`; });
+    (data.ipv6_addrs || []).forEach(ip => { addrHtml += `<div class="addr-chip"><span>[${escapeHtml(ip)}]:${uport}</span><span class="tag tag-green">IPv6</span></div>`; });
+    (nh.mesh_ips || []).forEach(ip => { addrHtml += `<div class="addr-chip"><span>${escapeHtml(ip)}:${uport}</span><span class="tag tag-green">虚拟组网</span></div>`; });
+    if (nh.turn_relay_addr) addrHtml += `<div class="addr-chip"><span>${escapeHtml(nh.turn_relay_addr)}</span><span class="tag tag-green">TURN 中继</span></div>`;
+    if (nh.upnp_public_addr) addrHtml += `<div class="addr-chip"><span>${escapeHtml(nh.upnp_public_addr)}</span><span class="tag tag-green">UPnP</span></div>`;
+    if (nh.stun_public_addr) addrHtml += `<div class="addr-chip"><span>${escapeHtml(nh.stun_public_addr)}</span><span class="tag tag-blue">${(nh.nat_type || '').includes('Symmetric') ? '对称 NAT' : 'STUN 映射'}</span></div>`;
     document.getElementById('assistAddrList').innerHTML = addrHtml;
     document.getElementById('assistHealthBox').textContent = nh.ipv6_diagnostic || '';
     document.getElementById('netDiagDesc').textContent = nh.ipv6_diagnostic || '';
 
-    // Native NVENC hardware capability badges (honest hardware-gated toggles)
     const hdrTag = document.getElementById('tagHdrCap');
     const hdrInput = document.getElementById('sHdr10');
     if (hdrTag && hdrInput) {
@@ -1944,7 +2536,7 @@ async function refreshAll(forceThumb) {
         turnTag.textContent = '已关闭（仅直连）';
         turnTag.className = 'tag tag-amber';
       } else if (nh.turn_relay_active && nh.turn_relay_addr) {
-        turnTag.textContent = (nh.turn_transport || '中继在线') + ' · ' + nh.turn_relay_addr;
+        turnTag.textContent = `${nh.turn_transport || '中继在线'} · ${nh.turn_relay_addr}`;
         turnTag.className = 'tag tag-green';
       } else {
         turnTag.textContent = '正在建立中继...';
@@ -1954,13 +2546,13 @@ async function refreshAll(forceThumb) {
     const idEl = document.getElementById('idFpDesc');
     if (idEl && data.identity_fingerprint) idEl.textContent = `SHA-256 指纹：${data.identity_fingerprint}`;
     const macEl = document.getElementById('macAddrDesc');
-    if (macEl) macEl.textContent = nh.primary_mac ? `${nh.primary_mac}（扫码已自动同步）` : '未检测到活跃物理网卡 MAC';
+    if (macEl) macEl.textContent = nh.primary_mac ? `有线网卡 MAC：${nh.primary_mac}` : '网卡 MAC：未检测到活跃物理网卡';
     const ipv6Btn = document.getElementById('btnAssistIpv6');
     if (ipv6Btn) ipv6Btn.style.display = nh.has_global_ipv6 ? 'none' : 'inline-flex';
 
     document.getElementById('audioSinkDesc').textContent = nh.virtual_audio_sink
-      ? `已自动检测到本机虚拟声卡「${nh.virtual_audio_sink}」，可零驱动实现电脑静音、iPad 正常听声！`
-      : '未检测到虚拟声卡（如 Steam Streaming Speakers / VB-Cable），建议安装以支持电脑静音不外放。';
+      ? `已检测到虚拟声卡「${nh.virtual_audio_sink}」，可无感实现本机静音、远端听声。`
+      : '未检测到虚拟声卡（建议安装 VB-Cable 以支持被控静音与麦克风透传）。';
 
     renderSettings(data);
   } catch (e) {
@@ -1969,71 +2561,62 @@ async function refreshAll(forceThumb) {
 }
 
 function renderSettings(data, reconcile = false) {
-    const s = { ...data.settings, ...savingPatch, ...queuedSettings };
-    const activeId = document.activeElement ? document.activeElement.id : '';
-    const syncTextInput = (id, val) => {
-      const el = document.getElementById(id);
-      if (el && activeId !== id) el.value = val;
-    };
-    const syncSelect = (id, val) => {
-      const el = document.getElementById(id);
-      if (el && (reconcile || activeId !== id)) el.value = val;
-    };
-    setThemeDom(s.theme);
-    syncSelect('sTheme', s.theme);
-    document.getElementById('sAutoStart').checked = !!s.auto_start;
-    document.getElementById('sTray').checked = s.minimize_to_tray;
-    syncTextInput('sHostName', data.host_name);
-    syncSelect('sQuality', s.quality_preset);
-    syncSelect('sCodec', s.default_codec);
-    syncSelect('sMaxFps', String(s.max_fps));
-    document.getElementById('sFullRange').checked = s.full_range_sdr !== false;
-    const init444 = !!s.true_color_444;
-    const initHdr = !!s.hdr_enabled && !init444;
-    document.getElementById('sHdr10').checked = initHdr;
-    document.getElementById('sYuv444').checked = init444;
-    if (turnDraftRevision === savedTurnRevision) {
-      const tMode = s.turn_mode || 'off';
-      document.getElementById('sTurnMode').value = tMode;
-      onTurnModeChange(tMode);
-      syncTextInput('sCfKeyId', s.cf_turn_key_id || '');
-      syncTextInput('sTurnUrl', s.turn_server_url || '');
-      syncTextInput('sTurnUser', s.turn_username || '');
-    }
-    document.getElementById('sCfApiToken').placeholder = s.cf_turn_api_token_dpapi_b64
-      ? '已硬件加密保存（留空保持不变）'
-      : '输入拥有 TURN 管理权限的 API Token';
-    document.getElementById('sTurnPass').placeholder = s.turn_credential_dpapi_b64
-      ? '已硬件加密保存（留空保持不变）'
-      : '输入 TURN Password';
-    document.getElementById('sAllowInput').checked = s.allow_input_control;
-    document.getElementById('sAllowClip').checked = s.allow_clipboard;
-    document.getElementById('sAllowFile').checked = s.allow_file_transfer;
-    document.getElementById('sAllowTerm').checked = s.allow_terminal;
-    document.getElementById('sLockDisc').checked = s.lock_on_disconnect;
-    document.getElementById('aLockDisc').checked = s.lock_on_disconnect;
-    document.getElementById('aAllowRemote').checked = s.allow_remote_control;
-    document.getElementById('aUseFixedPin').checked = s.use_fixed_pin;
-    document.getElementById('aFixedPinInput').placeholder = data.has_fixed_pin ? '已设置固定密码（输入新密码可覆盖）' : '输入 6~16 位固定密码';
-    document.getElementById('fixedPinRow').style.display = s.use_fixed_pin ? 'flex' : 'none';
-    document.getElementById('sAudio').checked = s.audio_enabled;
-    document.getElementById('sHostMute').checked = s.host_mute_enabled;
-    document.getElementById('sMic').checked = s.mic_passthrough;
-    const micAutoEl = document.getElementById('sMicAutoDefault');
-    if (micAutoEl) micAutoEl.checked = s.mic_auto_default !== false;
-    syncSelect('sMicTargetDevice', s.mic_target_device_id || '');
-    document.getElementById('sFec').checked = s.fec_enabled;
-    const upnpEl = document.getElementById('sUpnp');
-    if (upnpEl) upnpEl.checked = s.upnp_enabled !== false;
-    ['off','black','wallpaper'].forEach(m => {
-      document.getElementById('pm-' + m).classList.toggle('selected', m === s.privacy_mode);
-    });
-}
+  const s = { ...data.settings, ...savingPatch, ...queuedSettings };
+  const activeId = document.activeElement ? document.activeElement.id : '';
+  const syncText = (id, val) => { const el = document.getElementById(id); if (el && activeId !== id) el.value = val; };
+  const syncSelect = (id, val) => { const el = document.getElementById(id); if (el && (reconcile || activeId !== id)) el.value = val; };
 
-document.getElementById('pairedGrid').addEventListener('click', event => {
-  const button = event.target.closest('button[data-revoke-device]');
-  if (button && !button.disabled) revokeDevice(button.dataset.revokeDevice);
-});
+  setThemeDom(s.theme);
+  syncSelect('sTheme', s.theme || 'light');
+  document.getElementById('sAutoStart').checked = Boolean(s.auto_start);
+  document.getElementById('sTray').checked = Boolean(s.minimize_to_tray);
+  document.getElementById('sAutoEnIme').checked = s.auto_en_ime_in_game !== false;
+  syncText('sHostName', data.host_name || '');
+  syncText('sMediaPort', String(s.media_port || 47990));
+  syncSelect('sQuality', s.quality_preset || 'original');
+  syncSelect('sCodec', s.default_codec || 'hevc');
+  syncSelect('sMaxFps', String(s.max_fps || 120));
+  document.getElementById('sFullRange').checked = s.full_range_sdr !== false;
+  const init444 = Boolean(s.true_color_444);
+  const initHdr = Boolean(s.hdr_enabled) && !init444;
+  document.getElementById('sHdr10').checked = initHdr;
+  document.getElementById('sYuv444').checked = init444;
+
+  if (turnDraftRevision === savedTurnRevision) {
+    const tMode = s.turn_mode || 'off';
+    document.getElementById('sTurnMode').value = tMode;
+    onTurnModeChange(tMode);
+    syncText('sCfKeyId', s.cf_turn_key_id || '');
+    syncText('sTurnUrl', s.turn_server_url || '');
+    syncText('sTurnUser', s.turn_username || '');
+  }
+  document.getElementById('sCfApiToken').placeholder = s.cf_turn_api_token_dpapi_b64 ? '已硬件加密保存（留空不变）' : '输入 API Token';
+  document.getElementById('sTurnPass').placeholder = s.turn_credential_dpapi_b64 ? '已硬件加密保存（留空不变）' : '输入 TURN Password';
+
+  document.getElementById('sAllowInput').checked = Boolean(s.allow_input_control);
+  document.getElementById('sAllowClip').checked = Boolean(s.allow_clipboard);
+  document.getElementById('sAllowFile').checked = Boolean(s.allow_file_transfer);
+  document.getElementById('sAllowTerm').checked = Boolean(s.allow_terminal);
+  document.getElementById('sLockDisc').checked = Boolean(s.lock_on_disconnect);
+  document.getElementById('aLockDisc').checked = Boolean(s.lock_on_disconnect);
+  document.getElementById('aAllowRemote').checked = Boolean(s.allow_remote_control);
+  document.getElementById('aRequireApproval').checked = Boolean(s.require_manual_approval);
+  document.getElementById('aUseFixedPin').checked = Boolean(s.use_fixed_pin);
+  document.getElementById('aFixedPinInput').placeholder = data.has_fixed_pin ? '已设置固定密码（输入新密码可覆盖）' : '输入 6~16 位固定密码';
+  document.getElementById('fixedPinRow').style.display = s.use_fixed_pin ? 'flex' : 'none';
+  document.getElementById('sAudio').checked = Boolean(s.audio_enabled);
+  document.getElementById('sHostMute').checked = Boolean(s.host_mute_enabled);
+  document.getElementById('sMic').checked = Boolean(s.mic_passthrough);
+  document.getElementById('sMicAutoDefault').checked = s.mic_auto_default !== false;
+  syncSelect('sMicTargetDevice', s.mic_target_device_id || '');
+  document.getElementById('sFec').checked = Boolean(s.fec_enabled);
+  document.getElementById('sUpnp').checked = s.upnp_enabled !== false;
+
+  ['off', 'black', 'wallpaper'].forEach(m => {
+    const b = document.getElementById('pm-' + m);
+    if (b) b.classList.toggle('selected', m === s.privacy_mode);
+  });
+}
 
 let hostWindowVisible = true;
 let pollTimer = null;
@@ -2043,10 +2626,10 @@ function startStatusPolling() {
   pollTimer = setInterval(() => {
     if (hostWindowVisible && document.visibilityState !== 'hidden') {
       refreshAll(false);
+      refreshAllDevices();
     }
-  }, 1200);
+  }, 1500);
 }
-
 function stopStatusPolling() {
   if (pollTimer !== null) {
     clearInterval(pollTimer);
@@ -2055,10 +2638,10 @@ function stopStatusPolling() {
 }
 
 window.__strataSetVisible = (visible) => {
-  if (visible) hostIpc("controller_devices");
-  hostWindowVisible = !!visible;
+  hostWindowVisible = Boolean(visible);
   if (hostWindowVisible) {
     refreshAll(true);
+    refreshAllDevices();
     refreshMicStatus(false);
     startStatusPolling();
   } else {
@@ -2067,153 +2650,18 @@ window.__strataSetVisible = (visible) => {
 };
 
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'hidden') {
-    stopStatusPolling();
-  } else if (hostWindowVisible) {
+  if (document.visibilityState === 'hidden') stopStatusPolling();
+  else if (hostWindowVisible) {
     refreshAll(true);
+    refreshAllDevices();
     startStatusPolling();
   }
 });
 
 refreshAll(true);
+refreshAllDevices();
 refreshMicStatus(false);
 startStatusPolling();
-window.addEventListener("focus", () => hostIpc("controller_devices"));
-hostIpc("controller_devices");
-</script>
-<script>
-(() => {
-  'use strict';
-  const el = id => document.getElementById(id);
-  const state = el('group-state');
-  const dialog = el('group-code-dialog');
-  let initial = true;
-  let lastConfigured;
-  let lastDevices = '';
-  let message = '';
-  let requesting = false;
-
-  async function groupApi(action, value) {
-    const options = value === undefined ? {} : {
-      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(value)
-    };
-    const response = await fetch('/api/group/' + action, options);
-    const result = await response.json();
-    if (!response.ok) throw new Error(result.error || '设备组请求失败');
-    return result;
-  }
-
-  async function start(device_id) {
-    const {session} = await groupApi('start', {device_id});
-    hostIpc('open_group_controller:' + session);
-  }
-
-  function renderDevices(devices) {
-    const fingerprint = JSON.stringify(devices);
-    if (fingerprint === lastDevices) return;
-    lastDevices = fingerprint;
-    const rows = devices.map(device => {
-      const row = document.createElement('div');
-      row.className = 'row';
-      const description = document.createElement('div');
-      const title = document.createElement('div');
-      title.className = 'row-title';
-      const dot = document.createElement('span');
-      dot.style.cssText = 'display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:7px;background:' +
-        (device.online ? '#2ccb82' : '#818da1');
-      title.append(dot, document.createTextNode(device.card.name));
-      const detail = document.createElement('div');
-      detail.className = 'row-desc';
-      detail.textContent = [device.online ? '在线' : '离线', device.card.os, device.card.gpu, device.card.resolution].filter(Boolean).join(' · ');
-      description.append(title, detail);
-      const button = document.createElement('button');
-      button.type = 'button';
-      button.className = 'btn btn-primary';
-      button.textContent = 'WebRTC 极速连接';
-      button.disabled = !device.online || !device.card.allow_direct;
-      button.onclick = () => start(device.device_id).catch(error => {
-        message = error.message;
-        detail.textContent = message;
-      });
-      row.append(description, button);
-      return row;
-    });
-    el('group-device-list').replaceChildren(...rows);
-    el('group-device-section').hidden = !rows.length;
-  }
-
-  async function refreshGroup() {
-    if (document.hidden || requesting) return;
-    try {
-      const result = await groupApi('status');
-      el('group-unconfigured').hidden = result.configured;
-      el('group-configured').hidden = !result.configured;
-      el('group-disconnect-host').hidden = !result.host_active;
-      if (initial || lastConfigured !== result.configured) {
-        el('group-worker').value = result.worker;
-        el('group-direct').checked = result.configured ? result.allow_direct : true;
-        lastConfigured = result.configured;
-        initial = false;
-      }
-      state.textContent = message || (!result.configured ? '尚未加入设备组' :
-        result.connected ? '设备组信令已连接' : '正在连接设备组信令…');
-      renderDevices(result.devices);
-    } catch {
-      state.textContent = '无法读取设备组状态';
-    }
-  }
-
-  async function configure(action) {
-    if (requesting) return;
-    requesting = true;
-    message = '';
-    try {
-      await groupApi(action, {worker:el('group-worker').value,
-        allow_direct:el('group-direct').checked, code:el('group-join-code').value});
-      el('group-join-code').value = '';
-      initial = true;
-    } catch (error) { message = error.message; }
-    finally { requesting = false; await refreshGroup(); }
-  }
-
-  el('group-disconnect-host').onclick = async () => {
-    try { await groupApi('disconnect', {}); await refreshGroup(); }
-    catch (error) { state.textContent = error.message; }
-  };
-  el('group-create').onclick = () => configure('create');
-  el('group-join').onclick = () => configure('join');
-  el('group-save').onclick = () => configure('configure');
-  el('group-direct').onchange = () => { if (lastConfigured) configure('configure'); };
-  el('group-leave').onclick = () => {
-    if (confirm('退出叠境设备组？')) configure('leave');
-  };
-  el('group-show-code').onclick = async () => {
-    try {
-      const {code, qr} = await groupApi('code');
-      el('group-sync-code').value = code;
-      el('group-code-qr').src = URL.createObjectURL(new Blob([qr], {type:'image/svg+xml'}));
-      dialog.showModal();
-    } catch (error) { state.textContent = error.message; }
-  };
-  dialog.addEventListener('close', () => {
-    URL.revokeObjectURL(el('group-code-qr').src);
-    el('group-code-qr').removeAttribute('src');
-    el('group-sync-code').value = '';
-    el('group-copy-code').textContent = '复制';
-  });
-  el('group-copy-code').onclick = async () => {
-    const input = el('group-sync-code');
-    try {
-      await navigator.clipboard.writeText(input.value);
-      el('group-copy-code').textContent = '已复制';
-    } catch {
-      input.select();
-      if (document.execCommand('copy')) el('group-copy-code').textContent = '已复制';
-    }
-  };
-  refreshGroup();
-  setInterval(refreshGroup, 1000);
-})();
 </script>
 </body>
 </html>

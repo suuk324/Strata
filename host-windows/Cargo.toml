@@ -12,6 +12,7 @@ members = [
     "crates/lumadesk-svc",
     "crates/strata-core",
     "crates/strata-core-ffi",
+    "crates/strata-win-player",
 ]
 
 [workspace.package]

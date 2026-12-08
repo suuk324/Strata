@@ -166,17 +166,88 @@ impl DeviceGroup {
         self.server.store.state().host_id
     }
 
+    pub fn group_peer_connect_info(
+        &self,
+        device_id: &str,
+    ) -> Result<(String, String, String, String, String, [u8; 32])> {
+        let (cfg, secret) = self.settings()?;
+        let local_id = self.local_id();
+        let state = self.state.lock().unwrap();
+        let dev = state
+            .devices
+            .get(device_id)
+            .context("未在当前设备空间找到目标设备")?;
+        let key_b64 = dev
+            .card
+            .identity_pub_b64
+            .as_deref()
+            .or_else(|| cfg.member_keys.get(device_id).map(|s| s.as_str()))
+            .context("目标设备缺少身份公钥，请先等待设备上线刷新名片")?;
+        let pubkey = v5::decode_key(key_b64).context("目标设备公钥无效")?;
+        Ok((
+            secret.code().to_string(),
+            cfg.worker,
+            local_id,
+            device_id.to_string(),
+            dev.card.name.clone(),
+            pubkey,
+        ))
+    }
+
+    pub fn group_secret_and_worker(&self) -> Option<(String, String)> {
+        let (cfg, secret) = self.settings().ok()?;
+        Some((secret.code().to_string(), cfg.worker))
+    }
+
     pub fn api(&self, action: &str, body: &[u8]) -> Result<Value> {
         match action {
             "status" => {
                 let format = self.server.store.state().device_group;
+                let lan_up = !lumadesk_net::discovery::collect_host_ip_inventory()
+                    .lan_ipv4s
+                    .is_empty();
                 let state = self.state.lock().unwrap();
-                let mut devices = state.devices.values().cloned().collect::<Vec<_>>();
-                devices.sort_by(|a, b| a.card.name.cmp(&b.card.name));
-                Ok(
-                    json!({"configured": format.is_some(), "worker": format.as_ref().map_or("", |c| c.worker.as_str()),
-                    "allow_direct": format.is_some_and(|c| c.allow_direct), "connected": state.connected, "host_active": state.host_active, "devices": devices}),
-                )
+                let mut devices = state
+                    .devices
+                    .values()
+                    .map(|d| {
+                        let wol_eligible = !d.online
+                            && d.card.os.eq_ignore_ascii_case("Windows")
+                            && d.card
+                                .mac
+                                .as_deref()
+                                .is_some_and(|m| lumadesk_net::wol::parse_mac(m).is_ok())
+                            && lan_up;
+                        json!({
+                            "device_id": d.device_id,
+                            "online": d.online,
+                            "wol_eligible": wol_eligible,
+                            "card": {
+                                "name": d.card.name,
+                                "os": d.card.os,
+                                "gpu": d.card.gpu,
+                                "resolution": d.card.resolution,
+                                "device_code": d.card.device_code,
+                                "identity_pub_b64": d.card.identity_pub_b64,
+                                "mac": d.card.mac,
+                                "allow_direct": d.card.allow_direct,
+                            }
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                devices.sort_by(|a, b| {
+                    a["card"]["name"]
+                        .as_str()
+                        .cmp(&b["card"]["name"].as_str())
+                });
+                Ok(json!({
+                    "configured": format.is_some(),
+                    "worker": format.as_ref().map_or("", |c| c.worker.as_str()),
+                    "allow_direct": format.is_some_and(|c| c.allow_direct),
+                    "connected": state.connected,
+                    "host_active": state.host_active,
+                    "devices": devices
+                }))
             }
             "disconnect" => {
                 ensure!(
@@ -186,16 +257,23 @@ impl DeviceGroup {
                 self.disconnect.notify_waiters();
                 Ok(json!({"ok":true}))
             }
-            "code" => {
-                let (_, secret) = self.settings()?;
+            "code" | "export" => {
+                let (cfg, secret) = self.settings()?;
                 let code = secret.code();
                 let qr = qrcode::QrCode::new(code.as_bytes())?
                     .render::<qrcode::render::svg::Color>()
                     .min_dimensions(192, 192)
                     .build();
-                Ok(json!({"code": code.as_str(), "qr": qr}))
+                let member_count = self.state.lock().unwrap().devices.len();
+                Ok(json!({
+                    "code": code.as_str(),
+                    "qr": qr,
+                    "worker": cfg.worker,
+                    "allow_direct": cfg.allow_direct,
+                    "member_count": member_count
+                }))
             }
-            "create" | "join" | "configure" | "leave" => {
+            "reset" | "create" | "join" | "configure" | "leave" => {
                 let _guard = self.configure.lock().unwrap();
                 #[derive(Deserialize, Default)]
                 struct Config {
@@ -205,34 +283,106 @@ impl DeviceGroup {
                     worker: String,
                     #[serde(default)]
                     allow_direct: bool,
+                    #[serde(default)]
+                    mode: Option<String>, // "switch" | "merge"
                 }
                 if action == "leave" {
+                    if let Some(tx) = self.state.lock().unwrap().commands.as_ref() {
+                        let _ = tx.try_send(HubCommand::RemoveCard);
+                    }
                     self.server.store.save_device_group(None)?;
-                } else {
-                    let input: Config = serde_json::from_slice(body)?;
-                    let secret = match action {
-                        "create" => GroupSecret::generate(),
-                        "join" => GroupSecret::from_code(&input.code)?,
-                        _ => self.settings()?.1,
-                    };
-                    let worker = input.worker.trim();
-                    GroupHubClient::new(worker, &secret.room_id(), &self.local_id(), Role::Host)?;
-                    self.server
-                        .store
-                        .save_device_group(Some(DeviceGroupConfig {
-                            secret_dpapi: protect_bytes_b64(secret.code().as_bytes())?,
-                            worker: worker.to_owned(),
-                            allow_direct: input.allow_direct,
-                            member_keys: self
-                                .settings()
-                                .ok()
-                                .filter(|(_, old_secret)| old_secret.room_id() == secret.room_id())
-                                .map_or_else(Default::default, |(old, _)| old.member_keys),
-                        }))?;
+                    self.reload
+                        .send_modify(|version| *version = version.wrapping_add(1));
+                    return Ok(json!({"ok": true}));
                 }
+
+                let input: Config = serde_json::from_slice(body).unwrap_or_default();
+                let existing = self.settings().ok();
+
+                if action == "join"
+                    && existing.is_some()
+                    && !matches!(input.mode.as_deref(), Some("switch" | "merge"))
+                {
+                    let (old_cfg, old_secret) = existing.as_ref().unwrap();
+                    let new_secret = GroupSecret::from_code(&input.code)?;
+                    if new_secret.room_id() != old_secret.room_id() {
+                        return Ok(json!({
+                            "ok": false,
+                            "confirm_required": true,
+                            "existing_count": self.state.lock().unwrap().devices.len(),
+                            "existing_worker": old_cfg.worker,
+                        }));
+                    }
+                }
+
+                let secret = match action {
+                    "create" | "reset" => GroupSecret::generate(),
+                    "join" => GroupSecret::from_code(&input.code)?,
+                    _ => self.settings()?.1,
+                };
+                let worker = if input.worker.trim().is_empty() && matches!(action, "reset" | "join") {
+                    existing
+                        .as_ref()
+                        .map(|(old, _)| old.worker.clone())
+                        .unwrap_or_default()
+                } else {
+                    input.worker.trim().to_owned()
+                };
+                let allow_direct = if matches!(action, "reset" | "join") && body.is_empty() {
+                    existing.as_ref().is_none_or(|(old, _)| old.allow_direct)
+                } else if action == "reset" {
+                    existing.as_ref().is_none_or(|(old, _)| old.allow_direct)
+                } else {
+                    input.allow_direct
+                };
+
+                if let Some((_, ref old_secret)) = existing {
+                    if old_secret.room_id() != secret.room_id() {
+                        if let Some(tx) = self.state.lock().unwrap().commands.as_ref() {
+                            let _ = tx.try_send(HubCommand::RemoveCard);
+                        }
+                    }
+                }
+
+                GroupHubClient::new(&worker, &secret.room_id(), &self.local_id(), Role::Host)?;
+                let merge_mode = action == "join" && input.mode.as_deref() == Some("merge");
+                let member_keys = match existing.as_ref() {
+                    Some((old, old_secret))
+                        if old_secret.room_id() == secret.room_id() || merge_mode =>
+                    {
+                        old.member_keys.clone()
+                    }
+                    _ => Default::default(),
+                };
+                let previous_code = if merge_mode {
+                    existing.as_ref().map(|(_, s)| s.code().to_string())
+                } else {
+                    None
+                };
+
+                self.server
+                    .store
+                    .save_device_group(Some(DeviceGroupConfig {
+                        secret_dpapi: protect_bytes_b64(secret.code().as_bytes())?,
+                        worker,
+                        allow_direct,
+                        member_keys,
+                    }))?;
                 self.reload
                     .send_modify(|version| *version = version.wrapping_add(1));
-                Ok(json!({"ok": true}))
+
+                let code_str = secret.code();
+                let qr = qrcode::QrCode::new(code_str.as_bytes())?
+                    .render::<qrcode::render::svg::Color>()
+                    .min_dimensions(192, 192)
+                    .build();
+                Ok(json!({
+                    "ok": true,
+                    "code": code_str.as_str(),
+                    "qr": qr,
+                    "merged": merge_mode,
+                    "previous_code": previous_code,
+                }))
             }
             "start" => {
                 #[derive(Deserialize)]
@@ -313,6 +463,40 @@ impl DeviceGroup {
             }
             _ => anyhow::bail!("未知设备组操作"),
         }
+    }
+
+    pub fn v5_send_wol(&self, body: &[u8]) -> Result<Value> {
+        #[derive(Deserialize)]
+        struct WolReq {
+            device_id: String,
+            #[serde(default)]
+            mac: Option<String>,
+        }
+        let req: WolReq = serde_json::from_slice(body)?;
+        let state = self.state.lock().unwrap();
+        let dev = state
+            .devices
+            .get(&req.device_id)
+            .context("目标设备不在设备空间内")?;
+        ensure!(
+            dev.card.os.eq_ignore_ascii_case("Windows"),
+            "仅支持向 Windows 有线设备发送远程唤醒"
+        );
+        let mac = req
+            .mac
+            .as_deref()
+            .or(dev.card.mac.as_deref())
+            .filter(|m| !m.trim().is_empty())
+            .context("目标设备缺少有效有线网卡 MAC 地址")?;
+        let name = dev.card.name.clone();
+        let mac_owned = mac.to_string();
+        drop(state);
+
+        lumadesk_net::wol::send_wol_packet(&mac_owned)?;
+        Ok(json!({
+            "ok": true,
+            "message": format!("已向 {name} ({mac_owned}) 发送局域网唤醒指令")
+        }))
     }
 
     pub async fn run(self: Arc<Self>) {
@@ -731,6 +915,143 @@ mod tests {
         group.ensure_default_group().unwrap();
         assert_eq!(group.api("status", b"").unwrap()["allow_direct"], false);
         assert!(group.qr_credentials().is_none());
+
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn m3_space_export_reset_overwrite_guard_and_wol_eligibility() {
+        let directory = std::env::temp_dir().join(format!("strata-m3-space-{}", Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("host_config.json");
+        let server = Arc::new(HostServer::new(HostStateStore::load_or_create(&path)));
+        let group = DeviceGroup::new(server.clone());
+        group.ensure_default_group().unwrap();
+
+        let code_a = group.api("export", b"").unwrap()["code"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(code_a, group.api("code", b"").unwrap()["code"]);
+
+        let cfg = server.store.state().device_group.unwrap();
+        server
+            .store
+            .update_group_member_key(&cfg.secret_dpapi, "known-peer", Some("dGVzdGtleQ=="))
+            .unwrap();
+
+        {
+            let mut st = group.state.lock().unwrap();
+            let card = |name: &str, os: &str, mac: Option<&str>| DeviceCard {
+                name: name.into(),
+                os: os.into(),
+                gpu: "RTX 4060".into(),
+                resolution: "2560x1440".into(),
+                fingerprint: "fp".into(),
+                device_code: None,
+                identity_pub_b64: None,
+                mac: mac.map(str::to_string),
+                allow_direct: true,
+            };
+            st.devices.insert(
+                "win-off-mac".into(),
+                Device {
+                    device_id: "win-off-mac".into(),
+                    online: false,
+                    card: card("Win-Desk", "Windows", Some("AA:BB:CC:DD:EE:FF")),
+                },
+            );
+            st.devices.insert(
+                "mac-off-mac".into(),
+                Device {
+                    device_id: "mac-off-mac".into(),
+                    online: false,
+                    card: card("MacBook", "macOS", Some("AA:BB:CC:DD:EE:11")),
+                },
+            );
+            st.devices.insert(
+                "win-off-nomac".into(),
+                Device {
+                    device_id: "win-off-nomac".into(),
+                    online: false,
+                    card: card("Win-NoMac", "Windows", None),
+                },
+            );
+            st.devices.insert(
+                "win-on-mac".into(),
+                Device {
+                    device_id: "win-on-mac".into(),
+                    online: true,
+                    card: card("Win-Online", "Windows", Some("AA:BB:CC:DD:EE:22")),
+                },
+            );
+        }
+
+        let lan_up = !lumadesk_net::discovery::collect_host_ip_inventory()
+            .lan_ipv4s
+            .is_empty();
+        let status = group.api("status", b"").unwrap();
+        let list = status["devices"].as_array().unwrap();
+        let wol_of = |id: &str| {
+            list.iter()
+                .find(|d| d["device_id"] == id)
+                .unwrap()["wol_eligible"]
+                .as_bool()
+                .unwrap()
+        };
+        assert_eq!(wol_of("win-off-mac"), lan_up);
+        assert!(!wol_of("mac-off-mac"));
+        assert!(!wol_of("win-off-nomac"));
+        assert!(!wol_of("win-on-mac"));
+
+        // Overwrite guard when joining a different room without mode
+        let secret_b = GroupSecret::generate();
+        let code_b = secret_b.code().to_string();
+        let guard_res = group
+            .api(
+                "join",
+                serde_json::to_vec(&json!({ "code": code_b, "allow_direct": true }))
+                    .unwrap()
+                    .as_slice(),
+            )
+            .unwrap();
+        assert_eq!(guard_res["confirm_required"], true);
+        assert_eq!(guard_res["existing_count"], 4);
+
+        // Merge preserves existing member_keys
+        let merge_res = group
+            .api(
+                "join",
+                serde_json::to_vec(&json!({
+                    "code": code_b,
+                    "allow_direct": true,
+                    "mode": "merge"
+                }))
+                .unwrap()
+                .as_slice(),
+            )
+            .unwrap();
+        assert_eq!(merge_res["ok"], true);
+        assert_eq!(merge_res["merged"], true);
+        assert_eq!(merge_res["previous_code"], code_a);
+        assert_eq!(
+            server
+                .store
+                .state()
+                .device_group
+                .unwrap()
+                .member_keys
+                .get("known-peer")
+                .map(String::as_str),
+            Some("dGVzdGtleQ==")
+        );
+
+        // One-click reset rotates secret code
+        let reset_res = group.api("reset", b"{}").unwrap();
+        let code_c = reset_res["code"].as_str().unwrap().to_owned();
+        assert_ne!(code_c, code_b);
+        assert_ne!(code_c, code_a);
 
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(directory).unwrap();

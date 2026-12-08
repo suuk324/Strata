@@ -2220,6 +2220,7 @@ dependencies = [
  "serde",
  "serde_json",
  "strata-core",
+ "strata-win-player",
  "tao",
  "tokio",
  "tracing",
@@ -4222,6 +4223,37 @@ dependencies = [
  "sha1 0.11.0",
  "sha2 0.11.3",
  "str0m-proto",
+]
+
+[[package]]
+name = "strata-win-player"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "flate2",
+ "hex",
+ "if-addrs",
+ "image",
+ "lumadesk-audio",
+ "lumadesk-capture",
+ "lumadesk-encode",
+ "lumadesk-net",
+ "lumadesk-proto",
+ "mdns-sd",
+ "opus-pure",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "socket2 0.5.10",
+ "strata-core",
+ "tokio",
+ "tracing",
+ "uuid",
+ "windows",
+ "windows-core",
+ "zeroize",
 ]
 
 [[package]]

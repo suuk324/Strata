@@ -22,11 +22,13 @@ tray-icon = "0.21"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
-    "Win32_System_Com",
     "Win32_Graphics_Gdi",
+    "Win32_System_Com",
     "Win32_System_Threading",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+strata-win-player = { path = "../strata-win-player" }
 lumadesk-proto = { path = "../lumadesk-proto", features = ["controller-wan"] }
 lumadesk-capture = { path = "../lumadesk-capture" }
 lumadesk-encode = { path = "../lumadesk-encode" }

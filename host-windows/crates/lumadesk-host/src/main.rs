@@ -31,6 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const UI_HTML: &str = include_str!("ui.html");
+const OVERLAY_HTML: &str = include_str!("overlay.html");
 const BRAND_ICON_64_PNG: &[u8] = include_bytes!("../assets/strata_64.png");
 const TRAY_ICON_32_RGBA: &[u8] = include_bytes!("../assets/tray_icon_32x32.rgba");
 
@@ -42,7 +43,7 @@ impl SingleInstanceGuard {
     /// Ensures only one Strata Host GUI process runs per user session.
     /// If already running, brings the existing window to the foreground and returns `None`.
     fn acquire() -> Option<Self> {
-        Self::acquire_named(w!("Global\\Strata_SingleInstance_V2"), w!("Strata 叠境")).ok().flatten()
+        Self::acquire_named(w!("Global\\Strata_SingleInstance_V2"), w!("Strata Remote")).ok().flatten()
     }
 
     fn acquire_named(mutex: PCWSTR, window_title: PCWSTR) -> windows::core::Result<Option<Self>> {
@@ -71,6 +72,9 @@ impl Drop for SingleInstanceGuard {
 
 struct UiShared {
     device_group: Arc<device_group::DeviceGroup>,
+    lan_watcher: strata_win_player::discovery::LanDiscoveryWatcher,
+    player: Mutex<Option<Arc<strata_win_player::session::PlayerSessionHandle>>>,
+    ui_proxy: Mutex<Option<tao::event_loop::EventLoopProxy<AppEvent>>>,
     server: Arc<HostServer>,
     thumb_bytes: Mutex<Vec<u8>>,
     snapshot: Mutex<Option<HostRuntimeSnapshot>>,
@@ -307,6 +311,10 @@ fn respond_custom_protocol(
                     | "/api/toggle-input-pause"
                     | "/api/v5/diagnose"
                     | "/api/v5/group/remove-device"
+                    | "/api/v5/wol"
+                    | "/api/v5/connect"
+                    | "/api/player/pick-upload"
+                    | "/api/player/disconnect"
             ));
     if is_async_req {
         let shared = shared.clone();
@@ -353,10 +361,16 @@ fn handle_custom_protocol(
     if method == "GET" && path == "/api/brand-icon.png" {
         return build_resp(200, "image/png", BRAND_ICON_64_PNG.to_vec());
     }
+    if method == "GET" && path == "/overlay.html" {
+        return build_resp(200, "text/html; charset=utf-8", OVERLAY_HTML.as_bytes().to_vec());
+    }
+    if path.starts_with("/api/player/") {
+        return player_bridge::handle_player_api(shared, method, path, request.body());
+    }
 
     if path.starts_with("/api/v5/") {
         let origin = request.headers().get("origin").and_then(|value| value.to_str().ok());
-        let local_origin = origin.is_none_or(|value| value == "http://lumadesk.localhost");
+        let local_origin = origin.is_none_or(|value| matches!(value, "http://lumadesk.localhost" | "lumadesk://localhost"));
         let json_type = request.headers().get("content-type").and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.starts_with("application/json"));
         if !local_origin || request.body().len() > 8192 {
@@ -364,8 +378,11 @@ fn handle_custom_protocol(
         }
         return group_response(match (method, path) {
             ("GET", "/api/v5/status") => shared.device_group.v5_status(),
+            ("GET", "/api/v5/lan-peers") => Ok(serde_json::json!({ "peers": shared.lan_watcher.snapshot() })),
             ("POST", "/api/v5/diagnose") => shared.device_group.v5_diagnose(),
             ("POST", "/api/v5/group/remove-device") if json_type => shared.device_group.v5_remove_device(request.body()),
+            ("POST", "/api/v5/wol") if json_type => shared.device_group.v5_send_wol(request.body()),
+            ("POST", "/api/v5/connect") if json_type => player_bridge::handle_v5_connect(shared, request.body()),
             _ => Err(anyhow::anyhow!("不支持的 v5 请求")),
         });
     }
@@ -373,12 +390,13 @@ fn handle_custom_protocol(
     if let Some(action) = path.strip_prefix("/api/group/") {
         let valid_method = match action {
             "status" | "code" => method == "GET",
+            "export" => matches!(method, "GET" | "POST"),
             _ => method == "POST",
         };
         let json_type = request.headers().get("content-type")
             .and_then(|value| value.to_str().ok()).is_some_and(|value| value.starts_with("application/json"));
         let origin = request.headers().get("origin").and_then(|value| value.to_str().ok());
-        let local_origin = origin.is_none_or(|origin| matches!(origin, "http://lumadesk.localhost" | "https://strata-webrtc.localhost"));
+        let local_origin = origin.is_none_or(|origin| matches!(origin, "http://lumadesk.localhost" | "lumadesk://localhost" | "https://strata-webrtc.localhost"));
         return group_response(if valid_method && local_origin && (method == "GET" || json_type) && request.body().len() <= 262_144 {
             shared.device_group.api(action, request.body())
         } else {
@@ -478,6 +496,11 @@ fn handle_custom_protocol(
                 let s_bg = shared.clone();
                 std::thread::spawn(move || s_bg.refresh_snapshot_now());
                 server.notify_host_state_changed();
+                if prev.theme != settings.theme {
+                    if let Some(proxy) = shared.ui_proxy.lock().unwrap().as_ref() {
+                        let _ = proxy.send_event(AppEvent::SyncOverlayTheme);
+                    }
+                }
                 build_resp(200, "application/json; charset=utf-8", b"{\"ok\":true}".to_vec())
               }
               Err(err) => {
@@ -695,7 +718,7 @@ fn handle_custom_protocol(
         ("POST", "/api/create-shortcut") => {
             let ok = create_desktop_shortcut();
             let msg = if ok {
-                "已在桌面创建「Strata 叠境」快捷方式"
+                "已在桌面创建「Strata Remote」快捷方式"
             } else {
                 "创建桌面快捷方式失败"
             };
@@ -1019,11 +1042,11 @@ fn create_desktop_shortcut() -> bool {
         .unwrap_or_default();
     let script = format!(
         "$ws = New-Object -ComObject WScript.Shell; \
-         $lnk = $ws.CreateShortcut([Environment]::GetFolderPath('Desktop') + '\\Strata 叠境.lnk'); \
+         $lnk = $ws.CreateShortcut([Environment]::GetFolderPath('Desktop') + '\\Strata Remote.lnk'); \
          $lnk.TargetPath = '{exe_str}'; \
          $lnk.WorkingDirectory = '{work_dir}'; \
          $lnk.IconLocation = '{exe_str},0'; \
-         $lnk.Description = 'Strata 叠境远程桌面'; \
+         $lnk.Description = 'Strata Remote 远程控制'; \
          $lnk.Save()"
     );
     std::process::Command::new("powershell")
@@ -1079,9 +1102,16 @@ fn build_brand_rgba_icon() -> (Vec<u8>, u32, u32) {
     (TRAY_ICON_32_RGBA.to_vec(), 32, 32)
 }
 
-#[derive(Debug, Clone)]
 enum AppEvent {
     Ipc(String),
+    OverlayIpc(String),
+    StartPlayer(Box<strata_win_player::session::ConnectTarget>),
+    StopPlayer(String),
+    TogglePlayerFullscreen,
+    SetPlayerRelativeMouse(bool),
+    SyncOverlayTheme,
+    PollOverlayTimer,
+    PlayerNotify(strata_win_player::session::PlayerUiNotification),
     TrayShow,
     TrayCopyCode,
     TrayRefreshPin,
@@ -1097,13 +1127,13 @@ fn tray_session_text(
     disconnect_failed: bool,
 ) -> (&'static str, &'static str) {
     if disconnect_pending {
-        ("Strata 叠境 — 正在等待宿主确认断开", "正在断开远程连接…")
+        ("Strata Remote — 正在等待宿主确认断开", "正在断开远程连接…")
     } else if connected && disconnect_failed {
-        ("Strata 叠境 — 断开未确认，仍在被控", "断开未确认 · 重试断开")
+        ("Strata Remote — 断开未确认，仍在被控", "断开未确认 · 重试断开")
     } else if connected {
-        ("Strata 叠境 — 正在被控，可右键断开", "断开当前远程连接")
+        ("Strata Remote — 正在被控，可右键断开", "断开当前远程连接")
     } else {
-        ("Strata 叠境 — 等待连接", "断开当前远程连接")
+        ("Strata Remote — 等待连接", "断开当前远程连接")
     }
 }
 
@@ -1136,7 +1166,7 @@ fn init_logging_and_panic_hook() {
 }
 
 fn show_error_dialog(message: &str) {
-    let title: Vec<u16> = "Strata 叠境 — 启动失败\0".encode_utf16().collect();
+    let title: Vec<u16> = "Strata Remote — 启动失败\0".encode_utf16().collect();
     let body: Vec<u16> = format!("{message}\0").encode_utf16().collect();
     unsafe {
         MessageBoxW(
@@ -1157,19 +1187,12 @@ fn webview_data_dir(subdir: &str) -> PathBuf {
     dir
 }
 
-mod controller;
 mod device_group;
 mod group_capture;
 mod group_session;
+mod player_bridge;
 
 fn main() {
-    if std::env::args_os().any(|arg| arg == "--controller") {
-        if let Err(error) = controller::run() {
-            show_error_dialog(&format!("无法启动 Strata 主控：{error:#}"));
-            std::process::exit(1);
-        }
-        return;
-    }
     let headless = std::env::args().any(|a| a == "--headless");
     if let Err(e) = run_app(headless) {
         error!("Strata Host fatal startup error: {e:#}");
@@ -1201,10 +1224,18 @@ fn run_app(headless: bool) -> Result<()> {
     };
 
     let store = HostStateStore::load_or_create(config_file_path());
-    let server = Arc::new(HostServer::new(store));
+    let server = Arc::new(HostServer::new(store.clone()));
+    let init_st = store.state();
+    let lan_watcher = strata_win_player::discovery::LanDiscoveryWatcher::start(
+        init_st.host_id,
+        init_st.device_code,
+    );
 
     let shared = Arc::new(UiShared {
         device_group: device_group::DeviceGroup::new(server.clone()),
+        lan_watcher,
+        player: Mutex::new(None),
+        ui_proxy: Mutex::new(None),
         server: server.clone(),
         thumb_bytes: Mutex::new(Vec::new()),
         snapshot: Mutex::new(None),
@@ -1286,17 +1317,18 @@ fn run_app(headless: bool) -> Result<()> {
 
     let event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
+    *shared.ui_proxy.lock().unwrap() = Some(proxy.clone());
 
     let (rgba, iw, ih) = build_brand_rgba_icon();
     let win_icon = WinIcon::from_rgba(rgba.clone(), iw, ih).ok();
     let tray_img = TrayIconImg::from_rgba(rgba, iw, ih).context("构建系统托盘图标失败")?;
 
     let tray_menu = Menu::new();
-    let item_show = MenuItem::new("打开 Strata 叠境", true, None);
+    let item_show = MenuItem::new("打开 Strata Remote", true, None);
     let item_copy = MenuItem::new("复制本机 9 位设备码", true, None);
     let item_pin = MenuItem::new("刷新安全验证码", true, None);
     let item_disc = MenuItem::new("断开当前远程连接", false, None);
-    let item_quit = MenuItem::new("退出 Strata 叠境", true, None);
+    let item_quit = MenuItem::new("退出 Strata Remote", true, None);
     let id_show = item_show.id().clone();
     let id_copy = item_copy.id().clone();
     let id_pin = item_pin.id().clone();
@@ -1311,7 +1343,7 @@ fn run_app(headless: bool) -> Result<()> {
 
     let tray_icon = match TrayIconBuilder::new()
         .with_menu(Box::new(tray_menu))
-        .with_tooltip("Strata 叠境 — 等待连接")
+        .with_tooltip("Strata Remote — 等待连接")
         .with_icon(tray_img)
         .build()
     {
@@ -1351,7 +1383,7 @@ fn run_app(headless: bool) -> Result<()> {
 
     // Main frameless desktop window served via zero-port custom protocol
     let main_window = WindowBuilder::new()
-        .with_title("Strata 叠境")
+        .with_title("Strata Remote")
         .with_decorations(false)
         .with_window_icon(win_icon)
         .with_inner_size(LogicalSize::new(1080.0, 700.0))
@@ -1359,11 +1391,11 @@ fn run_app(headless: bool) -> Result<()> {
         .build(&event_loop)
         .context("创建主窗口失败")?;
 
+    let main_hwnd = HWND(main_window.hwnd() as *mut core::ffi::c_void);
     unsafe {
-        let hwnd = HWND(main_window.hwnd() as *mut core::ffi::c_void);
         let pref = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(
-            hwnd,
+            main_hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
             &pref as *const _ as *const core::ffi::c_void,
             std::mem::size_of_val(&pref) as u32,
@@ -1392,10 +1424,28 @@ fn run_app(headless: bool) -> Result<()> {
         .build(&main_window)
         .context("初始化主界面 WebView2 失败")?;
 
-    // Never spawn a floating overlay/pill window on the Windows desktop during remote sessions.
+    let proxy_overlay = proxy.clone();
+    let shared_overlay = shared.clone();
+    let overlay_webview = WebViewBuilder::with_web_context(&mut main_web_ctx)
+        .with_asynchronous_custom_protocol("lumadesk".into(), move |_id, req, responder| {
+            respond_custom_protocol(&shared_overlay, req, responder);
+        })
+        .with_url("lumadesk://localhost/overlay.html")
+        .with_transparent(true)
+        .with_visible(false)
+        .with_ipc_handler(move |req| {
+            let _ = proxy_overlay.send_event(AppEvent::OverlayIpc(req.body().to_string()));
+        })
+        .build_as_child(&main_window)
+        .context("初始化嵌入式播放器悬浮控制条失败")?;
+
+    let (main_webview_hwnd, overlay_hwnd) =
+        player_bridge::resolve_main_and_overlay_hwnds(main_hwnd, &main_webview, &overlay_webview);
+
+    // Never spawn a separate floating ball/pill window on the Windows desktop during hosted sessions.
     // Connection state and one-click disconnect remain available in the system tray and main window.
 
-    info!("LumaDesk Desktop GUI initialized and visible.");
+    info!("Strata Remote Desktop GUI initialized and visible.");
 
     // Keep the local indicator and tray actions synchronized with the live session.
     {
@@ -1418,10 +1468,16 @@ fn run_app(headless: bool) -> Result<()> {
     let srv_ev = server.clone();
     let shared_ev = shared.clone();
     let mut tray_disconnect_pending = false;
-    let mut group_windows: std::collections::HashMap<_, controller::GroupViewer> = std::collections::HashMap::new();
+    let mut active_player: Option<(
+        Arc<strata_win_player::session::PlayerSessionHandle>,
+        Option<strata_win_player::session::PlayerUiOwner>,
+    )> = None;
+    let mut embed_state = strata_win_player::window::WindowEmbedState::default();
+    let mut overlay_expanded = false;
+    let overlay_timer_active = Arc::new(AtomicBool::new(false));
 
-    event_loop.run(move |event, event_target, control_flow| {
-        let _ = (&tray_icon, &main_webview, &_instance_guard);
+    event_loop.run(move |event, _event_target, control_flow| {
+        let _ = (&tray_icon, &main_webview, &overlay_webview, &_instance_guard);
         *control_flow = ControlFlow::Wait;
         let set_host_visible = |visible: bool| {
             let was_visible = shared_ev.window_visible.swap(visible, Ordering::Relaxed);
@@ -1456,13 +1512,54 @@ fn run_app(headless: bool) -> Result<()> {
                 }
             }
         };
-        match event {
-            Event::WindowEvent { window_id, event: WindowEvent::CloseRequested, .. }
-                if group_windows.contains_key(&window_id) => {
-                    if let Some(view) = group_windows.remove(&window_id) {
-                        view.close();
+        let stop_player_fn = |active_player: &mut Option<(
+            Arc<strata_win_player::session::PlayerSessionHandle>,
+            Option<strata_win_player::session::PlayerUiOwner>,
+        )>,
+                              embed_state: &mut strata_win_player::window::WindowEmbedState,
+                              overlay_expanded: &mut bool,
+                              timer_flag: &Arc<AtomicBool>| {
+            timer_flag.store(false, Ordering::Relaxed);
+            *shared_ev.player.lock().unwrap() = None;
+            if let Some((session, mut ui_owner)) = active_player.take() {
+                if let Some(ref mut owner) = ui_owner {
+                    if embed_state.fullscreen {
+                        let _ = owner.set_fullscreen(false);
                     }
                 }
+                session.shutdown_and_join();
+                drop(ui_owner);
+            }
+            embed_state.exit_session();
+            *overlay_expanded = false;
+            strata_win_player::window::toggle_webview_visibility(overlay_hwnd, false);
+            let _ = overlay_webview.set_visible(false);
+            let _ = overlay_webview.evaluate_script(
+                "window.closePops && closePops(); window.closeDrawer && closeDrawer();",
+            );
+            strata_win_player::window::toggle_webview_visibility(main_webview_hwnd, true);
+            let _ = main_webview.set_visible(true);
+            main_window.set_focus();
+        };
+
+        match event {
+            Event::WindowEvent {
+                window_id,
+                event: WindowEvent::Resized(_),
+                ..
+            } if window_id == main_id => {
+                if let Some((ref session, Some(ref owner))) = active_player {
+                    owner.sync_parent_resize(session);
+                }
+                if embed_state.bar_visible || embed_state.headless_mode {
+                    player_bridge::apply_overlay_bounds(
+                        &overlay_webview,
+                        overlay_hwnd,
+                        main_hwnd,
+                        overlay_expanded,
+                    );
+                }
+            }
             Event::UserEvent(ev) => match ev {
                 AppEvent::Ipc(cmd) => match cmd.as_str() {
                     "drag" => {
@@ -1473,42 +1570,15 @@ fn run_app(headless: bool) -> Result<()> {
                     "show_main" => {
                         set_host_visible(true);
                     }
-                    group if group.starts_with("open_group_controller:") => {
-                        let session = group.trim_start_matches("open_group_controller:");
-                        if session.len() == 32 && session.bytes().all(|value| value.is_ascii_hexdigit()) {
-                            match controller::open_group_viewer(event_target, shared_ev.device_group.clone(), session) {
-                                Ok(view) => { group_windows.insert(view.window.id(), view); }
-                                Err(error) => show_error_dialog(&format!("无法启动 WebRTC 主控：{error:#}")),
-                            }
-                        }
-                    }
-                    "controller_devices" => {
-                        if let Ok(devices) = controller::saved_devices() {
-                            if let Ok(json) = serde_json::to_string(&devices) {
-                                let _ = main_webview.evaluate_script(&format!(
-                                    "window.showControllerDevices && window.showControllerDevices({json});"
-                                ));
-                            }
-                        }
-                    }
-                    other if other == "open_controller" || other.starts_with("open_controller:") => {
-                        let fingerprint = other.strip_prefix("open_controller:")
-                            .filter(|value| value.len() == 16 && value.bytes().all(|byte| byte.is_ascii_hexdigit()));
-                        if other != "open_controller" && fingerprint.is_none() {
-                            return;
-                        }
-                        if let Err(error) = std::env::current_exe().and_then(|exe| {
-                            let mut process = std::process::Command::new(exe);
-                            process.arg("--controller");
-                            if let Some(fingerprint) = fingerprint {
-                                process.arg(format!("--connect-fingerprint={fingerprint}"));
-                            }
-                            process.spawn()
-                        }) {
-                            show_error_dialog(&format!("无法启动 Strata 主控：{error}"));
-                        }
-                    }
                     "close" => {
+                        if active_player.is_some() {
+                            stop_player_fn(
+                                &mut active_player,
+                                &mut embed_state,
+                                &mut overlay_expanded,
+                                &overlay_timer_active,
+                            );
+                        }
                         if has_tray && srv_ev.store.state().settings.minimize_to_tray {
                             set_host_visible(false);
                         } else {
@@ -1521,6 +1591,241 @@ fn run_app(headless: bool) -> Result<()> {
                     }
                     _ => {}
                 },
+                AppEvent::OverlayIpc(cmd) => match cmd.as_str() {
+                    "overlay_drag" => {
+                        if !embed_state.fullscreen {
+                            let _ = main_window.drag_window();
+                        }
+                    }
+                    "overlay_touch" => {
+                        embed_state.touch_bar(std::time::Instant::now());
+                    }
+                    "overlay_expand:full" => {
+                        overlay_expanded = true;
+                        embed_state.set_drawer_open(true, std::time::Instant::now());
+                        if embed_state.bar_visible || embed_state.headless_mode {
+                            player_bridge::apply_overlay_bounds(
+                                &overlay_webview,
+                                overlay_hwnd,
+                                main_hwnd,
+                                true,
+                            );
+                        }
+                    }
+                    "overlay_expand:bar" => {
+                        overlay_expanded = false;
+                        embed_state.set_drawer_open(false, std::time::Instant::now());
+                        if embed_state.bar_visible || embed_state.headless_mode {
+                            player_bridge::apply_overlay_bounds(
+                                &overlay_webview,
+                                overlay_hwnd,
+                                main_hwnd,
+                                false,
+                            );
+                        }
+                    }
+                    "overlay_hide" => {
+                        overlay_expanded = false;
+                        embed_state.set_drawer_open(false, std::time::Instant::now());
+                        embed_state.bar_visible = false;
+                        strata_win_player::window::toggle_webview_visibility(overlay_hwnd, false);
+                        let _ = overlay_webview.set_visible(false);
+                        if let Some((_, Some(ref owner))) = active_player {
+                            owner.focus_surface();
+                        }
+                    }
+                    _ => {}
+                },
+                AppEvent::StartPlayer(target) => {
+                    stop_player_fn(
+                        &mut active_player,
+                        &mut embed_state,
+                        &mut overlay_expanded,
+                        &overlay_timer_active,
+                    );
+                    let headless = target.is_headless();
+                    set_host_visible(true);
+
+                    let theme = srv_ev.store.state().settings.theme;
+                    let theme_json = serde_json::to_string(&theme).unwrap_or_else(|_| "\"dark\"".into());
+                    let _ = overlay_webview.evaluate_script(&format!(
+                        "window.__strataOverlayTheme && window.__strataOverlayTheme({theme_json});"
+                    ));
+
+                    let now = std::time::Instant::now();
+                    if headless {
+                        embed_state.enter_headless();
+                        overlay_expanded = true;
+                    } else {
+                        embed_state.enter_streaming(now);
+                        overlay_expanded = true;
+                        let _ = main_webview.set_visible(false);
+                        strata_win_player::window::toggle_webview_visibility(main_webview_hwnd, false);
+                    }
+
+                    let _ = overlay_webview.set_visible(true);
+                    strata_win_player::window::toggle_webview_visibility(overlay_hwnd, true);
+                    player_bridge::apply_overlay_bounds(
+                        &overlay_webview,
+                        overlay_hwnd,
+                        main_hwnd,
+                        overlay_expanded,
+                    );
+
+                    let proxy_notify = proxy.clone();
+                    let on_notify = Arc::new(move |notif| {
+                        let _ = proxy_notify.send_event(AppEvent::PlayerNotify(notif));
+                    });
+                    match strata_win_player::session::PlayerSessionHandle::start(
+                        Some(main_hwnd),
+                        *target,
+                        on_notify,
+                    ) {
+                        Ok((session, ui_owner)) => {
+                            *shared_ev.player.lock().unwrap() = Some(session.clone());
+                            active_player = Some((session, ui_owner));
+                            if !headless && !overlay_timer_active.swap(true, Ordering::SeqCst) {
+                                let t_flag = overlay_timer_active.clone();
+                                let t_proxy = proxy.clone();
+                                std::thread::Builder::new()
+                                    .name("strata-overlay-timer".into())
+                                    .spawn(move || {
+                                        while t_flag.load(Ordering::Relaxed) {
+                                            std::thread::sleep(Duration::from_millis(160));
+                                            if t_proxy.send_event(AppEvent::PollOverlayTimer).is_err() {
+                                                break;
+                                            }
+                                        }
+                                    })
+                                    .ok();
+                            }
+                        }
+                        Err(e) => {
+                            stop_player_fn(
+                                &mut active_player,
+                                &mut embed_state,
+                                &mut overlay_expanded,
+                                &overlay_timer_active,
+                            );
+                            show_error_dialog(&format!("无法建立远程连接：\n\n{e:#}"));
+                        }
+                    }
+                }
+                AppEvent::StopPlayer(_reason) => {
+                    stop_player_fn(
+                        &mut active_player,
+                        &mut embed_state,
+                        &mut overlay_expanded,
+                        &overlay_timer_active,
+                    );
+                }
+                AppEvent::TogglePlayerFullscreen => {
+                    if let Some((ref session, Some(ref mut owner))) = active_player {
+                        let next_fs = !embed_state.fullscreen;
+                        let actual_fs = owner.set_fullscreen(next_fs);
+                        embed_state.fullscreen = actual_fs;
+                        session.set_fullscreen_state(actual_fs);
+                        owner.sync_parent_resize(session);
+                        if embed_state.bar_visible {
+                            player_bridge::apply_overlay_bounds(
+                                &overlay_webview,
+                                overlay_hwnd,
+                                main_hwnd,
+                                overlay_expanded,
+                            );
+                        }
+                    }
+                }
+                AppEvent::SetPlayerRelativeMouse(rel) => {
+                    if let Some((ref session, ref owner_opt)) = active_player {
+                        session.set_relative_mouse(rel);
+                        if let Some(owner) = owner_opt {
+                            owner.set_relative_mouse(rel);
+                        }
+                    }
+                }
+                AppEvent::SyncOverlayTheme => {
+                    let theme = srv_ev.store.state().settings.theme;
+                    let theme_json = serde_json::to_string(&theme).unwrap_or_else(|_| "\"dark\"".into());
+                    let _ = overlay_webview.evaluate_script(&format!(
+                        "window.__strataOverlayTheme && window.__strataOverlayTheme({theme_json});"
+                    ));
+                }
+                AppEvent::PollOverlayTimer => {
+                    if active_player.is_some()
+                        && embed_state.poll_auto_hide(std::time::Instant::now())
+                    {
+                        strata_win_player::window::toggle_webview_visibility(overlay_hwnd, false);
+                        let _ = overlay_webview.set_visible(false);
+                        if let Some((_, Some(ref owner))) = active_player {
+                            owner.focus_surface();
+                        }
+                    }
+                }
+                AppEvent::PlayerNotify(notif) => {
+                    use strata_win_player::session::PlayerUiNotification;
+                    match notif {
+                        PlayerUiNotification::StateChanged => {
+                            let _ = overlay_webview.evaluate_script(
+                                "window.pollState && window.pollState();",
+                            );
+                        }
+                        PlayerUiNotification::RevealBar => {
+                            if active_player.is_some() && !embed_state.headless_mode {
+                                embed_state.touch_bar(std::time::Instant::now());
+                                let _ = overlay_webview.set_visible(true);
+                                strata_win_player::window::toggle_webview_visibility(overlay_hwnd, true);
+                                player_bridge::apply_overlay_bounds(
+                                    &overlay_webview,
+                                    overlay_hwnd,
+                                    main_hwnd,
+                                    overlay_expanded,
+                                );
+                            }
+                        }
+                        PlayerUiNotification::HideBar | PlayerUiNotification::EmergencyReleased => {
+                            if active_player.is_some() && !embed_state.headless_mode {
+                                if matches!(notif, PlayerUiNotification::EmergencyReleased) {
+                                    embed_state.touch_bar(std::time::Instant::now());
+                                    let _ = overlay_webview.set_visible(true);
+                                    strata_win_player::window::toggle_webview_visibility(overlay_hwnd, true);
+                                    player_bridge::apply_overlay_bounds(
+                                        &overlay_webview,
+                                        overlay_hwnd,
+                                        main_hwnd,
+                                        overlay_expanded,
+                                    );
+                                } else {
+                                    let _ = overlay_webview.evaluate_script(
+                                        "window.closePops && closePops(); window.closeDrawer && closeDrawer();",
+                                    );
+                                    embed_state.bar_visible = false;
+                                    embed_state.drawer_open = false;
+                                    overlay_expanded = false;
+                                    strata_win_player::window::toggle_webview_visibility(overlay_hwnd, false);
+                                    let _ = overlay_webview.set_visible(false);
+                                    if let Some((_, Some(ref owner))) = active_player {
+                                        owner.focus_surface();
+                                    }
+                                }
+                            }
+                        }
+                        PlayerUiNotification::Disconnected(reason) => {
+                            let failed_stay = active_player
+                                .as_ref()
+                                .is_some_and(|(s, _)| s.snapshot().phase == "failed");
+                            if !failed_stay {
+                                info!("Player disconnected cleanly: {reason}");
+                                stop_player_fn(
+                                    &mut active_player,
+                                    &mut embed_state,
+                                    &mut overlay_expanded,
+                                    &overlay_timer_active,
+                                );
+                            }
+                        }
+                    }
+                }
                 AppEvent::TrayShow => {
                     set_host_visible(true);
                 }
@@ -1568,6 +1873,12 @@ fn run_app(headless: bool) -> Result<()> {
                     update_tray(srv_ev.store.telemetry().connected, false, !confirmed);
                 }
                 AppEvent::TrayQuit => {
+                    stop_player_fn(
+                        &mut active_player,
+                        &mut embed_state,
+                        &mut overlay_expanded,
+                        &overlay_timer_active,
+                    );
                     srv_ev.graceful_shutdown();
                     *control_flow = ControlFlow::Exit;
                 }
@@ -1581,6 +1892,14 @@ fn run_app(headless: bool) -> Result<()> {
                 event: WindowEvent::CloseRequested,
                 ..
             } if window_id == main_id => {
+                if active_player.is_some() {
+                    stop_player_fn(
+                        &mut active_player,
+                        &mut embed_state,
+                        &mut overlay_expanded,
+                        &overlay_timer_active,
+                    );
+                }
                 if has_tray && srv_ev.store.state().settings.minimize_to_tray {
                     set_host_visible(false);
                 } else {
@@ -1652,6 +1971,12 @@ mod turn_status_tests {
         );
         let shared = Arc::new(UiShared {
             device_group: device_group::DeviceGroup::new(server.clone()),
+            lan_watcher: strata_win_player::discovery::LanDiscoveryWatcher::start(
+                server.store.state().host_id,
+                server.store.state().device_code,
+            ),
+            player: Mutex::new(None),
+            ui_proxy: Mutex::new(None),
             server,
             thumb_bytes: Mutex::new(Vec::new()),
             snapshot: Mutex::new(None),
@@ -1760,5 +2085,91 @@ mod turn_status_tests {
 
         fs::remove_file(config).unwrap();
         fs::remove_dir(directory).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod m3_ui_tests {
+    use super::*;
+
+    #[test]
+    fn m3_ui_clean_homepage_no_bom_and_player_protocol_routes() {
+        // Strict UTF-8 without BOM
+        assert!(!UI_HTML.as_bytes().starts_with(&[0xEF, 0xBB, 0xBF]));
+        assert!(!OVERLAY_HTML.as_bytes().starts_with(&[0xEF, 0xBB, 0xBF]));
+
+        // Homepage ("我的设备" & "远程协助") must contain ZERO geek jargon (STUN/TURN/指纹/端口)
+        let dev_start = UI_HTML.find("id=\"page-devices\"").expect("page-devices missing");
+        let assist_start = UI_HTML.find("id=\"page-assist\"").expect("page-assist missing");
+        let settings_start = UI_HTML.find("id=\"page-settings\"").expect("page-settings missing");
+        let homepage_html = &UI_HTML[dev_start..settings_start];
+        for jargon in ["STUN", "TURN", "指纹", "端口"] {
+            assert!(
+                !homepage_html.contains(jargon),
+                "Homepage leaked geek term '{jargon}' between devices/assist ({dev_start}..{assist_start}..{settings_start})"
+            );
+        }
+        // Advanced network settings must host those terms
+        let settings_html = &UI_HTML[settings_start..];
+        assert!(settings_html.contains("高级网络"));
+        assert!(settings_html.contains("TURN"));
+        assert!(settings_html.contains("STUN"));
+        assert!(settings_html.contains("Cloudflare Worker"));
+
+        // Verify v5 & player custom protocol routes
+        let dir = std::env::temp_dir().join(format!("strata-m3-routes-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let cfg = dir.join("host.json");
+        let store = HostStateStore::load_or_create(&cfg);
+        let server = Arc::new(HostServer::new(store));
+        let shared = Arc::new(UiShared {
+            device_group: device_group::DeviceGroup::new(server.clone()),
+            lan_watcher: strata_win_player::discovery::LanDiscoveryWatcher::start(
+                server.store.state().host_id,
+                server.store.state().device_code,
+            ),
+            player: Mutex::new(None),
+            ui_proxy: Mutex::new(None),
+            server,
+            thumb_bytes: Mutex::new(Vec::new()),
+            snapshot: Mutex::new(None),
+            firewall_rule_ok: AtomicBool::new(false),
+            ipv6_binding_disabled: AtomicBool::new(false),
+            window_visible: AtomicBool::new(true),
+        });
+
+        let call = |method: &str, uri: &str, body: &[u8]| {
+            handle_custom_protocol(
+                &shared,
+                wry::http::Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("Content-Type", "application/json")
+                    .body(body.to_vec())
+                    .unwrap(),
+            )
+        };
+
+        assert_eq!(call("GET", "/overlay.html", b"").status().as_u16(), 200);
+        let lan = call("GET", "/api/v5/lan-peers", b"");
+        assert_eq!(lan.status().as_u16(), 200);
+        let lan_json: serde_json::Value = serde_json::from_slice(lan.body()).unwrap();
+        assert!(lan_json["peers"].is_array());
+
+        let state = call("GET", "/api/player/state", b"");
+        assert_eq!(state.status().as_u16(), 200);
+        let st_json: serde_json::Value = serde_json::from_slice(state.body()).unwrap();
+        assert_eq!(st_json["connected"], false);
+
+        assert_eq!(call("POST", "/api/player/disconnect", b"{}").status().as_u16(), 409);
+        assert_eq!(
+            call("POST", "/api/v5/connect", br#"{"mode":"assist","code":"123"}"#)
+                .status()
+                .as_u16(),
+            400
+        );
+
+        let _ = std::fs::remove_file(cfg);
+        let _ = std::fs::remove_dir(dir);
     }
 }
