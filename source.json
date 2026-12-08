@@ -15,6 +15,15 @@
       "tintColor": "#007AFF",
       "versions": [
         {
+          "version": "4.0.4",
+          "buildVersion": "22",
+          "date": "2026-12-08T00:45:00Z",
+          "localizedDescription": "Strata 叠境 v4.0.4 (Build 22) — 彻底规避 EMQX 10 条/秒限流：Offer SDP 内嵌本机非 CLAT/非 Fake-IP 候选，连接瞬间 MQTT 消息从 11 条直降为 2 条（Prepare + Offer），确保电脑端正常下发 TURN 凭证并收到手机公网 Srflx 候选；继承 v4.0.3 MQTT 多包拆解 + SUBACK 同步 + iOS 独立 IPv4/IPv6 双 UDP Socket；保持单 Target、零第三方 Swift 依赖、iOS 16.0+（SideStore 免费签名兼容）。",
+          "downloadURL": "https://github.com/suuk324/Strata/releases/download/v4.0.4/Strata.ipa",
+          "size": 8000289,
+          "minOSVersion": "16.0"
+        },
+        {
           "version": "4.0.3",
           "buildVersion": "21",
           "date": "2026-12-08T00:18:00Z",
