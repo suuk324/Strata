@@ -1197,7 +1197,11 @@ async fn connect_offline_candidates(
             peer_id,
             pinned_peer,
         };
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(900);
+        let handshake_timeout = match &auth {
+            ControllerAuth::Pin { .. } => Duration::from_secs(8),
+            ControllerAuth::Group(_) => Duration::from_millis(1500),
+        };
+        let deadline = tokio::time::Instant::now() + handshake_timeout;
         match connect_offline(&sock, remote, &peer, pending, auth, deadline).await {
             Ok(est) => {
                 let remote_usb = is_usb

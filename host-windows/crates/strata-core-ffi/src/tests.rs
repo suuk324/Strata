@@ -330,7 +330,7 @@ fn offline_lan_end_to_end_ffi_media_cursor_telemetry_and_uplink() {
                     mapping: Mapping::Cone,
                     port_stride: None,
                 },
-                tokio::time::Instant::now() + Duration::from_secs(5),
+                tokio::time::Instant::now() + Duration::from_secs(15),
             )
             .await
             .unwrap();
@@ -574,7 +574,7 @@ fn headless_and_manual_pin_mode_work_via_ffi() {
                     mapping: Mapping::Cone,
                     port_stride: None,
                 },
-                tokio::time::Instant::now() + Duration::from_secs(5),
+                tokio::time::Instant::now() + Duration::from_secs(15),
             )
             .await
             .unwrap();
