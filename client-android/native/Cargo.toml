@@ -10,5 +10,8 @@ crate-type = ["cdylib"]
 anyhow = "1.0"
 jni = "=0.21.1"
 lumadesk-proto = { path = "../../host-windows/crates/lumadesk-proto", features = ["controller-wan"] }
+opus-pure = "0.2.6"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+strata-core = { path = "../../host-windows/crates/strata-core" }
+strata-core-ffi = { path = "../../host-windows/crates/strata-core-ffi" }

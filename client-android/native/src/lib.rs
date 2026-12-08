@@ -1,383 +1,870 @@
-use std::cell::RefCell;
-use std::ptr;
+mod assist;
 
-use anyhow::{anyhow, ensure, Result};
-use jni::objects::{JByteArray, JClass, JObject, JString, JValue};
-use jni::sys::{jboolean, jbyteArray, jint, jstring};
-use jni::JNIEnv;
-use lumadesk_proto::assist::{udp::AssistSocket, AssistEvent};
-use lumadesk_proto::client::recovery::RecoverableStream;
-use lumadesk_proto::client::session::{
-    CloseOutcome, ConnectionIdentity, Credential, StreamEvent,
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JShortArray, JString, JValue};
+use jni::sys::{jboolean, jint, jlong, jshort, jsize, jstring, JNI_VERSION_1_6};
+use jni::{AttachGuard, JNIEnv, JavaVM};
+use opus_pure::{Application, OpusDecoder, OpusEncoder, MAX_PACKET_BYTES};
+use strata_core_ffi::{
+    strata_diag_run, strata_free_string, strata_group_destroy, strata_group_diagnose_network,
+    strata_group_generate_code, strata_group_inject_lan_peer, strata_group_remove_card,
+    strata_group_remove_lan_peer, strata_group_start, strata_group_validate_code,
+    strata_rtc_connect_assist, strata_rtc_connect_headless, strata_rtc_connect_manual,
+    strata_rtc_connect_v5, strata_rtc_destroy, strata_rtc_disconnect, strata_rtc_network_changed,
+    strata_rtc_request_keyframe, strata_rtc_send_control, strata_rtc_send_control_stream,
+    strata_rtc_send_input, strata_rtc_send_input_bin, strata_rtc_send_mic_opus, Callbacks,
+    StrataGroupHandle, StrataRtcHandle,
 };
-use lumadesk_proto::client::wan::{connect_with_fallback, resolve_address};
-use lumadesk_proto::media::InputEvent;
-use serde::Deserialize;
-use serde_json::{json, Value};
+
+const AUDIO_SAMPLE_RATE: i32 = 48_000;
+const AUDIO_CHANNELS: usize = 2;
+const OPUS_MAX_FRAME_SAMPLES: usize = 5760;
+const MIC_BITRATE_BPS: i32 = 64_000;
+
+static JVM: OnceLock<JavaVM> = OnceLock::new();
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
-    // The Android viewer owns one serial worker thread per window. Keeping the
-    // session on that thread gives JNI no raw pointers or global device state.
-    static SESSION: RefCell<Option<RecoverableStream>> = const { RefCell::new(None) };
-    static ASSISTANCE: RefCell<Option<AssistSocket>> = const { RefCell::new(None) };
+    static ATTACH_GUARD: RefCell<Option<AttachGuard<'static>>> = const { RefCell::new(None) };
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-enum AssistCommand {
-    Open { name: String, bind: String },
-    Approve { session_id: u32 },
-    Deny { session_id: u32 },
-    Input { enabled: bool },
-    Format { width: u32, height: u32 },
-    Poll,
-    Stop,
+struct BridgeCtx {
+    id: u64,
+    callback: GlobalRef,
+    active: AtomicBool,
+    one_shot_diag: bool,
+    opus_dec: Mutex<Option<(OpusDecoder, Vec<i16>)>>,
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-enum ViewerCommand {
-    Quality { high: bool },
-    Privacy { enabled: bool },
-    ListWindows,
-    SelectWindow { hwnd: Option<u64> },
+struct GroupEntry {
+    ptr: Mutex<*mut StrataGroupHandle>,
+    ctx_id: u64,
+}
+// Safety: pointer access is serialized through ptr Mutex and cleared on destroy.
+unsafe impl Send for GroupEntry {}
+unsafe impl Sync for GroupEntry {}
+
+struct RtcEntry {
+    ptr: Mutex<*mut StrataRtcHandle>,
+    ctx_id: u64,
+    mic_encoder: Mutex<Option<(OpusEncoder, Vec<u8>)>>,
+}
+unsafe impl Send for RtcEntry {}
+unsafe impl Sync for RtcEntry {}
+
+fn contexts() -> &'static Mutex<HashMap<u64, Arc<BridgeCtx>>> {
+    static CTX: OnceLock<Mutex<HashMap<u64, Arc<BridgeCtx>>>> = OnceLock::new();
+    CTX.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-#[derive(Deserialize)]
-struct ConnectRequest {
-    address: String,
-    fingerprint: String,
-    identity: Option<[u8; 32]>,
-    client_id: String,
-    pin: Option<String>,
-    token: Option<String>,
-    device_code: Option<String>,
-    #[serde(default)]
-    use_relay: bool,
-    high_quality: bool,
+fn groups() -> &'static Mutex<HashMap<u64, Arc<GroupEntry>>> {
+    static MAP: OnceLock<Mutex<HashMap<u64, Arc<GroupEntry>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn rtcs() -> &'static Mutex<HashMap<u64, Arc<RtcEntry>>> {
+    static MAP: OnceLock<Mutex<HashMap<u64, Arc<RtcEntry>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lookup_group(handle: jlong) -> Option<Arc<GroupEntry>> {
+    groups().lock().ok()?.get(&(handle as u64)).cloned()
+}
+
+fn lookup_rtc(handle: jlong) -> Option<Arc<RtcEntry>> {
+    rtcs().lock().ok()?.get(&(handle as u64)).cloned()
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_strata_remote_NativeClient_connect(
-    mut env: JNIEnv,
-    _class: JClass,
-    raw: JString,
-    stop: JObject,
-    notice: JObject,
-) -> jstring {
-    let outcome = (|| -> Result<jstring> {
-        let raw: String = env.get_string(&raw)?.into();
-        let request: ConnectRequest = serde_json::from_str(&raw)?;
-        let payload = connection_callbacks(&mut env, &stop, &notice, |stopped, notify| {
-            SESSION.with(|session| connect(session, request, stopped, notify))
-        })?;
-        Ok(env.new_string(payload.to_string())?.into_raw())
-    })();
-    report(&mut env, outcome, ptr::null_mut())
+pub extern "system" fn JNI_OnLoad(vm: JavaVM, _reserved: *mut c_void) -> jint {
+    let _ = JVM.set(vm);
+    JNI_VERSION_1_6
 }
 
-fn connection_callbacks<T>(
-    env: &mut JNIEnv, stop: &JObject, notice: &JObject,
-    operation: impl FnOnce(&dyn Fn() -> bool, &mut dyn FnMut(&str)) -> Result<T>,
-) -> Result<T> {
-    let env = RefCell::new(env);
-    operation(
-        &|| env.borrow_mut().call_method(stop, "getAsBoolean", "()Z", &[])
-            .and_then(|result| result.z()).unwrap_or(true),
-        &mut |message| {
-            let mut env = env.borrow_mut();
-            if let Ok(text) = env.new_string(message) {
-                let text = env.auto_local(text);
-                let _ = env.call_method(notice, "accept", "(Ljava/lang/Object;)V", &[JValue::Object(text.as_ref())]);
+fn ensure_jvm(env: &JNIEnv) {
+    if JVM.get().is_none() {
+        if let Ok(vm) = env.get_java_vm() {
+            let _ = JVM.set(vm);
+        }
+    }
+}
+
+fn with_callback_env<F>(f: F)
+where
+    F: FnOnce(&mut JNIEnv<'_>),
+{
+    let Some(vm) = JVM.get() else {
+        return;
+    };
+    if let Ok(mut env) = vm.get_env() {
+        f(&mut env);
+        clear_pending_exception(&mut env);
+        return;
+    }
+    ATTACH_GUARD.with(|cell| {
+        if cell.borrow().is_none() {
+            if let Ok(guard) = vm.attach_current_thread() {
+                *cell.borrow_mut() = Some(guard);
             }
-        },
+        }
+        if let Ok(mut env) = vm.get_env() {
+            f(&mut env);
+            clear_pending_exception(&mut env);
+        }
+    });
+}
+
+fn clear_pending_exception(env: &mut JNIEnv<'_>) {
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+}
+
+fn register_ctx(env: &JNIEnv, callback: &JObject, one_shot_diag: bool) -> Option<(u64, Arc<BridgeCtx>)> {
+    if callback.is_null() {
+        return None;
+    }
+    let global = env.new_global_ref(callback).ok()?;
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let ctx = Arc::new(BridgeCtx {
+        id,
+        callback: global,
+        active: AtomicBool::new(true),
+        one_shot_diag,
+        opus_dec: Mutex::new(None),
+    });
+    if let Ok(mut map) = contexts().lock() {
+        map.insert(id, ctx.clone());
+    }
+    Some((id, ctx))
+}
+
+fn unregister_ctx(id: u64) {
+    if let Ok(mut map) = contexts().lock() {
+        if let Some(ctx) = map.remove(&id) {
+            ctx.active.store(false, Ordering::Release);
+        }
+    }
+}
+
+fn lookup_ctx(ctx_ptr: *mut c_void) -> Option<Arc<BridgeCtx>> {
+    let id = ctx_ptr as usize as u64;
+    if id == 0 {
+        return None;
+    }
+    let guard = contexts().lock().ok()?;
+    let ctx = guard.get(&id)?.clone();
+    if ctx.active.load(Ordering::Acquire) {
+        Some(ctx)
+    } else {
+        None
+    }
+}
+
+extern "C" fn c_event_cb(ctx_ptr: *mut c_void, kind: u32, data: *const u8, len: usize) {
+    let _ = std::panic::catch_unwind(|| {
+        let Some(ctx) = lookup_ctx(ctx_ptr) else {
+            return;
+        };
+        let slice = if data.is_null() || len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(data, len) }
+        };
+        let one_shot_done = ctx.one_shot_diag && kind == 6;
+        with_callback_env(|env| {
+            let Ok(arr) = env.byte_array_from_slice(slice) else {
+                return;
+            };
+            let arr_obj: JObject<'_> = arr.into();
+            let _ = env.call_method(
+                &ctx.callback,
+                "onEvent",
+                "(I[B)V",
+                &[JValue::Int(kind as jint), JValue::Object(&arr_obj)],
+            );
+        });
+        if one_shot_done {
+            unregister_ctx(ctx.id);
+        }
+    });
+}
+
+extern "C" fn c_video_cb(
+    ctx_ptr: *mut c_void,
+    data: *const u8,
+    len: usize,
+    flags: u32,
+    codec: u8,
+    pts_us: u64,
+    width: u32,
+    height: u32,
+) {
+    let _ = std::panic::catch_unwind(|| {
+        let Some(ctx) = lookup_ctx(ctx_ptr) else {
+            return;
+        };
+        if data.is_null() || len == 0 {
+            return;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(data, len) };
+        with_callback_env(|env| {
+            let Ok(arr) = env.byte_array_from_slice(slice) else {
+                return;
+            };
+            let arr_obj: JObject<'_> = arr.into();
+            let _ = env.call_method(
+                &ctx.callback,
+                "onVideoFrame",
+                "([BIIJII)V",
+                &[
+                    JValue::Object(&arr_obj),
+                    JValue::Int(flags as jint),
+                    JValue::Int(codec as jint),
+                    JValue::Long(pts_us as jlong),
+                    JValue::Int(width as jint),
+                    JValue::Int(height as jint),
+                ],
+            );
+        });
+    });
+}
+
+extern "C" fn c_audio_cb(ctx_ptr: *mut c_void, data: *const u8, len: usize) {
+    let _ = std::panic::catch_unwind(|| {
+        let Some(ctx) = lookup_ctx(ctx_ptr) else {
+            return;
+        };
+        if data.is_null() || len == 0 {
+            return;
+        }
+        let opus_packet = unsafe { std::slice::from_raw_parts(data, len) };
+        let Ok(mut dec_guard) = ctx.opus_dec.lock() else {
+            return;
+        };
+        if dec_guard.is_none() {
+            let Ok(dec) = OpusDecoder::new(AUDIO_SAMPLE_RATE, AUDIO_CHANNELS) else {
+                return;
+            };
+            *dec_guard = Some((dec, vec![0i16; OPUS_MAX_FRAME_SAMPLES * AUDIO_CHANNELS]));
+        }
+        let Some((dec, pcm)) = dec_guard.as_mut() else {
+            return;
+        };
+        let Ok(samples_per_ch) = dec.decode_s16(opus_packet, OPUS_MAX_FRAME_SAMPLES, pcm) else {
+            return;
+        };
+        let total_samples = samples_per_ch * AUDIO_CHANNELS;
+        if total_samples == 0 || total_samples > pcm.len() {
+            return;
+        }
+        with_callback_env(|env| {
+            let Ok(arr) = env.new_short_array(total_samples as jsize) else {
+                return;
+            };
+            if env
+                .set_short_array_region(&arr, 0, &pcm[..total_samples])
+                .is_err()
+            {
+                return;
+            }
+            let arr_obj: JObject<'_> = arr.into();
+            let _ = env.call_method(
+                &ctx.callback,
+                "onAudioPcm",
+                "([S)V",
+                &[JValue::Object(&arr_obj)],
+            );
+        });
+    });
+}
+
+fn cstr_from_jstring(env: &mut JNIEnv, s: &JString) -> Option<CString> {
+    if s.is_null() {
+        return None;
+    }
+    let text: String = env.get_string(s).ok()?.into();
+    CString::new(text).ok()
+}
+
+fn full_callbacks() -> Callbacks {
+    Callbacks {
+        event: Some(c_event_cb),
+        video: Some(c_video_cb),
+        audio: Some(c_audio_cb),
+    }
+}
+
+fn event_only_callbacks() -> Callbacks {
+    Callbacks {
+        event: Some(c_event_cb),
+        video: None,
+        audio: None,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_strata_remote_StrataNative_nativeGenerateCode(
+    env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    ensure_jvm(&env);
+    let ptr = strata_group_generate_code();
+    if ptr.is_null() {
+        return env.new_string("").map(JString::into_raw).unwrap_or(std::ptr::null_mut());
+    }
+    let code = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+    strata_free_string(ptr);
+    env.new_string(code)
+        .map(JString::into_raw)
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_strata_remote_StrataNative_nativeValidateCode(
+    mut env: JNIEnv,
+    _class: JClass,
+    code: JString,
+) -> jboolean {
+    ensure_jvm(&env);
+    let Some(c_code) = cstr_from_jstring(&mut env, &code) else {
+        return 0;
+    };
+    u8::from(strata_group_validate_code(c_code.as_ptr()))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_strata_remote_StrataNative_nativeGroupStart(
+    mut env: JNIEnv,
+    _class: JClass,
+    config_json: JString,
+    callback: JObject,
+) -> jlong {
+    ensure_jvm(&env);
+    let Some(c_cfg) = cstr_from_jstring(&mut env, &config_json) else {
+        return 0;
+    };
+    let Some((ctx_id, _ctx)) = register_ctx(&env, &callback, false) else {
+        return 0;
+    };
+    let handle = strata_group_start(
+        c_cfg.as_ptr(),
+        event_only_callbacks(),
+        ctx_id as usize as *mut c_void,
+    );
+    if handle.is_null() {
+        unregister_ctx(ctx_id);
+        return 0;
+    }
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut map) = groups().lock() {
+        map.insert(
+            id,
+            Arc::new(GroupEntry {
+                ptr: Mutex::new(handle),
+                ctx_id,
+            }),
+        );
+        id as jlong
+    } else {
+        unregister_ctx(ctx_id);
+        strata_group_destroy(handle);
+        0
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_strata_remote_StrataNative_nativeGroupRemoveCard(
+    mut env: JNIEnv,
+    _class: JClass,
+    group_handle: jlong,
+    target_device_id: JString,
+) -> jboolean {
+    let Some(c_id) = cstr_from_jstring(&mut env, &target_device_id) else {
+        return 0;
+    };
+    let Some(entry) = lookup_group(group_handle) else {
+        return 0;
+    };
+    let Ok(ptr) = entry.ptr.lock() else {
+        return 0;
+    };
+    if ptr.is_null() {
+        return 0;
+    }
+    u8::from(strata_group_remove_card(*ptr, c_id.as_ptr()))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_strata_remote_StrataNative_nativeGroupInjectLanPeer(
+    mut env: JNIEnv,
+    _class: JClass,
+    group_handle: jlong,
+    peer_json: JString,
+) -> jboolean {
+    let Some(c_peer) = cstr_from_jstring(&mut env, &peer_json) else {
+        return 0;
+    };
+    let Some(entry) = lookup_group(group_handle) else {
+        return 0;
+    };
+    let Ok(ptr) = entry.ptr.lock() else {
+        return 0;
+    };
+    if ptr.is_null() {
+        return 0;
+    }
+    u8::from(strata_group_inject_lan_peer(*ptr, c_peer.as_ptr()))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_strata_remote_StrataNative_nativeGroupRemoveLanPeer(
+    mut env: JNIEnv,
+    _class: JClass,
+    group_handle: jlong,
+    device_id: JString,
+) -> jboolean {
+    let Some(c_id) = cstr_from_jstring(&mut env, &device_id) else {
+        return 0;
+    };
+    let Some(entry) = lookup_group(group_handle) else {
+        return 0;
+    };
+    let Ok(ptr) = entry.ptr.lock() else {
+        return 0;
+    };
+    if ptr.is_null() {
+        return 0;
+    }
+    u8::from(strata_group_remove_lan_peer(*ptr, c_id.as_ptr()))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_strata_remote_StrataNative_nativeGroupDiagnoseNetwork(
+    mut env: JNIEnv,
+    _class: JClass,
+    group_handle: jlong,
+    turn_json: JString,
+) -> jboolean {
+    let c_turn = cstr_from_jstring(&mut env, &turn_json);
+    let Some(entry) = lookup_group(group_handle) else {
+        return 0;
+    };
+    let Ok(ptr) = entry.ptr.lock() else {
+        return 0;
+    };
+    if ptr.is_null() {
+        return 0;
+    }
+    let turn_ptr: *const c_char = c_turn.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+    u8::from(strata_group_diagnose_network(*ptr, turn_ptr))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_strata_remote_StrataNative_nativeGroupDestroy(
+    _env: JNIEnv,
+    _class: JClass,
+    group_handle: jlong,
+) {
+    let entry = groups()
+        .lock()
+        .ok()
+        .and_then(|mut g| g.remove(&(group_handle as u64)));
+    if let Some(entry) = entry {
+        unregister_ctx(entry.ctx_id);
+        let raw = entry.ptr.lock().map(|mut p| {
+            let cur = *p;
+            *p = std::ptr::null_mut();
+            cur
+        });
+        if let Ok(ptr) = raw {
+            strata_group_destroy(ptr);
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_strata_remote_StrataNative_nativeDiagRun(
+    mut env: JNIEnv,
+    _class: JClass,
+    turn_json: JString,
+    callback: JObject,
+) -> jboolean {
+    ensure_jvm(&env);
+    let c_turn = cstr_from_jstring(&mut env, &turn_json);
+    let Some((ctx_id, _)) = register_ctx(&env, &callback, true) else {
+        return 0;
+    };
+    let turn_ptr: *const c_char = c_turn.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+    let ok = strata_diag_run(
+        turn_ptr,
+        event_only_callbacks(),
+        ctx_id as usize as *mut c_void,
+    );
+    if !ok {
+        unregister_ctx(ctx_id);
+    }
+    u8::from(ok)
+}
+
+fn spawn_rtc_session(
+    env: &mut JNIEnv,
+    group_handle: jlong,
+    options_json: &JString,
+    callback: &JObject,
+    connector: unsafe extern "C" fn(
+        *mut StrataGroupHandle,
+        *const c_char,
+        Callbacks,
+        *mut c_void,
+    ) -> *mut StrataRtcHandle,
+) -> jlong {
+    ensure_jvm(env);
+    let Some(c_opts) = cstr_from_jstring(env, options_json) else {
+        return 0;
+    };
+    let group_entry = if group_handle == 0 {
+        None
+    } else {
+        lookup_group(group_handle)
+    };
+    let group_guard = group_entry.as_ref().and_then(|e| e.ptr.lock().ok());
+    let group_ptr = group_guard
+        .as_deref()
+        .copied()
+        .unwrap_or(std::ptr::null_mut());
+    let Some((ctx_id, _)) = register_ctx(env, callback, false) else {
+        return 0;
+    };
+    let rtc_ptr = unsafe {
+        connector(
+            group_ptr,
+            c_opts.as_ptr(),
+            full_callbacks(),
+            ctx_id as usize as *mut c_void,
+        )
+    };
+    drop(group_guard);
+    if rtc_ptr.is_null() {
+        unregister_ctx(ctx_id);
+        return 0;
+    }
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut map) = rtcs().lock() {
+        map.insert(
+            id,
+            Arc::new(RtcEntry {
+                ptr: Mutex::new(rtc_ptr),
+                ctx_id,
+                mic_encoder: Mutex::new(None),
+            }),
+        );
+        id as jlong
+    } else {
+        unregister_ctx(ctx_id);
+        strata_rtc_destroy(rtc_ptr);
+        0
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_strata_remote_StrataNative_nativeRtcConnectV5(
+    mut env: JNIEnv,
+    _class: JClass,
+    group_handle: jlong,
+    options_json: JString,
+    callback: JObject,
+) -> jlong {
+    spawn_rtc_session(
+        &mut env,
+        group_handle,
+        &options_json,
+        &callback,
+        strata_rtc_connect_v5,
     )
 }
 
-fn connect(
-    session: &RefCell<Option<RecoverableStream>>,
-    request: ConnectRequest,
-    stopped: impl Fn() -> bool,
-    notice: impl FnMut(&str),
-) -> Result<Value> {
-    ensure!(session.borrow().is_none(), "已有一个远控会话");
-    let credential = match (&request.pin, &request.token) {
-        (Some(pin), _) => Credential::Pin(pin),
-        (None, Some(token)) => Credential::Token(token),
-        _ => return Err(anyhow!("请先配对电脑")),
-    };
-    let identity = ConnectionIdentity {
-        client_id: &request.client_id,
-        client_name: "Strata Android",
-        platform: "android",
-        host_fingerprint: &request.fingerprint,
-        pinned_host_identity: request.identity,
-    };
-    let relay_code = request.device_code.as_deref().filter(|_| request.use_relay);
-    let mut client = connect_with_fallback(resolve_address(&request.address), identity, credential, relay_code, stopped, notice)?;
-    let payload = json!({
-        "name": client.host_name(),
-        "token": client.pairing_token().or(request.token.as_deref()),
-        "identity": client.host_identity(),
-        "device_code": client.host_device_code().or(request.device_code.as_deref()),
-        "input": client.allow_input(),
-        "window_capture": client.supports_window_capture(),
-        "privacy": client.privacy_mode(),
-    });
-    let (width, height, fps) = if request.high_quality {
-        (1920, 1080, 60)
-    } else {
-        (1280, 720, 30)
-    };
-    client.start_with_audio(width, height, fps, true)?;
-    *session.borrow_mut() = Some(RecoverableStream::new(
-        client, &request.address, identity, request.token.as_deref(), relay_code, (width, height, fps),
-    ));
-    Ok(payload)
+extern "C" fn connect_assist_adapter(
+    _group: *mut StrataGroupHandle,
+    opts: *const c_char,
+    cb: Callbacks,
+    ctx: *mut c_void,
+) -> *mut StrataRtcHandle {
+    strata_rtc_connect_assist(opts, cb, ctx)
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_strata_remote_NativeClient_recover(
-    mut env: JNIEnv, _class: JClass, stop: JObject, notice: JObject,
-) -> jboolean {
-    let outcome = connection_callbacks(&mut env, &stop, &notice, |stopped, notify| {
-        with_client(|client| client.recover(stopped, notify)).map(u8::from)
-    });
-    report(&mut env, outcome, 0)
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_strata_remote_NativeClient_command(
-    mut env: JNIEnv, _class: JClass, raw: JString,
-) {
-    let outcome = (|| -> Result<()> {
-        let raw: String = env.get_string(&raw)?.into();
-        let command: ViewerCommand = serde_json::from_str(&raw)?;
-        with_client(|client| match command {
-            ViewerCommand::Quality { high: true } => client.change_quality(1920, 1080, 60),
-            ViewerCommand::Quality { high: false } => client.change_quality(1280, 720, 30),
-            ViewerCommand::Privacy { enabled } => client.change_privacy(enabled),
-            ViewerCommand::ListWindows => client.request_capture_windows(),
-            ViewerCommand::SelectWindow { hwnd } => client.select_capture_window(hwnd),
-        })
-    })();
-    report(&mut env, outcome, ());
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_strata_remote_NativeClient_poll(
+pub extern "system" fn Java_com_strata_remote_StrataNative_nativeRtcConnectAssist(
     mut env: JNIEnv,
     _class: JClass,
-) -> jbyteArray {
-    let outcome = (|| -> Result<jbyteArray> {
-        let events = with_client(RecoverableStream::poll)?;
-        let encoded = encode_events(events)?;
-        Ok(env.byte_array_from_slice(&encoded)?.into_raw())
-    })();
-    report(&mut env, outcome, ptr::null_mut())
+    options_json: JString,
+    callback: JObject,
+) -> jlong {
+    spawn_rtc_session(
+        &mut env,
+        0,
+        &options_json,
+        &callback,
+        connect_assist_adapter,
+    )
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_strata_remote_NativeClient_sendInput(
+pub extern "system" fn Java_com_strata_remote_StrataNative_nativeRtcConnectManual(
     mut env: JNIEnv,
     _class: JClass,
-    raw: JByteArray,
-) {
-    let outcome = (|| -> Result<()> {
-        let bytes = env.convert_byte_array(raw)?;
-        ensure!(bytes.len() <= 8192, "输入消息过长");
-        let events: Vec<InputEvent> = serde_json::from_slice(&bytes)?;
-        with_client(|client| client.send_input(&events))
-    })();
-    report(&mut env, outcome, ());
+    group_handle: jlong,
+    options_json: JString,
+    callback: JObject,
+) -> jlong {
+    spawn_rtc_session(
+        &mut env,
+        group_handle,
+        &options_json,
+        &callback,
+        strata_rtc_connect_manual,
+    )
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_strata_remote_NativeClient_movePointer(
+pub extern "system" fn Java_com_strata_remote_StrataNative_nativeRtcConnectHeadless(
     mut env: JNIEnv,
     _class: JClass,
-    x: jint,
-    y: jint,
-) {
-    let outcome = (|| -> Result<()> {
-        let (x, y) = (u16::try_from(x)?, u16::try_from(y)?);
-        with_client(|client| client.move_pointer(x, y))
-    })();
-    report(&mut env, outcome, ());
+    group_handle: jlong,
+    options_json: JString,
+    callback: JObject,
+) -> jlong {
+    spawn_rtc_session(
+        &mut env,
+        group_handle,
+        &options_json,
+        &callback,
+        strata_rtc_connect_headless,
+    )
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_strata_remote_NativeClient_resetDecoder(
-    mut env: JNIEnv,
-    _class: JClass,
-) {
-    let outcome = with_client(|client| {
-        client.request_decoder_reset();
-        Ok(())
-    });
-    report(&mut env, outcome, ());
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_strata_remote_NativeClient_close(
+pub extern "system" fn Java_com_strata_remote_StrataNative_nativeRtcDisconnect(
     _env: JNIEnv,
     _class: JClass,
-    await_receipt: jboolean,
-) -> jint {
-    let client = SESSION.with(|session| session.borrow_mut().take());
-    if await_receipt == 0 {
+    rtc_handle: jlong,
+) {
+    if let Some(entry) = lookup_rtc(rtc_handle) {
+        if let Ok(ptr) = entry.ptr.lock() {
+            if !ptr.is_null() {
+                strata_rtc_disconnect(*ptr);
+            }
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_strata_remote_StrataNative_nativeRtcNetworkChanged(
+    _env: JNIEnv,
+    _class: JClass,
+    rtc_handle: jlong,
+) {
+    if let Some(entry) = lookup_rtc(rtc_handle) {
+        if let Ok(ptr) = entry.ptr.lock() {
+            if !ptr.is_null() {
+                strata_rtc_network_changed(*ptr);
+            }
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_strata_remote_StrataNative_nativeRtcSendInput(
+    mut env: JNIEnv,
+    _class: JClass,
+    rtc_handle: jlong,
+    json: JString,
+) -> jboolean {
+    let Some(c_json) = cstr_from_jstring(&mut env, &json) else {
+        return 0;
+    };
+    let Some(entry) = lookup_rtc(rtc_handle) else {
+        return 0;
+    };
+    let Ok(ptr) = entry.ptr.lock() else {
+        return 0;
+    };
+    if ptr.is_null() {
         return 0;
     }
-    match client.and_then(|client| client.close().ok()) {
-        Some(CloseOutcome::Confirmed) => 1,
-        Some(CloseOutcome::AudioRestoreFailed) => 2,
-        _ => 0,
-    }
+    u8::from(strata_rtc_send_input(*ptr, c_json.as_ptr()))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_strata_remote_NativeAssist_command(
-    mut env: JNIEnv,
+pub extern "system" fn Java_com_strata_remote_StrataNative_nativeRtcSendInputBin(
+    env: JNIEnv,
     _class: JClass,
-    raw: JString,
-) -> jstring {
-    let outcome = (|| -> Result<jstring> {
-        let raw: String = env.get_string(&raw)?.into();
-        let command = serde_json::from_str(&raw)?;
-        let reply = ASSISTANCE.with(|state| assist_command(&mut state.borrow_mut(), command))?;
-        Ok(env.new_string(reply.to_string())?.into_raw())
-    })();
-    report(&mut env, outcome, ptr::null_mut())
-}
-
-fn assist_command(state: &mut Option<AssistSocket>, command: AssistCommand) -> Result<Value> {
-    match command {
-        AssistCommand::Open { name, bind } => {
-            ensure!(state.is_none(), "已有一个局域网协助会话");
-            let socket = AssistSocket::bind(bind.parse()?, name.chars().take(60).collect(), true)?;
-            let reply = json!({"pin":socket.pin(),"fingerprint":socket.fingerprint(),"port":socket.address()?.port()});
-            *state = Some(socket);
-            return Ok(reply);
-        }
-        AssistCommand::Stop => {
-            if let Some(mut socket) = state.take() {
-                socket.stop()?;
-            }
-            return Ok(Value::Null);
-        }
-        _ => {}
-    }
-    let socket = state.as_mut().ok_or_else(|| anyhow!("当前没有协助会话"))?;
-    match command {
-        AssistCommand::Approve { session_id } => return Ok(json!(socket.approve(session_id, false)?)),
-        AssistCommand::Deny { session_id } => return Ok(json!(socket.deny(session_id)?)),
-        AssistCommand::Input { enabled } => socket.input(enabled)?,
-        AssistCommand::Format { width, height } => socket.video_size(width, height)?,
-        AssistCommand::Poll => {
-            let events = socket
-                .poll()?
-                .into_iter()
-                .map(|event| match event {
-                    AssistEvent::Request { name, session_id } => {
-                        json!({"type":"request", "name":name, "session_id":session_id})
-                    }
-                    AssistEvent::RequestEnded { session_id } => {
-                        json!({"type":"request_ended", "session_id":session_id})
-                    }
-                    AssistEvent::Started => json!({"type":"started"}),
-                    AssistEvent::Keyframe => json!({"type":"keyframe"}),
-                    AssistEvent::Input(events) => json!({"type":"input","events":events}),
-                    AssistEvent::Ended => json!({"type":"ended"}),
-                })
-                .collect::<Vec<_>>();
-            return Ok(json!(events));
-        }
-        AssistCommand::Open { .. } | AssistCommand::Stop => unreachable!(),
-    }
-    Ok(Value::Null)
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_strata_remote_NativeAssist_frame(
-    mut env: JNIEnv,
-    _class: JClass,
+    rtc_handle: jlong,
     data: JByteArray,
-    id: jint,
-    timestamp: jni::sys::jlong,
-    key: jboolean,
+) -> jboolean {
+    let Ok(bytes) = env.convert_byte_array(data) else {
+        return 0;
+    };
+    let Some(entry) = lookup_rtc(rtc_handle) else {
+        return 0;
+    };
+    let Ok(ptr) = entry.ptr.lock() else {
+        return 0;
+    };
+    if ptr.is_null() {
+        return 0;
+    }
+    u8::from(strata_rtc_send_input_bin(*ptr, bytes.as_ptr(), bytes.len()))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_strata_remote_StrataNative_nativeRtcSendMicPcm(
+    env: JNIEnv,
+    _class: JClass,
+    rtc_handle: jlong,
+    pcm: JShortArray,
+    samples_per_channel: jint,
+) -> jboolean {
+    if samples_per_channel <= 0 {
+        return 0;
+    }
+    let frame_samples = samples_per_channel as usize;
+    let needed = frame_samples.saturating_mul(AUDIO_CHANNELS);
+    let Ok(len) = env.get_array_length(&pcm) else {
+        return 0;
+    };
+    if (len as usize) < needed {
+        return 0;
+    }
+    let mut buf = vec![0 as jshort; needed];
+    if env.get_short_array_region(&pcm, 0, &mut buf).is_err() {
+        return 0;
+    }
+    let Some(entry) = lookup_rtc(rtc_handle) else {
+        return 0;
+    };
+    let Ok(mut enc_guard) = entry.mic_encoder.lock() else {
+        return 0;
+    };
+    if enc_guard.is_none() {
+        let Ok(mut enc) = OpusEncoder::new(AUDIO_SAMPLE_RATE, AUDIO_CHANNELS, Application::Voip) else {
+            return 0;
+        };
+        enc.bitrate_bps = MIC_BITRATE_BPS;
+        *enc_guard = Some((enc, vec![0u8; MAX_PACKET_BYTES]));
+    }
+    let Some((enc, packet)) = enc_guard.as_mut() else {
+        return 0;
+    };
+    let Ok(n) = enc.encode_s16(&buf, frame_samples, packet) else {
+        return 0;
+    };
+    let Ok(ptr) = entry.ptr.lock() else {
+        return 0;
+    };
+    if ptr.is_null() {
+        return 0;
+    }
+    u8::from(strata_rtc_send_mic_opus(*ptr, packet.as_ptr(), n))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_strata_remote_StrataNative_nativeRtcRequestKeyframe(
+    _env: JNIEnv,
+    _class: JClass,
+    rtc_handle: jlong,
+    last_good_frame_id: jlong,
+    force_idr: jboolean,
+) -> jboolean {
+    let Some(entry) = lookup_rtc(rtc_handle) else {
+        return 0;
+    };
+    let Ok(ptr) = entry.ptr.lock() else {
+        return 0;
+    };
+    if ptr.is_null() {
+        return 0;
+    }
+    u8::from(strata_rtc_request_keyframe(
+        *ptr,
+        last_good_frame_id.clamp(0, u32::MAX as jlong) as u32,
+        force_idr != 0,
+    ))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_strata_remote_StrataNative_nativeRtcSendControl(
+    mut env: JNIEnv,
+    _class: JClass,
+    rtc_handle: jlong,
+    json: JString,
+) -> jboolean {
+    let Some(c_json) = cstr_from_jstring(&mut env, &json) else {
+        return 0;
+    };
+    let Some(entry) = lookup_rtc(rtc_handle) else {
+        return 0;
+    };
+    let Ok(ptr) = entry.ptr.lock() else {
+        return 0;
+    };
+    if ptr.is_null() {
+        return 0;
+    }
+    u8::from(strata_rtc_send_control(*ptr, c_json.as_ptr()))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_strata_remote_StrataNative_nativeRtcSendControlStream(
+    mut env: JNIEnv,
+    _class: JClass,
+    rtc_handle: jlong,
+    stream_id: jint,
+    json: JString,
+) -> jboolean {
+    let Some(c_json) = cstr_from_jstring(&mut env, &json) else {
+        return 0;
+    };
+    let Some(entry) = lookup_rtc(rtc_handle) else {
+        return 0;
+    };
+    let Ok(ptr) = entry.ptr.lock() else {
+        return 0;
+    };
+    if ptr.is_null() {
+        return 0;
+    }
+    u8::from(strata_rtc_send_control_stream(
+        *ptr,
+        stream_id.clamp(0, 255) as u8,
+        c_json.as_ptr(),
+    ))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_strata_remote_StrataNative_nativeRtcDestroy(
+    _env: JNIEnv,
+    _class: JClass,
+    rtc_handle: jlong,
 ) {
-    let outcome = (|| -> Result<()> {
-        let frame = env.convert_byte_array(data)?;
-        ASSISTANCE.with(|state| {
-            state
-                .borrow_mut()
-                .as_mut()
-                .ok_or_else(|| anyhow!("当前没有协助会话"))?
-                .video(id as u32, u64::try_from(timestamp)?, key != 0, &frame)
-        })
-    })();
-    report(&mut env, outcome, ());
-}
-
-fn with_client<T>(run: impl FnOnce(&mut RecoverableStream) -> Result<T>) -> Result<T> {
-    SESSION.with(|session| {
-        let mut slot = session.borrow_mut();
-        let client = slot.as_mut().ok_or_else(|| anyhow!("当前没有远控会话"))?;
-        run(client)
-    })
-}
-
-fn report<T>(env: &mut JNIEnv, outcome: Result<T>, fallback: T) -> T {
-    match outcome {
-        Ok(value) => value,
-        Err(error) => {
-            let _ = env.throw_new("java/lang/IllegalStateException", error.to_string());
-            fallback
+    let entry = rtcs()
+        .lock()
+        .ok()
+        .and_then(|mut r| r.remove(&(rtc_handle as u64)));
+    if let Some(entry) = entry {
+        unregister_ctx(entry.ctx_id);
+        let raw = entry.ptr.lock().map(|mut p| {
+            let cur = *p;
+            *p = std::ptr::null_mut();
+            cur
+        });
+        if let Ok(ptr) = raw {
+            strata_rtc_destroy(ptr);
         }
     }
-}
-
-/// Each event starts with a kind byte and little-endian byte count.
-/// Kind 0 is JSON, kind 1 is an H.264 access unit, and kind 2 is 48 kHz stereo PCM.
-fn encode_events(events: Vec<StreamEvent>) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    for event in events {
-        let control = match event {
-            StreamEvent::Frame(frame) => {
-                bytes.push(1);
-                bytes.extend_from_slice(&u32::try_from(9 + frame.data.len())?.to_le_bytes());
-                bytes.extend_from_slice(&frame.timestamp_us.to_le_bytes());
-                bytes.push(u8::from(frame.keyframe));
-                bytes.extend(frame.data);
-                continue;
-            }
-            StreamEvent::Clipboard(_) => continue,
-            StreamEvent::Audio(packet) => {
-                bytes.push(2);
-                bytes.extend_from_slice(&u32::try_from(packet.data.len())?.to_le_bytes());
-                bytes.extend(packet.data);
-                continue;
-            }
-            StreamEvent::CaptureWindows(response) => json!({"type":"windows", "windows":response.windows}),
-            StreamEvent::PrivacyState(mode) => json!({"type":"privacy", "mode":mode}),
-            StreamEvent::Started(start) => {
-                json!({"type":"started", "width":start.width, "height":start.height, "fps":start.fps,
-                    "format_frame":start.first_video_frame_id, "audio":start.audio_codec == "pcm",
-                    "capture_hwnd":start.capture_hwnd})
-            }
-            StreamEvent::InputPermission(allowed) => json!({"type":"input", "enabled":allowed}),
-            StreamEvent::Notice(message) => json!({"type":"notice", "message":message}),
-            StreamEvent::Rtt(rtt) => json!({"type":"rtt", "milliseconds":rtt.as_millis()}),
-            StreamEvent::HostClosed => json!({"type":"closed", "message":"电脑已结束远控"}),
-            StreamEvent::SharingStopped => json!({"type":"closed", "message":"机主已停止屏幕共享"}),
-            StreamEvent::Recovering(message) => json!({"type":"recovering", "message":message}),
-            StreamEvent::LinkLost => json!({"type":"error", "message":"与电脑失联，请重新连接"}),
-            StreamEvent::FirstFrameTimeout => json!({"type":"error", "message":"未收到远程画面"}),
-        };
-        let payload = serde_json::to_vec(&control)?;
-        bytes.push(0);
-        bytes.extend_from_slice(&u32::try_from(payload.len())?.to_le_bytes());
-        bytes.extend(payload);
-    }
-    Ok(bytes)
 }
