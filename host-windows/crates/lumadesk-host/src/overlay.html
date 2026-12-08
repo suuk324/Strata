@@ -208,7 +208,7 @@
 <body>
 <div class="stage" id="stage">
   <div class="pill-bar" id="pillBar">
-    <div class="peer-chip" onmousedown="if(event.button===0)ipc('overlay_drag')" style="cursor:grab;">
+    <div class="peer-chip" onmousedown="if(event.button===0)overlayIpcSend('overlay_drag')" style="cursor:grab;">
       <span class="status-dot" id="dot"></span>
       <span id="peerTitle">远程桌面</span>
     </div>
@@ -395,10 +395,10 @@ let openDrawerTab = null;
 let currentRemotePath = '';
 let currentTermId = null;
 
-function ipc(msg) {
+function overlayIpcSend(msg) {
   try { window.ipc && window.ipc.postMessage(msg); } catch (_) {}
 }
-function touchBar() { ipc('overlay_touch'); }
+function touchBar() { overlayIpcSend('overlay_touch'); }
 document.addEventListener('mousemove', touchBar, { passive: true });
 document.addEventListener('mousedown', touchBar, { passive: true });
 document.getElementById('stage').addEventListener('mousedown', (ev) => {
@@ -407,7 +407,7 @@ document.getElementById('stage').addEventListener('mousedown', (ev) => {
 
 function updateExpandState() {
   const expanded = Boolean(openPop || openDrawerTab || (liveState && (liveState.connecting || liveState.headless || liveState.phase === 'failed')));
-  ipc(expanded ? 'overlay_expand:full' : 'overlay_expand:bar');
+  overlayIpcSend(expanded ? 'overlay_expand:full' : 'overlay_expand:bar');
 }
 
 function togglePop(id) {
@@ -488,7 +488,7 @@ function toggleLocalMute() { if (liveState) apiPost('/api/player/local-mute', { 
 function toggleRelativeMouse() { if (liveState) apiPost('/api/player/relative-mouse', { enabled: !liveState.relative_mouse }); }
 function toggleHud() { touchBar(); if (liveState) apiPost('/api/player/hud', { enabled: !liveState.hud_enabled }); }
 function toggleFullscreen() { touchBar(); apiPost('/api/player/fullscreen', {}); }
-function hideBar() { closePops(); closeDrawer(); ipc('overlay_hide'); }
+function hideBar() { closePops(); closeDrawer(); overlayIpcSend('overlay_hide'); }
 function disconnectSession() { apiPost('/api/player/disconnect', {}); }
 
 function refreshFiles() {

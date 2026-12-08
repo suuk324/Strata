@@ -3,7 +3,7 @@
   "identifier": "com.strata.source",
   "subtitle": "零月费、5G P2P 直连、4K 120Hz 原画远程桌面与游戏串流 (iPad + iPhone)",
   "description": "Strata Remote（Strata 远程）官方 SideStore / AltStore 订阅源 — 纯 Rust v5 引擎、校园网↔5G 72ms 穿透直连、4K 120Hz 原画 HDR10/4:4:4 与全场景交互。",
-  "iconURL": "https://raw.githubusercontent.com/suuk324/Strata/main/icon.png",
+  "iconURL": "https://raw.githubusercontent.com/suuk324/StrataRemote/main/icon.png",
   "apps": [
     {
       "name": "Strata 远程",
@@ -11,7 +11,7 @@
       "developerName": "Strata Remote",
       "subtitle": "4K 120Hz 原画低延迟远程桌面与游戏串流",
       "localizedDescription": "Strata Remote（Strata 远程）— 纯 Rust v5 全模传输内核、1.5-RTT 极速握手机制、6 路并发 P2P（含 5G 抽屉+生日悖论打洞）、原生输入法直输、虚拟游戏按键、真 10-bit HDR10 / 4:4:4 与动态 RS-FEC。",
-      "iconURL": "https://raw.githubusercontent.com/suuk324/Strata/main/icon.png",
+      "iconURL": "https://raw.githubusercontent.com/suuk324/StrataRemote/main/icon.png",
       "tintColor": "#007AFF",
       "versions": [
         {
