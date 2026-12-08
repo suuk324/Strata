@@ -22,11 +22,31 @@ object StrataProtocolConstants {
     const val STREAM_INTERACTIVE = 1
     const val STREAM_BULK = 2
 
-    const val DEFAULT_WORKER_URL = "https://signal.strata.example"
+    const val DEFAULT_WORKER_URL = ""
+    const val DEFAULT_EMQX_URL = "wss://broker-cn.emqx.io:8084/mqtt"
+
+    private val legacyFakeWorkerHosts = setOf(
+        "signal.strata.example",
+        "signal.strata-remote.workers.dev",
+        "signal.lumadesk.workers.dev",
+    )
+
+    fun sanitizeWorkerUrl(raw: String?): String {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return ""
+        val withoutScheme = trimmed.substringAfter("://", trimmed)
+        val authority = withoutScheme.substringBefore('/').substringBefore('?').substringBefore('#').trim()
+        val host = if (authority.startsWith("[")) {
+            authority.substringAfter('[').substringBefore(']')
+        } else {
+            authority.substringBefore(':')
+        }.lowercase()
+        return if (host in legacyFakeWorkerHosts) "" else trimmed
+    }
 }
 
 enum class DeviceSource(val wire: String) {
-    GROUP_AND_LAN("group+lan"),
+    GROUP_AND_LAN("both"),
     GROUP("group"),
     LAN("lan");
 
@@ -35,7 +55,7 @@ enum class DeviceSource(val wire: String) {
 
     companion object {
         fun fromWire(value: String): DeviceSource = when (value.lowercase()) {
-            "group+lan" -> GROUP_AND_LAN
+            "both", "group+lan" -> GROUP_AND_LAN
             "group" -> GROUP
             else -> LAN
         }
@@ -136,8 +156,8 @@ enum class ConnectionPhase {
             "connecting_lan" -> CONNECTING_LAN
             "connecting_p2p" -> CONNECTING_P2P
             "punching_5g" -> PUNCHING_5G
-            "relay", "connecting_relay" -> RELAY
-            "connected" -> CONNECTED
+            "relay", "connecting_relay", "turn_relay" -> RELAY
+            "connected", "connected_lan", "connected_p2p", "connected_relay", "upgrading_direct" -> CONNECTED
             "reconnecting" -> RECONNECTING
             "error", "failed" -> ERROR
             "closed", "disconnected" -> CLOSED
@@ -262,6 +282,135 @@ data class V5DiagReport(
     companion object {
         fun parse(rawJson: String): V5DiagReport? {
             val obj = runCatching { JSONObject(rawJson) }.getOrNull() ?: return null
+
+            // Prefer Rust FFI `build_diag_json` schema (`summary_zh`, `nat_mapping`, `ipv6_ready`, `stun`, ...)
+            if (obj.has("summary_zh") || obj.has("nat_mapping") || obj.has("stun")) {
+                val summary = obj.optString("summary_zh", obj.optString("summary", "网络诊断完成"))
+                val natMappingRaw = obj.optString("nat_mapping", "")
+                val stride = if (obj.has("port_stride") && !obj.isNull("port_stride")) {
+                    obj.optInt("port_stride")
+                } else {
+                    null
+                }
+                val natLabel = when (natMappingRaw.lowercase()) {
+                    "cone" -> "圆锥型 NAT（直连友好）"
+                    "symmetric" -> if (stride != null) "对称型 NAT4（步长 $stride）" else "对称型 NAT4"
+                    else -> obj.optString("nat_label", obj.optString("nat_type", "未知"))
+                }
+                val ipv6Ready = obj.optBoolean("ipv6_ready", obj.optBoolean("ipv6_available", false))
+                val usbDetected = obj.optBoolean("usb_detected", false)
+                val lanIpv4 = obj.optStringList("lan_ipv4")
+                val ipv6Globals = obj.optStringList("ipv6_globals")
+                val clatDetected = obj.optBoolean("clat_detected", false)
+                val proxyDetected = obj.optBoolean("proxy_detected", false)
+                val rcvBuf = obj.optLong("udp_rcvbuf_bytes", 0L)
+                val sndBuf = obj.optLong("udp_sndbuf_bytes", 0L)
+
+                val items = mutableListOf<DiagCheckItem>()
+                obj.optJSONArray("stun")?.let { arr ->
+                    var okCount = 0
+                    var firstMapped = ""
+                    for (i in 0 until arr.length()) {
+                        val s = arr.optJSONObject(i) ?: continue
+                        if (s.optBoolean("ok", false)) {
+                            okCount++
+                            if (firstMapped.isEmpty()) firstMapped = s.optString("mapped", "")
+                        }
+                    }
+                    items.add(
+                        DiagCheckItem(
+                            name = "STUN 穿透探测",
+                            ok = okCount > 0,
+                            summary = if (okCount > 0) "命中 $okCount/${arr.length()} 节点 ($firstMapped)" else "全部 STUN 超时",
+                            advice = if (okCount > 0) "" else "请检查当前网络是否阻断 UDP 出站",
+                        ),
+                    )
+                }
+                items.add(
+                    DiagCheckItem(
+                        name = "IPv6 全球单播通道",
+                        ok = ipv6Ready,
+                        summary = if (ipv6Ready) {
+                            "已就绪 (${ipv6Globals.firstOrNull().orEmpty()})"
+                        } else {
+                            "暂未检测到全球单播 IPv6"
+                        },
+                        advice = if (ipv6Ready) "" else "建议在路由器和蜂窝设置开启 IPv6 以绕过 NAT4",
+                    ),
+                )
+                if (usbDetected || lanIpv4.isNotEmpty()) {
+                    items.add(
+                        DiagCheckItem(
+                            name = if (usbDetected) "USB / 局域网直连" else "局域网网卡",
+                            ok = true,
+                            summary = if (usbDetected) "已检测到 USB RNDIS 共享网络" else "局域网 IP：${lanIpv4.joinToString(", ")}",
+                            advice = "",
+                        ),
+                    )
+                }
+                if (clatDetected || proxyDetected || rcvBuf > 0L) {
+                    val bufLabel = if (rcvBuf > 0L) "R=${rcvBuf / 1024}KiB / S=${sndBuf / 1024}KiB" else ""
+                    val warnNote = listOfNotNull(
+                        if (clatDetected) "已适配 5G CLAT" else null,
+                        if (proxyDetected) "检测到 VPN/TUN 代理" else null,
+                        bufLabel.ifEmpty { null },
+                    ).joinToString(" · ")
+                    items.add(
+                        DiagCheckItem(
+                            name = "传输栈与 Socket 缓冲",
+                            ok = !proxyDetected,
+                            summary = warnNote.ifEmpty { "正常" },
+                            advice = if (proxyDetected) "若遇到无法直连，建议在代理软件分流规则放行 UDP 47990" else "",
+                        ),
+                    )
+                }
+                fun appendTurnDiag(key: String, title: String) {
+                    val t = obj.optJSONObject(key) ?: return
+                    val host = t.optString("host", "")
+                    val protos = t.optJSONArray("protocols")
+                    var okProto = ""
+                    if (protos != null) {
+                        for (i in 0 until protos.length()) {
+                            val pr = protos.optJSONObject(i) ?: continue
+                            if (pr.optBoolean("ok", false)) {
+                                val rtt = pr.optDouble("rtt_ms", 0.0).toInt()
+                                okProto = "${pr.optString("protocol").uppercase()} ${rtt}ms"
+                                break
+                            }
+                        }
+                    }
+                    items.add(
+                        DiagCheckItem(
+                            name = "$title ($host)",
+                            ok = okProto.isNotEmpty(),
+                            summary = if (okProto.isNotEmpty()) "可用 ($okProto)" else "中继不可达",
+                            advice = if (okProto.isNotEmpty()) "" else "请核对 TURN 地址、端口与用户名密码",
+                        ),
+                    )
+                }
+                appendTurnDiag("custom_turn", "自定义 TURN")
+                appendTurnDiag("cloudflare_turn", "Cloudflare TURN")
+
+                val recs = obj.optStringList("recommendations_zh")
+                val estRate = when {
+                    ipv6Ready || natMappingRaw.equals("cone", ignoreCase = true) -> "95%+"
+                    natMappingRaw.equals("symmetric", ignoreCase = true) -> "85% (对撞/中继)"
+                    else -> "80%"
+                }
+                val errStr = obj.optString("error", "")
+                val finalAdvice = listOfNotNull(errStr.ifEmpty { null }, recs.joinToString("\n").ifEmpty { null })
+                    .joinToString("\n")
+                return V5DiagReport(
+                    summary = summary,
+                    natLabel = natLabel,
+                    ipv6Available = ipv6Ready,
+                    lanDiscoveryOk = lanIpv4.isNotEmpty() || usbDetected,
+                    p2pEstimatedRate = estRate,
+                    advice = finalAdvice,
+                    checks = items,
+                )
+            }
+
             val checksArr = obj.optJSONArray("checks")
             val items = mutableListOf<DiagCheckItem>()
             if (checksArr != null) {
@@ -304,19 +453,23 @@ data class HostCapabilities(
     val gameIme: Boolean = false,
 ) {
     companion object {
-        fun parse(obj: JSONObject): HostCapabilities = HostCapabilities(
-            vdd = obj.optBoolean("vdd", false),
-            hdr = obj.optBoolean("hdr", false),
-            yuv444 = obj.optBoolean("yuv444", false),
-            hevc = obj.optBoolean("hevc", true),
-            av1 = obj.optBoolean("av1", false),
-            privacy = obj.optBoolean("privacy", false),
-            windowCapture = obj.optBoolean("window_capture", false),
-            fileTransfer = obj.optBoolean("file_transfer", true),
-            terminal = obj.optBoolean("terminal", true),
-            micUplink = obj.optBoolean("mic_uplink", true),
-            gameIme = obj.optBoolean("game_ime", false),
-        )
+        fun parse(obj: JSONObject): HostCapabilities {
+            val codecs = obj.optStringList("codecs").map { it.lowercase() }
+            val hasCodecs = codecs.isNotEmpty()
+            return HostCapabilities(
+                vdd = obj.optBoolean("vdd", false),
+                hdr = obj.optBoolean("supports_hdr10", obj.optBoolean("hdr", false)),
+                yuv444 = obj.optBoolean("supports_yuv444", obj.optBoolean("yuv444", false)),
+                hevc = if (hasCodecs) "hevc" in codecs else obj.optBoolean("hevc", true),
+                av1 = if (hasCodecs) "av1" in codecs else obj.optBoolean("av1", false),
+                privacy = obj.optBoolean("privacy", false),
+                windowCapture = obj.optBoolean("supports_window_capture", obj.optBoolean("window_capture", false)),
+                fileTransfer = obj.optBoolean("file_transfer", true),
+                terminal = obj.optBoolean("terminal", true),
+                micUplink = obj.optBoolean("virtual_mic_ready", obj.optBoolean("mic_uplink", true)),
+                gameIme = obj.optBoolean("game_ime", false),
+            )
+        }
     }
 }
 
@@ -356,12 +509,39 @@ data class CustomTurnConfig(
     val username: String = "",
     val credential: String = "",
 ) {
-    fun toTurnJson(): String? {
-        if (!enabled || urls.isEmpty()) return null
+    fun toTurnNodeJson(): JSONObject? {
+        if (!enabled || urls.isEmpty() || username.isBlank() || credential.isBlank()) return null
+        val firstRaw = urls.first().trim()
+        val noScheme = firstRaw.removePrefix("turns:").removePrefix("turn:").trim()
+        val hostPort = noScheme.substringBefore('?').trim()
+        val host: String
+        val port: Int?
+        if (hostPort.startsWith("[")) {
+            host = hostPort.substringAfter('[').substringBefore(']')
+            port = hostPort.substringAfter("]:", "").toIntOrNull()
+        } else if (hostPort.contains(':')) {
+            host = hostPort.substringBefore(':')
+            port = hostPort.substringAfter(':').toIntOrNull()
+        } else {
+            host = hostPort
+            port = null
+        }
+        if (host.isEmpty()) return null
+        val isTls = firstRaw.startsWith("turns:", ignoreCase = true) || port == 443 || port == 5349
         return JSONObject().apply {
-            put("urls", JSONArray(urls))
-            put("username", username)
+            put("host", host)
+            put("username", username.trim())
             put("credential", credential)
+            put("udp_port", if (isTls) 3478 else (port ?: 3478))
+            put("tcp_port", if (isTls) 3478 else (port ?: 3478))
+            put("tls_port", if (isTls) (port ?: 443) else 443)
+        }
+    }
+
+    fun toTurnJson(): String? {
+        val node = toTurnNodeJson() ?: return null
+        return JSONObject().apply {
+            put("custom", node)
         }.toString()
     }
 }

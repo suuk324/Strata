@@ -12,6 +12,46 @@ use crate::turn::TurnIceCredentials;
 
 pub const DEFAULT_EMQX_WSS_URL: &str = "wss://broker-cn.emqx.io:8084/mqtt";
 
+/// Legacy placeholder worker domains shipped in earlier releases that must be treated as empty
+/// so clients fall back to the free built-in EMQX E2EE signaling channel.
+pub const LEGACY_FAKE_WORKER_HOSTS: &[&str] = &[
+    "signal.strata-remote.workers.dev",
+    "signal.strata.example",
+    "signal.lumadesk.workers.dev",
+];
+
+/// Trims a configured signaling worker URL and normalizes historical fake placeholder domains to `""`.
+pub fn sanitize_worker_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let without_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let host = if authority.starts_with('[') {
+        authority
+            .split_once(']')
+            .map(|(h, _)| h.trim_start_matches('['))
+            .unwrap_or(authority)
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    };
+    if LEGACY_FAKE_WORKER_HOSTS
+        .iter()
+        .any(|legacy| host.eq_ignore_ascii_case(legacy))
+    {
+        return String::new();
+    }
+    trimmed.to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignalEndpointBeacon {
     pub device_code: String,
@@ -330,6 +370,20 @@ mod mqtt_framing_tests {
                 },
                 MqttPacket::PingResp,
             ]
+        );
+    }
+
+    #[test]
+    fn sanitize_worker_url_strips_legacy_fake_domains() {
+        use super::sanitize_worker_url;
+        assert_eq!(sanitize_worker_url(""), "");
+        assert_eq!(sanitize_worker_url("   "), "");
+        assert_eq!(sanitize_worker_url("https://signal.strata-remote.workers.dev"), "");
+        assert_eq!(sanitize_worker_url("https://SIGNAL.STRATA.EXAMPLE/ws"), "");
+        assert_eq!(sanitize_worker_url("wss://signal.lumadesk.workers.dev:443/"), "");
+        assert_eq!(
+            sanitize_worker_url("  https://my-custom.workers.dev/  "),
+            "https://my-custom.workers.dev/"
         );
     }
 }

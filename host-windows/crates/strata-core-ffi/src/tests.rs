@@ -729,3 +729,251 @@ fn assist_mode_emits_5g_state_and_exchanges_signal_over_worker_ws() {
 
     strata_rtc_destroy(rtc);
 }
+
+#[test]
+fn ffi_legacy_fake_worker_domains_sanitize_and_assist_defaults_to_cn_emqx() {
+    use crate::session_runner::select_assist_signaling;
+    use strata_core::v5::assist::AssistSignaling;
+
+    let mut opts = ConnectOptions::default();
+    assert!(matches!(
+        select_assist_signaling(&opts),
+        AssistSignaling::Emqx(url) if url == "wss://broker-cn.emqx.io:8084/mqtt"
+    ));
+
+    opts.worker_url = "https://signal.strata-remote.workers.dev".into();
+    opts.assist_worker_url = "https://signal.strata.example/".into();
+    assert!(matches!(
+        select_assist_signaling(&opts),
+        AssistSignaling::Emqx(url) if url == "wss://broker-cn.emqx.io:8084/mqtt"
+    ));
+
+    opts.assist_worker_url = "".into();
+    opts.worker_url = "https://signal.lumadesk.workers.dev".into();
+    assert!(matches!(
+        select_assist_signaling(&opts),
+        AssistSignaling::Emqx(url) if url == "wss://broker-cn.emqx.io:8084/mqtt"
+    ));
+
+    opts.assist_mqtt_url = "wss://custom-emqx.example.org:8084/mqtt".into();
+    assert!(matches!(
+        select_assist_signaling(&opts),
+        AssistSignaling::Emqx(url) if url == "wss://custom-emqx.example.org:8084/mqtt"
+    ));
+
+    opts.assist_worker_url = "https://custom-worker.workers.dev".into();
+    assert!(matches!(
+        select_assist_signaling(&opts),
+        AssistSignaling::Worker(url) if url == "https://custom-worker.workers.dev"
+    ));
+
+    let secret = GroupSecret::generate();
+    let cap = CapturedEvents::default();
+    let (cbs, ctx) = cap.callbacks();
+    let cfg = CString::new(
+        json!({
+            "group_code": secret.code().as_str(),
+            "worker": "https://signal.strata-remote.workers.dev",
+            "mqtt": "wss://broker-cn.emqx.io:8084/mqtt",
+            "local_device_id": "ffi-test-controller",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let grp = strata_group_start(cfg.as_ptr(), cbs, ctx);
+    assert!(!grp.is_null());
+    let snap = build_group_context(grp, &ConnectOptions::default());
+    assert!(snap.worker_url.is_empty(), "legacy fake worker leaked into group handle: {}", snap.worker_url);
+    assert!(snap.hub_cmd_tx.is_some());
+    assert!(snap.hub_signal_tx.is_some());
+    strata_group_destroy(grp);
+}
+
+#[test]
+fn ffi_group_wan_reuses_existing_hub_signaling_channel_without_second_socket() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let secret = GroupSecret::generate();
+    let host_id = HostIdentity::generate();
+    let host_device_id = "host-reuse-1";
+    let ctrl_device_id = "ctrl-reuse-1";
+
+    let host_card = GroupCardPayload {
+        name: "StudioPC".into(),
+        os: "Windows".into(),
+        gpu: "RTX 4090".into(),
+        resolution: "1920x1080".into(),
+        fingerprint: host_id.fingerprint(),
+        device_code: Some("123456789".into()),
+        identity_pub_b64: Some(base64::engine::general_purpose::STANDARD.encode(host_id.public_bytes())),
+        mac: None,
+        allow_direct: true,
+    };
+    let card_cipher = secret
+        .seal(&EnvelopeContext::Card { device: host_device_id }, &host_card)
+        .unwrap();
+
+    let ws_accepts = Arc::new(AtomicUsize::new(0));
+    let ws_accepts_srv = ws_accepts.clone();
+    let secret_srv = GroupSecret::from_code(&secret.code()).unwrap();
+    let host_id_srv = host_id.clone();
+
+    let (ws_url, server_task) = rt.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}");
+        let srv = tokio::spawn(async move {
+            let accept_count = &ws_accepts_srv;
+            let (stream, _) = listener.accept().await.unwrap();
+            accept_count.fetch_add(1, Ordering::SeqCst);
+            let mut ws = accept_async(stream).await.unwrap();
+            let cards_msg = json!({
+                "type": "cards",
+                "cards": [{
+                    "device_id": host_device_id,
+                    "ciphertext": card_cipher,
+                    "updated_at": 1000,
+                    "online": true,
+                }]
+            });
+            ws.send(Message::Text(cards_msg.to_string())).await.unwrap();
+
+            // Fail if a duplicate second WebSocket connection arrives!
+            loop {
+                tokio::select! {
+                    biased;
+                    extra = listener.accept() => {
+                        if extra.is_ok() {
+                            accept_count.fetch_add(1, Ordering::SeqCst);
+                        }
+                        break;
+                    }
+                    msg = ws.next() => {
+                        let Some(Ok(Message::Text(txt))) = msg else { break; };
+                        let cmd: Value = serde_json::from_str(&txt).unwrap();
+                        if cmd["type"] == "rtc_signal" {
+                            let target = cmd["target_device_id"].as_str().unwrap();
+                            let session_label = cmd["session_id"].as_str().unwrap();
+                            let ciphertext = cmd["ciphertext"].as_str().unwrap();
+                            if target == host_device_id {
+                                let V5Signal::SessionOffer(offer) = secret_srv
+                                    .open(
+                                        &EnvelopeContext::Signal {
+                                            sender: ctrl_device_id,
+                                            recipient: host_device_id,
+                                            session: session_label,
+                                        },
+                                        ciphertext,
+                                    )
+                                    .unwrap()
+                                else {
+                                    panic!("expected SessionOffer");
+                                };
+                                let rejected = reject_offer(
+                                    &offer,
+                                    &host_id_srv,
+                                    "mock-group-reused-single-hub",
+                                    NatProfile {
+                                        mapping: Mapping::Cone,
+                                        port_stride: None,
+                                    },
+                                    offer.initial_stream_profile.clone(),
+                                )
+                                .unwrap();
+                                let reply_cipher = secret_srv
+                                    .seal(
+                                        &EnvelopeContext::Signal {
+                                            sender: host_device_id,
+                                            recipient: ctrl_device_id,
+                                            session: session_label,
+                                        },
+                                        &V5Signal::SessionAnswer(rejected),
+                                    )
+                                    .unwrap();
+                                let relay_event = json!({
+                                    "type": "rtc_signal",
+                                    "device_id": host_device_id,
+                                    "target_device_id": ctrl_device_id,
+                                    "session_id": session_label,
+                                    "ciphertext": reply_cipher,
+                                });
+                                ws.send(Message::Text(relay_event.to_string())).await.unwrap();
+                                tokio::time::sleep(Duration::from_millis(200)).await;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        (url, srv)
+    });
+
+    let cap = CapturedEvents::default();
+    let (cbs, ctx) = cap.callbacks();
+    let ctrl_seed = base64::engine::general_purpose::STANDARD.encode(HostIdentity::generate().seed_bytes());
+    let cfg = CString::new(
+        json!({
+            "group_code": secret.code().as_str(),
+            "worker": ws_url,
+            "local_device_id": ctrl_device_id,
+            "ed25519_seed_b64": ctrl_seed,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let grp = strata_group_start(cfg.as_ptr(), cbs, ctx);
+    assert!(!grp.is_null());
+
+    for _ in 0..40 {
+        if cap
+            .json_events(EVENT_DEVICES)
+            .iter()
+            .any(|v| v.as_array().is_some_and(|a| a.iter().any(|d| d["device_id"] == host_device_id)))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let connect_opts = CString::new(
+        json!({
+            "mode": "group_wan",
+            "peer_id": host_device_id,
+            "group_code": secret.code().as_str(),
+            "local_device_id": ctrl_device_id,
+            "mqtt_url": "wss://broker-cn.emqx.io:8084/mqtt",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let rtc = strata_rtc_connect_v5(grp, connect_opts.as_ptr(), cbs, ctx);
+    assert!(!rtc.is_null());
+
+    rt.block_on(server_task).unwrap();
+    for _ in 0..40 {
+        if cap
+            .json_events(EVENT_STATE)
+            .iter()
+            .any(|s| s["state"] == "disconnected")
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    assert_eq!(ws_accepts.load(Ordering::SeqCst), 1, "must reuse single GroupHub WebSocket");
+    let states = cap.json_events(EVENT_STATE);
+    assert!(states
+        .iter()
+        .any(|s| s["state"] == "disconnected"
+            && s["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("mock-group-reused-single-hub"))),
+        "unexpected group_wan states: {states:?}"
+    );
+
+    strata_rtc_destroy(rtc);
+    strata_group_destroy(grp);
+}

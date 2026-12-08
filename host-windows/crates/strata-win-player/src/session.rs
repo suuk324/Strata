@@ -20,6 +20,7 @@ use lumadesk_proto::media::{
     CursorPosPacket, InputEvent, VIDEO_FLAG_FULL_RANGE, VIDEO_FLAG_HDR10, VIDEO_FLAG_KEYFRAME,
     VIDEO_FLAG_YUV444,
 };
+use lumadesk_proto::signaling::{sanitize_worker_url, DEFAULT_EMQX_WSS_URL};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -1195,9 +1196,12 @@ fn handle_host_json_message(
         "terminal_data" => {
             let tid = msg
                 .get("term_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("default")
-                .to_string();
+                .and_then(|v| {
+                    v.as_str()
+                        .map(str::to_string)
+                        .or_else(|| v.as_u64().map(|n| n.to_string()))
+                })
+                .unwrap_or_else(|| "default".to_string());
             if let Some(b64) = msg.get("data_b64").and_then(|v| v.as_str()) {
                 if let Ok(bytes) = B64.decode(b64) {
                     let text = String::from_utf8_lossy(&bytes).into_owned();
@@ -1461,13 +1465,7 @@ async fn establish_v5_session(target: &ConnectTarget) -> Result<EstablishedContr
             if *headless {
                 p.mode = StreamMode::Headless;
             }
-            let signaling = if signaling_mode == "cloudflare_custom"
-                && !custom_signaling_url.trim().is_empty()
-            {
-                AssistSignaling::Worker(custom_signaling_url.trim().to_string())
-            } else {
-                AssistSignaling::Worker(worker_url.clone())
-            };
+            let signaling = select_assist_signaling(signaling_mode, custom_signaling_url, worker_url);
             let turn_race = build_turn_race(turn.as_ref());
             let cfg = AssistConnectConfig {
                 device_code: device_code.clone(),
@@ -1635,7 +1633,8 @@ async fn establish_v5_session(target: &ConnectTarget) -> Result<EstablishedContr
             }
 
             // Mode 3/4 WAN Device Group via GroupHubClient + NAT hole punching + 900ms TURN race
-            let hub = GroupHubClient::new(worker_url, &secret.room_id(), local_device_id, HubRole::Client)?;
+            let sanitized_worker = sanitize_worker_url(worker_url);
+            let hub = GroupHubClient::new(&sanitized_worker, &secret.room_id(), local_device_id, HubRole::Client)?;
             let (cmd_tx, cmd_rx) = mpsc::channel(64);
             let (ev_tx, mut ev_rx) = mpsc::channel(64);
             let task = tokio::spawn(async move {
@@ -1806,6 +1805,55 @@ fn build_turn_race(cfg: Option<&TurnConfig>) -> TurnTransportRace {
     }
 }
 
+fn select_assist_signaling(
+    signaling_mode: &str,
+    custom_signaling_url: &str,
+    worker_url: &str,
+) -> AssistSignaling {
+    let custom = sanitize_worker_url(custom_signaling_url);
+    let fallback = sanitize_worker_url(worker_url);
+    if signaling_mode == "cloudflare_custom" && !custom.is_empty() {
+        AssistSignaling::Worker(custom)
+    } else if signaling_mode == "cloudflare_custom" && !fallback.is_empty() {
+        AssistSignaling::Worker(fallback)
+    } else {
+        AssistSignaling::Emqx(DEFAULT_EMQX_WSS_URL.to_string())
+    }
+}
+
 fn route_label(route: &ActiveRoute) -> String {
     format!("{:?}", route.current_route())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn win_player_assist_defaults_to_emqx_and_strips_legacy_fake_domain() {
+        assert!(matches!(
+            select_assist_signaling(
+                "emqx_cn_e2ee",
+                "",
+                "https://signal.lumadesk.workers.dev"
+            ),
+            AssistSignaling::Emqx(url) if url == "wss://broker-cn.emqx.io:8084/mqtt"
+        ));
+        assert!(matches!(
+            select_assist_signaling(
+                "cloudflare_custom",
+                "https://signal.lumadesk.workers.dev",
+                "https://signal.strata-remote.workers.dev"
+            ),
+            AssistSignaling::Emqx(url) if url == "wss://broker-cn.emqx.io:8084/mqtt"
+        ));
+        assert!(matches!(
+            select_assist_signaling(
+                "cloudflare_custom",
+                "https://my-cf.workers.dev",
+                ""
+            ),
+            AssistSignaling::Worker(url) if url == "https://my-cf.workers.dev"
+        ));
+    }
 }

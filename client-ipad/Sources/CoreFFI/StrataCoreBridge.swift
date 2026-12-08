@@ -19,14 +19,22 @@ struct StrataGroupConfiguration: Codable, Equatable {
         q[kSecReturnData as String] = true
         var result: CFTypeRef?
         guard SecItemCopyMatching(q as CFDictionary, &result) == errSecSuccess,
-              let data = result as? Data else {
+              let data = result as? Data,
+              let cfg = try? JSONDecoder().decode(StrataGroupConfiguration.self, from: data) else {
             return nil
         }
-        return try? JSONDecoder().decode(StrataGroupConfiguration.self, from: data)
+        let cleanedWorker = StrataGroupQrParser.sanitizeWorkerUrl(cfg.worker)
+        return cleanedWorker == cfg.worker
+            ? cfg
+            : StrataGroupConfiguration(code: cfg.code, worker: cleanedWorker)
     }
 
     func store() -> Bool {
-        guard let data = try? JSONEncoder().encode(self) else { return false }
+        let sanitized = StrataGroupConfiguration(
+            code: code.trimmingCharacters(in: .whitespacesAndNewlines),
+            worker: StrataGroupQrParser.sanitizeWorkerUrl(worker)
+        )
+        guard let data = try? JSONEncoder().encode(sanitized) else { return false }
         var q = Self.query
         SecItemDelete(q as CFDictionary)
         q[kSecValueData as String] = data
@@ -218,7 +226,7 @@ final class StrataCoreBridge {
         let hostName = deviceName ?? UIDevice.current.name
         let cfgDict: [String: Any] = [
             "group_code": configuration?.code ?? "",
-            "worker": configuration?.worker ?? "",
+            "worker": StrataGroupQrParser.sanitizeWorkerUrl(configuration?.worker),
             "device_id": id,
             "name": hostName,
             "os": "iOS",
@@ -269,6 +277,14 @@ final class StrataCoreBridge {
         return trimmed.withCString { cStr in
             strata_group_validate_code(cStr) ? trimmed : nil
         }
+    }
+
+    static func extractGroupPayload(_ raw: String) -> (code: String, worker: String?)? {
+        guard let parsed = StrataGroupQrParser.extractGroupPayload(raw),
+              let validCode = validatedCode(parsed.code) else {
+            return nil
+        }
+        return (validCode, parsed.worker)
     }
 
     @discardableResult

@@ -149,6 +149,8 @@ class StrataSessionManager(context: Context) {
     private var lastClipEchoText: String? = null
     private var micGenCounter = AtomicInteger(1)
     private var currentTermId = 1
+    @Volatile
+    private var pendingAutoMuteOnConnect = false
 
     private var legacyWorkerThread: Thread? = null
     private val legacyStopFlag = AtomicBoolean(false)
@@ -325,9 +327,10 @@ class StrataSessionManager(context: Context) {
             StrataNative.nativeGroupDestroy(old)
         }
         val s = _settings.value
+        val cleanWorker = StrataProtocolConstants.sanitizeWorkerUrl(s.workerUrl)
         val cfg = JSONObject().apply {
             put("group_code", s.groupCode)
-            put("worker", s.workerUrl.ifBlank { StrataProtocolConstants.DEFAULT_WORKER_URL })
+            put("worker", cleanWorker)
             put("mqtt", s.mqttUrl)
             put("device_id", s.localDeviceId)
             put("name", android.os.Build.MODEL ?: "Android")
@@ -364,7 +367,11 @@ class StrataSessionManager(context: Context) {
     fun validateGroupCode(code: String): Boolean = StrataNative.nativeValidateCode(code.trim())
 
     fun joinGroupSpace(code: String, workerUrl: String? = null, mqttUrl: String? = null, mergeDevices: Boolean = false) {
-        val cleanCode = code.trim().uppercase()
+        val parsed = RecoveryQrParser.parse(code)
+        val cleanCode = if (parsed is QrJoinPayload.GroupSpace) parsed.code else code.trim()
+        val rawWorker = workerUrl ?: (parsed as? QrJoinPayload.GroupSpace)?.workerUrl
+        val cleanWorker = rawWorker?.let { StrataProtocolConstants.sanitizeWorkerUrl(it) }
+        val cleanMqtt = mqttUrl ?: (parsed as? QrJoinPayload.GroupSpace)?.mqttUrl
         if (!validateGroupCode(cleanCode)) {
             showToast("同步码格式不正确")
             return
@@ -375,8 +382,8 @@ class StrataSessionManager(context: Context) {
                 {
                     it.copy(
                         groupCode = cleanCode,
-                        workerUrl = workerUrl?.ifBlank { it.workerUrl } ?: it.workerUrl,
-                        mqttUrl = mqttUrl ?: it.mqttUrl,
+                        workerUrl = cleanWorker?.ifBlank { it.workerUrl } ?: it.workerUrl,
+                        mqttUrl = cleanMqtt ?: it.mqttUrl,
                     )
                 },
                 restartGroup = true,
@@ -387,8 +394,8 @@ class StrataSessionManager(context: Context) {
                 {
                     it.copy(
                         groupCode = cleanCode,
-                        workerUrl = workerUrl ?: StrataProtocolConstants.DEFAULT_WORKER_URL,
-                        mqttUrl = mqttUrl ?: "",
+                        workerUrl = cleanWorker ?: "",
+                        mqttUrl = cleanMqtt ?: "",
                     )
                 },
                 restartGroup = true,
@@ -417,8 +424,12 @@ class StrataSessionManager(context: Context) {
 
     fun buildRecoveryUri(): String {
         val s = _settings.value
-        val worker = Uri.encode(s.workerUrl.ifBlank { StrataProtocolConstants.DEFAULT_WORKER_URL })
-        return "strata://join?code=${Uri.encode(s.groupCode)}&worker=$worker"
+        val cleanWorker = StrataProtocolConstants.sanitizeWorkerUrl(s.workerUrl)
+        return if (cleanWorker.isNotEmpty()) {
+            "strata://join?code=${Uri.encode(s.groupCode)}&worker=${Uri.encode(cleanWorker)}"
+        } else {
+            "strata://join?code=${Uri.encode(s.groupCode)}"
+        }
     }
 
     fun sendWol(device: MergedDeviceView) {
@@ -461,14 +472,20 @@ class StrataSessionManager(context: Context) {
             else -> "auto"
         }
         val preferredCodec = if (_session.value.supportsHevc) "hevc" else "h264"
+        val cleanWorker = StrataProtocolConstants.sanitizeWorkerUrl(curSettings.workerUrl)
         val opts = JSONObject().apply {
             put("mode", mode)
             put("stream_mode", if (headless) "headless" else "stream")
             put("peer_id", device.deviceId)
+            put("group_code", curSettings.groupCode)
+            put("worker_url", cleanWorker)
+            put("mqtt_url", curSettings.mqttUrl)
+            put("local_device_id", curSettings.localDeviceId)
+            put("ed25519_seed_b64", curSettings.ed25519SeedB64)
             put("codec", preferredCodec)
-            put("auto_mute_host", curSettings.autoMuteHost)
-            curSettings.customTurn.toTurnJson()?.let { put("turn", JSONObject(it)) }
+            curSettings.customTurn.toTurnNodeJson()?.let { put("custom_turn", it) }
         }.toString()
+        pendingAutoMuteOnConnect = !headless && curSettings.autoMuteHost
 
         prepareNewSessionUi(
             target = ActiveConnectionTarget.GroupDevice(device, headless),
@@ -492,16 +509,23 @@ class StrataSessionManager(context: Context) {
         }
         disconnectSession(silent = true)
         val curSettings = _settings.value
+        val cleanWorker = StrataProtocolConstants.sanitizeWorkerUrl(curSettings.workerUrl)
         val opts = JSONObject().apply {
             put("mode", "assist")
             put("stream_mode", "stream")
+            put("scene_preset", if (highQuality) "balanced" else "cellular_5g")
             put("device_code", cleanCode)
             put("pin", cleanPin)
-            put("worker", curSettings.workerUrl.ifBlank { StrataProtocolConstants.DEFAULT_WORKER_URL })
+            put("worker_url", cleanWorker)
+            put("assist_worker_url", cleanWorker)
+            put("mqtt_url", curSettings.mqttUrl)
+            put("assist_mqtt_url", curSettings.mqttUrl)
+            put("local_device_id", curSettings.localDeviceId)
+            put("ed25519_seed_b64", curSettings.ed25519SeedB64)
             put("codec", if (_session.value.supportsHevc) "hevc" else "h264")
-            put("high_quality", highQuality)
-            curSettings.customTurn.toTurnJson()?.let { put("turn", JSONObject(it)) }
+            curSettings.customTurn.toTurnNodeJson()?.let { put("custom_turn", it) }
         }.toString()
+        pendingAutoMuteOnConnect = curSettings.autoMuteHost
 
         prepareNewSessionUi(
             target = ActiveConnectionTarget.PinAssist(cleanCode, cleanPin, highQuality),
@@ -540,16 +564,32 @@ class StrataSessionManager(context: Context) {
             })
         }
         val curSettings = _settings.value
+        val formattedEndpoint = if (cleanHost.contains(':') && !cleanHost.startsWith("[")) {
+            "[$cleanHost]:$port"
+        } else {
+            "$cleanHost:$port"
+        }
+        val matchedLan = _devices.value.firstOrNull { dev ->
+            cleanHost in dev.lanIps || cleanHost in dev.ipv6Addrs || cleanHost in dev.meshIps
+        }
         val opts = JSONObject().apply {
             put("mode", "manual_ip")
             put("stream_mode", if (headless) "headless" else "stream")
-            put("host", cleanHost)
-            put("port", port)
+            put("manual_endpoint", formattedEndpoint)
             put("pin", pin.trim())
-            put("token", token.trim())
+            if (token.trim().isNotEmpty()) put("token", token.trim())
+            if (matchedLan != null) {
+                if (matchedLan.deviceId.isNotEmpty()) put("peer_id", matchedLan.deviceId)
+                if (matchedLan.deviceCode.isNotEmpty()) put("device_code", matchedLan.deviceCode)
+                if (matchedLan.ed25519Hex.isNotEmpty()) put("ed25519_hex", matchedLan.ed25519Hex)
+            }
+            put("group_code", curSettings.groupCode)
+            put("local_device_id", curSettings.localDeviceId)
+            put("ed25519_seed_b64", curSettings.ed25519SeedB64)
             put("codec", if (_session.value.supportsHevc) "hevc" else "h264")
-            curSettings.customTurn.toTurnJson()?.let { put("turn", JSONObject(it)) }
+            curSettings.customTurn.toTurnNodeJson()?.let { put("custom_turn", it) }
         }.toString()
+        pendingAutoMuteOnConnect = !headless && curSettings.autoMuteHost
 
         prepareNewSessionUi(
             target = ActiveConnectionTarget.ManualHost(cleanHost, port, pin, token, headless),
@@ -738,6 +778,7 @@ class StrataSessionManager(context: Context) {
     }
 
     fun disconnectSession(silent: Boolean = false) {
+        pendingAutoMuteOnConnect = false
         micEngine?.stop()
         micEngine = null
         clipboardManager?.removePrimaryClipChangedListener(clipboardListener)
@@ -888,7 +929,7 @@ class StrataSessionManager(context: Context) {
 
     fun selectWindow(hwnd: String?) {
         _session.update { it.copy(activeWindowHwnd = hwnd) }
-        sendControl(JSONObject().put("type", "window").put("hwnd", hwnd ?: JSONObject.NULL))
+        sendControl(JSONObject().put("type", "window").put("hwnd", hwnd ?: "0"))
     }
 
     fun launchHostApp(app: HostAppItem) {
@@ -1094,12 +1135,14 @@ class StrataSessionManager(context: Context) {
                 )
             }
             val remoteDir = _session.value.remotePath
-            val destName = if (remoteDir.isBlank()) safeName else "${remoteDir.trimEnd('/', '\\')}/$safeName"
             sendControl(
                 JSONObject().apply {
                     put("type", "file_upload_init")
                     put("transfer_id", tid)
-                    put("file_name", destName)
+                    put("file_name", safeName)
+                    if (remoteDir.isNotBlank()) {
+                        put("target_dir", remoteDir)
+                    }
                     put("total_size", size)
                     put("offset", 0L)
                 },
@@ -1257,6 +1300,11 @@ class StrataSessionManager(context: Context) {
                 if (st.phase == ConnectionPhase.CONNECTED && !st.isHeadless) {
                     requestSourcesAndApps()
                     pullClipboardFromHost()
+                    if (pendingAutoMuteOnConnect) {
+                        pendingAutoMuteOnConnect = false
+                        sendControl(JSONObject().put("type", "host_mute").put("mute", true))
+                        _session.update { it.copy(hostMuted = true) }
+                    }
                 }
             }
             StrataProtocolConstants.EVENT_TELEMETRY -> {
@@ -1293,8 +1341,8 @@ class StrataSessionManager(context: Context) {
             "host_state" -> {
                 _session.update {
                     it.copy(
-                        privacyMode = obj.optString("privacy", it.privacyMode),
-                        hostMuted = obj.optBoolean("host_mute", it.hostMuted),
+                        privacyMode = obj.optString("privacy_mode", obj.optString("privacy", it.privacyMode)),
+                        hostMuted = obj.optBoolean("host_mute_enabled", obj.optBoolean("host_mute", it.hostMuted)),
                         gameImeEnglish = obj.optBoolean("game_ime_english", it.gameImeEnglish),
                         activeDisplayIndex = obj.optInt("display", it.activeDisplayIndex),
                     )
@@ -1338,7 +1386,7 @@ class StrataSessionManager(context: Context) {
             }
             "thumbnail_resp" -> {
                 val hwnd = obj.opt("hwnd")?.toString().orEmpty()
-                val b64 = obj.optString("data_b64", "")
+                val b64 = obj.optString("jpeg_b64", obj.optString("data_b64", ""))
                 if (hwnd.isNotEmpty() && b64.isNotEmpty()) {
                     _session.update { snap ->
                         snap.copy(
@@ -1365,7 +1413,21 @@ class StrataSessionManager(context: Context) {
                 _session.update { it.copy(hostApps = apps) }
             }
             "privacy" -> _session.update { it.copy(privacyMode = obj.optString("mode", "off")) }
-            "host_mute" -> _session.update { it.copy(hostMuted = obj.optBoolean("mute", false)) }
+            "host_mute" -> _session.update {
+                it.copy(hostMuted = obj.optBoolean("muted", obj.optBoolean("mute", false)))
+            }
+            "mic_status" -> {
+                val active = obj.optBoolean("active", false)
+                val reason = obj.optString("reason", obj.optString("message", ""))
+                if (!active && reason.isNotEmpty()) {
+                    _session.update {
+                        it.copy(
+                            micState = MicUplinkState.ERROR,
+                            noticeBanner = reason,
+                        )
+                    }
+                }
+            }
             "notice" -> {
                 val msg = obj.optString("message", obj.optString("text", ""))
                 if (msg.isNotEmpty()) _session.update { it.copy(noticeBanner = msg) }
@@ -1399,13 +1461,22 @@ class StrataSessionManager(context: Context) {
                 if (arr != null) {
                     for (i in 0 until arr.length()) {
                         val e = arr.optJSONObject(i) ?: continue
+                        val modUnix = e.optLong("modified_unix", 0L)
+                        val modStr = e.optString("modified", "").ifEmpty {
+                            if (modUnix > 0L) {
+                                java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault())
+                                    .format(java.util.Date(modUnix * 1000L))
+                            } else {
+                                ""
+                            }
+                        }
                         items.add(
                             FileEntryItem(
                                 name = e.optString("name", ""),
                                 path = e.optString("path", ""),
                                 isDir = e.optBoolean("is_dir", false),
                                 sizeBytes = e.optLong("size", 0L),
-                                modifiedAt = e.optString("modified", ""),
+                                modifiedAt = modStr,
                             ),
                         )
                     }
@@ -1499,15 +1570,15 @@ class StrataSessionManager(context: Context) {
             }
             "terminal_status" -> {
                 val st = obj.optString("state", "")
-                val err = obj.optString("error", "").ifEmpty { null }
+                val err = obj.optString("message", obj.optString("error", "")).ifEmpty { null }
                 _session.update {
                     it.copy(
                         terminalState = when (st) {
                             "ready" -> TerminalUiState.READY
-                            "error", "unavailable" -> TerminalUiState.UNAVAILABLE
+                            "rejected", "closed", "error", "unavailable" -> TerminalUiState.UNAVAILABLE
                             else -> it.terminalState
                         },
-                        terminalError = err,
+                        terminalError = if (st == "ready") null else err,
                     )
                 }
             }

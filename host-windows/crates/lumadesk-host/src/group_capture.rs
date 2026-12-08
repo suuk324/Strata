@@ -575,6 +575,40 @@ fn capture(
                         }
                     }
                 }
+                CaptureCommand::Window(hwnd) if hwnd == 0 => {
+                    drop(path.take());
+                    history.clear();
+                    recovery = None;
+                    match CapturePath::new(
+                        display,
+                        None,
+                        codec,
+                        fps,
+                        bitrate,
+                        color,
+                        hardware_cursor,
+                    ) {
+                        Ok(next) => {
+                            injector.release_all();
+                            injector.set_display_rect(next.source.target.rect);
+                            window = None;
+                            path = Some(next);
+                            format_changed = true;
+                            keyframe = true;
+                        }
+                        Err(_) => {
+                            path = Some(CapturePath::new(
+                                display,
+                                window,
+                                codec,
+                                fps,
+                                bitrate,
+                                color,
+                                hardware_cursor,
+                            )?);
+                        }
+                    }
+                }
                 CaptureCommand::Window(hwnd) => {
                     drop(path.take());
                     history.clear();

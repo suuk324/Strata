@@ -175,45 +175,21 @@ struct HomeView: View {
                 appState.launchHost(host, panel: .desktop)
             }
         }) {
-            QRScannerSheet { payload in
-                let candidates = payload.ips.filter { $0 != payload.turnRelay }
-                let ip = candidates.first ?? ""
-                var host = SavedHost(
-                    id: payload.hostId,
-                    deviceCode: payload.deviceCode,
-                    name: payload.name,
-                    hostIp: ip,
-                    candidateIps: candidates,
-                    macAddress: payload.macAddr,
-                    mediaPort: payload.port,
-                    authToken: nil,
-                    lastPin: payload.pin,
-                    pinnedIdentityPubB64: payload.identityPubB64,
-                    gpuName: "Windows PC",
-                    resolutionText: nil,
-                    thumbnailJpegB64: nil
-                )
-                if let groupCode = payload.groupCode,
-                   let validCode = StrataCoreBridge.validatedCode(groupCode) {
-                    let joined = appState.requestGroupJoinFromQr(
-                        code: validCode,
-                        worker: payload.groupWorker ?? "",
-                        scannedHost: host
-                    )
-                    if !joined && appState.pendingGroupConflict != nil {
-                        scannedHost = nil
-                        return
-                    }
-                    if joined {
-                        host.groupDeviceId = payload.hostId
-                    }
-                }
-                appState.upsertHost(host)
-                scannedHost = host
-            }
+            QRScannerSheet(
+                onScanned: { payload in handleScannedPairingQr(payload) },
+                onGroupPayload: { code, worker in joinGroup(code, scannedWorker: worker) }
+            )
         }
-        .sheet(isPresented: $showGroupScanner) {
-            QRScannerSheet(onGroupCode: { joinGroup($0) })
+        .sheet(isPresented: $showGroupScanner, onDismiss: {
+            if let host = scannedHost {
+                scannedHost = nil
+                appState.launchHost(host, panel: .desktop)
+            }
+        }) {
+            QRScannerSheet(
+                onScanned: { payload in handleScannedPairingQr(payload) },
+                onGroupPayload: { code, worker in joinGroup(code, scannedWorker: worker) }
+            )
         }
         .sheet(isPresented: $showGroupManagerSheet) {
             GroupSpaceManagerSheet(
@@ -382,7 +358,7 @@ struct HomeView: View {
                     .frame(width: 34, height: 34)
                     .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                 VStack(alignment: .leading, spacing: 1) {
-                    let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.0.0"
+                    let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.0.1"
                     Text("Strata 远程")
                         .font(.headline)
                     Text("v\(ver) · 120Hz 原画")
@@ -1290,19 +1266,69 @@ struct HomeView: View {
 
     // MARK: - Page 3: 设置 (Clean 3-Tab UX + 高级网络)
 
-    private func joinGroup(_ code: String) {
-        let trimmedWorker = groupWorkerInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let valid = StrataCoreBridge.validatedCode(code) else {
+    private func handleScannedPairingQr(_ payload: PairingQrPayload) {
+        let candidates = payload.ips.filter { $0 != payload.turnRelay }
+        let ip = candidates.first ?? ""
+        var host = SavedHost(
+            id: payload.hostId,
+            deviceCode: payload.deviceCode,
+            name: payload.name,
+            hostIp: ip,
+            candidateIps: candidates,
+            macAddress: payload.macAddr,
+            mediaPort: payload.port,
+            authToken: nil,
+            lastPin: payload.pin,
+            pinnedIdentityPubB64: payload.identityPubB64,
+            gpuName: "Windows PC",
+            resolutionText: nil,
+            thumbnailJpegB64: nil
+        )
+        if let groupCode = payload.groupCode,
+           let validCode = StrataCoreBridge.validatedCode(groupCode) {
+            let cleanWorker = StrataGroupQrParser.sanitizeWorkerUrl(payload.groupWorker)
+            if !cleanWorker.isEmpty || payload.groupWorker != nil {
+                groupWorkerInput = cleanWorker
+            }
+            let joined = appState.requestGroupJoinFromQr(
+                code: validCode,
+                worker: cleanWorker,
+                scannedHost: host
+            )
+            if !joined && appState.pendingGroupConflict != nil {
+                scannedHost = nil
+                return
+            }
+            if joined {
+                host.groupDeviceId = payload.hostId
+            }
+        }
+        appState.upsertHost(host)
+        scannedHost = host
+    }
+
+    private func joinGroup(_ rawInput: String, scannedWorker: String? = nil) {
+        guard let extracted = StrataCoreBridge.extractGroupPayload(rawInput) else {
             groupError = true
             return
         }
-        if let existing = appState.groupConfiguration, existing.code != valid {
-            _ = appState.requestGroupJoinFromQr(code: valid, worker: trimmedWorker)
+        let resolvedWorker = StrataGroupQrParser.sanitizeWorkerUrl(
+            scannedWorker ?? extracted.worker ?? groupWorkerInput
+        )
+        if scannedWorker != nil || extracted.worker != nil {
+            groupWorkerInput = resolvedWorker
+        }
+        if let existing = appState.groupConfiguration, existing.code != extracted.code {
+            _ = appState.requestGroupJoinFromQr(code: extracted.code, worker: resolvedWorker)
             groupCodeInput = ""
             return
         }
-        groupError = !appState.joinGroup(code: valid, worker: trimmedWorker)
-        if !groupError { groupCodeInput = ""; revealGroupCode = false }
+        groupError = !appState.joinGroup(code: extracted.code, worker: resolvedWorker)
+        if !groupError {
+            groupCodeInput = ""
+            revealGroupCode = false
+            showToast("已加入设备空间")
+        }
     }
 
     private var groupSettings: some View {
@@ -1461,7 +1487,7 @@ struct HomeView: View {
                         }
                     }
                 } footer: {
-                    let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.0.0"
+                    let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.0.1"
                     Text("Strata 远程 (Strata Remote) v\(ver) · 端到端加密零月费远程桌面")
                         .padding(.bottom, isCompact ? 80 : 16)
                 }
@@ -1819,6 +1845,7 @@ private struct GroupSpaceManagerSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var pasteCode = ""
+    @State private var joinErrorMessage: String?
 
     var body: some View {
         NavigationStack {
@@ -1918,14 +1945,11 @@ private struct GroupSpaceManagerSheet: View {
                             Label("创建全新设备空间", systemImage: "plus.circle")
                         }
                         HStack {
-                            SecureField("粘贴空间恢复码", text: $pasteCode)
+                            SecureField("粘贴恢复码、导出 JSON 或配对链接", text: $pasteCode)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                             Button("加入") {
-                                if appState.requestGroupJoinFromQr(code: pasteCode, worker: groupWorkerInput) {
-                                    pasteCode = ""
-                                    showToast("已加入设备空间")
-                                }
+                                submitPasteJoin()
                             }
                             .disabled(pasteCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
@@ -1939,6 +1963,14 @@ private struct GroupSpaceManagerSheet: View {
                     Button("完成") { dismiss() }
                 }
             }
+            .alert("无法加入设备空间", isPresented: Binding(
+                get: { joinErrorMessage != nil },
+                set: { if !$0 { joinErrorMessage = nil } }
+            )) {
+                Button("好", role: .cancel) {}
+            } message: {
+                Text(joinErrorMessage ?? "")
+            }
             .alert("确认重置空间密钥？", isPresented: $confirmResetGroupSecret) {
                 Button("确认重置", role: .destructive) {
                     if appState.resetGroupSecret() {
@@ -1950,6 +1982,28 @@ private struct GroupSpaceManagerSheet: View {
             } message: {
                 Text("重置后将生成全新端到端空间密钥，旧恢复码与未重新扫码的设备将自动失效。")
             }
+        }
+    }
+
+    private func submitPasteJoin() {
+        let raw = pasteCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let extracted = StrataCoreBridge.extractGroupPayload(raw) else {
+            StrataHaptics.warning()
+            joinErrorMessage = "无效的空间恢复码、恢复 JSON 或 strata:// 链接，请确认完整复制后重试。"
+            return
+        }
+        let resolvedWorker = StrataGroupQrParser.sanitizeWorkerUrl(extracted.worker ?? groupWorkerInput)
+        if extracted.worker != nil {
+            groupWorkerInput = resolvedWorker
+        }
+        let ok = appState.requestGroupJoinFromQr(code: extracted.code, worker: resolvedWorker)
+        if ok {
+            pasteCode = ""
+            StrataHaptics.success()
+            showToast("已加入设备空间")
+        } else if appState.pendingGroupConflict == nil {
+            StrataHaptics.warning()
+            joinErrorMessage = "加入设备空间失败，请检查同步码、Worker 地址或钥匙串权限后重试。"
         }
     }
 }

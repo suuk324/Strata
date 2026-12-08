@@ -143,6 +143,7 @@ enum Control {
         index: u32,
     },
     Window {
+        #[serde(default, deserialize_with = "deserialize_hwnd_string")]
         hwnd: String,
     },
     Sources,
@@ -182,7 +183,10 @@ enum Control {
     HostMute {
         mute: bool,
     },
-    GameImeEnglish,
+    GameImeEnglish {
+        #[serde(default)]
+        enabled: Option<bool>,
+    },
     AppListReq,
     LaunchAppReq {
         id: String,
@@ -378,8 +382,8 @@ impl HostSession {
                     self.capture_command(CaptureCommand::HostMute(mute));
                 }
             }
-            Control::GameImeEnglish => {
-                if server.store.state().settings.auto_en_ime_in_game {
+            Control::GameImeEnglish { enabled } => {
+                if enabled != Some(false) && server.store.state().settings.auto_en_ime_in_game {
                     switch_foreground_ime_english();
                 }
             }
@@ -982,6 +986,18 @@ impl Drop for HostSession {
     }
 }
 
+fn deserialize_hwnd_string<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    Ok(match val {
+        Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => "0".to_string(),
+    })
+}
+
 fn control_stream(message: &Value) -> ReliableStream {
     match message
         .get("type")
@@ -993,5 +1009,31 @@ fn control_stream(message: &Value) -> ReliableStream {
         }
         other if other.starts_with("file_") => ReliableStream::Bulk,
         _ => ReliableStream::Control,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_window_and_game_ime_accept_all_client_shapes() {
+        let win_null: Control = serde_json::from_str(r#"{"type":"window","hwnd":null}"#).unwrap();
+        assert!(matches!(win_null, Control::Window { ref hwnd } if hwnd == "0"));
+
+        let win_num: Control = serde_json::from_str(r#"{"type":"window","hwnd":12345}"#).unwrap();
+        assert!(matches!(win_num, Control::Window { ref hwnd } if hwnd == "12345"));
+
+        let ime_unit: Control = serde_json::from_str(r#"{"type":"game_ime_english"}"#).unwrap();
+        assert!(matches!(ime_unit, Control::GameImeEnglish { enabled: None }));
+
+        let ime_flag: Control =
+            serde_json::from_str(r#"{"type":"game_ime_english","enabled":true}"#).unwrap();
+        assert!(matches!(
+            ime_flag,
+            Control::GameImeEnglish {
+                enabled: Some(true)
+            }
+        ));
     }
 }

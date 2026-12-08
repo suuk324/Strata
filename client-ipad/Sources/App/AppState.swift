@@ -267,7 +267,7 @@ struct ClientPreferences: Codable {
         pcKeyboardOpacity = (try? c.decode(Double.self, forKey: .pcKeyboardOpacity)) ?? 0.86
         hasCompletedOnboarding = (try? c.decode(Bool.self, forKey: .hasCompletedOnboarding)) ?? false
         perHostPreferences = (try? c.decode([String: PerHostPreference].self, forKey: .perHostPreferences)) ?? [:]
-        assistWorkerUrl = (try? c.decode(String.self, forKey: .assistWorkerUrl)) ?? ""
+        assistWorkerUrl = StrataGroupQrParser.sanitizeWorkerUrl(try? c.decode(String.self, forKey: .assistWorkerUrl))
         customTurnHost = (try? c.decode(String.self, forKey: .customTurnHost)) ?? ""
         customTurnUsername = (try? c.decode(String.self, forKey: .customTurnUsername)) ?? ""
         customTurnCredential = (try? c.decode(String.self, forKey: .customTurnCredential)) ?? ""
@@ -354,8 +354,18 @@ final class AppState: ObservableObject {
     }
 
     func requestGroupJoinFromQr(code: String, worker: String, scannedHost: SavedHost? = nil) -> Bool {
-        guard let validCode = StrataCoreBridge.validatedCode(code) else { return false }
-        let cleanWorker = worker.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validCode: String
+        let payloadWorker: String?
+        if let extracted = StrataCoreBridge.extractGroupPayload(code) {
+            validCode = extracted.code
+            payloadWorker = extracted.worker
+        } else if let direct = StrataCoreBridge.validatedCode(code) {
+            validCode = direct
+            payloadWorker = nil
+        } else {
+            return false
+        }
+        let cleanWorker = StrataGroupQrParser.sanitizeWorkerUrl(payloadWorker ?? worker)
         if let existing = groupConfiguration, existing.code != validCode {
             pendingGroupConflict = GroupScanConflict(newCode: validCode, newWorker: cleanWorker, scannedHost: scannedHost)
             return false
@@ -387,13 +397,13 @@ final class AppState: ObservableObject {
     @discardableResult
     func joinGroup(code: String, worker: String) -> Bool {
         guard let code = StrataCoreBridge.validatedCode(code) else { return false }
-        return openGroup(.init(code: code, worker: worker.trimmingCharacters(in: .whitespacesAndNewlines)), persist: true)
+        return openGroup(.init(code: code, worker: StrataGroupQrParser.sanitizeWorkerUrl(worker)), persist: true)
     }
 
     @discardableResult
     func ensureGroupJoined(code: String, worker: String) -> Bool {
         guard let validCode = StrataCoreBridge.validatedCode(code) else { return false }
-        let cleanWorker = worker.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanWorker = StrataGroupQrParser.sanitizeWorkerUrl(worker)
         if groupConfiguration?.code == validCode && groupConfiguration?.worker == cleanWorker {
             return true
         }

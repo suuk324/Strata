@@ -1811,8 +1811,8 @@ fn assist_signaling_from_settings(settings: &lumadesk_net::HostSettings) -> Opti
     match settings.signaling_mode.as_str() {
         "direct_only" => None,
         "cloudflare_custom" => {
-            let url = settings.custom_signaling_url.trim();
-            (!url.is_empty()).then(|| AssistSignaling::Worker(url.to_owned()))
+            let url = lumadesk_proto::signaling::sanitize_worker_url(&settings.custom_signaling_url);
+            (!url.is_empty()).then_some(AssistSignaling::Worker(url))
         }
         _ => Some(AssistSignaling::Emqx(
             lumadesk_proto::signaling::DEFAULT_EMQX_WSS_URL.to_owned(),

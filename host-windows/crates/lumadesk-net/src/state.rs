@@ -391,6 +391,11 @@ impl HostStateStore {
             state.device_code = generate_device_code();
         }
         state.schema_version = 3;
+        state.settings.custom_signaling_url =
+            lumadesk_proto::signaling::sanitize_worker_url(&state.settings.custom_signaling_url);
+        if let Some(group) = state.device_group.as_mut() {
+            group.worker = lumadesk_proto::signaling::sanitize_worker_url(&group.worker);
+        }
 
         // Restore or generate DPAPI-protected Ed25519 host identity keypair
         let identity = if !state.identity_ed25519_priv_dpapi_b64.is_empty() {

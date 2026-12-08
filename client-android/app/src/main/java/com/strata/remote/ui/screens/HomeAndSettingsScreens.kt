@@ -154,7 +154,7 @@ fun MainAppScaffold(
     }
 
     fun handleGroupJoinRequest(req: QrJoinPayload.GroupSpace) {
-        if (settings.groupCode.isNotBlank() && !settings.groupCode.equals(req.code, ignoreCase = true)) {
+        if (settings.groupCode.isNotBlank() && settings.groupCode != req.code) {
             conflictJoinRequest = req
         } else {
             manager.joinGroupSpace(req.code, req.workerUrl, req.mqttUrl, mergeDevices = false)
@@ -829,8 +829,8 @@ private fun GroupSpaceModal(
             OutlinedTextField(
                 value = pasteCode,
                 onValueChange = { pasteCode = it },
-                label = { Text("输入 16 位同步码或恢复链接") },
-                placeholder = { Text("XXXX-XXXX-XXXX-XXXX") },
+                label = { Text("输入空间恢复码、导出 JSON 或恢复链接") },
+                placeholder = { Text("STRATA-GRP-... 或 {\"code\":\"...\"}") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp),
@@ -856,9 +856,9 @@ private fun GroupSpaceModal(
                             onRequestJoin(parsed)
                         } else if (manager.validateGroupCode(pasteCode)) {
                             onDismiss()
-                            onRequestJoin(QrJoinPayload.GroupSpace(pasteCode.trim().uppercase(), null, null))
+                            onRequestJoin(QrJoinPayload.GroupSpace(pasteCode.trim(), null, null))
                         } else {
-                            manager.showToast("同步码格式无效")
+                            manager.showToast("同步码或恢复信息格式无效")
                         }
                     },
                     enabled = pasteCode.isNotBlank(),
@@ -1818,7 +1818,7 @@ private fun SettingsTab(
                                 manager.updateSettings(
                                     { s ->
                                         s.copy(
-                                            workerUrl = workerUrlEdit.trim().ifBlank { StrataProtocolConstants.DEFAULT_WORKER_URL },
+                                            workerUrl = com.strata.remote.StrataProtocolConstants.sanitizeWorkerUrl(workerUrlEdit),
                                             mqttUrl = mqttUrlEdit.trim(),
                                             customTurn = s.customTurn.copy(
                                                 enabled = turnEnabled,

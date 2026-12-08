@@ -140,32 +140,38 @@ sealed class QrJoinPayload {
 }
 
 object RecoveryQrParser {
-    private val groupCodeRegex = Regex("^[A-Za-z0-9]{4}(-[A-Za-z0-9]{4}){3}$")
+    private val groupCodeRegex = Regex("^STRATA-GRP-[A-Za-z0-9_-]{43}$")
     private val assist9Regex = Regex("^\\d{9}$")
 
     fun parse(rawInput: String): QrJoinPayload? {
         val raw = rawInput.trim()
         if (raw.isEmpty()) return null
 
+        // Case-sensitive Base64URL secret: NEVER call .uppercase() on STRATA-GRP-...
         if (groupCodeRegex.matches(raw)) {
-            return QrJoinPayload.GroupSpace(raw.uppercase(), null, null)
+            return QrJoinPayload.GroupSpace(raw, null, null)
         }
 
-        // JSON assist payload from Android AssistCaptureService
+        // JSON payload: exported recovery {"code":"STRATA-GRP-...","worker":"..."} or
+        // home PairingQrPayload {"group_code":...,"group_worker":...} or LegacyAndroidAssist
         if (raw.startsWith("{")) {
             val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+            val groupCode = obj.optString("code", obj.optString("group_code", "")).trim()
+            if (groupCodeRegex.matches(groupCode)) {
+                val hasWorkerKey = obj.has("worker") || obj.has("group_worker")
+                val rawWorker = if (obj.has("worker")) {
+                    obj.optString("worker", "")
+                } else {
+                    obj.optString("group_worker", "")
+                }
+                val cleanWorker = if (hasWorkerKey) StrataProtocolConstants.sanitizeWorkerUrl(rawWorker) else null
+                val cleanMqtt = obj.optString("mqtt", "").trim().ifEmpty { null }
+                return QrJoinPayload.GroupSpace(groupCode, cleanWorker, cleanMqtt)
+            }
             val host = obj.optString("host", obj.optString("address", ""))
             val port = obj.optInt("port", 0)
             val fp = obj.optString("fp", obj.optString("fingerprint", ""))
             val pin = obj.optString("pin", "")
-            val groupCode = obj.optString("code", obj.optString("group_code", ""))
-            if (groupCodeRegex.matches(groupCode)) {
-                return QrJoinPayload.GroupSpace(
-                    groupCode.uppercase(),
-                    obj.optString("worker", "").ifEmpty { null },
-                    obj.optString("mqtt", "").ifEmpty { null },
-                )
-            }
             if (host.isNotEmpty() && fp.length >= 8 && pin.isNotEmpty()) {
                 val targetHost = if (port > 0 && !host.contains(":")) host else host.substringBefore(":")
                 val targetPort = if (port > 0) port else host.substringAfter(":", "0").toIntOrNull() ?: 55000
@@ -174,21 +180,26 @@ object RecoveryQrParser {
         }
 
         if (raw.startsWith("strata://", ignoreCase = true) || raw.startsWith("luma://", ignoreCase = true)) {
-            val uri = runCatching { android.net.Uri.parse(raw) }.getOrNull() ?: return null
-            val action = uri.host?.lowercase().orEmpty()
-            if (action == "join" || uri.getQueryParameter("code") != null) {
-                val code = uri.getQueryParameter("code")?.trim().orEmpty()
-                if (code.isNotEmpty()) {
-                    return QrJoinPayload.GroupSpace(
-                        code.uppercase(),
-                        uri.getQueryParameter("worker")?.ifEmpty { null },
-                        uri.getQueryParameter("mqtt")?.ifEmpty { null },
-                    )
+            val query = raw.substringAfter('?', "")
+            val authorityPath = raw.substringAfter("://", "").substringBefore('?')
+            val action = authorityPath.substringBefore('/').lowercase()
+            val params = parseQueryParams(query)
+            if (action == "join" || params.containsKey("code") || params.containsKey("group_code")) {
+                val code = (params["code"] ?: params["group_code"]).orEmpty().trim()
+                if (groupCodeRegex.matches(code)) {
+                    val hasWorker = params.containsKey("worker") || params.containsKey("group_worker")
+                    val worker = if (hasWorker) {
+                        StrataProtocolConstants.sanitizeWorkerUrl(params["worker"] ?: params["group_worker"])
+                    } else {
+                        null
+                    }
+                    val mqtt = params["mqtt"]?.trim()?.ifEmpty { null }
+                    return QrJoinPayload.GroupSpace(code, worker, mqtt)
                 }
             }
             if (action == "assist") {
-                val code = uri.getQueryParameter("id")?.trim().orEmpty()
-                val pin = uri.getQueryParameter("pin")?.trim().orEmpty()
+                val code = params["id"]?.trim().orEmpty()
+                val pin = params["pin"]?.trim().orEmpty()
                 if (assist9Regex.matches(code.replace("-", "")) && pin.isNotEmpty()) {
                     return QrJoinPayload.AssistCode(code.replace("-", ""), pin)
                 }
@@ -196,6 +207,22 @@ object RecoveryQrParser {
         }
         return null
     }
+
+    private fun parseQueryParams(query: String): Map<String, String> {
+        if (query.isEmpty()) return emptyMap()
+        val map = LinkedHashMap<String, String>()
+        for (pair in query.split('&')) {
+            if (pair.isEmpty()) continue
+            val idx = pair.indexOf('=')
+            val key = decodePct(if (idx >= 0) pair.substring(0, idx) else pair)
+            val value = if (idx >= 0) decodePct(pair.substring(idx + 1)) else ""
+            map[key] = value
+        }
+        return map
+    }
+
+    private fun decodePct(s: String): String =
+        runCatching { java.net.URLDecoder.decode(s, "UTF-8") }.getOrDefault(s)
 
     fun sha256Hex(bytes: ByteArray): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(bytes)

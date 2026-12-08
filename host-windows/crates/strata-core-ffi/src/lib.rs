@@ -6,6 +6,7 @@ mod tests;
 use directory::{build_client_card_ciphertext, DeviceDirectory, LanPeerInput};
 use lumadesk_proto::crypto::HostIdentity;
 use lumadesk_proto::media::decode_input_batch;
+use lumadesk_proto::signaling::sanitize_worker_url;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use session_runner::{
@@ -20,7 +21,7 @@ use strata_core::group::GroupSecret;
 use strata_core::hub::{GroupHubClient, HubCommand, HubEvent, Role as HubRole};
 use strata_core::v5::session::ReliableStream;
 use tokio::runtime::Runtime;
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
@@ -61,7 +62,7 @@ struct GroupStartConfig {
     worker: String,
     #[serde(default, alias = "mqtt_url")]
     mqtt: String,
-    #[serde(default)]
+    #[serde(default, alias = "local_device_id")]
     device_id: String,
     #[serde(default, alias = "host_name")]
     name: String,
@@ -79,6 +80,7 @@ pub struct StrataGroupHandle {
     identity: HostIdentity,
     directory: Arc<Mutex<DeviceDirectory>>,
     cmd_tx: Option<mpsc::Sender<HubCommand>>,
+    signal_tx: Option<broadcast::Sender<HubEvent>>,
     task: Option<tokio::task::JoinHandle<()>>,
     sink: CallbackSink,
     alive: Arc<AtomicBool>,
@@ -162,6 +164,8 @@ fn build_group_context(
         identity: Some(handle.identity.clone()),
         pinned_peer,
         offline,
+        hub_cmd_tx: handle.cmd_tx.clone(),
+        hub_signal_tx: handle.signal_tx.clone(),
     }
 }
 
@@ -260,26 +264,26 @@ pub extern "C" fn strata_group_start(
             .flatten(),
     )));
 
+    let sanitized_worker = sanitize_worker_url(&cfg.worker);
     let mut cmd_tx_opt = None;
+    let mut signal_tx_opt = None;
     let mut task_opt = None;
 
     if let Some(secret) = (!group_code.is_empty())
         .then(|| GroupSecret::from_code(&group_code).ok())
         .flatten()
     {
-        let worker_or_mqtt = if !cfg.worker.trim().is_empty() {
-            cfg.worker.trim().to_string()
-        } else if !cfg.mqtt.trim().is_empty() {
-            cfg.mqtt.trim().to_string()
-        } else {
-            "https://signal.strata-remote.workers.dev".to_string()
-        };
-
-        if let Ok(hub) =
-            GroupHubClient::new(&worker_or_mqtt, &secret.room_id(), &local_device_id, HubRole::Client)
-        {
+        // Pass "" (free built-in EMQX CN E2EE broker) when no custom Worker URL is configured.
+        // Never pass a `/mqtt` URL to `GroupHubClient::new` (it rejects non-`/` paths).
+        if let Ok(hub) = GroupHubClient::new(
+            &sanitized_worker,
+            &secret.room_id(),
+            &local_device_id,
+            HubRole::Client,
+        ) {
             let (cmd_tx, cmd_rx) = mpsc::channel(64);
             let (ev_tx, mut ev_rx) = mpsc::channel(128);
+            let (signal_tx, _) = broadcast::channel(64);
             if let Ok(ciphertext) = build_client_card_ciphertext(
                 &secret,
                 &local_device_id,
@@ -292,6 +296,7 @@ pub extern "C" fn strata_group_start(
             let dir_ev = directory.clone();
             let sink_ev = sink.clone();
             let cmd_tx_clone = cmd_tx.clone();
+            let signal_tx_ev = signal_tx.clone();
             let join = runtime().spawn(async move {
                 let hub_driver = tokio::spawn(async move {
                     let _ = hub.run(cmd_rx, ev_tx).await;
@@ -326,12 +331,15 @@ pub extern "C" fn strata_group_start(
                                 emit_directory_snapshot(&dir_ev, &sink_ev);
                             }
                         }
-                        HubEvent::RtcSignal { .. } | HubEvent::Disconnected => {}
+                        ev @ (HubEvent::RtcSignal { .. } | HubEvent::Disconnected) => {
+                            let _ = signal_tx_ev.send(ev);
+                        }
                     }
                 }
                 hub_driver.abort();
             });
             cmd_tx_opt = Some(cmd_tx);
+            signal_tx_opt = Some(signal_tx);
             task_opt = Some(join);
         }
     }
@@ -340,12 +348,13 @@ pub extern "C" fn strata_group_start(
 
     Box::into_raw(Box::new(StrataGroupHandle {
         group_code,
-        worker_url: cfg.worker.trim().to_string(),
+        worker_url: sanitized_worker,
         mqtt_url: cfg.mqtt.trim().to_string(),
         local_device_id,
         identity,
         directory,
         cmd_tx: cmd_tx_opt,
+        signal_tx: signal_tx_opt,
         task: task_opt,
         sink,
         alive,

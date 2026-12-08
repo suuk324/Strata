@@ -105,4 +105,50 @@ final class StrataGroupDeviceTests: XCTestCase {
         XCTAssertEqual(diag.natMapping, "symmetric")
         XCTAssertEqual(diag.clatDetected, true)
     }
+
+    func testExtractsGroupPayloadAcrossAllSupportedQrAndPasteFormats() {
+        let token = String(repeating: "AbCdEf0123_-", count: 3) + "AbCdEf0" // 43 chars Base64URL
+        XCTAssertEqual(token.count, 43)
+        let code = "STRATA-GRP-\(token)"
+
+        // 1. Pure text preserving mixed case
+        let plain = StrataGroupQrParser.extractGroupPayload("  \(code)\n")
+        XCTAssertEqual(plain?.code, code)
+        XCTAssertNil(plain?.worker)
+
+        // 2. Recovery JSON sanitizing legacy fake worker domain
+        let recoveryFake = """
+        {"code":"\(code)","worker":"https://signal.strata-remote.workers.dev"}
+        """
+        let rFake = StrataGroupQrParser.extractGroupPayload(recoveryFake)
+        XCTAssertEqual(rFake?.code, code)
+        XCTAssertEqual(rFake?.worker, "")
+
+        // 3. Recovery JSON with custom worker
+        let recoveryCustom = """
+        {"code":"\(code)","worker":"https://my-signal.workers.dev"}
+        """
+        let rCustom = StrataGroupQrParser.extractGroupPayload(recoveryCustom)
+        XCTAssertEqual(rCustom?.code, code)
+        XCTAssertEqual(rCustom?.worker, "https://my-signal.workers.dev")
+
+        // 4. PairingQrPayload JSON with group_code / group_worker
+        let pairingJson = """
+        {"v":1,"host_id":"h1","device_code":"123456789","name":"PC","ips":["192.168.1.2"],
+         "port":47990,"pin":"123456","group_code":"\(code)","group_worker":"https://signal.strata.example"}
+        """
+        let rPairing = StrataGroupQrParser.extractGroupPayload(pairingJson)
+        XCTAssertEqual(rPairing?.code, code)
+        XCTAssertEqual(rPairing?.worker, "")
+
+        // 5. strata://join URI
+        let uri = "strata://join?code=\(code)&worker=https%3A%2F%2Fcustom-hub.workers.dev"
+        let rUri = StrataGroupQrParser.extractGroupPayload(uri)
+        XCTAssertEqual(rUri?.code, code)
+        XCTAssertEqual(rUri?.worker, "https://custom-hub.workers.dev")
+
+        // 6. Invalid inputs rejected
+        XCTAssertNil(StrataGroupQrParser.extractGroupPayload("not-a-valid-code"))
+        XCTAssertNil(StrataGroupQrParser.extractGroupPayload("STRATA-GRP-tooshort"))
+    }
 }

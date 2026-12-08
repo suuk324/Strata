@@ -194,3 +194,82 @@ struct StrataRouteSnapshot: Decodable {
         return "P2P 直连"
     }
 }
+
+enum StrataGroupQrParser {
+    static let legacyFakeWorkerHosts: Set<String> = [
+        "signal.strata-remote.workers.dev",
+        "signal.strata.example",
+        "signal.lumadesk.workers.dev",
+    ]
+
+    static func sanitizeWorkerUrl(_ raw: String?) -> String {
+        guard let raw else { return "" }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let host: String = {
+            if let url = URL(string: trimmed), let h = url.host, !h.isEmpty {
+                return h.lowercased()
+            }
+            let withoutScheme = trimmed.components(separatedBy: "://").last ?? trimmed
+            let authority = withoutScheme.split(whereSeparator: { "/?#".contains($0) }).first.map(String.init) ?? withoutScheme
+            return (authority.split(separator: ":").first.map(String.init) ?? authority).lowercased()
+        }()
+        if legacyFakeWorkerHosts.contains(host) {
+            return ""
+        }
+        return trimmed
+    }
+
+    static func isValidGroupCodeFormat(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("STRATA-GRP-") else { return false }
+        let token = String(trimmed.dropFirst("STRATA-GRP-".count))
+        guard token.count == 43 else { return false }
+        return token.unicodeScalars.allSatisfy { scalar in
+            let v = scalar.value
+            return (v >= 48 && v <= 57)
+                || (v >= 65 && v <= 90)
+                || (v >= 97 && v <= 122)
+                || v == 45 || v == 95
+        }
+    }
+
+    /// Parses plain `STRATA-GRP-...`, exported recovery JSON `{"code","worker"}`,
+    /// home `PairingQrPayload` JSON (`group_code` / `group_worker`), and `strata://join?code=...`.
+    static func extractGroupPayload(_ raw: String) -> (code: String, worker: String?)? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        if isValidGroupCodeFormat(trimmed) {
+            return (trimmed, nil)
+        }
+
+        if trimmed.hasPrefix("{"), let data = trimmed.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            let rawCode = (obj["code"] as? String) ?? (obj["group_code"] as? String)
+            if let code = rawCode?.trimmingCharacters(in: .whitespacesAndNewlines),
+               isValidGroupCodeFormat(code) {
+                let rawWorker = (obj["worker"] as? String) ?? (obj["group_worker"] as? String)
+                return (code, rawWorker.map { sanitizeWorkerUrl($0) })
+            }
+        }
+
+        if trimmed.lowercased().hasPrefix("strata://"),
+           let components = URLComponents(string: trimmed),
+           let queryItems = components.queryItems {
+            let codeVal = queryItems
+                .first(where: { $0.name == "code" || $0.name == "group_code" })?
+                .value?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if let codeVal, isValidGroupCodeFormat(codeVal) {
+                let workerVal = queryItems
+                    .first(where: { $0.name == "worker" || $0.name == "group_worker" })?
+                    .value
+                    .map { sanitizeWorkerUrl($0) }
+                return (codeVal, workerVal)
+            }
+        }
+
+        return nil
+    }
+}

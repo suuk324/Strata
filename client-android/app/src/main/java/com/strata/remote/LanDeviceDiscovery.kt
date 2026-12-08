@@ -46,7 +46,24 @@ class LanDeviceDiscovery(
     private var resolving = false
 
     private val serviceToDeviceId = LinkedHashMap<String, String>()
+    private val v5RecordsByService = LinkedHashMap<String, V5ServiceRecord>()
     private val legacyPeers = LinkedHashMap<String, LegacyLanAssistPeer>()
+
+    private data class V5ServiceRecord(
+        val deviceId: String,
+        val deviceCode: String,
+        val hostName: String,
+        val os: String,
+        val gpuName: String,
+        val resolution: String,
+        val macAddr: String,
+        val ed25519Hex: String,
+        val lanIps: List<String>,
+        val ipv6Addrs: List<String>,
+        val meshIps: List<String>,
+        val mediaPort: Int,
+        val isUsb: Boolean,
+    )
 
     private val activeListeners = mutableListOf<NsdManager.DiscoveryListener>()
     private var started = false
@@ -85,13 +102,24 @@ class LanDeviceDiscovery(
             override fun onServiceLost(serviceInfo: NsdServiceInfo) {
                 val key = serviceKey(serviceInfo)
                 var removedDeviceId: String? = null
+                var mergedRemainingJson: String? = null
                 var updatedLegacy: List<LegacyLanAssistPeer>? = null
                 synchronized(lock) {
-                    removedDeviceId = serviceToDeviceId.remove(key)
+                    val lostDevId = serviceToDeviceId.remove(key)
+                    v5RecordsByService.remove(key)
+                    if (lostDevId != null) {
+                        val remaining = v5RecordsByService.values.filter { it.deviceId == lostDevId }
+                        if (remaining.isEmpty()) {
+                            removedDeviceId = lostDevId
+                        } else {
+                            mergedRemainingJson = buildMergedV5Payload(lostDevId, remaining)
+                        }
+                    }
                     if (legacyPeers.remove(key) != null) {
                         updatedLegacy = legacyPeers.values.toList()
                     }
                 }
+                mergedRemainingJson?.let { onInjectV5PeerJson(it) }
                 removedDeviceId?.let { onRemoveV5Peer(it) }
                 updatedLegacy?.let { onLegacyPeersChanged(it) }
             }
@@ -174,41 +202,60 @@ class LanDeviceDiscovery(
             .ifEmpty { attrs["host_id"].orEmpty() }
             .ifEmpty { attrs["id_fp"].orEmpty() }
             .ifEmpty { resolved.serviceName }
-        val hostName = attrs["name"].orEmpty().ifEmpty { resolved.serviceName }
+        val hostName = attrs["host_name"].orEmpty()
+            .ifEmpty { attrs["name"].orEmpty() }
+            .ifEmpty { resolved.serviceName }
         val os = attrs["os"].orEmpty().ifEmpty { "Windows" }
+        val gpuName = attrs["gpu"].orEmpty()
+        val resolution = attrs["res"].orEmpty()
+        val deviceCode = attrs["device_code"].orEmpty()
         val mac = attrs["mac"].orEmpty()
         val fp = attrs["id_fp"].orEmpty()
+        val txtPort = attrs["media_port"]?.toIntOrNull()?.takeIf { it in 1..65535 } ?: port
 
-        val lanIps = mutableListOf<String>()
-        val ipv6Addrs = mutableListOf<String>()
+        val lanIps = LinkedHashSet<String>()
+        val ipv6Addrs = LinkedHashSet<String>()
+        val meshIps = LinkedHashSet<String>()
         when (hostAddr) {
             is Inet4Address -> lanIps.add(ipRaw)
             is Inet6Address -> ipv6Addrs.add(ipRaw)
             else -> lanIps.add(ipRaw)
         }
-        val usbReachable = lanIps.any { isUsbRndisIp(it) }
+        attrs["lan_ips"]?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() }?.forEach { lanIps.add(it) }
+        attrs["ipv6_addrs"]?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() }?.forEach { ipv6Addrs.add(it) }
+        attrs["mesh_ips"]?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() }?.forEach { meshIps.add(it) }
+        val isUsb = lanIps.any { isUsbRndisIp(it) }
 
         val isV5Service = resolved.serviceType.contains("strata-remote", ignoreCase = true) ||
             ed25519Hex.isNotEmpty() ||
             attrs["v"] == "5" ||
-            attrs.containsKey("device_id")
+            attrs.containsKey("device_id") ||
+            attrs.containsKey("host_id") ||
+            attrs.containsKey("lan_ips")
 
         if (isV5Service) {
-            val payload = JSONObject().apply {
-                put("device_id", devId)
-                put("host_name", hostName)
-                put("os", os)
-                put("mac_addr", mac)
-                put("ed25519_hex", ed25519Hex)
-                put("lan_ips", JSONArray(lanIps))
-                put("ipv6_addrs", JSONArray(ipv6Addrs))
-                put("media_port", port)
-                put("usb_reachable", usbReachable)
-            }.toString()
-            synchronized(lock) {
+            val rec = V5ServiceRecord(
+                deviceId = devId,
+                deviceCode = deviceCode,
+                hostName = hostName,
+                os = os,
+                gpuName = gpuName,
+                resolution = resolution,
+                macAddr = mac,
+                ed25519Hex = ed25519Hex,
+                lanIps = lanIps.toList(),
+                ipv6Addrs = ipv6Addrs.toList(),
+                meshIps = meshIps.toList(),
+                mediaPort = txtPort,
+                isUsb = isUsb,
+            )
+            val mergedPayload = synchronized(lock) {
                 serviceToDeviceId[key] = devId
+                v5RecordsByService[key] = rec
+                val matching = v5RecordsByService.values.filter { it.deviceId == devId }
+                buildMergedV5Payload(devId, matching)
             }
-            onInjectV5PeerJson(payload)
+            onInjectV5PeerJson(mergedPayload)
         } else if (fp.length >= 8) {
             val legacy = LegacyLanAssistPeer(
                 serviceName = resolved.serviceName,
@@ -225,6 +272,50 @@ class LanDeviceDiscovery(
         }
     }
 
+    private fun buildMergedV5Payload(deviceId: String, records: List<V5ServiceRecord>): String {
+        val lanIps = LinkedHashSet<String>()
+        val ipv6Addrs = LinkedHashSet<String>()
+        val meshIps = LinkedHashSet<String>()
+        var deviceCode = ""
+        var hostName = ""
+        var os = "Windows"
+        var gpuName = ""
+        var resolution = ""
+        var macAddr = ""
+        var ed25519Hex = ""
+        var mediaPort = 47990
+        var isUsb = false
+        for (r in records) {
+            lanIps.addAll(r.lanIps)
+            ipv6Addrs.addAll(r.ipv6Addrs)
+            meshIps.addAll(r.meshIps)
+            if (deviceCode.isEmpty() && r.deviceCode.isNotEmpty()) deviceCode = r.deviceCode
+            if (hostName.isEmpty() && r.hostName.isNotEmpty()) hostName = r.hostName
+            if (r.os.isNotEmpty()) os = r.os
+            if (gpuName.isEmpty() && r.gpuName.isNotEmpty()) gpuName = r.gpuName
+            if (resolution.isEmpty() && r.resolution.isNotEmpty()) resolution = r.resolution
+            if (macAddr.isEmpty() && r.macAddr.isNotEmpty()) macAddr = r.macAddr
+            if (ed25519Hex.isEmpty() && r.ed25519Hex.isNotEmpty()) ed25519Hex = r.ed25519Hex
+            if (r.mediaPort > 0) mediaPort = r.mediaPort
+            if (r.isUsb) isUsb = true
+        }
+        return JSONObject().apply {
+            put("device_id", deviceId)
+            if (deviceCode.isNotEmpty()) put("device_code", deviceCode)
+            put("host_name", hostName.ifEmpty { deviceId })
+            put("os", os)
+            if (gpuName.isNotEmpty()) put("gpu_name", gpuName)
+            if (resolution.isNotEmpty()) put("resolution", resolution)
+            if (macAddr.isNotEmpty()) put("mac_addr", macAddr)
+            if (ed25519Hex.isNotEmpty()) put("ed25519_hex", ed25519Hex)
+            put("lan_ips", JSONArray(lanIps.toList()))
+            put("ipv6_addrs", JSONArray(ipv6Addrs.toList()))
+            put("mesh_ips", JSONArray(meshIps.toList()))
+            put("media_port", mediaPort)
+            put("is_usb", isUsb)
+        }.toString()
+    }
+
     private fun serviceKey(info: NsdServiceInfo): String =
         "${info.serviceType}:${info.serviceName}"
 
@@ -233,6 +324,8 @@ class LanDeviceDiscovery(
             started = false
             resolveQueue.clear()
             resolving = false
+            serviceToDeviceId.clear()
+            v5RecordsByService.clear()
             activeListeners.toList().also { activeListeners.clear() }
         }
         listeners.forEach { listener ->

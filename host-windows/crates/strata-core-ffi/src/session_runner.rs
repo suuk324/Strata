@@ -6,6 +6,7 @@ use base64::Engine as _;
 use flate2::read::{DeflateDecoder, ZlibDecoder};
 use lumadesk_proto::crypto::HostIdentity;
 use lumadesk_proto::media::{decode_input_batch, InputEvent, UdpChannel, VideoCodecId};
+use lumadesk_proto::signaling::{sanitize_worker_url, DEFAULT_EMQX_WSS_URL};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::Read;
@@ -34,7 +35,7 @@ use strata_core::v5::signal::{
 };
 use strata_core::v5::udp::DualUdp;
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 
 pub const EVENT_DEVICES: u32 = 1;
 pub const EVENT_STATE: u32 = 2;
@@ -43,8 +44,7 @@ pub const EVENT_TELEMETRY: u32 = 4;
 pub const EVENT_CURSOR: u32 = 5;
 pub const EVENT_DIAG: u32 = 6;
 
-const DEFAULT_WORKER_URL: &str = "https://signal.strata-remote.workers.dev";
-const DEFAULT_EMQX_URL: &str = "wss://broker.emqx.io:8084/mqtt";
+const DEFAULT_EMQX_URL: &str = DEFAULT_EMQX_WSS_URL;
 const MAX_CURSOR_RGBA_BYTES: usize = 256 * 256 * 4;
 
 #[derive(Clone, Copy)]
@@ -262,11 +262,14 @@ pub enum SessionCommand {
 pub struct GroupContextSnapshot {
     pub group_code: String,
     pub worker_url: String,
+    #[allow(dead_code)]
     pub mqtt_url: String,
     pub local_device_id: String,
     pub identity: Option<HostIdentity>,
     pub pinned_peer: Option<[u8; 32]>,
     pub offline: Option<ResolvedOfflineEndpoints>,
+    pub hub_cmd_tx: Option<mpsc::Sender<HubCommand>>,
+    pub hub_signal_tx: Option<broadcast::Sender<HubEvent>>,
 }
 
 pub enum ActiveTransport {
@@ -1013,16 +1016,7 @@ async fn connect_mode_assist(
         EVENT_STATE,
         &json!({ "state": "punching_5g", "route": "5g_punch", "detail": "正在连接远程协助房间并探测 5G/NAT" }),
     );
-    let worker_url = non_empty(&opts.assist_worker_url, &opts.worker_url);
-    let signaling = if !worker_url.is_empty() {
-        AssistSignaling::Worker(worker_url)
-    } else if !opts.assist_mqtt_url.trim().is_empty() {
-        AssistSignaling::Emqx(opts.assist_mqtt_url.trim().to_string())
-    } else if !opts.mqtt_url.trim().is_empty() {
-        AssistSignaling::Emqx(opts.mqtt_url.trim().to_string())
-    } else {
-        AssistSignaling::Worker(DEFAULT_WORKER_URL.to_string())
-    };
+    let signaling = select_assist_signaling(opts);
     let sanitized_id: String = local_id
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '-' })
@@ -1276,32 +1270,60 @@ async fn connect_mode_group_wan(
     let sid = pending.offer().session_id;
     let s_label = hex::encode(sid);
 
-    let worker = non_empty(
-        &opts.worker_url,
-        non_empty(&group_ctx.worker_url, DEFAULT_WORKER_URL).as_str(),
-    );
-    let mqtt = non_empty(
-        &opts.mqtt_url,
-        non_empty(&group_ctx.mqtt_url, DEFAULT_EMQX_URL).as_str(),
-    );
-    let endpoint = if !worker.is_empty() { worker } else { mqtt };
-    let hub = GroupHubClient::new(&endpoint, &secret.room_id(), local_id, HubRole::Client)?;
-    let (cmd_tx, cmd_rx) = mpsc::channel(64);
-    let (ev_tx, mut ev_rx) = mpsc::channel(128);
-    let hub_task = tokio::spawn(async move {
-        let _ = hub.run(cmd_rx, ev_tx).await;
-    });
-    let _hub_guard = Some(AbortGuard(hub_task));
+    let opt_worker = sanitize_worker_url(&opts.worker_url);
+    let ctx_worker = sanitize_worker_url(&group_ctx.worker_url);
+    let endpoint = if !opt_worker.is_empty() {
+        opt_worker
+    } else {
+        ctx_worker.clone()
+    };
+
+    enum SignalSource {
+        Shared(broadcast::Receiver<HubEvent>),
+        Owned(mpsc::Receiver<HubEvent>),
+    }
+
+    let can_reuse_hub = group_ctx.hub_cmd_tx.is_some()
+        && group_ctx.hub_signal_tx.is_some()
+        && secret.code().as_str() == group_ctx.group_code.trim()
+        && local_id == group_ctx.local_device_id.trim()
+        && endpoint == ctx_worker;
+
+    let (cmd_tx, mut signal_source, _hub_guard) = if can_reuse_hub {
+        let cmd_tx = group_ctx.hub_cmd_tx.clone().unwrap();
+        // Subscribe BEFORE sending SessionOffer so an immediate answer never races past us.
+        let rx = group_ctx.hub_signal_tx.as_ref().unwrap().subscribe();
+        (cmd_tx, SignalSource::Shared(rx), None)
+    } else {
+        // Never pass a `/mqtt` URL to `GroupHubClient::new`; pass `""` when no custom Worker is set.
+        let hub = GroupHubClient::new(&endpoint, &secret.room_id(), local_id, HubRole::Client)?;
+        let (cmd_tx, cmd_rx) = mpsc::channel(64);
+        let (ev_tx, ev_rx) = mpsc::channel(128);
+        let hub_task = tokio::spawn(async move {
+            let _ = hub.run(cmd_rx, ev_tx).await;
+        });
+        (cmd_tx, SignalSource::Owned(ev_rx), Some(AbortGuard(hub_task)))
+    };
 
     let offer_signal = V5Signal::SessionOffer(pending.offer().clone());
     send_group_signal(&cmd_tx, secret, local_id, &peer_id, &s_label, &offer_signal).await?;
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
     let answer = loop {
-        let ev = tokio::time::timeout_at(deadline, ev_rx.recv())
-            .await
-            .context("等待设备响应超时")?
-            .ok_or_else(|| anyhow!("设备空间信令连接已断开"))?;
+        let ev = match &mut signal_source {
+            SignalSource::Shared(rx) => match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Ok(ev)) => ev,
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(broadcast::error::RecvError::Closed)) => {
+                    anyhow::bail!("设备空间信令连接已断开");
+                }
+                Err(_) => anyhow::bail!("等待设备响应超时"),
+            },
+            SignalSource::Owned(rx) => tokio::time::timeout_at(deadline, rx.recv())
+                .await
+                .context("等待设备响应超时")?
+                .ok_or_else(|| anyhow!("设备空间信令连接已断开"))?,
+        };
         if let HubEvent::RtcSignal {
             device_id,
             session_id,
@@ -1585,5 +1607,24 @@ fn non_empty(a: &str, b: &str) -> String {
         a.trim().to_string()
     } else {
         b.trim().to_string()
+    }
+}
+
+pub(crate) fn select_assist_signaling(opts: &ConnectOptions) -> AssistSignaling {
+    let assist_worker = sanitize_worker_url(&opts.assist_worker_url);
+    let fallback_worker = sanitize_worker_url(&opts.worker_url);
+    let worker_url = if !assist_worker.is_empty() {
+        assist_worker
+    } else {
+        fallback_worker
+    };
+    if !worker_url.is_empty() {
+        AssistSignaling::Worker(worker_url)
+    } else if !opts.assist_mqtt_url.trim().is_empty() {
+        AssistSignaling::Emqx(opts.assist_mqtt_url.trim().to_string())
+    } else if !opts.mqtt_url.trim().is_empty() {
+        AssistSignaling::Emqx(opts.mqtt_url.trim().to_string())
+    } else {
+        AssistSignaling::Emqx(DEFAULT_EMQX_URL.to_string())
     }
 }

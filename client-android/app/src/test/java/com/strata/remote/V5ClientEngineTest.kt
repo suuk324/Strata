@@ -223,4 +223,98 @@ class V5ClientEngineTest {
         val full = re.feed("i1", 1, 2, byteArrayOf(3, 4))
         assertArrayEquals(byteArrayOf(1, 2, 3, 4), full)
     }
+
+    @Test
+    fun groupCodeCasePreservationSanitizationAndWireContractsMatchFfi() {
+        assertEquals("", StrataProtocolConstants.DEFAULT_WORKER_URL)
+        assertEquals(
+            "",
+            StrataProtocolConstants.sanitizeWorkerUrl("https://signal.strata.example"),
+        )
+        assertEquals(
+            "",
+            StrataProtocolConstants.sanitizeWorkerUrl("https://signal.strata-remote.workers.dev/"),
+        )
+        assertEquals(
+            "",
+            StrataProtocolConstants.sanitizeWorkerUrl("https://signal.lumadesk.workers.dev"),
+        )
+        assertEquals(
+            "https://my-custom.workers.dev",
+            StrataProtocolConstants.sanitizeWorkerUrl("  https://my-custom.workers.dev  "),
+        )
+
+        // Real 43-char Base64URL secret (mixed case MUST NOT be uppercased!)
+        val token = "AbCdEf0123_-AbCdEf0123_-AbCdEf0123_-AbCdEf0"
+        assertEquals(43, token.length)
+        val groupCode = "STRATA-GRP-$token"
+
+        val plain = RecoveryQrParser.parse(" $groupCode ") as? QrJoinPayload.GroupSpace
+        assertNotNull(plain)
+        assertEquals(groupCode, plain!!.code)
+
+        val recoveryFake = """{"code":"$groupCode","worker":"https://signal.strata-remote.workers.dev"}"""
+        val parsedRecovery = RecoveryQrParser.parse(recoveryFake) as? QrJoinPayload.GroupSpace
+        assertNotNull(parsedRecovery)
+        assertEquals(groupCode, parsedRecovery!!.code)
+        assertEquals("", parsedRecovery.workerUrl)
+
+        val pairingJson = """{"v":1,"host_id":"h1","device_code":"123456789","name":"PC","ips":["192.168.1.2"],"port":47990,"pin":"123456","group_code":"$groupCode","group_worker":"https://cf-custom.workers.dev"}"""
+        val parsedPairing = RecoveryQrParser.parse(pairingJson) as? QrJoinPayload.GroupSpace
+        assertNotNull(parsedPairing)
+        assertEquals(groupCode, parsedPairing!!.code)
+        assertEquals("https://cf-custom.workers.dev", parsedPairing.workerUrl)
+
+        val uri = "strata://join?code=$groupCode&worker=https%3A%2F%2Fcustom-join.workers.dev"
+        val parsedUri = RecoveryQrParser.parse(uri) as? QrJoinPayload.GroupSpace
+        assertNotNull(parsedUri)
+        assertEquals(groupCode, parsedUri!!.code)
+        assertEquals("https://custom-join.workers.dev", parsedUri.workerUrl)
+
+        // Legacy wrong 4x4 group code format must now be rejected
+        assertNull(RecoveryQrParser.parse("ABCD-1234-EFGH-5678"))
+
+        // FFI DeviceSource & ConnectionPhase mappings
+        assertEquals(DeviceSource.GROUP_AND_LAN, DeviceSource.fromWire("both"))
+        assertEquals(ConnectionPhase.CONNECTED, ConnectionPhase.fromWire("connected_lan"))
+        assertEquals(ConnectionPhase.CONNECTED, ConnectionPhase.fromWire("connected_p2p"))
+        assertEquals(ConnectionPhase.CONNECTED, ConnectionPhase.fromWire("connected_relay"))
+        assertEquals(ConnectionPhase.CONNECTED, ConnectionPhase.fromWire("upgrading_direct"))
+
+        // FFI V5DiagReport & TurnNodeSpec schema
+        val ffiDiagJson = """
+            {
+              "summary_zh": "检测到全球单播 IPv6，可直接点对点穿透",
+              "nat_mapping": "cone",
+              "port_stride": null,
+              "ipv6_ready": true,
+              "usb_detected": false,
+              "lan_ipv4": ["192.168.1.8"],
+              "ipv6_globals": ["2408:8207::1"],
+              "clat_detected": false,
+              "proxy_detected": false,
+              "udp_rcvbuf_bytes": 4194304,
+              "udp_sndbuf_bytes": 2097152,
+              "stun": [{"server":"stun.miwifi.com:3478","ok":true,"mapped":"1.2.3.4:5000","rtt_ms":18.0}],
+              "recommendations_zh": ["建议保持 IPv6 开启"]
+            }
+        """.trimIndent()
+        val diag = V5DiagReport.parse(ffiDiagJson)
+        assertNotNull(diag)
+        assertTrue(diag!!.ipv6Available)
+        assertTrue(diag.checks.isNotEmpty())
+        assertTrue(diag.summary.contains("IPv6"))
+
+        val turnCfg = CustomTurnConfig(
+            enabled = true,
+            urls = listOf("turn:relay.example.com:3478?transport=udp"),
+            username = "strata",
+            credential = "secret",
+        )
+        val turnNode = turnCfg.toTurnNodeJson()
+        assertNotNull(turnNode)
+        assertEquals("relay.example.com", turnNode!!.getString("host"))
+        assertEquals(3478, turnNode.getInt("udp_port"))
+        assertEquals("strata", turnNode.getString("username"))
+    }
 }

@@ -100,9 +100,15 @@ class SecurePrefsStore(context: Context) {
             }
         }
 
+        val rawWorkerUrl = pubObj.optString("worker_url", "")
+        val cleanWorkerUrl = StrataProtocolConstants.sanitizeWorkerUrl(rawWorkerUrl)
+        if (cleanWorkerUrl != rawWorkerUrl) {
+            needsSave = true
+        }
+
         val result = PersistedSettings(
             groupCode = secObj.optString("group_code", ""),
-            workerUrl = pubObj.optString("worker_url", StrataProtocolConstants.DEFAULT_WORKER_URL),
+            workerUrl = cleanWorkerUrl,
             mqttUrl = pubObj.optString("mqtt_url", ""),
             localDeviceId = devId,
             ed25519SeedB64 = seed,
@@ -137,7 +143,7 @@ class SecurePrefsStore(context: Context) {
             }
         }
         val pubObj = JSONObject().apply {
-            put("worker_url", settings.workerUrl.ifBlank { StrataProtocolConstants.DEFAULT_WORKER_URL })
+            put("worker_url", StrataProtocolConstants.sanitizeWorkerUrl(settings.workerUrl))
             put("mqtt_url", settings.mqttUrl)
             put("local_device_id", settings.localDeviceId)
             put("theme", settings.themePreference.id)

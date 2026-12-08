@@ -24,7 +24,7 @@ pub struct CardRecord {
     pub online: bool,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HubEvent {
     Cards {

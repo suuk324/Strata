@@ -10,16 +10,19 @@ import UIKit
 /// - Graceful invalid-QR toast & auto re-arm (never gets stuck permanently after a bad QR)
 struct QRScannerSheet: View {
     private let onScanned: ((PairingQrPayload) -> Void)?
-    private let onGroupCode: ((String) -> Void)?
+    private let onGroupPayload: ((String, String?) -> Void)?
 
-    init(onScanned: @escaping (PairingQrPayload) -> Void) {
+    init(
+        onScanned: ((PairingQrPayload) -> Void)? = nil,
+        onGroupPayload: ((String, String?) -> Void)? = nil
+    ) {
         self.onScanned = onScanned
-        onGroupCode = nil
+        self.onGroupPayload = onGroupPayload
     }
 
     init(onGroupCode: @escaping (String) -> Void) {
         onScanned = nil
-        self.onGroupCode = onGroupCode
+        onGroupPayload = { code, _ in onGroupCode(code) }
     }
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
@@ -175,17 +178,33 @@ struct QRScannerSheet: View {
 
     private func handleDecodedString(_ raw: String) {
         guard !scanCompleted else { return }
-        if let onGroupCode, let code = StrataCoreBridge.validatedCode(raw) {
-            scanCompleted = true
-            StrataHaptics.success()
-            dismiss()
-            onGroupCode(code)
-        } else if let onScanned, let data = raw.data(using: .utf8),
+        if let data = raw.data(using: .utf8),
            let payload = try? JSONDecoder().decode(PairingQrPayload.self, from: data) {
+            if let onScanned {
+                scanCompleted = true
+                StrataHaptics.success()
+                dismiss()
+                onScanned(payload)
+                return
+            }
+            if let onGroupPayload,
+               let groupCode = payload.groupCode,
+               let validCode = StrataCoreBridge.validatedCode(groupCode) {
+                scanCompleted = true
+                StrataHaptics.success()
+                dismiss()
+                onGroupPayload(
+                    validCode,
+                    payload.groupWorker.map { StrataGroupQrParser.sanitizeWorkerUrl($0) }
+                )
+                return
+            }
+        }
+        if let onGroupPayload, let payload = StrataCoreBridge.extractGroupPayload(raw) {
             scanCompleted = true
             StrataHaptics.success()
             dismiss()
-            onScanned(payload)
+            onGroupPayload(payload.code, payload.worker)
         } else {
             StrataHaptics.warning()
             showTransientError("不是有效的 Strata 设备二维码，请重新扫描")

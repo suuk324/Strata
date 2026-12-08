@@ -8,6 +8,7 @@ use anyhow::{anyhow, ensure, Context, Result};
 use base64::Engine as _;
 use lumadesk_net::dpapi::unprotect_bytes_b64;
 use lumadesk_net::state::HostSettings;
+use lumadesk_proto::signaling::sanitize_worker_url;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use strata_core::v5::signal::{StreamMode, StreamProfile};
@@ -132,9 +133,9 @@ pub fn handle_v5_connect(shared: &Arc<UiShared>, body: &[u8]) -> Result<Value> {
             let worker_url = shared
                 .device_group
                 .group_secret_and_worker()
-                .map(|(_, w)| w)
+                .map(|(_, w)| sanitize_worker_url(&w))
                 .filter(|w| !w.is_empty())
-                .unwrap_or_else(|| "https://signal.lumadesk.workers.dev".to_string());
+                .unwrap_or_default();
             ConnectTarget::Assist {
                 device_code: code,
                 pin,

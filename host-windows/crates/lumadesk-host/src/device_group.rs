@@ -8,6 +8,7 @@ use lumadesk_capture::enumerate_displays;
 use lumadesk_net::dpapi::{protect_bytes_b64, unprotect_bytes_b64};
 use lumadesk_net::server::HostServer;
 use lumadesk_net::state::DeviceGroupConfig;
+use lumadesk_proto::signaling::sanitize_worker_url;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use strata_core::group::{EnvelopeContext, GroupSecret};
@@ -146,7 +147,8 @@ impl DeviceGroup {
         if !cfg.allow_direct {
             return None;
         }
-        let worker = (!cfg.worker.trim().is_empty()).then(|| cfg.worker.clone());
+        let cleaned = sanitize_worker_url(&cfg.worker);
+        let worker = (!cleaned.is_empty()).then_some(cleaned);
         Some((secret.code().to_string(), worker))
     }
 
@@ -186,7 +188,7 @@ impl DeviceGroup {
         let pubkey = v5::decode_key(key_b64).context("目标设备公钥无效")?;
         Ok((
             secret.code().to_string(),
-            cfg.worker,
+            sanitize_worker_url(&cfg.worker),
             local_id,
             device_id.to_string(),
             dev.card.name.clone(),
@@ -297,6 +299,8 @@ impl DeviceGroup {
                 }
 
                 let input: Config = serde_json::from_slice(body).unwrap_or_default();
+                let (parsed_code, parsed_worker) =
+                    parse_join_input(&input.code, &input.worker);
                 let existing = self.settings().ok();
 
                 if action == "join"
@@ -304,29 +308,31 @@ impl DeviceGroup {
                     && !matches!(input.mode.as_deref(), Some("switch" | "merge"))
                 {
                     let (old_cfg, old_secret) = existing.as_ref().unwrap();
-                    let new_secret = GroupSecret::from_code(&input.code)?;
+                    let new_secret = GroupSecret::from_code(&parsed_code)?;
                     if new_secret.room_id() != old_secret.room_id() {
                         return Ok(json!({
                             "ok": false,
                             "confirm_required": true,
                             "existing_count": self.state.lock().unwrap().devices.len(),
-                            "existing_worker": old_cfg.worker,
+                            "existing_worker": sanitize_worker_url(&old_cfg.worker),
                         }));
                     }
                 }
 
                 let secret = match action {
                     "create" | "reset" => GroupSecret::generate(),
-                    "join" => GroupSecret::from_code(&input.code)?,
+                    "join" => GroupSecret::from_code(&parsed_code)?,
                     _ => self.settings()?.1,
                 };
-                let worker = if input.worker.trim().is_empty() && matches!(action, "reset" | "join") {
+                let worker = if let Some(explicit_or_json_worker) = parsed_worker {
+                    explicit_or_json_worker
+                } else if matches!(action, "reset" | "join") {
                     existing
                         .as_ref()
-                        .map(|(old, _)| old.worker.clone())
+                        .map(|(old, _)| sanitize_worker_url(&old.worker))
                         .unwrap_or_default()
                 } else {
-                    input.worker.trim().to_owned()
+                    String::new()
                 };
                 let allow_direct = if matches!(action, "reset" | "join") && body.is_empty() {
                     existing.as_ref().is_none_or(|(old, _)| old.allow_direct)
@@ -364,7 +370,7 @@ impl DeviceGroup {
                     .store
                     .save_device_group(Some(DeviceGroupConfig {
                         secret_dpapi: protect_bytes_b64(secret.code().as_bytes())?,
-                        worker,
+                        worker: worker.clone(),
                         allow_direct,
                         member_keys,
                     }))?;
@@ -379,6 +385,7 @@ impl DeviceGroup {
                 Ok(json!({
                     "ok": true,
                     "code": code_str.as_str(),
+                    "worker": worker,
                     "qr": qr,
                     "merged": merge_mode,
                     "previous_code": previous_code,
@@ -686,8 +693,7 @@ impl DeviceGroup {
                                     if offer.client_device_id != device_id || v5::session_label(&offer.session_id) != session_id {
                                         continue;
                                     }
-                                    let key = self.server.store.state().device_group
-                                        .and_then(|group| group.member_keys.get(&device_id).and_then(|key| v5::decode_key(key)));
+                                    let key = self.lookup_peer_identity_key(&device_id);
                                     let Some(key) = key else { continue; };
                                     let (updates, rx) = mpsc::channel(16);
                                     active = Some(v5::Active { peer: device_id.clone(), id: session_id.clone(), session_id: offer.session_id, updates });
@@ -1053,7 +1059,175 @@ mod tests {
         assert_ne!(code_c, code_b);
         assert_ne!(code_c, code_a);
 
+        // Join accepts exported recovery JSON and sanitizes legacy fake worker domains
+        let fake_recovery = json!({
+            "code": code_a,
+            "worker": "https://signal.strata-remote.workers.dev",
+        })
+        .to_string();
+        let join_recovery_res = group
+            .api(
+                "join",
+                serde_json::to_vec(&json!({
+                    "code": fake_recovery,
+                    "allow_direct": true,
+                    "mode": "switch"
+                }))
+                .unwrap()
+                .as_slice(),
+            )
+            .unwrap();
+        assert_eq!(join_recovery_res["ok"], true);
+        assert_eq!(join_recovery_res["code"], code_a);
+        assert_eq!(join_recovery_res["worker"], "");
+
+        // Join accepts strata://join URI with custom worker
+        let uri_join = format!(
+            "strata://join?code={}&worker=https%3A%2F%2Fcustom-signal.workers.dev",
+            code_b
+        );
+        let uri_res = group
+            .api(
+                "join",
+                serde_json::to_vec(&json!({
+                    "code": uri_join,
+                    "allow_direct": true,
+                    "mode": "switch"
+                }))
+                .unwrap()
+                .as_slice(),
+            )
+            .unwrap();
+        assert_eq!(uri_res["ok"], true);
+        assert_eq!(uri_res["code"], code_b);
+        assert_eq!(uri_res["worker"], "https://custom-signal.workers.dev");
+
+        // SessionOffer key lookup falls back to in-memory card identity key before member_keys persists
+        let runtime_peer_key = [0x42u8; 32];
+        let runtime_peer_b64 = base64::engine::general_purpose::STANDARD.encode(runtime_peer_key);
+        group.state.lock().unwrap().devices.insert(
+            "fresh-peer".into(),
+            Device {
+                device_id: "fresh-peer".into(),
+                online: true,
+                card: DeviceCard {
+                    name: "Fresh-Phone".into(),
+                    os: "iOS".into(),
+                    gpu: "GPU".into(),
+                    resolution: "2560x1440".into(),
+                    fingerprint: "fp-fresh".into(),
+                    device_code: None,
+                    identity_pub_b64: Some(runtime_peer_b64),
+                    mac: None,
+                    allow_direct: true,
+                },
+            },
+        );
+        assert_eq!(
+            group.lookup_peer_identity_key("fresh-peer"),
+            Some(runtime_peer_key)
+        );
+
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(directory).unwrap();
     }
+}
+
+impl DeviceGroup {
+    /// Looks up a peer's Ed25519 public key from persisted `member_keys`, falling back
+    /// to live in-memory `devices` cards so newly joined peers can connect immediately.
+    fn lookup_peer_identity_key(&self, device_id: &str) -> Option<[u8; 32]> {
+        if let Some(key) = self
+            .server
+            .store
+            .state()
+            .device_group
+            .and_then(|group| group.member_keys.get(device_id).and_then(|key| v5::decode_key(key)))
+        {
+            return Some(key);
+        }
+        let card_key_b64 = self
+            .state
+            .lock()
+            .unwrap()
+            .devices
+            .get(device_id)
+            .and_then(|dev| dev.card.identity_pub_b64.clone());
+        card_key_b64.as_deref().and_then(v5::decode_key)
+    }
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Ok(hi), Ok(lo)) = (
+                u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 2]).unwrap_or(""), 16),
+                u8::from_str_radix(std::str::from_utf8(&bytes[i + 2..i + 3]).unwrap_or(""), 16),
+            ) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parses plain `STRATA-GRP-...`, exported recovery JSON (`{"code","worker"}`),
+/// pairing JSON (`PairingQrPayload`), or `strata://join?code=...&worker=...`.
+fn parse_join_input(raw_code: &str, explicit_worker: &str) -> (String, Option<String>) {
+    let trimmed = raw_code.trim();
+    let explicit_clean = sanitize_worker_url(explicit_worker);
+    let explicit_opt = (!explicit_clean.is_empty()).then_some(explicit_clean);
+
+    if trimmed.starts_with('{') {
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            let code = val
+                .get("code")
+                .or_else(|| val.get("group_code"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(trimmed)
+                .to_string();
+            let json_worker = val
+                .get("worker")
+                .or_else(|| val.get("group_worker"))
+                .and_then(Value::as_str)
+                .map(sanitize_worker_url);
+            return (code, explicit_opt.or(json_worker));
+        }
+    }
+
+    if trimmed.to_ascii_lowercase().starts_with("strata://") {
+        if let Some((_, query)) = trimmed.split_once('?') {
+            let mut extracted_code = None;
+            let mut extracted_worker = None;
+            for pair in query.split('&') {
+                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                let decoded = percent_decode(v).trim().to_string();
+                match k {
+                    "code" | "group_code" if !decoded.is_empty() => extracted_code = Some(decoded),
+                    "worker" | "group_worker" => extracted_worker = Some(sanitize_worker_url(&decoded)),
+                    _ => {}
+                }
+            }
+            if let Some(code) = extracted_code {
+                return (code, explicit_opt.or(extracted_worker));
+            }
+        }
+    }
+
+    (trimmed.to_string(), explicit_opt)
 }
