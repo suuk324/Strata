@@ -117,6 +117,7 @@ pub struct HostSession {
     base_v4: Option<SocketAddr>,
     base_v6: Option<SocketAddr>,
     candidates: Vec<Candidate>,
+    pending_punch_srflx: Vec<SocketAddr>,
     sockets: Option<UdpSockets>,
     next_gather: Instant,
     bitrate_limit: u32,
@@ -290,6 +291,7 @@ impl HostSession {
             base_v4: None,
             base_v6: None,
             candidates: Vec::new(),
+            pending_punch_srflx: Vec::new(),
             sockets: None,
             next_gather: now,
             bitrate_limit: settings.default_bitrate_kbps,
@@ -373,6 +375,12 @@ impl HostSession {
                         candidate.kind(),
                         candidate.addr()
                     );
+                    if candidate.kind() == CandidateKind::ServerReflexive
+                        && candidate.addr().is_ipv4()
+                        && !self.connected
+                    {
+                        self.pending_punch_srflx.push(candidate.addr());
+                    }
                     self.peer.add_remote(candidate);
                 }
             }
@@ -492,6 +500,36 @@ impl HostSession {
         secret: &GroupSecret,
         local: &str,
     ) -> Result<Instant> {
+        if !self.pending_punch_srflx.is_empty() {
+            let targets = std::mem::take(&mut self.pending_punch_srflx);
+            if let Some(sock) = server.shared_udp_socket() {
+                tracing::info!(
+                    "Firing NAT3/5G neighborhood pinhole spray for WebRTC srflx={:?}",
+                    targets
+                );
+                tokio::spawn(async move {
+                    let mut ports: Vec<SocketAddr> = Vec::with_capacity(targets.len() * 65);
+                    for addr in targets {
+                        if addr.port() > 1024 {
+                            for delta in -32i32..=32i32 {
+                                let p = (addr.port() as i32 + delta).clamp(1025, 65534) as u16;
+                                ports.push(SocketAddr::new(addr.ip(), p));
+                            }
+                        }
+                    }
+                    // Minimal 8-byte non-STUN pinhole packet (ignored by str0m, opens NAT3 pinholes for 5G NAT4).
+                    let pinhole = b"STRATA\x00\x01";
+                    for delay_ms in [0u64, 120, 280, 500] {
+                        if delay_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        }
+                        for &dst in &ports {
+                            let _ = sock.send_to(pinhole, dst).await;
+                        }
+                    }
+                });
+            }
+        }
         self.flush_outbound_control()?;
         let mut next = Instant::now() + Duration::from_millis(5);
         for _ in 0..2048 {

@@ -712,7 +712,7 @@ impl HostServer {
     }
 
     pub fn attach_webrtc_transport(&self) -> mpsc::Receiver<WebRtcDatagram> {
-        let (tx, rx) = mpsc::channel(256);
+        let (tx, rx) = mpsc::channel(1024);
         *self.webrtc_packets.lock().unwrap() = Some(tx);
         rx
     }

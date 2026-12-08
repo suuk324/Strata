@@ -286,11 +286,11 @@ fn capture(
     let mut fps = settings.max_fps.clamp(15, 120);
     let mut bitrate = settings.default_bitrate_kbps.clamp(500, 50_000);
     let mut color = ColorMode::default();
-    let mut path = CapturePath::new(display, None, codec, fps, bitrate, color)?;
+    let mut path = Some(CapturePath::new(display, None, codec, fps, bitrate, color)?);
     let mut format_changed = true;
     let mut privacy = PrivacyCurtain::default();
     let mut host_mute = HostMute::default();
-    let mut injector = InputInjector::new(path.source.target.rect);
+    let mut injector = InputInjector::new(path.as_ref().unwrap().source.target.rect);
     let mut window = None;
     let mut keyframe = true;
     let started = Instant::now();
@@ -342,7 +342,9 @@ fn capture(
                 CaptureCommand::Keyframe => keyframe = true,
                 CaptureCommand::Bitrate(kbps) if bitrate != kbps => {
                     bitrate = kbps;
-                    path.encoder.set_bitrate_kbps(kbps);
+                    if let Some(p) = path.as_mut() {
+                        p.encoder.set_bitrate_kbps(kbps);
+                    }
                 }
                 CaptureCommand::Format {
                     full_range,
@@ -365,16 +367,26 @@ fn capture(
                         height,
                     };
                     if next_color != color || fps != next_fps || codec != next_codec {
-                        if let Ok(next) = CapturePath::new(
+                        // Drop existing DXGI OutputDuplication before re-creating so Windows
+                        // never rejects DuplicateOutput and forces a fallback to slower WGC.
+                        path.take();
+                        match CapturePath::new(
                             display, window, next_codec, next_fps, bitrate, next_color,
                         ) {
-                            path = next;
-                            color = next_color;
-                            codec = next_codec;
-                            fps = next_fps;
-                            interval = Duration::from_secs_f64(1.0 / f64::from(fps));
-                            format_changed = true;
-                            keyframe = true;
+                            Ok(next) => {
+                                path = Some(next);
+                                color = next_color;
+                                codec = next_codec;
+                                fps = next_fps;
+                                interval = Duration::from_secs_f64(1.0 / f64::from(fps));
+                                format_changed = true;
+                                keyframe = true;
+                            }
+                            Err(_) => {
+                                path = Some(CapturePath::new(
+                                    display, window, codec, fps, bitrate, color,
+                                )?);
+                            }
                         }
                     }
                 }
@@ -404,27 +416,45 @@ fn capture(
                     ));
                 }
                 CaptureCommand::Display(index) => {
-                    if let Ok(next) = CapturePath::new(index, None, codec, fps, bitrate, color) {
-                        injector.release_all();
-                        injector.set_display_rect(next.source.target.rect);
-                        display = index;
-                        window = None;
-                        path = next;
-                        format_changed = true;
-                        keyframe = true;
+                    path.take();
+                    match CapturePath::new(index, None, codec, fps, bitrate, color) {
+                        Ok(next) => {
+                            injector.release_all();
+                            injector.set_display_rect(next.source.target.rect);
+                            display = index;
+                            window = None;
+                            path = Some(next);
+                            format_changed = true;
+                            keyframe = true;
+                        }
+                        Err(_) => {
+                            path = Some(CapturePath::new(
+                                display, window, codec, fps, bitrate, color,
+                            )?);
+                        }
                     }
                 }
                 CaptureCommand::Window(hwnd) => {
-                    if let Ok(next) =
-                        CapturePath::new(display, Some(hwnd), codec, fps, bitrate, color)
-                    {
-                        if let Some(rect) = next.source.current_window_rect(hwnd) {
-                            injector.release_all();
-                            injector.set_display_rect(rect);
-                            window = Some(hwnd);
-                            path = next;
-                            format_changed = true;
-                            keyframe = true;
+                    path.take();
+                    match CapturePath::new(display, Some(hwnd), codec, fps, bitrate, color) {
+                        Ok(next) => {
+                            if let Some(rect) = next.source.current_window_rect(hwnd) {
+                                injector.release_all();
+                                injector.set_display_rect(rect);
+                                window = Some(hwnd);
+                                path = Some(next);
+                                format_changed = true;
+                                keyframe = true;
+                            } else {
+                                path = Some(CapturePath::new(
+                                    display, window, codec, fps, bitrate, color,
+                                )?);
+                            }
+                        }
+                        Err(_) => {
+                            path = Some(CapturePath::new(
+                                display, window, codec, fps, bitrate, color,
+                            )?);
                         }
                     }
                 }
@@ -448,7 +478,7 @@ fn capture(
                         && server.store.settings().allow_input_control =>
                 {
                     if let Some(hwnd) = window {
-                        let Some(rect) = path.source.current_window_rect(hwnd) else {
+                        let Some(rect) = path.as_ref().unwrap().source.current_window_rect(hwnd) else {
                             continue;
                         };
                         injector.set_display_rect(rect);
@@ -523,40 +553,41 @@ fn capture(
             }
             continue;
         }
-        let texture = match path.source.capture_frame(8)? {
+        let texture = match path.as_mut().unwrap().source.capture_frame(8)? {
             CaptureResult::Frame(texture) => Some(texture),
             CaptureResult::Timeout
                 if keyframe || last_frame.elapsed() >= Duration::from_millis(500) =>
             {
-                path.source.last_frame()
+                path.as_ref().unwrap().source.last_frame()
             }
             CaptureResult::Timeout => None,
             CaptureResult::DeviceLost => {
-                path = CapturePath::new(display, window, codec, fps, bitrate, color)?;
+                path.take();
+                path = Some(CapturePath::new(
+                    display, window, codec, fps, bitrate, color,
+                )?);
                 format_changed = true;
                 keyframe = true;
                 None
             }
         };
         if format_changed {
-            if tx.try_send(path.format()).is_err() {
+            if tx.try_send(path.as_ref().unwrap().format()).is_err() {
                 continue;
             }
             format_changed = false;
         }
         if let Some(texture) = texture {
+            let p = path.as_mut().unwrap();
             if keyframe {
-                path.encoder.force_keyframe();
+                p.encoder.force_keyframe();
             }
             keyframe = false;
             let timestamp = started.elapsed().as_micros() as u64;
-            for frame in
-                path.encoder
-                    .encode_d3d11_texture(&path.source.context, &texture, timestamp)?
-            {
+            for frame in p.encoder.encode_d3d11_texture(&p.source.context, &texture, timestamp)? {
                 if tx
                     .try_send(CaptureFrame::Video(
-                        path.codec,
+                        p.codec,
                         frame.timestamp_us,
                         frame.data,
                     ))
