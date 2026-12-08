@@ -15,6 +15,15 @@
       "tintColor": "#007AFF",
       "versions": [
         {
+          "version": "5.0.0",
+          "buildVersion": "25",
+          "date": "2026-12-08T19:08:45Z",
+          "localizedDescription": "Strata Remote v5.0.0 (Build 25) — 纯 Rust v5 全模传输内核彻底替代 WebRTC：内置 5G NAT3↔NAT4 抽屉+生日悖论打洞（实测 72ms 打穿、31ms RTT、12Mbps 0% 丢包）、纯离线局域网 mDNS 秒连、1.5-RTT 极速握手、动态 RS-FEC + 6ms NACK + NVENC RFI 告别卡顿冻结、4MB 接收缓冲 + CLAT 修复、240Hz 独立硬件光标、二进制麦克风、真实 HUD、场景模式与无画面文件/终端、全新折纸 S 品牌图标；IPA 瘦身至 4.48 MB，保持单 Target、零第三方 Swift 依赖、iOS 16.0+（SideStore 免费签名兼容）。",
+          "downloadURL": "https://github.com/suuk324/StrataRemote/releases/download/v5.0.0/Strata.ipa",
+          "size": 4479806,
+          "minOSVersion": "16.0"
+        },
+        {
           "version": "4.0.6",
           "buildVersion": "24",
           "date": "2026-12-08T08:54:00Z",
