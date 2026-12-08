@@ -15,6 +15,15 @@
       "tintColor": "#007AFF",
       "versions": [
         {
+          "version": "4.0.5",
+          "buildVersion": "23",
+          "date": "2026-12-08T01:21:00Z",
+          "localizedDescription": "Strata 叠境 v4.0.5 (Build 23) — 根治 WebRTC 断连风暴与画面卡顿：修复 iOS NWPathMonitor 每 3 秒误触发 ICE Restart 的致命 Bug；Windows 端与 iOS 端全面改为 0ms 响应式事件循环（编码出帧与收到 UDP 立即批量排空，彻底移除 15.6ms/10ms 轮询卡顿）；提升初始 BWE 至 12 Mbps 并增加直连/中继码率下限防止砸穿画质；保持单 Target、零第三方 Swift 依赖、iOS 16.0+（SideStore 免费签名兼容）。",
+          "downloadURL": "https://github.com/suuk324/Strata/releases/download/v4.0.5/Strata.ipa",
+          "size": 8002842,
+          "minOSVersion": "16.0"
+        },
+        {
           "version": "4.0.4",
           "buildVersion": "22",
           "date": "2026-12-08T00:45:00Z",
