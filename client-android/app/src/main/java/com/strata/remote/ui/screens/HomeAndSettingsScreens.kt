@@ -112,6 +112,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.strata.remote.AspectScaleMode
 import com.strata.remote.AssistCaptureService
+import com.strata.remote.BuildConfig
 import com.strata.remote.DeviceSource
 import com.strata.remote.LegacyLanAssistPeer
 import com.strata.remote.MergedDeviceView
@@ -197,6 +198,7 @@ fun MainAppScaffold(
                             showQrScanner = true
                         },
                         onInspectDevice = { detailDevice = it },
+                        onHandleGroupJoin = ::handleGroupJoinRequest,
                         onRequestStartAssistCapture = onRequestStartAssistCapture,
                         onReopenOnboarding = { showOnboarding = true },
                     )
@@ -235,6 +237,7 @@ fun MainAppScaffold(
                             showQrScanner = true
                         },
                         onInspectDevice = { detailDevice = it },
+                        onHandleGroupJoin = ::handleGroupJoinRequest,
                         onRequestStartAssistCapture = onRequestStartAssistCapture,
                         onReopenOnboarding = { showOnboarding = true },
                     )
@@ -362,6 +365,7 @@ private fun TabBody(
     onOpenSpaceSheet: () -> Unit,
     onOpenScanner: (((QrJoinPayload) -> Unit)?) -> Unit,
     onInspectDevice: (MergedDeviceView) -> Unit,
+    onHandleGroupJoin: (QrJoinPayload.GroupSpace) -> Unit,
     onRequestStartAssistCapture: () -> Unit,
     onReopenOnboarding: () -> Unit,
 ) {
@@ -372,12 +376,7 @@ private fun TabBody(
             onScanJoin = {
                 onOpenScanner { parsed ->
                     if (parsed is QrJoinPayload.GroupSpace) {
-                        val cur = manager.settings.value.groupCode
-                        if (cur.isNotBlank() && !cur.equals(parsed.code, true)) {
-                            manager.joinGroupSpace(parsed.code, parsed.workerUrl, parsed.mqttUrl, mergeDevices = true)
-                        } else {
-                            manager.joinGroupSpace(parsed.code, parsed.workerUrl, parsed.mqttUrl, mergeDevices = false)
-                        }
+                        onHandleGroupJoin(parsed)
                     } else {
                         manager.showToast("请扫描设备空间同步二维码")
                     }
@@ -419,7 +418,7 @@ private fun DevicesHomeTab(
         ) {
             Column {
                 Text(
-                    "Strata 叠境",
+                    "Strata 远程",
                     fontSize = 24.sp,
                     fontWeight = FontWeight.Bold,
                     color = p.textPrimary,
@@ -1859,7 +1858,7 @@ private fun SettingsTab(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column {
-                        Text("Strata Remote v5 引擎", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = p.textPrimary)
+                        Text("Strata Remote v${BuildConfig.VERSION_NAME}", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = p.textPrimary)
                         Text("Rust 纯净零外部 TLS 架构 · 点击重新查看上手指引", fontSize = 12.sp, color = p.textSecondary)
                     }
                     Icon(Icons.Rounded.Security, contentDescription = null, tint = p.brand)
@@ -1875,8 +1874,8 @@ private fun SettingsTab(
             title = { Text("3 分钟免费自建引导", fontWeight = FontWeight.Bold) },
             text = {
                 Text(
-                    "1. 免费信令中枢：在 Cloudflare Dashboard 创建一个 Workers & Pages 项目，部署仓库 server-worker 脚本即可获得专属 HTTPS/WSS 地址（每天 10 万次免费请求，不经过任何媒体流量）。\n\n" +
-                        "2. 免费 TURN 中继（仅严苛 NAT4 保底）：在 Cloudflare Realtime 开启 TURN Service 获取短期/固定 TURN Token，或在轻量云主机运行 `coturn` 并开启 UDP/TCP 3478。\n\n" +
+                    "1. 免费信令中枢：在 Cloudflare Dashboard 创建一个 Workers & Pages 项目，部署仓库 workers/signal-worker 零数据库脚本（Durable Objects）即可获得专属 HTTPS/WSS 地址（每天 10 万次免费请求，不经过任何媒体流量）。\n\n" +
+                        "2. 免费 TURN 中继（仅严苛 NAT4 保底）：在 Cloudflare Realtime 开启 TURN Service 获取短期/固定 TURN Token，或在自有 VPS 1 行 Docker 启动 coturn（放行 UDP/TCP 3478 与 TCP 443）：\ndocker run -d --name strata-turn --restart unless-stopped --network host coturn/coturn -n --log-file=stdout --lt-cred-mech --user=strata:your-strong-secret --realm=turn.example.com --listening-port=3478 --tls-listening-port=443\n\n" +
                         "3. 将地址与凭证填入「高级网络」即可全平台共享。",
                     fontSize = 13.sp,
                     color = p.textSecondary,
@@ -1962,7 +1961,7 @@ private fun OnboardingDialog(onFinish: () -> Unit) {
                 modifier = Modifier.padding(22.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                Text("欢迎使用 Strata v5", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = p.textPrimary)
+                Text("欢迎使用 Strata 远程", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = p.textPrimary)
                 OnboardingStep(
                     num = "1",
                     title = "本地极速发现与 6 路穿透",

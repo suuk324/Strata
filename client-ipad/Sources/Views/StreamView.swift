@@ -637,7 +637,7 @@ struct StreamView: View {
                 Text("快速排查建议：")
                     .font(.caption.bold())
                     .foregroundStyle(.white.opacity(0.9))
-                Text("• 确认电脑端「Strata 叠境」已运行且处于在线状态")
+                Text("• 确认电脑端「Strata Remote」已运行且处于在线状态")
                 Text("• 确认本机已在 iOS 设置中允许「本地网络」权限")
                 Text("• 外网直连受限时，请检查电脑端是否已配置自定义 TURN 中继")
             }

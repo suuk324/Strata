@@ -291,7 +291,7 @@ struct HomeView: View {
                 pendingDiscoveredHost = nil
             }
         } message: {
-            Text("在电脑端「Strata 叠境」主界面查看 6 位验证码，首次配对后下次一键秒连。")
+            Text("在电脑端「Strata Remote」主界面查看 6 位验证码，首次配对后下次一键秒连。")
         }
         .alert("修改电脑备注名称", isPresented: Binding(
             get: { renameTarget != nil },
@@ -382,9 +382,10 @@ struct HomeView: View {
                     .frame(width: 34, height: 34)
                     .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("Strata 叠境")
+                    let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.0.0"
+                    Text("Strata 远程")
                         .font(.headline)
-                    Text("v3.0 · 120Hz 原画")
+                    Text("v\(ver) · 120Hz 原画")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -719,7 +720,7 @@ struct HomeView: View {
                 .shadow(color: .black.opacity(0.18), radius: 12, y: 4)
             Text("还没有绑定的电脑")
                 .font(.title3.bold())
-            Text("在 Windows 电脑上双击打开「Strata.exe」，用下方扫码即可 1 秒安全绑定，在家出门全自动高速直连。")
+            Text("在 Windows 电脑上打开「Strata Remote」，用下方扫码即可 1 秒安全绑定，在家出门全自动高速直连。")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -1460,8 +1461,8 @@ struct HomeView: View {
                         }
                     }
                 } footer: {
-                    let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.0.0"
-                    Text("Strata 叠境 v\(ver) · 端到端加密零月费远程桌面")
+                    let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.0.0"
+                    Text("Strata 远程 (Strata Remote) v\(ver) · 端到端加密零月费远程桌面")
                         .padding(.bottom, isCompact ? 80 : 16)
                 }
             }
@@ -1518,7 +1519,7 @@ private struct OnboardingWelcomeSheet: View {
                 .shadow(color: Color.black.opacity(0.24), radius: 18, y: 8)
 
             VStack(spacing: 6) {
-                Text("欢迎使用 Strata 叠境")
+                Text("欢迎使用 Strata 远程")
                     .font(.title2.bold())
                 Text("把你的 Windows 电脑装进平板与手机，120Hz 超清低延迟直连")
                     .font(.subheadline)
@@ -1528,7 +1529,7 @@ private struct OnboardingWelcomeSheet: View {
             }
 
             VStack(alignment: .leading, spacing: 14) {
-                stepRow(num: "1", title: "电脑双击打开「Strata.exe」", desc: "自动就绪局域网与外网加密直连，零桌面干扰浮窗")
+                stepRow(num: "1", title: "电脑打开「Strata Remote」", desc: "自动就绪局域网与外网加密直连，零桌面干扰浮窗")
                 stepRow(num: "2", title: "扫码 1 秒安全绑定", desc: "自动同步安全指纹、多线路与快捷应用真实图标")
             }
             .padding(18)
@@ -2119,7 +2120,7 @@ docker run -d --name strata-turn --restart unless-stopped --network host \\
             Section("3 分钟零成本部署指引") {
                 DisclosureGroup("Cloudflare Worker + Calls TURN 免费部署", isExpanded: $showWorkerGuide) {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("1. 注册 Cloudflare 账号并进入 Workers & Pages，上传仓库 tools/cf-worker 脚本并绑定 KV 命名空间。")
+                        Text("1. 注册 Cloudflare 账号并进入 Workers & Pages，部署仓库 workers/signal-worker 零数据库脚本（Durable Objects）。")
                         Text("2. 打开 Cloudflare Calls -> TURN Keys 创建免费凭据（每月免费 1TB 边缘中继，对称 NAT / 公司内网稳连）。")
                         Text("3. 将 Worker 地址与 TURN 用户名/密钥填入上方，立即生效并每 15 秒尝试热升回 P2P。")
                     }

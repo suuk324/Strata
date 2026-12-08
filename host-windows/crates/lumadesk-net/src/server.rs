@@ -1909,7 +1909,7 @@ impl HostServer {
                                     *uipi_last = Some(Instant::now());
                                     let notice = lumadesk_proto::control::HostNoticeMsg {
                                         code: "ERR_UIPI_BLOCKED".into(),
-                                        message: "当前前景窗口为管理员权限，请以管理员身份运行叠境电脑端以控制该窗口".into(),
+                                        message: "当前前景窗口为管理员权限，请以管理员身份运行 Strata Remote 电脑端以控制该窗口".into(),
                                     };
                                     if let Ok(payload) = encode_control_payload(ControlMsgType::HostNotice, &notice) {
                                         sess.arq_control.lock().unwrap().queue_message(&payload);

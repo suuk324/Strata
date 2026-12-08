@@ -1,16 +1,16 @@
 {
-  "name": "Strata 叠境",
+  "name": "Strata Remote (Strata 远程)",
   "identifier": "com.strata.source",
-  "subtitle": "零月费超低延迟远程桌面与游戏串流 (iPad + iPhone)",
-  "description": "Strata（叠境）官方 SideStore / AltStore 订阅源 — 4K 120Hz 原画串流、单 UDP 加密协议、原生 HDR10/4:4:4 与全场景游戏键位映射。",
+  "subtitle": "零月费、5G P2P 直连、4K 120Hz 原画远程桌面与游戏串流 (iPad + iPhone)",
+  "description": "Strata Remote（Strata 远程）官方 SideStore / AltStore 订阅源 — 纯 Rust v5 引擎、校园网↔5G 72ms 穿透直连、4K 120Hz 原画 HDR10/4:4:4 与全场景交互。",
   "iconURL": "https://raw.githubusercontent.com/suuk324/Strata/main/icon.png",
   "apps": [
     {
-      "name": "叠境",
+      "name": "Strata 远程",
       "bundleIdentifier": "com.strata.app",
-      "developerName": "Strata",
+      "developerName": "Strata Remote",
       "subtitle": "4K 120Hz 原画低延迟远程桌面与游戏串流",
-      "localizedDescription": "Strata（叠境）— 单 UDP 端口复用、Ed25519 防中间人认证、原生输入法直输、UU 手感触控与 10 指自由按键映射、真 10-bit HDR10 / 4:4:4 与抗弱网 FEC/NACK。",
+      "localizedDescription": "Strata Remote（Strata 远程）— 纯 Rust v5 全模传输内核、1.5-RTT 极速握手机制、6 路并发 P2P（含 5G 抽屉+生日悖论打洞）、原生输入法直输、虚拟游戏按键、真 10-bit HDR10 / 4:4:4 与动态 RS-FEC。",
       "iconURL": "https://raw.githubusercontent.com/suuk324/Strata/main/icon.png",
       "tintColor": "#007AFF",
       "versions": [
@@ -162,10 +162,10 @@
       "appPermissions": {
         "entitlements": [],
         "privacy": {
-          "NSLocalNetworkUsageDescription": "叠境 (Strata) 需要访问本地网络以发现并高速直连你的 Windows 电脑。",
-          "NSCameraUsageDescription": "叠境 (Strata) 需要使用相机扫描电脑端二维码以一键安全配对。",
-          "NSMicrophoneUsageDescription": "叠境 (Strata) 仅在你主动开启语音麦克风回传时使用麦克风向电脑发送语音。",
-          "NSPhotoLibraryAddUsageDescription": "叠境 (Strata) 需要将远端无损桌面截图保存到你的相册。"
+          "NSLocalNetworkUsageDescription": "Strata 远程需要访问本地网络以发现并高速直连你的 Windows 电脑。",
+          "NSCameraUsageDescription": "Strata 远程需要使用相机扫描电脑端二维码以一键安全配对。",
+          "NSMicrophoneUsageDescription": "Strata 远程仅在你主动开启语音麦克风回传时使用麦克风向电脑发送语音。",
+          "NSPhotoLibraryAddUsageDescription": "Strata 远程需要将远端无损桌面截图保存到你的相册。"
         }
       }
     }

@@ -197,7 +197,7 @@ struct SupportShareView: View {
             .background(LumaTheme.surfaceSecondary(scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         case .localNetworkDenied:
             VStack(alignment: .leading, spacing: 10) {
-                Text("共享需要本地网络权限。请允许系统提示，或在设置中为叠境开启本地网络。")
+                Text("共享需要本地网络权限。请允许系统提示，或在设置中为 Strata 远程开启本地网络。")
                     .font(.subheadline)
                     .foregroundStyle(LumaTheme.warnAmber)
                 Button {

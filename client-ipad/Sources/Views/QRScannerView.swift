@@ -119,7 +119,7 @@ struct QRScannerSheet: View {
                                     .padding(.vertical, 8)
                                     .background(LumaTheme.dangerRed.opacity(0.88), in: Capsule())
                             } else if cameraAuthorization == .authorized {
-                                Text("将电脑端「叠境」二维码放入框内")
+                                Text("将电脑端「Strata Remote」二维码放入框内")
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(.white)
                             }
@@ -188,7 +188,7 @@ struct QRScannerSheet: View {
             onScanned(payload)
         } else {
             StrataHaptics.warning()
-            showTransientError("不是有效的叠境设备二维码，请重新扫描")
+            showTransientError("不是有效的 Strata 设备二维码，请重新扫描")
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
                 scannerResetToken = UUID()
             }

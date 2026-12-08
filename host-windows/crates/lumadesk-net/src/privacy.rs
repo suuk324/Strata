@@ -132,7 +132,7 @@ fn run_curtain_loop(rects: Vec<RECT>, hwnds_store: Arc<Mutex<Vec<isize>>>) {
             if let Ok(hwnd) = CreateWindowExW(
                 ex_style,
                 class_name,
-                w!("LumaDesk Privacy Curtain"),
+                w!("Strata Remote Privacy Curtain"),
                 WS_POPUP,
                 r.left,
                 r.top,
@@ -231,7 +231,7 @@ unsafe extern "system" fn curtain_wnd_proc(
                     PCWSTR(w!("Microsoft YaHei UI").as_ptr()),
                 );
                 let old_font = SelectObject(hdc, font);
-                let mut text: Vec<u16> = "LumaDesk 流光远程 · 隐私防窥保护中（按 Ctrl + Alt + Home 立即解除并锁屏）"
+                let mut text: Vec<u16> = "Strata Remote · 隐私防窥保护中（按 Ctrl + Alt + Home 立即解除并锁屏）"
                     .encode_utf16()
                     .collect();
                 let mut rc = ps.rcPaint;

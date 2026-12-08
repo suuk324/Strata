@@ -763,6 +763,7 @@
     <div class="brand">
       <img src="/api/brand-icon.png" alt="Strata Remote" />
       <span class="brand-title">Strata Remote</span>
+      <span class="tag" style="font-size:10.5px;padding:2px 7px;">v5.0.0</span>
       <span class="brand-dot" id="sideDot"></span>
       <span class="brand-sub" id="sideStatusText">等待连接</span>
     </div>
@@ -1041,6 +1042,14 @@
               <button type="button" class="btn btn-soft btn-sm" onclick="serviceAction('install')">安装服务</button>
               <button type="button" class="btn btn-soft btn-sm" onclick="serviceAction('uninstall')">卸载</button>
             </div>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">关于 Strata Remote（Strata 远程）</div>
+              <div class="setting-desc">版本 v5.0.0 · 纯 Rust v5 低延迟引擎 · 单 UDP 47990 端到端加密</div>
+            </div>
+            <span class="tag tag-blue">v5.0.0</span>
           </div>
         </div>
       </div>
@@ -1324,9 +1333,16 @@
           </div>
           <ol class="step-list">
             <li>登录免费版 Cloudflare Dashboard，进入 Workers &amp; Pages 点击 Create Worker。</li>
-            <li>将 Strata 仓库提供的零数据库 Worker 房间转发脚本粘贴保存并部署（支持多设备名片缓存与信令转发）。</li>
-            <li>将获得的 <code>https://your-strata.workers.dev</code> 域名填入下方「设备空间专属 Worker」或直接写入自定义协助信令。</li>
+            <li>部署仓库 <code>workers/signal-worker</code> 零数据库 Durable Objects 脚本（支持设备名片同步与 E2EE 信令）。</li>
+            <li>将获得的 <code>https://your-strata.workers.dev</code> 域名填入下方「设备空间专属 Worker」即可全端共享。</li>
           </ol>
+
+          <details style="margin-top:12px;padding:10px 12px;border-radius:10px;background:var(--surface-2);border:1px solid var(--border);">
+            <summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--text);">可选：自有服务器 1 行 Docker 启动国内 coturn 中继</summary>
+            <div style="font-size:12px;color:var(--text-2);margin:8px 0 6px;">在公网云服务器放行 UDP/TCP 3478 与 TCP 443 后执行：</div>
+            <pre id="coturnDockerCmd" style="margin:0;padding:10px;border-radius:8px;background:var(--bg);border:1px solid var(--border);font-family:var(--mono);font-size:11px;overflow-x:auto;user-select:text;">docker run -d --name strata-turn --restart unless-stopped --network host coturn/coturn -n --log-file=stdout --lt-cred-mech --user=strata:your-strong-secret --realm=turn.example.com --listening-port=3478 --tls-listening-port=443</pre>
+            <button type="button" class="btn btn-soft btn-sm" style="margin-top:8px;" onclick="copyText(document.getElementById('coturnDockerCmd').textContent, 'coturn 启动命令')">复制 Docker 启动命令</button>
+          </details>
 
           <div style="display:grid;grid-template-columns:1fr 1fr auto;gap:10px;align-items:end;margin-top:14px;">
             <div class="field" style="margin:0;">

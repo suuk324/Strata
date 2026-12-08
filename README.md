@@ -1,130 +1,190 @@
 <div align="center">
-  <img src="icon.png" width="96" height="96" alt="Strata（叠境）" style="border-radius: 22px;" />
-  <h1>Strata（叠境）</h1>
-  <p><strong>零月费、4K 120Hz 原画、单 UDP 端到端加密的 Windows ↔ iPad / iPhone 远程桌面与游戏串流套件</strong></p>
+  <img src="assets/strata-icon-1024.png" width="104" height="104" alt="Strata Remote" />
+  <h1>Strata Remote</h1>
+  <p><strong>Zero-subscription, single-UDP end-to-end encrypted cross-platform remote desktop &amp; 4K 120Hz game streaming suite</strong></p>
   <p>
-    <a href="https://github.com/suuk324/Strata/releases/latest"><img src="https://img.shields.io/badge/Release-v2.11.0-007AFF?style=flat-square" alt="Release v2.11.0" /></a>
-    <img src="https://img.shields.io/badge/Platforms-Windows%2010%2F11%20%7C%20iOS%20%2F%20iPadOS%2016%2B-10B981?style=flat-square" alt="Platforms" />
-    <img src="https://img.shields.io/badge/Protocol-Single%20UDP%2047990%20E2EE-6366F1?style=flat-square" alt="Protocol" />
-    <img src="https://img.shields.io/badge/Sideload-Free%20SideStore%20Ready-F59E0B?style=flat-square" alt="Free SideStore" />
+    <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
   </p>
   <p>
-    <a href="#核心亮点">核心亮点</a> ·
-    <a href="#快速上手">快速上手</a> ·
-    <a href="#外网穿透与-1-分钟免费中继">外网与免费中继</a> ·
-    <a href="#仓库结构与源码编译">仓库与编译</a> ·
-    <a href="使用指南.md">完整使用指南</a>
+    <a href="https://github.com/suuk324/StrataRemote/releases/latest"><img src="https://img.shields.io/badge/Release-v5.0.0-111827?style=flat-square&logo=github" alt="Release v5.0.0" /></a>
+    <img src="https://img.shields.io/badge/Platforms-Windows%2010%2F11%20%7C%20iOS%2016%2B%20%7C%20Android%208%2B-10B981?style=flat-square" alt="Platforms" />
+    <img src="https://img.shields.io/badge/Engine-Pure%20Rust%20v5%20(No%20OpenSSL%20%2F%20No%20str0m)-2563EB?style=flat-square" alt="Pure Rust v5 Engine" />
+    <img src="https://img.shields.io/badge/Transport-Single%20UDP%2047990%20E2EE-6366F1?style=flat-square" alt="Single UDP 47990 E2EE" />
+    <img src="https://img.shields.io/badge/iOS-Free%20SideStore%20Single%20Target-F59E0B?style=flat-square" alt="SideStore Ready" />
+    <img src="https://img.shields.io/badge/Android-3%20ABI%20%2B%2016%20KiB%20Aligned-059669?style=flat-square" alt="Android 16 KiB" />
+  </p>
+  <p>
+    <a href="#empirical-performance-baseline">Benchmarks</a> ·
+    <a href="#7-connection-modes">7 Connection Modes</a> ·
+    <a href="#architecture--media-pipeline">Architecture</a> ·
+    <a href="#quick-start">Quick Start</a> ·
+    <a href="#3-minute-free-self-hosting">Self-Hosting</a> ·
+    <a href="#build-from-source">Build</a>
   </p>
 </div>
 
 ---
 
-**Strata（叠境）** 专为 **Windows 电脑 + iPad 平板 + iPhone 手机** 打造：画质与功能全面对标网易 UU 远程 4.0（高帧率 4K 120Hz、真 10-bit HDR10、真 YUV 4:4:4、移动端手势交互、双模原生虚拟键盘、系统画中画、10 指游戏键位映射），同时坚持 **零会员订阅、零开机黑屏风险、单一 UDP 端口端到端加密**，并支持使用普通 **免费 Apple ID 通过 SideStore 无线侧载与自动续签**。
+**Strata Remote** is a pure-Rust, zero-subscription remote desktop and low-latency streaming suite spanning **Windows (Host & Native Player)**, **iOS / iPadOS (SideStore free-signing ready)**, and **Android (3-ABI + 16 KiB page aligned)**.
+
+Built from the ground up in **v5.0.0** on the unified **`strata-core`** transport engine—completely free of `str0m`, OpenSSL, AWS-LC, and `native-tls`—Strata Remote punches directly across campus NAT3 and mobile 5G NAT4 CGNAT in **72 ms**, decodes **HDR10 & YUV 4:4:4 in sub-millisecond to 2.4 ms**, and works out of the box with **zero monthly fees** even completely offline over LAN or USB tethering.
 
 ---
 
-## 核心亮点
+## Empirical Performance Baseline
 
-- **零开机黑屏承诺（纯用户态防窥）**
-  - 全程不安装虚拟显卡驱动、不禁用或改写 Windows 物理显示器拓扑；
-  - 电脑端防窥遮罩采用 Windows 原生 `WDA_EXCLUDEFROMCAPTURE` 纯用户态透明幕布，支持全局 **`Ctrl + Alt + Home`** 一键紧急解锁与异常崩溃自动恢复，关机重启永不黑屏。
+All metrics below are measured directly on real hardware & cross-carrier networks (see [docs/v5/01-empirical-baseline.md](docs/v5/01-empirical-baseline.md)):
 
-- **原生 NVENC 显存零拷贝 · 4K / 2K 120Hz 原画（v2.2+）**
-  - 通过动态加载 `nvEncodeAPI64.dll`（非 NVIDIA 显卡自动回落硬件 MFT）实现 DXGI Desktop Duplication 全程显存直通：
-    - **2K 8-bit HEVC 零拷贝**：实测 RTX 4060 约 `2.99 ms/帧`
-    - **真 10-bit P010 HDR10 + Metal EDR**：PQ (SMPTE ST 2084) + BT.2020，实测约 `3.42 ms/帧`，iPad/iPhone OLED 屏幕自动触发 XDR/EDR 高光（SDR 设备自动 ACES Filmic 色调映射）
-    - **真 YUV 4:4:4 文本锐利模式**：零色度抽样 + Reference Frame Invalidation（RFI）抗丢包帧恢复，实测约 `4.32 ms/帧`
-    - 内置 **12 次连续建流/断流压测门禁**，彻底根除重连泄漏风险。
-
-- **「全网必通」零成本高成功率穿透架构（v2.8.0 升级）**
-  - **双栈独立物理网卡 TUN 旁路**：IPv4 与 IPv6 套接字彻底分离并在存在 Clash/Mihomo/Xxyun 等 `198.18.x.x` 代理虚拟网卡时，直接通过 `IP_UNICAST_IF` 将公网 STUN、打洞与流媒体流量绑定物理直出网卡（同时保留局域网与本地回环零干扰），确保公网映射端口 1:1 可达。
-  - **3 秒高频双向打洞 + UPnP 自动端口映射**：电脑端启动纯 Rust SSDP/UPnP 路由器自动映射并公布直连端口，结合 3.0 秒高频双向 `PunchProbe` 与对称 NAT 生日悖论预测打洞；iPad/iPhone 端支持 0.20s×18 轮极速重发、打洞回包秒级触发握手、以及桌面端与移动端实时「连通性一键自检」。
-  - **TURN-over-TLS 443 抗封锁兜底**：当校园网/企业网关屏蔽 UDP 3478 时，iOS 客户端与电脑端测速均自动平滑回落 RFC 5766 §11.5 TCP/TLS 443 端口通道。
-
-- **深度对标 UU 远程 4.0 · 移动端全方位交互 & 全功能套件（v2.8.0）**
-  - **无视系统竖屏锁的方向引擎**：iPhone 进入远控默认自动横屏（可在设置改为竖屏/跟随重力），悬浮菜单 1 键 **横/竖屏切换**、**翻转 180°**（躺床充电顺手）、**方向锁定**，退出自动回竖屏。
-  - **紧凑毛玻璃快捷浮窗 & 修复版真机画中画（PiP）**：点悬浮球弹出高频快捷栏（键盘 / 触控 / 横竖屏 / 画质 / 小窗 / 截图）与 6 大消费者分类菜单；真机 `AVSampleBufferDisplayLayer` 稳定拉起 iOS 系统小窗挂机。
-  - **双模虚拟键盘 & 虚拟鼠标**：① **系统输入法零中转直输**（拉起 iPhone 原生中文拼音/语音键盘 + `44pt` 扩展功能条 + 画面智能抬升）；② **多指半透明磨砂 65% PC 键盘**；③ 可拖放浮动 **「左/滑轮/右/拖拽锁」虚拟鼠标小窗**。
-  - **大文件分块流式传输 & 真 ConPTY UTF-8 终端**：零内存暴涨、SHA-256 原子校验落盘、断点/暂停/取消与分享面板；原生 Windows `CreatePseudoConsole` (`ConPTY`) UTF-8 终端支持调整窗口尺寸与 `Ctrl+C` 快速中断。
-  - **双向图片剪贴板、语音麦克风回传与 ViGEm 手柄震动**：支持 4 MB 以内 PNG / DIB 双向图片互传、可选移动端 48kHz 麦克风语音回传，以及动态加载 `ViGEmClient` 驱动 Xbox 360 虚拟手柄与双马达震动回传。
-  - **UU 同款手感触控引擎**：双指缩放/滚轮互斥仲裁零打架、MacBook/UU 同款非线性指针加速、屏幕直触 `0.42s` 长按环形进度圈右键、指针模式长按拖拽 + 可选右下角「左/拖/右」虚拟鼠标浮钮、放大后自由平移与光标边缘 Auto-Pan、移动端 **光标清晰度放大（1.0x–2.2x）**、**一键无损纯净桌面截屏存相册**。
-  - **10 指游戏键位大师 & 全外设支持**：7 大手势游戏控件（WASD 冲刺摇杆、3D 视角区、点按/切换/连发按钮、MOBA 轮盘取消施法、组合键、宏、准星）与 6 套预设；支持 Apple Pencil 直触、妙控键盘 `fn→Esc`/`Cmd→Win`、FPS 鼠标锁、Xbox/PS 手柄双马达震动。
-
-- **V5 单 UDP `47990` 全复用 & 零信任安全协议**
-  - 控制信令（3 路 ARQ 可靠流：控制 / 文件 / 终端）、视频分片、48kHz Opus/PCM/ADPCM 音频、键鼠手柄输入、120Hz 硬件指针、NACK/FEC、STUN/TURN 打洞全部复用 **单一 UDP 端口（默认 `47990`）**；Windows UI 基于本地无边框 `wry` 自定义协议，本机 **0 个开放 TCP 端口**。
-  - 每次连接强制全新 **X25519** 临时会话协商 + **Ed25519** 主机身份签名（Windows DPAPI 加密持久化 + 移动端 TOFU 指纹钉扎防中间人）+ **AES-256-GCM AEAD** + RFC 6479 256-bit 滑动防重放窗口。
-
-- **零心智负担外网直连（IPv6 + E2EE 信令 + STUN + BYOR 免费中继）**
-  - Windows 端首页内置 **「一键网络初始化」**（首次自动体检物理网卡 `ms_tcpip6` 与防火墙规则，1 次点击永久写入系统）+ **「出门前外网可达性结论卡」**；
-  - 客户端与主机采用 **Happy Eyeballs** 并发竞速：局域网 IPv4 / 公网 IPv6 / 虚拟组网（Tailscale/EasyTier）/ E2EE EMQX WSS 信令 + STUN 穿透 / **BYOR 自携免费 TURN 中继** 谁最快用谁。
+| Metric | Test Environment & Configuration | Measured Result |
+| :--- | :--- | :--- |
+| **5G Symmetric NAT4 Traversal** | Campus Wired NAT3 (behind TUN bypass) ↔ China Mobile 5G NAT4 (`512` stride-`126` grid × `128` sockets) | **72 ms** lightweight punch (`5/5` continuous collision tests passed in `63–98 ms`) |
+| **5G P2P Round-Trip Latency** | Real cross-carrier P2P vs Cloudflare TURN TLS 443 | **15.4 ms min / 31.4 ms avg RTT** (over **10× faster** than `408 ms` TLS relay) |
+| **5G P2P 12 Mbps Burst Stability** | Host → 5G downlink (`1200 B` packets, `1,500` packets) | **1,500 / 1,500 received (`0.00%` loss)** at **12.03 Mbps** |
+| **Windows Native Decode + Present** | Pure-Rust `strata-win-player` (D3D11 + MF D3D11VA + dynamic NVDEC zero-copy) | **0.65 ms** (HDR10) · **2.39 ms** (YUV 4:4:4) |
+| **Hardware Cursor & Recovery** | Dedicated `MSG_CURSOR` + `GF(2⁸)` Cauchy RS-FEC + `6 ms` NACK + NVENC RFI | **240 Hz** decoupled cursor · **Zero `7×RTT` frame stalls** |
+| **Production MTU & Socket Buffers** | Enforced across Windows, iOS, and Android (`SO_RCVBUF = 4 MiB` / `SO_SNDBUF = 2 MiB`) | LAN `≤ 1360 B` · WAN/5G `≤ 1180 B` · Relay `≤ 1100 B` |
 
 ---
 
-## 快速上手
+## 7 Connection Modes
 
-### 1. Windows 电脑端（被控主机）
-1. 前往 [Releases 最新版本](https://github.com/suuk324/Strata/releases/latest) 下载单文件可执行程序 **`Strata.exe`**（无需安装、无控制台黑框、自带系统托盘）。
-2. 双击运行后，如果首页上方出现 **「外网直连一键初始化」** 提示条，点击一次完成 **开启本机 IPv6 + 放行单端口 `UDP 47990`**（系统持久化配置，后续重启电脑无需再点）。
-3. 确认首页展示绿灯状态 **「外网已就绪」**；如果所处网络无公网 IPv6 且为对称 NAT，可按下方指引 1 分钟免费接入 Cloudflare 中继兜底。
+Every client connects through the unified `strata-core` v5 matrix—no cloud dependency is ever required on local or wired links:
 
-### 2. iPad / iPhone 客户端（免费 Apple ID 侧载）
-- **方式 A · SideStore 无线订阅源（强烈推荐，支持 Wi-Fi 自动续签）**
-  1. 在你的 iPad / iPhone 上安装 [SideStore](https://sidestore.io/)。
-  2. 打开 SideStore → **Sources（软件源）** → 右上角 **`+`** → 添加官方唯一订阅源：
+| Mode | Name | Trigger & Use Case | Transport & Security | Target Latency |
+| :--- | :--- | :--- | :--- | :--- |
+| **Mode 1** | **Zero-Internet Offline LAN** | Same Wi-Fi / dorm / corporate intranet / **no internet** | Bonjour mDNS (`_strata-remote._udp.local.` + `_lumadesk._udp.local.`) → direct 1.5-RTT E2EE UDP `:47990` | `< 20 ms` connect · `1–5 ms` RTT |
+| **Mode 2** | **USB Zero-Latency Wired** | iPhone/iPad USB tethering (`172.20.10.x`), Android RNDIS (`192.168.42.x`), USB-C NIC | Automatically prioritizes wired/tether interfaces over wireless/cloud routes | `0.5–2 ms` RTT · `100+ Mbps` |
+| **Mode 3** | **6-Path WAN P2P (Device Space)** | Cross-province / 5G / campus / home broadband | `GroupHub` DO WebSocket (or EMQX E2EE) 1.5-RTT exchange racing: **LAN IPv4 · Mesh (`Tailscale`/`EasyTier`/`ZeroTier`/`WireGuard`) · IPv6 · UPnP/NAT-PMP · Cone STUN · Pigeonhole + Birthday-Paradox 5G Punch** | `72 ms` punch · `15–45 ms` RTT |
+| **Mode 4** | **Adaptive Multi-Proto TURN + 15s Hot-Upgrade** | Dual symmetric NAT4 (no IPv6) or strict UDP-blocked firewalls | Activates after `900 ms` direct-first window; races custom `coturn` > Cloudflare TURN across **UDP 3478 / TCP 3478 / TLS 443**; probes direct every `15 s` for zero-drop upgrade | Custom `~25 ms` · CF `183–250 ms` |
+| **Mode 5** | **9-Digit Temporary Assist** | Ad-hoc support for PC or **Android controlled device** (never pollutes Device Space) | Win/iOS/Android → Windows or Android (`AssistCaptureService` + `AssistGestureService`); gated by manual approval or one-time 6-digit PIN | Full v5 P2P & RS-FEC |
+| **Mode 6** | **Manual IP / DDNS Direct** | Non-multicast enterprise networks, port forwarding, private VPNs | Tucked cleanly under Remote Assist → Manual Direct (`host:port`) | Zero cloud dependency |
+| **Mode 7** | **Headless File / Terminal** | Fast file access or shell commands without waking GPU capture/decode | Same v5 tunnel with `mode = "headless"`, jumping straight to Stream 1/2 PTY & file service | Minimal battery & 5G data |
+
+---
+
+## Architecture & Media Pipeline
+
+```text
++-----------------------------------------------------------------------------------+
+|                        Zero-Subscription Discovery & Signaling                    |
+|   Offline Bonjour mDNS (_strata-remote._udp)   |   CF DO GroupHub / EMQX E2EE     |
++------------------------------------------------+----------------------------------+
+                                                 | 1.5-RTT X25519 + Ed25519 + HKDF
++------------------------------------------------v----------------------------------+
+|            Pure Rust v5 Engine (strata-core + lumadesk-proto + strata-core-ffi)   |
+|  * 3-Stream Priority Isolation:                                                   |
+|      Stream 0 (Realtime): Input, 240Hz Hardware Cursor, Opus+RED Audio, NACK/RFI  |
+|      Stream 1 (Reliable): Control, Display/Window Switch, PTY, Text Clipboard     |
+|      Stream 2 (Bulk):     SHA-256 Chunked Files, 96KB Image Clipboard, Thumbs     |
+|  * Dedicated OS UDP Pacer (10 KB microsecond burst cap) + Dynamic RS-FEC          |
++---------+------------------------+---------------------------+--------------------+
+          |                        |                           |
++---------v---------+    +---------v---------+       +---------v---------+
+| Windows Host      |    | Windows Player    |       | Mobile Clients    |
+| (lumadesk-host)   |    | (strata-win-player|       | iOS 16+ (Metal)   |
+| DXGI/WGC + NVENC  |    | D3D11 + MF D3D11VA|       | Android 8+ (3-ABI |
+| HDR10 / 4:4:4 /   |    | + dynamic NVDEC   |       |  + 16 KiB aligned)|
+| Privacy / ViGEm   |    | Flip HDR10 + LL   |       | Touch/Pad/Assist  |
++-------------------+    +-------------------+       +-------------------+
+```
+
+### Key Engineering Highlights
+- **Zero-Copy Windows Host & Native Player**: Windows Host uses `HighResFrameTimer` (rolling absolute beat, `sync_channel(1)` backpressure, single DXGI+NVENC init, `SetThreadExecutionState`). The native `strata-win-player` renders seamlessly inside a single borderless window via Flip-Model `IDXGISwapChain3` (`ALLOW_TEARING`, `WaitableObject`), supporting Intel/AMD/NVIDIA universal MF D3D11VA plus dynamic `nvcuvid.dll` NVDEC 4:4:4/HDR10 acceleration, `WM_INPUT` raw mouse, and focus-safe `WH_KEYBOARD_LL` hotkeys.
+- **Zero-Black-Screen Privacy Curtain**: Pure user-mode `WDA_EXCLUDEFROMCAPTURE` window overlay with instant hardware hotkey unlock & workstation lock (`Ctrl + Alt + Home`), never altering physical monitor topology or installing unstable display filter drivers.
+- **iOS / iPadOS Flagship Craft**: Strictly single Target (`com.strata.app`), zero third-party Swift dependencies, iOS 16.0+, dual-guarded native Liquid Glass (`#if compiler(>=6.2)` + `#available(iOS 26.0, *)`), Metal EDR HDR10 & YUV 4:4:4, Apple Pencil pressure/tilt, Magic Keyboard remapping, Picture-in-Picture, and customizable Virtual Game Controls.
+- **Android 1:1 Parity + Controlled Assist**: Rebuilt in Material 3 / Compose with 3-ABI (`arm64-v8a`, `armeabi-v7a`, `x86_64`) + **16 KiB ELF page alignment**, MediaCodec HEVC/HDR10, 240 Hz cursor overlay, gamepad/touchpad/direct-touch modes, and full Android-as-host screen/accessibility remote assist (`AssistCaptureService` + `AssistGestureService`).
+
+---
+
+## Quick Start
+
+### 1. Windows (Host & Controller)
+1. Download the portable **`Strata.exe`** or the installer **`StrataRemote-Setup-5.0.0-x64.exe`** from [Releases](https://github.com/suuk324/StrataRemote/releases/latest).
+2. Launch **Strata Remote**. If prompted in **Settings → Advanced Network**, click **One-Click Fix** once to allow UDP `47990` in Windows Firewall and enable IPv6 on physical NICs.
+3. Click **Manage Device Space** to scan/sync with your phone, tablet, or other Windows PCs—or run **One-Click Plain-Language Diagnostics** to check NAT type, IPv6, and relay readiness.
+
+### 2. iOS / iPadOS (Free Apple ID via SideStore)
+- **Option A — SideStore Wireless Source (Recommended, Wi-Fi auto-refresh)**
+  1. Install [SideStore](https://sidestore.io/) on your iPhone or iPad.
+  2. Open **SideStore → Sources → `+`** and add:
      ```text
-     https://raw.githubusercontent.com/suuk324/Strata/main/source.json
+     https://raw.githubusercontent.com/suuk324/StrataRemote/main/source.json
      ```
-  3. 搜索安装 **「叠境 (Strata)」**，在 iOS「设置 → 通用 → VPN 与设备管理」信任证书并开启「开发者模式」即可使用。
-- **方式 B · Sideloadly / AltStore 手动导入**
-  - 直接下载最新无签名安装包：
-    ```text
-    https://github.com/suuk324/Strata/releases/latest/download/Strata.ipa
-    ```
-
----
-
-## 外网穿透与 1 分钟免费中继
-
-当你遇到 **双端都没有公网 IPv6 且路由器为严格对称 NAT（Symmetric NAT）**（常见于校园网、公司内网、部分移动 5G CGNAT）时，Strata 支持 **BYOR（Bring Your Own Relay）**，完全免费且端到端加密（中继节点仅转发密文，无法解密任何画面和按键）：
-
-1. 登录免费 [Cloudflare 控制台](https://dash.cloudflare.com/) → 左侧 **Calls / Realtime** → **TURN App** → **Create**。
-2. 复制生成页面上的 **`TURN Key ID`** 与 **`API Token`**（免费额度高达 **1 TB/月** 全球任播流量，无需绑卡收费）。
-3. 打开 Windows 端 `Strata.exe` → **设置 → 网络** → 中继模式选择 **「Cloudflare Realtime (1TB/月免费)」**，填入后点击 **「一键测试连通性」** 并保存即可（所有密钥均通过 Windows DPAPI 加密存于本机）。
-4. 同理也支持自建开源 `coturn` 服务端；详情见 [使用指南.md](使用指南.md)。
-
----
-
-## 仓库结构与源码编译
-
-| 目录 | 说明 |
-| :--- | :--- |
-| `host-windows/` | Windows Rust 工作空间（`lumadesk-proto` / `lumadesk-capture` / `lumadesk-encode` / `lumadesk-audio` / `lumadesk-input` / `lumadesk-net` / `lumadesk-host` / `lumadesk-svc`） |
-| `client-ipad/` | iOS / iPadOS 通用原生客户端（SwiftUI + Metal + VideoToolbox + UIKit，Single App Target，零第三方 Swift 依赖） |
-| `protocol/` | Rust ↔ Swift 跨端协议黄金测试向量（`golden_vectors.json`），两端 CI 自动逐字节比对 |
-| `workers/signal-worker/` | 可选免费自部署 Cloudflare Workers + Durable Objects 零知识信令中继 |
-| `installer/` | Inno Setup Windows 安装包脚本（`LumaDeskSetup.iss`） |
-| `.github/workflows/` | GitHub Actions macOS 自动化流水线（Gate 1 跨端测试 + XcodeGen 编译 + `Strata.ipa` & SideStore `source.json` 打包） |
-
-### 从源码构建
-
-- **Windows 端（需要 Rust stable MSVC 工具链，WebView2 Runtime 已内置于 Windows 10/11）**
-  ```powershell
-  cd host-windows
-  cargo test --workspace -- --test-threads=1
-  cargo build --release -p lumadesk-host
+  3. Install **Strata 远程 / Strata Remote**, trust your developer certificate under **Settings → General → VPN & Device Management**, and enable **Developer Mode**.
+- **Option B — Manual IPA Sideload (Sideloadly / AltStore)**
+  ```text
+  https://github.com/suuk324/StrataRemote/releases/latest/download/Strata.ipa
   ```
-- **iOS / iPadOS 端（需要 macOS + Xcode 16 + XcodeGen）**
+
+### 3. Android (Android 8.0+ / API 26+)
+1. Download the universal 3-ABI APK (`arm64-v8a`, `armeabi-v7a`, `x86_64`, 16 KiB page aligned) from [Releases](https://github.com/suuk324/StrataRemote/releases/latest).
+2. Install and grant local network / camera permissions as needed for LAN discovery and QR pairing.
+
+---
+
+## 3-Minute Free Self-Hosting
+
+Strata Remote works out of the box with zero configuration. When you want a dedicated signaling endpoint or fallback relay under strict symmetric NATs:
+
+### A. Free Cloudflare Worker Signaling (`workers/signal-worker`)
+Provides **100,000 free requests/day** using Durable Objects (`SignalRoom` & `GroupHub`) with **zero database setup**. All payloads remain end-to-end encrypted ciphertext.
+```bash
+cd workers/signal-worker
+npm install
+npx wrangler deploy
+```
+Paste your `https://your-worker.workers.dev` URL into **Advanced Network → Worker URL** across your devices.
+
+### B. Free Cloudflare TURN or 1-Line Docker `coturn`
+- **Cloudflare TURN (1 TB/month free)**: In [Cloudflare Dashboard](https://dash.cloudflare.com/) → **Calls / Realtime → TURN App**, create a key/token and enter it under **Settings → Advanced Network** (encrypted at rest via Windows DPAPI / platform Keystore).
+- **1-Line Docker `coturn` on your own VPS** (open UDP/TCP `3478` and TCP `443`):
   ```bash
-  cd client-ipad
-  swift test
-  xcodegen generate
+  docker run -d --name strata-turn --restart unless-stopped --network host \
+    coturn/coturn -n --log-file=stdout --lt-cred-mech \
+    --user=strata:your-strong-secret \
+    --realm=turn.example.com --listening-port=3478 --tls-listening-port=443
+  ```
+
+---
+
+## Repository Structure
+
+| Path | Description |
+| :--- | :--- |
+| `host-windows/` | Rust workspace (`lumadesk-proto`, `strata-core`, `strata-core-ffi`, `strata-win-player`, `lumadesk-host`, `lumadesk-net`, `lumadesk-capture`, `lumadesk-encode`, `lumadesk-audio`, `lumadesk-input`, `lumadesk-svc`) |
+| `client-ipad/` | Native iOS/iPadOS SwiftUI + Metal + VideoToolbox app (`com.strata.app`, single target) + `native-assist` |
+| `client-android/` | Native Android Kotlin + Jetpack Compose + Rust JNI client (`com.strata.remote`, 3 ABI + 16 KiB) |
+| `workers/signal-worker/` | Zero-DB Cloudflare Worker + Durable Objects (`SignalRoom` & `GroupHub`) signaling relay |
+| `installer/` | Inno Setup 6 Windows installer script (`StrataRemoteSetup.iss`) |
+| `protocol/` | Cross-platform protocol spec & `golden_vectors.json` verified across Rust & Swift |
+| `docs/v5/` | Empirical baseline measurements, architecture spec, and M0–M6 execution plan |
+
+---
+
+## Build from Source
+
+- **Windows (Rust stable MSVC, WebView2 built into Windows 10/11)**:
+  ```powershell
+  cargo test --manifest-path host-windows/Cargo.toml --workspace
+  cargo build --manifest-path host-windows/Cargo.toml --release -p lumadesk-host
+  ```
+- **iOS / iPadOS (macOS + Xcode 16 + XcodeGen + Rust iOS targets)**:
+  ```bash
+  sh client-ipad/Scripts/build-strata-core-ios.sh all
+  swift test --package-path client-ipad
+  cd client-ipad && xcodegen generate
   xcodebuild -project Strata.xcodeproj -scheme Strata -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO build
   ```
+- **Android (JDK 21 + Android SDK 36 + NDK `28.2.13676358` + `cargo-ndk`)**:
+  ```powershell
+  cd client-android
+  .\gradlew.bat :app:testDebugUnitTest :app:assembleDebug
+  ```
 
 ---
 
-## 客观工程边界说明
+## Engineering & Compatibility Notes
 
-- **Windows 锁屏与 UAC 弹窗控制（可选 SYSTEM 服务）**：单文件绿色双击运行处于当前登录用户权限下，满足 99% 日常办公与游戏串流；如需远程输入 Windows 锁屏密码、操作 UAC 管理员弹窗或发送 `Ctrl + Alt + Del`，可通过工作空间编译 `lumadesk-svc.exe` 并以管理员执行 `lumadesk-svc.exe --install` 安装可选后台服务。
-- **游戏手柄与内核反作弊兼容**：默认使用零风险用户态键鼠输入；如需 Windows 端识别为原生 Xbox 360 手柄并触发震动，可按需安装开源 `ViGEmBus` 驱动。游玩强内核反作弊网游（如 Vanguard / ACE）前请按游戏官方规范关闭第三方虚拟手柄驱动。
-- **AirPods 与被控端静音**：默认采用 `.playback` + `.default` 锁定蓝牙 48kHz A2DP 立体声不降频；电脑端“被控端静音不外放”通过系统音频策略自动路由至本机 `Steam Streaming Speakers` 或 `VB-Cable` 虚拟声卡，断开或异常退出后自动还原原默认扬声器。
+- **Seamless Upgrade Compatibility**: Windows configuration continues using `%APPDATA%\Strata\host_config.json` (strictly UTF-8 without BOM), iOS keeps `com.strata.app`, and Android keeps `com.strata.remote`.
+- **Optional Lock-Screen / UAC Service**: Portable `Strata.exe` runs unprivileged in the active user session. To unlock Windows lock screens, interact with UAC prompts, or send `Ctrl+Alt+Del`, place `lumadesk-svc.exe` beside the host binary and run `.\lumadesk-svc.exe --install` as Administrator.
+- **Gamepad & Kernel Anti-Cheat**: Keyboard/mouse input uses standard user-mode APIs. Optional Xbox 360 gamepad emulation uses open-source `ViGEmBus`; disable virtual gamepad drivers before launching kernel-level anti-cheat games (e.g., Vanguard / ACE).

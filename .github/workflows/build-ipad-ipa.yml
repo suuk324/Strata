@@ -126,7 +126,7 @@ jobs:
               "version": version,
               "buildVersion": build,
               "date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-              "localizedDescription": f"Strata 叠境 v{version} ({sha[:7]})",
+              "localizedDescription": f"Strata Remote v{version} ({sha[:7]})",
               "downloadURL": f"https://github.com/{repository}/releases/download/v{version}/Strata.ipa",
               "size": int(size),
               "minOSVersion": "16.0",

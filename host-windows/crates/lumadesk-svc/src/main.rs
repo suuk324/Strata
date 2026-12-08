@@ -55,7 +55,7 @@ use windows::Win32::System::Threading::{
 };
 
 const SERVICE_NAME: PCWSTR = w!("LumaDeskSvc");
-const SERVICE_DISPLAY: PCWSTR = w!("LumaDesk 流光远程系统服务");
+const SERVICE_DISPLAY: PCWSTR = w!("Strata Remote 系统服务");
 const IPC_PIPE_NAME: PCWSTR = w!(r"\\.\pipe\lumadesk-ipc-v1");
 
 static STOP_SIGNAL: AtomicBool = AtomicBool::new(false);

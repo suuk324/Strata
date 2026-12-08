@@ -592,6 +592,7 @@ fn handle_custom_protocol(
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body_str) {
                 if let Some(url) = v.get("url").and_then(|x| x.as_str()) {
                     if url.starts_with("https://dash.cloudflare.com")
+                        || url.starts_with("https://github.com/suuk324/StrataRemote")
                         || url.starts_with("https://github.com/suuk324/Strata")
                         || url.starts_with("https://vb-audio.com/Cable")
                     {
@@ -1215,7 +1216,7 @@ fn run_app(headless: bool) -> Result<()> {
         match SingleInstanceGuard::acquire() {
             Some(g) => Some(g),
             None => {
-                info!("Another LumaDesk Host instance is already running; brought to foreground.");
+                info!("Another Strata Remote Host instance is already running; brought to foreground.");
                 return Ok(());
             }
         }
