@@ -15,6 +15,15 @@
       "tintColor": "#007AFF",
       "versions": [
         {
+          "version": "5.0.1",
+          "buildVersion": "26",
+          "date": "2026-12-08T23:15:55Z",
+          "localizedDescription": "Strata Remote v5.0.1 (Build 26) — 清除全平台假域名默认值并默认直连免费国内 EMQX (wss://broker-cn.emqx.io:8084/mqtt)、FFI 设备空间信令复用防顶号、iOS 统一扫码/粘贴恢复 JSON 解析与错误提示、Android 修正 Base64URL 大小写与全链路契约对齐、Windows 修复恢复 JSON 入组与窗口全屏切回；IPA 4.49 MB，保持单 Target、零第三方 Swift 依赖、iOS 16.0+（SideStore 免费签名兼容）。",
+          "downloadURL": "https://github.com/suuk324/StrataRemote/releases/download/v5.0.1/Strata.ipa",
+          "size": 4497340,
+          "minOSVersion": "16.0"
+        },
+        {
           "version": "5.0.0",
           "buildVersion": "25",
           "date": "2026-12-08T19:08:45Z",
