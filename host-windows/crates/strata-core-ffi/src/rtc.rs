@@ -111,12 +111,26 @@ impl Session {
         }
     }
 
-    fn gather(&mut self, port_v4: u16, port_v6: Option<u16>, link: &Link<'_>) -> Result<()> {
+    fn gather(
+        &mut self,
+        port_v4: u16,
+        port_v6: Option<u16>,
+        link: &Link<'_>,
+        trickle_hosts: bool,
+    ) -> Result<()> {
         self.bases = if_addrs::get_if_addrs()?
             .iter()
             .map(|iface| iface.ip())
             .filter_map(|ip| match ip {
-                IpAddr::V4(v4) if !v4.is_unspecified() && !v4.is_link_local() => {
+                IpAddr::V4(v4)
+                    if !v4.is_unspecified()
+                        && !v4.is_link_local()
+                        && !(v4.octets()[0] == 192
+                            && v4.octets()[1] == 0
+                            && v4.octets()[2] == 0)
+                        && !(v4.octets()[0] == 198
+                            && (v4.octets()[1] == 18 || v4.octets()[1] == 19)) =>
+                {
                     Some(SocketAddr::new(IpAddr::V4(v4), port_v4))
                 }
                 IpAddr::V6(v6)
@@ -133,13 +147,15 @@ impl Session {
         for &base in &self.bases {
             let candidate = Candidate::host(base, "udp")?;
             self.peer.add_local(candidate.clone());
-            link.send(
-                self,
-                Signal::Candidate {
-                    candidate: candidate.to_sdp_string(),
-                    username_fragment: None,
-                },
-            )?;
+            if trickle_hosts && !base.ip().is_loopback() {
+                link.send(
+                    self,
+                    Signal::Candidate {
+                        candidate: candidate.to_sdp_string(),
+                        username_fragment: None,
+                    },
+                )?;
+            }
         }
         Ok(())
     }
@@ -188,7 +204,7 @@ impl Session {
                 if self.refresh_candidates {
                     self.refresh_candidates = false;
                     self.relay = None;
-                    self.gather(port_v4, port_v6, link)?;
+                    self.gather(port_v4, port_v6, link, true)?;
                     link.send(self, Signal::Prepare)?;
                 }
             }
@@ -731,10 +747,14 @@ pub(super) async fn run(
                     }
                     sink.state("connecting", None);
                     let mut session = Session::new(target, hevc);
-                    let result = session.peer.offer(Direction::RecvOnly)
-                        .and_then(|sdp| link.send(&session, Signal::Offer { sdp }))
-                        .and_then(|()| session.gather(port_v4, port_v6, &link))
-                        .and_then(|()| link.send(&session, Signal::Prepare));
+                    // Add local host candidates BEFORE generating the SDP Offer so str0m
+                    // embeds them inside the single Offer message, keeping the initial
+                    // MQTT burst to 2 messages (Prepare + Offer) well below EMQX's 10 msg/s limit.
+                    let result = session
+                        .gather(port_v4, port_v6, &link, false)
+                        .and_then(|()| link.send(&session, Signal::Prepare))
+                        .and_then(|()| session.peer.offer(Direction::RecvOnly))
+                        .and_then(|sdp| link.send(&session, Signal::Offer { sdp }));
                     active = Some(session);
                     result
                 }
