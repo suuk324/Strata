@@ -665,6 +665,62 @@ struct ControlCenterOverlay: View {
 
     private var qualitySubpage: some View {
         VStack(spacing: 12) {
+            subCard("一键场景模式") {
+                HStack(spacing: 6) {
+                    scenePresetButton(
+                        title: "办公 4:4:4",
+                        icon: "doc.text.magnifyingglass",
+                        selected: session.actualYuv444 && !session.actualHdr10 && appState.preferences.fps <= 60
+                    ) {
+                        session.applyScenePreset("office_444")
+                        selectedFps = 60
+                        selectedBitrateMbps = 18
+                        appState.preferences.codec = "hevc"
+                        appState.preferences.fps = 60
+                        appState.preferences.bitrateKbps = 18_000
+                        appState.preferences.trueColor444 = true
+                        appState.preferences.hdrEnabled = false
+                        appState.preferences.fullRangeSdr = true
+                        appState.savePreferences()
+                        onNotice("已切换至 办公 4:4:4 模式")
+                    }
+                    scenePresetButton(
+                        title: "游戏 120Hz",
+                        icon: "gamecontroller",
+                        selected: !session.actualYuv444 && appState.preferences.fps >= 120 && (session.actualCodec ?? appState.preferences.codec) == "hevc"
+                    ) {
+                        session.applyScenePreset("game_120hz")
+                        selectedFps = 120
+                        selectedBitrateMbps = 35
+                        appState.preferences.codec = "hevc"
+                        appState.preferences.fps = 120
+                        appState.preferences.bitrateKbps = 35_000
+                        appState.preferences.trueColor444 = false
+                        appState.preferences.hdrEnabled = false
+                        appState.preferences.fullRangeSdr = true
+                        appState.savePreferences()
+                        onNotice("已切换至 游戏 120Hz 低延迟模式")
+                    }
+                    scenePresetButton(
+                        title: "5G 省流",
+                        icon: "antenna.radiowaves.left.and.right",
+                        selected: (session.actualCodec ?? appState.preferences.codec) == "h264" && appState.preferences.fps <= 30
+                    ) {
+                        session.applyScenePreset("5g_saver")
+                        selectedFps = 30
+                        selectedBitrateMbps = 4.5
+                        appState.preferences.codec = "h264"
+                        appState.preferences.fps = 30
+                        appState.preferences.bitrateKbps = 4_500
+                        appState.preferences.trueColor444 = false
+                        appState.preferences.hdrEnabled = false
+                        appState.preferences.fullRangeSdr = false
+                        appState.savePreferences()
+                        onNotice("已切换至 5G 省流模式")
+                    }
+                }
+            }
+
             subCard("画质预设") {
                 HStack(spacing: 6) {
                     ForEach(QualityPreset.allCases) { preset in
@@ -848,33 +904,66 @@ struct ControlCenterOverlay: View {
                 subCard("切换显示器") {
                     VStack(spacing: 8) {
                         ForEach(session.displays) { d in
-                            Button {
-                                StrataHaptics.selection()
-                                session.switchDisplay(index: d.index)
-                                onNotice("正在切换至 \(d.name)")
-                            } label: {
-                                HStack {
-                                    Image(systemName: "display")
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(d.name).font(.system(size: 13, weight: .semibold))
-                                        Text("\(d.width)×\(d.height) @\(d.refreshHz)Hz")
-                                            .font(.system(size: 11, design: .monospaced))
-                                            .foregroundStyle(.white.opacity(0.6))
+                            VStack(spacing: 6) {
+                                Button {
+                                    StrataHaptics.selection()
+                                    session.switchDisplay(index: d.index)
+                                    onNotice("正在切换至 \(d.name)")
+                                } label: {
+                                    HStack {
+                                        Image(systemName: d.isVirtualDisplay ? "ipad.landscape" : "display")
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            HStack(spacing: 5) {
+                                                Text(d.name).font(.system(size: 13, weight: .semibold))
+                                                if d.isVirtualDisplay {
+                                                    Text("扩展副屏 VDD")
+                                                        .font(.system(size: 9.5, weight: .bold))
+                                                        .padding(.horizontal, 5)
+                                                        .padding(.vertical, 2)
+                                                        .background(Color(red: 0.24, green: 0.58, blue: 1.0).opacity(0.28), in: Capsule())
+                                                        .foregroundStyle(Color(red: 0.52, green: 0.80, blue: 1.0))
+                                                }
+                                            }
+                                            Text("\(d.width)×\(d.height) @\(d.refreshHz)Hz\(d.primary ? " · 主屏" : "")")
+                                                .font(.system(size: 11, design: .monospaced))
+                                                .foregroundStyle(.white.opacity(0.6))
+                                        }
+                                        Spacer()
+                                        if session.activeDisplayIndex == d.index {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .foregroundStyle(Color(red: 0.24, green: 0.58, blue: 1.0))
+                                        }
                                     }
-                                    Spacer()
-                                    if session.activeDisplayIndex == d.index {
-                                        Image(systemName: "checkmark.circle.fill")
-                                            .foregroundStyle(Color(red: 0.24, green: 0.58, blue: 1.0))
-                                    }
+                                    .padding(10)
+                                    .background(
+                                        session.activeDisplayIndex == d.index ? Color(red: 0.16, green: 0.49, blue: 1.0).opacity(0.24) : Color.white.opacity(0.08),
+                                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    )
+                                    .foregroundStyle(.white)
                                 }
-                                .padding(10)
-                                .background(
-                                    session.activeDisplayIndex == d.index ? Color(red: 0.16, green: 0.49, blue: 1.0).opacity(0.24) : Color.white.opacity(0.08),
-                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                )
-                                .foregroundStyle(.white)
+                                .buttonStyle(.plain)
+
+                                if d.isVirtualDisplay {
+                                    Button {
+                                        StrataHaptics.medium()
+                                        session.switchToExtendedVirtualDisplay120Hz(displayIndex: d.index)
+                                        selectedFps = 120
+                                        selectedBitrateMbps = 35
+                                        onNotice("已启用 iPad 120Hz 无线扩展副屏：\(d.name)")
+                                    } label: {
+                                        HStack(spacing: 5) {
+                                            Image(systemName: "sparkles.tv")
+                                            Text("一键切到 120Hz 无线扩展副屏")
+                                        }
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .frame(maxWidth: .infinity)
+                                        .frame(height: 30)
+                                        .background(Color(red: 0.16, green: 0.49, blue: 1.0).opacity(0.32), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                        .foregroundStyle(.white)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
                             }
-                            .buttonStyle(.plain)
                         }
                     }
                 }
@@ -1146,10 +1235,28 @@ struct ControlCenterOverlay: View {
             }
 
             subCard("连接线路信息") {
+                let bitrateText = session.stats.bitrateMbps >= 1.0
+                    ? String(format: "%.1f Mbps", session.stats.bitrateMbps)
+                    : String(format: "%.0f Kbps", session.stats.bitrateMbps * 1000.0)
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("当前线路：\(session.activeRouteLabel)")
-                        .font(.system(size: 12.5, weight: .semibold))
+                    HStack(spacing: 6) {
+                        Text("当前线路：\(session.activeRouteLabel)")
+                            .font(.system(size: 12.5, weight: .semibold))
+                        if session.stats.upgrading {
+                            Text("↗探测直连中")
+                                .font(.system(size: 10, weight: .semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color(red: 0.16, green: 0.49, blue: 1.0).opacity(0.32), in: Capsule())
+                        }
+                    }
                     Text("分辨率：\(session.stats.resolutionText) · \(session.stats.codecText)")
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.75))
+                    Text("实时速率：\(Int(session.stats.fps.rounded())) fps · \(bitrateText) · RTT \(Int(session.stats.rttMs.rounded()))ms · 抖动 \(String(format: "%.1f", session.stats.jitterMs))ms")
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.75))
+                    Text("丢包与纠错：丢包 \(String(format: "%.1f", session.stats.lossPct))% · FEC 恢复 \(session.stats.fecRecovered) 包 · 重传 \(session.stats.nackRetransmits) 次")
                         .font(.system(size: 11.5, design: .monospaced))
                         .foregroundStyle(.white.opacity(0.68))
                     if !session.routeProbeLog.isEmpty {
@@ -1284,6 +1391,30 @@ struct ControlCenterOverlay: View {
             .frame(maxWidth: .infinity)
             .frame(height: 52)
             .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .foregroundStyle(.white)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func scenePresetButton(title: String, icon: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button {
+            StrataHaptics.selection()
+            action()
+        } label: {
+            VStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.system(size: 13, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 11, weight: .semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 44)
+            .background(
+                selected ? Color(red: 0.16, green: 0.49, blue: 1.0) : Color.white.opacity(0.10),
+                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+            )
             .foregroundStyle(.white)
         }
         .buttonStyle(.plain)

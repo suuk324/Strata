@@ -1,379 +1,700 @@
-use std::collections::{BTreeMap, HashMap};
-use std::ffi::c_void;
-use std::slice;
-use std::sync::{LazyLock, Mutex};
-use std::thread::JoinHandle;
+mod directory;
+mod session_runner;
+#[cfg(test)]
+mod tests;
 
-use serde::{Deserialize, Serialize};
-use strata_core::group::{EnvelopeContext, GroupSecret};
-use strata_core::hub::{CardRecord, GroupHubClient, Role};
-use tokio::sync::{mpsc, oneshot};
+use directory::{build_client_card_ciphertext, DeviceDirectory, LanPeerInput};
+use lumadesk_proto::crypto::HostIdentity;
+use lumadesk_proto::media::decode_input_batch;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use session_runner::{
+    decode_identity_from_b64, parse_input_json, run_network_diagnostics, run_v5_session,
+    CallbackSink, ConnectOptions, FfiCallbacks, GroupContextSnapshot, SessionCommand,
+    EVENT_DEVICES, EVENT_STATE,
+};
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use strata_core::group::GroupSecret;
+use strata_core::hub::{GroupHubClient, HubCommand, HubEvent, Role as HubRole};
+use strata_core::v5::session::ReliableStream;
+use tokio::runtime::Runtime;
+use tokio::sync::mpsc;
 
-mod rtc;
-mod turn;
+static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+
+fn runtime() -> &'static Runtime {
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(4)
+            .thread_name("strata-ffi")
+            .build()
+            .expect("failed to build strata-ffi tokio runtime")
+    })
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Callbacks {
-    event: Option<extern "C" fn(*mut c_void, u32, *const u8, usize)>,
-    video: Option<extern "C" fn(*mut c_void, *const u8, usize, u32, u8, u64, u32, u32)>,
-    audio: Option<extern "C" fn(*mut c_void, *const u8, usize)>,
+    pub event: Option<extern "C" fn(*mut c_void, u32, *const u8, usize)>,
+    pub video: Option<extern "C" fn(*mut c_void, *const u8, usize, u32, u8, u64, u32, u32)>,
+    pub audio: Option<extern "C" fn(*mut c_void, *const u8, usize)>,
 }
 
-#[derive(Clone, Copy)]
-struct Sink {
-    callbacks: Callbacks,
-    context: usize,
-}
-
-impl Sink {
-    fn event(self, kind: u32, data: &[u8]) {
-        if let Some(callback) = self.callbacks.event {
-            callback(self.context as *mut c_void, kind, data.as_ptr(), data.len());
+impl From<Callbacks> for FfiCallbacks {
+    fn from(cb: Callbacks) -> Self {
+        Self {
+            event: cb.event,
+            video: cb.video,
+            audio: cb.audio,
         }
     }
-
-    fn state(self, state: &str, error: Option<&str>) {
-        self.event(
-            2,
-            serde_json::json!({"state":state,"error":error})
-                .to_string()
-                .as_bytes(),
-        );
-    }
 }
 
-#[derive(Deserialize)]
-struct Card {
-    name: String,
-    os: String,
-    gpu: String,
-    resolution: String,
-    fingerprint: String,
+#[derive(Debug, Clone, Deserialize, Default)]
+struct GroupStartConfig {
+    #[serde(default, alias = "code")]
+    group_code: String,
+    #[serde(default, alias = "worker_url")]
+    worker: String,
+    #[serde(default, alias = "mqtt_url")]
+    mqtt: String,
     #[serde(default)]
-    device_code: Option<String>,
-    identity_pub_b64: Option<String>,
-    mac: Option<String>,
-    allow_direct: bool,
-}
-
-#[derive(Serialize)]
-struct Device {
     device_id: String,
-    device_code: String,
-    host_name: String,
+    #[serde(default, alias = "host_name")]
+    name: String,
+    #[serde(default)]
     os: String,
-    gpu_name: String,
-    resolution: String,
-    online: bool,
-    mac_addr: Option<String>,
-    identity_pub_b64: Option<String>,
-    updated_at: u64,
-    allow_direct: bool,
+    #[serde(default, alias = "identity_seed_b64")]
+    ed25519_seed_b64: String,
 }
 
-fn insert_card(devices: &mut BTreeMap<String, Device>, secret: &GroupSecret, record: CardRecord) {
-    let context = EnvelopeContext::Card {
-        device: &record.device_id,
-    };
-    if let Ok(card) = secret.open::<Card>(&context, &record.ciphertext) {
-        devices.insert(
-            record.device_id.clone(),
-            Device {
-                device_id: record.device_id,
-                device_code: card.device_code.unwrap_or(card.fingerprint),
-                host_name: card.name,
-                os: card.os,
-                gpu_name: card.gpu,
-                resolution: card.resolution,
-                online: record.online,
-                mac_addr: card.mac,
-                identity_pub_b64: card.identity_pub_b64,
-                updated_at: record.updated_at,
-                allow_direct: card.allow_direct,
-            },
-        );
+pub struct StrataGroupHandle {
+    group_code: String,
+    worker_url: String,
+    mqtt_url: String,
+    local_device_id: String,
+    identity: HostIdentity,
+    directory: Arc<Mutex<DeviceDirectory>>,
+    cmd_tx: Option<mpsc::Sender<HubCommand>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+    sink: CallbackSink,
+    alive: Arc<AtomicBool>,
+}
+
+impl Drop for StrataGroupHandle {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
+        if let Some(t) = self.task.take() {
+            t.abort();
+        }
     }
 }
 
-enum Command {
-    Connect { target: String, hevc: bool },
-    Disconnect,
-    Restart,
-    Send { control: bool, bytes: Vec<u8> },
+pub struct StrataRtcHandle {
+    cmd_tx: mpsc::Sender<SessionCommand>,
+    task: Option<tokio::task::JoinHandle<()>>,
+    alive: Arc<AtomicBool>,
 }
 
-struct Worker {
-    commands: mpsc::Sender<Command>,
-    stop: oneshot::Sender<()>,
-    thread: JoinHandle<()>,
-}
-
-const MAX_TEXT: usize = 4096;
-static WORKERS: LazyLock<Mutex<(u64, HashMap<u64, Worker>)>> =
-    LazyLock::new(|| Mutex::new((1, HashMap::new())));
-
-unsafe fn bytes<'a>(ptr: *const u8, len: usize, max: usize) -> Option<&'a [u8]> {
-    if len == 0 {
-        return Some(&[]);
+impl Drop for StrataRtcHandle {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
+        let _ = self.cmd_tx.try_send(SessionCommand::Disconnect);
+        if let Some(t) = self.task.take() {
+            t.abort();
+        }
     }
-    if ptr.is_null() || len > max {
+}
+
+fn cstr_to_str<'a>(ptr: *const c_char) -> Option<&'a str> {
+    if ptr.is_null() {
         return None;
     }
-    Some(unsafe { slice::from_raw_parts(ptr, len) })
+    unsafe { CStr::from_ptr(ptr) }.to_str().ok()
 }
 
-unsafe fn string<'a>(ptr: *const u8, len: usize) -> Option<&'a str> {
-    std::str::from_utf8(unsafe { bytes(ptr, len, MAX_TEXT) }?).ok()
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn strata_group_generate_code(out: *mut u8, capacity: usize) -> usize {
-    let code = GroupSecret::generate().code();
-    if !out.is_null() && capacity >= code.len() {
-        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), out, code.len()) };
-    }
-    code.len()
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn strata_group_validate_code(code: *const u8, len: usize) -> u8 {
-    unsafe { string(code, len) }
-        .is_some_and(|code| GroupSecret::from_code(code).is_ok())
-        .into()
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn strata_group_start(
-    code: *const u8,
-    code_len: usize,
-    worker: *const u8,
-    worker_len: usize,
-    device: *const u8,
-    device_len: usize,
-    callbacks: Callbacks,
-    context: *mut c_void,
-) -> u64 {
-    let Some(secret) =
-        unsafe { string(code, code_len) }.and_then(|s| GroupSecret::from_code(s).ok())
-    else {
-        return 0;
-    };
-    let (Some(worker), Some(local)) = (unsafe { string(worker, worker_len) }, unsafe {
-        string(device, device_len)
-    }) else {
-        return 0;
-    };
-    let Ok(hub) = GroupHubClient::new(worker, &secret.room_id(), local, Role::Client) else {
-        return 0;
-    };
-    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
-        return 0;
-    };
-    let sink = Sink {
-        callbacks,
-        context: context as usize,
-    };
-    let local = local.to_owned();
-    let (commands, inbox) = mpsc::channel(128);
-    let (stop, shutdown) = oneshot::channel();
-    let Ok(thread) = std::thread::Builder::new()
-        .name("strata-core".into())
-        .spawn(move || {
-            runtime.block_on(rtc::run(hub, secret, local, sink, inbox, shutdown));
-        })
-    else {
-        return 0;
-    };
-    let mut registry = WORKERS.lock().unwrap();
-    let id = registry.0;
-    registry.0 += 1;
-    registry.1.insert(
-        id,
-        Worker {
-            commands,
-            stop,
-            thread,
-        },
-    );
-    id
-}
-
-fn submit(handle: u64, command: Command) -> u8 {
-    WORKERS
-        .lock()
-        .unwrap()
-        .1
-        .get(&handle)
-        .is_some_and(|worker| worker.commands.try_send(command).is_ok())
-        .into()
-}
-
-#[no_mangle]
-pub extern "C" fn strata_group_destroy(handle: u64) {
-    let worker = {
-        let mut registry = WORKERS.lock().unwrap();
-        if registry
-            .1
-            .get(&handle)
-            .is_some_and(|w| w.thread.thread().id() == std::thread::current().id())
+fn select_reliable_stream(json_bytes: &[u8]) -> ReliableStream {
+    if let Ok(val) = serde_json::from_slice::<Value>(json_bytes) {
+        let msg_type = val.get("type").and_then(Value::as_str).unwrap_or_default();
+        if matches!(
+            msg_type,
+            "image_clipboard" | "thumbnail" | "thumbnail_req" | "thumbnail_resp"
+        ) || msg_type.starts_with("file_")
         {
-            return;
+            return ReliableStream::Bulk;
         }
-        registry.1.remove(&handle)
+    }
+    ReliableStream::Control
+}
+
+fn emit_directory_snapshot(dir: &Mutex<DeviceDirectory>, sink: &CallbackSink) {
+    let Ok(guard) = dir.lock() else {
+        return;
     };
-    if let Some(worker) = worker {
-        let _ = worker.stop.send(());
-        let _ = worker.thread.join();
+    let snap = guard.snapshot();
+    if let Ok(bytes) = serde_json::to_vec(&snap) {
+        sink.emit_event(EVENT_DEVICES, &bytes);
+    }
+}
+
+fn build_group_context(
+    group: *mut StrataGroupHandle,
+    opts: &ConnectOptions,
+) -> GroupContextSnapshot {
+    if group.is_null() {
+        return GroupContextSnapshot::default();
+    }
+    let handle = unsafe { &*group };
+    let (pinned_peer, offline) = handle
+        .directory
+        .lock()
+        .ok()
+        .map(|d| d.resolve_peer(opts.peer_id.trim()))
+        .unwrap_or((None, None));
+    GroupContextSnapshot {
+        group_code: handle.group_code.clone(),
+        worker_url: handle.worker_url.clone(),
+        mqtt_url: handle.mqtt_url.clone(),
+        local_device_id: handle.local_device_id.clone(),
+        identity: Some(handle.identity.clone()),
+        pinned_peer,
+        offline,
+    }
+}
+
+fn spawn_session_with_options(
+    group: *mut StrataGroupHandle,
+    opts: ConnectOptions,
+    callbacks: Callbacks,
+    ctx: *mut c_void,
+) -> *mut StrataRtcHandle {
+    let alive = Arc::new(AtomicBool::new(true));
+    let sink = CallbackSink::new(callbacks.into(), ctx, alive.clone());
+    let group_ctx = build_group_context(group, &opts);
+    let (cmd_tx, cmd_rx) = mpsc::channel(256);
+
+    let initial_state = match opts.mode.to_ascii_lowercase().as_str() {
+        "lan" | "usb" | "manual_ip" => "connecting_lan",
+        "assist" => "punching_5g",
+        _ => "connecting_p2p",
+    };
+    sink.emit_json(
+        EVENT_STATE,
+        &json!({
+            "state": initial_state,
+            "mode": if opts.stream_mode.eq_ignore_ascii_case("headless") { "headless" } else { "stream" },
+        }),
+    );
+
+    let task = runtime().spawn(run_v5_session(opts, group_ctx, cmd_rx, sink));
+    Box::into_raw(Box::new(StrataRtcHandle {
+        cmd_tx,
+        task: Some(task),
+        alive,
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn strata_free_string(ptr: *mut c_char) {
+    if !ptr.is_null() {
+        unsafe {
+            let _ = CString::from_raw(ptr);
+        }
     }
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn strata_rtc_connect(handle: u64, target: *const u8, len: usize) -> u8 {
-    unsafe { strata_rtc_connect_with_codec(handle, target, len, 0) }
+pub extern "C" fn strata_group_generate_code() -> *mut c_char {
+    let secret = GroupSecret::generate();
+    CString::new(secret.code().as_str())
+        .map(CString::into_raw)
+        .unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn strata_rtc_connect_with_codec(
-    handle: u64,
-    target: *const u8,
+pub extern "C" fn strata_group_validate_code(code: *const c_char) -> bool {
+    let Some(code_str) = cstr_to_str(code) else {
+        return false;
+    };
+    GroupSecret::from_code(code_str.trim()).is_ok()
+}
+
+#[no_mangle]
+pub extern "C" fn strata_group_start(
+    config_json: *const c_char,
+    callbacks: Callbacks,
+    ctx: *mut c_void,
+) -> *mut StrataGroupHandle {
+    let cfg: GroupStartConfig = cstr_to_str(config_json)
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+
+    let identity = decode_identity_from_b64(&cfg.ed25519_seed_b64);
+    let local_device_id = if cfg.device_id.trim().is_empty() {
+        format!("dev-{}", identity.fingerprint())
+    } else {
+        cfg.device_id.trim().to_string()
+    };
+    let device_name = if cfg.name.trim().is_empty() {
+        "Strata Device".to_string()
+    } else {
+        cfg.name.trim().to_string()
+    };
+    let os_name = if cfg.os.trim().is_empty() {
+        "iOS".to_string()
+    } else {
+        cfg.os.trim().to_string()
+    };
+
+    let alive = Arc::new(AtomicBool::new(true));
+    let sink = CallbackSink::new(callbacks.into(), ctx, alive.clone());
+
+    let group_code = cfg.group_code.trim().to_string();
+    let directory = Arc::new(Mutex::new(DeviceDirectory::new(
+        local_device_id.clone(),
+        (!group_code.is_empty())
+            .then(|| GroupSecret::from_code(&group_code).ok())
+            .flatten(),
+    )));
+
+    let mut cmd_tx_opt = None;
+    let mut task_opt = None;
+
+    if let Some(secret) = (!group_code.is_empty())
+        .then(|| GroupSecret::from_code(&group_code).ok())
+        .flatten()
+    {
+        let worker_or_mqtt = if !cfg.worker.trim().is_empty() {
+            cfg.worker.trim().to_string()
+        } else if !cfg.mqtt.trim().is_empty() {
+            cfg.mqtt.trim().to_string()
+        } else {
+            "https://signal.strata-remote.workers.dev".to_string()
+        };
+
+        if let Ok(hub) =
+            GroupHubClient::new(&worker_or_mqtt, &secret.room_id(), &local_device_id, HubRole::Client)
+        {
+            let (cmd_tx, cmd_rx) = mpsc::channel(64);
+            let (ev_tx, mut ev_rx) = mpsc::channel(128);
+            if let Ok(ciphertext) = build_client_card_ciphertext(
+                &secret,
+                &local_device_id,
+                &device_name,
+                &os_name,
+                &identity,
+            ) {
+                let _ = cmd_tx.try_send(HubCommand::UpsertCard { ciphertext });
+            }
+            let dir_ev = directory.clone();
+            let sink_ev = sink.clone();
+            let cmd_tx_clone = cmd_tx.clone();
+            let join = runtime().spawn(async move {
+                let hub_driver = tokio::spawn(async move {
+                    let _ = hub.run(cmd_rx, ev_tx).await;
+                });
+                let _guard = cmd_tx_clone;
+                while let Some(ev) = ev_rx.recv().await {
+                    match ev {
+                        HubEvent::Cards { cards } => {
+                            if let Ok(mut guard) = dir_ev.lock() {
+                                guard.replace_group_cards(cards);
+                            }
+                            emit_directory_snapshot(&dir_ev, &sink_ev);
+                        }
+                        HubEvent::CardUpdated(card) => {
+                            if let Ok(mut guard) = dir_ev.lock() {
+                                guard.upsert_group_card(card);
+                            }
+                            emit_directory_snapshot(&dir_ev, &sink_ev);
+                        }
+                        HubEvent::CardRemoved { device_id } => {
+                            if let Ok(mut guard) = dir_ev.lock() {
+                                guard.remove_group_card(&device_id);
+                            }
+                            emit_directory_snapshot(&dir_ev, &sink_ev);
+                        }
+                        HubEvent::Presence { device_id, online } => {
+                            let changed = dir_ev
+                                .lock()
+                                .ok()
+                                .is_some_and(|mut guard| guard.set_group_presence(&device_id, online));
+                            if changed {
+                                emit_directory_snapshot(&dir_ev, &sink_ev);
+                            }
+                        }
+                        HubEvent::RtcSignal { .. } | HubEvent::Disconnected => {}
+                    }
+                }
+                hub_driver.abort();
+            });
+            cmd_tx_opt = Some(cmd_tx);
+            task_opt = Some(join);
+        }
+    }
+
+    emit_directory_snapshot(&directory, &sink);
+
+    Box::into_raw(Box::new(StrataGroupHandle {
+        group_code,
+        worker_url: cfg.worker.trim().to_string(),
+        mqtt_url: cfg.mqtt.trim().to_string(),
+        local_device_id,
+        identity,
+        directory,
+        cmd_tx: cmd_tx_opt,
+        task: task_opt,
+        sink,
+        alive,
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn strata_group_remove_card(
+    handle: *mut StrataGroupHandle,
+    target_device_id: *const c_char,
+) -> bool {
+    if handle.is_null() {
+        return false;
+    }
+    let group = unsafe { &*handle };
+    let target = cstr_to_str(target_device_id).unwrap_or("").trim().to_string();
+    let Some(tx) = &group.cmd_tx else {
+        return false;
+    };
+    let cmd = if target.is_empty() || target == group.local_device_id {
+        HubCommand::RemoveCard
+    } else {
+        if let Ok(mut guard) = group.directory.lock() {
+            guard.remove_group_card(&target);
+        }
+        emit_directory_snapshot(&group.directory, &group.sink);
+        HubCommand::RemoveCardTarget { device_id: target }
+    };
+    tx.try_send(cmd).is_ok()
+}
+
+#[no_mangle]
+pub extern "C" fn strata_group_inject_lan_peer(
+    handle: *mut StrataGroupHandle,
+    peer_json: *const c_char,
+) -> bool {
+    if handle.is_null() {
+        return false;
+    }
+    let Some(raw) = cstr_to_str(peer_json) else {
+        return false;
+    };
+    let Ok(peer) = serde_json::from_str::<LanPeerInput>(raw) else {
+        return false;
+    };
+    let group = unsafe { &*handle };
+    let inserted = group
+        .directory
+        .lock()
+        .ok()
+        .is_some_and(|mut d| d.inject_lan_peer(peer));
+    if inserted {
+        emit_directory_snapshot(&group.directory, &group.sink);
+    }
+    inserted
+}
+
+#[no_mangle]
+pub extern "C" fn strata_group_remove_lan_peer(
+    handle: *mut StrataGroupHandle,
+    device_id: *const c_char,
+) -> bool {
+    if handle.is_null() {
+        return false;
+    }
+    let Some(id) = cstr_to_str(device_id) else {
+        return false;
+    };
+    let group = unsafe { &*handle };
+    let removed = group
+        .directory
+        .lock()
+        .ok()
+        .is_some_and(|mut d| d.remove_lan_peer(id.trim()));
+    if removed {
+        emit_directory_snapshot(&group.directory, &group.sink);
+    }
+    removed
+}
+
+#[no_mangle]
+pub extern "C" fn strata_group_diagnose_network(
+    handle: *mut StrataGroupHandle,
+    turn_json: *const c_char,
+) -> bool {
+    if handle.is_null() {
+        return false;
+    }
+    let group = unsafe { &*handle };
+    let sink = group.sink.clone();
+    let turn_owned = cstr_to_str(turn_json).map(str::to_string);
+    runtime().spawn(async move {
+        run_network_diagnostics(turn_owned.as_deref(), sink).await;
+    });
+    true
+}
+
+#[no_mangle]
+pub extern "C" fn strata_diag_run(
+    turn_json: *const c_char,
+    callbacks: Callbacks,
+    ctx: *mut c_void,
+) -> bool {
+    let alive = Arc::new(AtomicBool::new(true));
+    let sink = CallbackSink::new(callbacks.into(), ctx, alive);
+    let turn_owned = cstr_to_str(turn_json).map(str::to_string);
+    runtime().spawn(async move {
+        run_network_diagnostics(turn_owned.as_deref(), sink).await;
+    });
+    true
+}
+
+#[no_mangle]
+pub extern "C" fn strata_group_destroy(handle: *mut StrataGroupHandle) {
+    if !handle.is_null() {
+        unsafe {
+            drop(Box::from_raw(handle));
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn strata_rtc_connect(
+    group: *mut StrataGroupHandle,
+    peer_id: *const c_char,
+    callbacks: Callbacks,
+    ctx: *mut c_void,
+) -> *mut StrataRtcHandle {
+    strata_rtc_connect_with_codec(group, peer_id, c"hevc".as_ptr(), callbacks, ctx)
+}
+
+#[no_mangle]
+pub extern "C" fn strata_rtc_connect_with_codec(
+    group: *mut StrataGroupHandle,
+    peer_id: *const c_char,
+    codec: *const c_char,
+    callbacks: Callbacks,
+    ctx: *mut c_void,
+) -> *mut StrataRtcHandle {
+    let Some(peer) = cstr_to_str(peer_id) else {
+        return std::ptr::null_mut();
+    };
+    let codec_str = cstr_to_str(codec).unwrap_or("hevc").to_string();
+    let opts = ConnectOptions {
+        mode: "auto".into(),
+        stream_mode: "stream".into(),
+        peer_id: peer.trim().to_string(),
+        codec: codec_str,
+        ..ConnectOptions::default()
+    };
+    spawn_session_with_options(group, opts, callbacks, ctx)
+}
+
+#[no_mangle]
+pub extern "C" fn strata_rtc_connect_v5(
+    group: *mut StrataGroupHandle,
+    options_json: *const c_char,
+    callbacks: Callbacks,
+    ctx: *mut c_void,
+) -> *mut StrataRtcHandle {
+    let Some(raw) = cstr_to_str(options_json) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(opts) = serde_json::from_str::<ConnectOptions>(raw) else {
+        return std::ptr::null_mut();
+    };
+    spawn_session_with_options(group, opts, callbacks, ctx)
+}
+
+#[no_mangle]
+pub extern "C" fn strata_rtc_connect_assist(
+    options_json: *const c_char,
+    callbacks: Callbacks,
+    ctx: *mut c_void,
+) -> *mut StrataRtcHandle {
+    let Some(raw) = cstr_to_str(options_json) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(mut opts) = serde_json::from_str::<ConnectOptions>(raw) else {
+        return std::ptr::null_mut();
+    };
+    opts.mode = "assist".into();
+    spawn_session_with_options(std::ptr::null_mut(), opts, callbacks, ctx)
+}
+
+#[no_mangle]
+pub extern "C" fn strata_rtc_connect_manual(
+    group: *mut StrataGroupHandle,
+    options_json: *const c_char,
+    callbacks: Callbacks,
+    ctx: *mut c_void,
+) -> *mut StrataRtcHandle {
+    let Some(raw) = cstr_to_str(options_json) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(mut opts) = serde_json::from_str::<ConnectOptions>(raw) else {
+        return std::ptr::null_mut();
+    };
+    opts.mode = "manual_ip".into();
+    spawn_session_with_options(group, opts, callbacks, ctx)
+}
+
+#[no_mangle]
+pub extern "C" fn strata_rtc_connect_headless(
+    group: *mut StrataGroupHandle,
+    options_json: *const c_char,
+    callbacks: Callbacks,
+    ctx: *mut c_void,
+) -> *mut StrataRtcHandle {
+    let Some(raw) = cstr_to_str(options_json) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(mut opts) = serde_json::from_str::<ConnectOptions>(raw) else {
+        return std::ptr::null_mut();
+    };
+    opts.stream_mode = "headless".into();
+    spawn_session_with_options(group, opts, callbacks, ctx)
+}
+
+#[no_mangle]
+pub extern "C" fn strata_rtc_disconnect(handle: *mut StrataRtcHandle) {
+    if handle.is_null() {
+        return;
+    }
+    let rtc = unsafe { &*handle };
+    let _ = rtc.cmd_tx.try_send(SessionCommand::Disconnect);
+}
+
+#[no_mangle]
+pub extern "C" fn strata_rtc_network_changed(handle: *mut StrataRtcHandle) {
+    if handle.is_null() {
+        return;
+    }
+    let rtc = unsafe { &*handle };
+    let _ = rtc.cmd_tx.try_send(SessionCommand::NetworkChanged);
+}
+
+#[no_mangle]
+pub extern "C" fn strata_rtc_send_input(
+    handle: *mut StrataRtcHandle,
+    json_ptr: *const c_char,
+) -> bool {
+    if handle.is_null() {
+        return false;
+    }
+    let Some(raw) = cstr_to_str(json_ptr) else {
+        return false;
+    };
+    let Ok(events) = parse_input_json(raw.as_bytes()) else {
+        return false;
+    };
+    let rtc = unsafe { &*handle };
+    rtc.cmd_tx
+        .try_send(SessionCommand::InputEvents(events))
+        .is_ok()
+}
+
+#[no_mangle]
+pub extern "C" fn strata_rtc_send_input_bin(
+    handle: *mut StrataRtcHandle,
+    data: *const u8,
     len: usize,
-    prefer_hevc: u8,
-) -> u8 {
-    let Some(target) = (unsafe { string(target, len) }).filter(|target| {
-        (1..=128).contains(&target.len())
-            && target
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    }) else {
-        return 0;
-    };
-    submit(
-        handle,
-        Command::Connect {
-            target: target.into(),
-            hevc: prefer_hevc != 0,
-        },
-    )
-}
-
-#[no_mangle]
-pub extern "C" fn strata_rtc_disconnect(handle: u64) -> u8 {
-    submit(handle, Command::Disconnect)
-}
-
-#[no_mangle]
-pub extern "C" fn strata_rtc_network_changed(handle: u64) -> u8 {
-    submit(handle, Command::Restart)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn strata_rtc_send_input(handle: u64, data: *const u8, len: usize) -> u8 {
-    unsafe { send(handle, data, len, false, 4096) }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn strata_rtc_send_control(handle: u64, data: *const u8, len: usize) -> u8 {
-    unsafe { send(handle, data, len, true, 262_144) }
-}
-
-unsafe fn send(handle: u64, data: *const u8, len: usize, control: bool, max: usize) -> u8 {
-    let Some(data) = unsafe { bytes(data, len, max) }.filter(|data| !data.is_empty()) else {
-        return 0;
-    };
-    submit(
-        handle,
-        Command::Send {
-            control,
-            bytes: data.to_vec(),
-        },
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sync_code_and_handle_lifecycle() {
-        let mut buffer = [0u8; 128];
-        let len = unsafe { strata_group_generate_code(buffer.as_mut_ptr(), buffer.len()) };
-        assert!(buffer[..len].starts_with(b"STRATA-GRP-"));
-        assert_eq!(
-            unsafe { strata_group_validate_code(buffer.as_ptr(), len) },
-            1
-        );
-        assert_eq!(
-            unsafe { strata_group_validate_code(buffer.as_ptr(), len - 1) },
-            0
-        );
-        assert_eq!(
-            unsafe { strata_group_validate_code(std::ptr::null(), len) },
-            0
-        );
-        let callbacks = Callbacks {
-            event: None,
-            video: None,
-            audio: None,
-        };
-        let worker = b"ws://127.0.0.1:1";
-        let launch = || unsafe {
-            strata_group_start(
-                buffer.as_ptr(),
-                len,
-                worker.as_ptr(),
-                worker.len(),
-                b"test-client".as_ptr(),
-                b"test-client".len(),
-                callbacks,
-                std::ptr::null_mut(),
-            )
-        };
-        let handle = launch();
-        assert_ne!(handle, 0);
-        assert_eq!(strata_rtc_network_changed(handle), 1);
-        strata_group_destroy(handle);
-        assert_eq!(strata_rtc_network_changed(handle), 0);
-        let joined = launch();
-        assert_ne!(joined, handle);
-        assert_ne!(joined, 0);
-        strata_group_destroy(joined);
+) -> bool {
+    if handle.is_null() || data.is_null() || len == 0 {
+        return false;
     }
+    let slice = unsafe { std::slice::from_raw_parts(data, len) };
+    let Ok(events) = decode_input_batch(slice) else {
+        return false;
+    };
+    let rtc = unsafe { &*handle };
+    rtc.cmd_tx
+        .try_send(SessionCommand::InputEvents(events))
+        .is_ok()
+}
 
-    #[test]
-    fn card_envelope_binds_device_id() {
-        let secret = GroupSecret::generate();
-        let value = serde_json::json!({"name":"Desktop","os":"Windows","gpu":"GPU",
-            "resolution":"1920x1080","fingerprint":"abc","mac":null,"allow_direct":true});
-        let ciphertext = secret
-            .seal(&EnvelopeContext::Card { device: "host" }, &value)
-            .unwrap();
-        let mut cards = BTreeMap::new();
-        insert_card(
-            &mut cards,
-            &secret,
-            CardRecord {
-                device_id: "forged".into(),
-                ciphertext: ciphertext.clone(),
-                updated_at: 5,
-                online: true,
-            },
-        );
-        assert!(cards.is_empty());
-        insert_card(
-            &mut cards,
-            &secret,
-            CardRecord {
-                device_id: "host".into(),
-                ciphertext,
-                updated_at: 5,
-                online: true,
-            },
-        );
-        assert_eq!(cards["host"].host_name, "Desktop");
-        assert!(cards["host"].online && cards["host"].allow_direct);
+#[no_mangle]
+pub extern "C" fn strata_rtc_send_mic_opus(
+    handle: *mut StrataRtcHandle,
+    data: *const u8,
+    len: usize,
+) -> bool {
+    if handle.is_null() || data.is_null() || len == 0 || len > 1024 {
+        return false;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(data, len) };
+    let rtc = unsafe { &*handle };
+    rtc.cmd_tx
+        .try_send(SessionCommand::MicOpus(slice.to_vec()))
+        .is_ok()
+}
+
+#[no_mangle]
+pub extern "C" fn strata_rtc_request_keyframe(
+    handle: *mut StrataRtcHandle,
+    last_good_frame_id: u32,
+    force_idr: bool,
+) -> bool {
+    if handle.is_null() {
+        return false;
+    }
+    let rtc = unsafe { &*handle };
+    let last_good = if force_idr || last_good_frame_id == u32::MAX {
+        None
+    } else {
+        Some(last_good_frame_id)
+    };
+    rtc.cmd_tx
+        .try_send(SessionCommand::RequestKeyframe { last_good })
+        .is_ok()
+}
+
+#[no_mangle]
+pub extern "C" fn strata_rtc_send_control(
+    handle: *mut StrataRtcHandle,
+    json_ptr: *const c_char,
+) -> bool {
+    strata_rtc_send_control_stream(handle, 0, json_ptr)
+}
+
+#[no_mangle]
+pub extern "C" fn strata_rtc_send_control_stream(
+    handle: *mut StrataRtcHandle,
+    stream_id: u8,
+    json_ptr: *const c_char,
+) -> bool {
+    if handle.is_null() {
+        return false;
+    }
+    let Some(raw) = cstr_to_str(json_ptr) else {
+        return false;
+    };
+    let bytes = raw.as_bytes().to_vec();
+    let stream = match stream_id {
+        1 => ReliableStream::Control,
+        2 => ReliableStream::Bulk,
+        _ => select_reliable_stream(&bytes),
+    };
+    let rtc = unsafe { &*handle };
+    rtc.cmd_tx
+        .try_send(SessionCommand::ControlJson { stream, bytes })
+        .is_ok()
+}
+
+#[no_mangle]
+pub extern "C" fn strata_rtc_destroy(handle: *mut StrataRtcHandle) {
+    if !handle.is_null() {
+        unsafe {
+            drop(Box::from_raw(handle));
+        }
     }
 }

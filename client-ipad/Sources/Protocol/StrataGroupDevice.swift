@@ -12,8 +12,23 @@ struct StrataGroupDevice: Codable, Identifiable, Equatable {
     let identityPublicKey: String?
     let updatedAt: UInt64
     let allowDirect: Bool
+    var lanReachable: Bool? = nil
+    var usbReachable: Bool? = nil
+    var wolCapable: Bool? = nil
+    var source: String? = nil
+    var lanIps: [String]? = nil
+    var ipv6Addrs: [String]? = nil
+    var meshIps: [String]? = nil
+    var mediaPort: UInt16? = nil
+    var ed25519Hex: String? = nil
 
     var id: String { deviceID }
+
+    var isWindows: Bool { os.caseInsensitiveCompare("Windows") == .orderedSame }
+    var isAndroid: Bool { os.caseInsensitiveCompare("Android") == .orderedSame }
+    var isLanReachable: Bool { lanReachable == true || !(lanIps ?? []).isEmpty || !(ipv6Addrs ?? []).isEmpty }
+    var isUsbReachable: Bool { usbReachable == true }
+    var isWolCapable: Bool { wolCapable == true }
 
     enum CodingKeys: String, CodingKey {
         case deviceID = "device_id"
@@ -25,6 +40,115 @@ struct StrataGroupDevice: Codable, Identifiable, Equatable {
         case identityPublicKey = "identity_pub_b64"
         case updatedAt = "updated_at"
         case allowDirect = "allow_direct"
+        case lanReachable = "lan_reachable"
+        case usbReachable = "usb_reachable"
+        case wolCapable = "wol_capable"
+        case source
+        case lanIps = "lan_ips"
+        case ipv6Addrs = "ipv6_addrs"
+        case meshIps = "mesh_ips"
+        case mediaPort = "media_port"
+        case ed25519Hex = "ed25519_hex"
+    }
+}
+
+struct StrataV5TelemetrySnapshot: Decodable, Equatable {
+    let route: String
+    let routeKind: String
+    let routeRaw: String?
+    let rttMs: Double?
+    let jitterMs: Double?
+    let fps: Double
+    let bitrateKbps: Double
+    let lossPct: Double?
+    let fecRecovered: UInt64
+    let nackRetransmits: UInt64?
+    let rfiSent: UInt64?
+    let codec: String
+    let resolution: String
+    let upgrading: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case route, fps, codec, resolution, upgrading
+        case routeKind = "route_kind"
+        case routeRaw = "route_raw"
+        case rttMs = "rtt_ms"
+        case jitterMs = "jitter_ms"
+        case bitrateKbps = "bitrate_kbps"
+        case lossPct = "loss_pct"
+        case fecRecovered = "fec_recovered"
+        case nackRetransmits = "nack_retransmits"
+        case rfiSent = "rfi_sent"
+    }
+}
+
+struct StrataV5DiagStunItem: Decodable, Equatable, Identifiable {
+    var id: String { server }
+    let server: String
+    let ok: Bool
+    let mapped: String?
+    let rttMs: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case server, ok, mapped
+        case rttMs = "rtt_ms"
+    }
+}
+
+struct StrataV5DiagTurnProtoItem: Decodable, Equatable, Identifiable {
+    var id: String { protocolName }
+    let protocolName: String
+    let ok: Bool
+    let rttMs: Double?
+    let lossPct: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case protocolName = "protocol"
+        case rttMs = "rtt_ms"
+        case lossPct = "loss_pct"
+    }
+}
+
+struct StrataV5DiagTurnReport: Decodable, Equatable {
+    let host: String
+    let protocols: [StrataV5DiagTurnProtoItem]
+}
+
+struct StrataV5DiagReport: Decodable, Equatable {
+    let summaryZh: String
+    let natMapping: String?
+    let portStride: Int?
+    let ipv6Ready: Bool?
+    let usbDetected: Bool?
+    let lanIpv4: [String]?
+    let ipv6Globals: [String]?
+    let clatDetected: Bool?
+    let proxyDetected: Bool?
+    let udpRcvbufBytes: Int?
+    let udpSndbufBytes: Int?
+    let stun: [StrataV5DiagStunItem]?
+    let customTurn: StrataV5DiagTurnReport?
+    let cloudflareTurn: StrataV5DiagTurnReport?
+    let recommendationsZh: [String]
+    let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case stun, error
+        case summaryZh = "summary_zh"
+        case natMapping = "nat_mapping"
+        case portStride = "port_stride"
+        case ipv6Ready = "ipv6_ready"
+        case usbDetected = "usb_detected"
+        case lanIpv4 = "lan_ipv4"
+        case ipv6Globals = "ipv6_globals"
+        case clatDetected = "clat_detected"
+        case proxyDetected = "proxy_detected"
+        case udpRcvbufBytes = "udp_rcvbuf_bytes"
+        case udpSndbufBytes = "udp_sndbuf_bytes"
+        case customTurn = "custom_turn"
+        case cloudflareTurn = "cloudflare_turn"
+        case recommendationsZh = "recommendations_zh"
     }
 }
 

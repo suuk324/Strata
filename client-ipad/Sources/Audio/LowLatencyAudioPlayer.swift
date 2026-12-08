@@ -52,7 +52,12 @@ final class LowLatencyAudioPlayer {
     private let micLock = NSLock()
     private var micTapGeneration: UInt64 = 0
     private var micConverter: AVAudioConverter?
-    private var micSampleAccum: [Int16] = []
+    private var micOpusConverter: AVAudioConverter?
+    private var micOpusFormat: AVAudioFormat?
+    private var micOpusFramesPerPacket: Int = 480
+    private var micLeftAccum: [Float] = []
+    private var micRightAccum: [Float] = []
+    private var opusDownlinkSeq: UInt32 = 1
     private var onMicAudioChunk: ((Data, UInt16, Float) -> Void)?
     private var onMicCaptureEvent: ((MicrophoneCaptureEvent) -> Void)?
 
@@ -273,6 +278,28 @@ final class LowLatencyAudioPlayer {
         }
     }
 
+    private func setupOpusEncoder(from inputFormat: AVAudioFormat) -> (AVAudioConverter, AVAudioFormat, Int)? {
+        for framesPerPacket in [480, 960] {
+            var asbd = AudioStreamBasicDescription(
+                mSampleRate: 48_000,
+                mFormatID: kAudioFormatOpus,
+                mFormatFlags: 0,
+                mBytesPerPacket: 0,
+                mFramesPerPacket: UInt32(framesPerPacket),
+                mBytesPerFrame: 0,
+                mChannelsPerFrame: 2,
+                mBitsPerChannel: 0,
+                mReserved: 0
+            )
+            if let outFmt = AVAudioFormat(streamDescription: &asbd),
+               let conv = AVAudioConverter(from: inputFormat, to: outFmt) {
+                conv.bitRate = 64_000
+                return (conv, outFmt, framesPerPacket)
+            }
+        }
+        return nil
+    }
+
     private func installMicTapOnQueue() {
         guard tappedInput == nil else { return }
         let input = engine.inputNode
@@ -281,18 +308,21 @@ final class LowLatencyAudioPlayer {
             onMicCaptureEvent?(.failed("本机麦克风没有有效的输入格式"))
             return
         }
-        guard let targetFmt = AVAudioFormat(
-            commonFormat: .pcmFormatInt16,
-            sampleRate: 48_000,
-            channels: 2,
-            interleaved: true
-        ), let converter = AVAudioConverter(from: hwFormat, to: targetFmt) else {
+        guard let converter = AVAudioConverter(from: hwFormat, to: pcmFormat) else {
             onMicCaptureEvent?(.failed("本机麦克风无法转换当前输入格式"))
+            return
+        }
+        guard let (opusEnc, opusFmt, framesPerPacket) = setupOpusEncoder(from: pcmFormat) else {
+            onMicCaptureEvent?(.failed("当前设备不支持 48kHz 立体声 Opus 编码"))
             return
         }
         micLock.lock()
         micConverter = converter
-        micSampleAccum.removeAll(keepingCapacity: true)
+        micOpusConverter = opusEnc
+        micOpusFormat = opusFmt
+        micOpusFramesPerPacket = framesPerPacket
+        micLeftAccum.removeAll(keepingCapacity: true)
+        micRightAccum.removeAll(keepingCapacity: true)
         micTapGeneration &+= 1
         let generation = micTapGeneration
         micLock.unlock()
@@ -301,12 +331,15 @@ final class LowLatencyAudioPlayer {
             guard let self = self, buf.format == hwFormat else { return }
             self.micLock.lock()
             defer { self.micLock.unlock() }
-            guard self.micTapGeneration == generation, let conv = self.micConverter else { return }
+            guard self.micTapGeneration == generation,
+                  let conv = self.micConverter,
+                  let opusConv = self.micOpusConverter,
+                  let opusFmt = self.micOpusFormat else { return }
             let outFrames = max(AVAudioFrameCount(Double(buf.frameLength) * (48_000.0 / hwFormat.sampleRate)) + 16, 480)
-            guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFmt, frameCapacity: outFrames) else { return }
+            guard let resampledBuf = AVAudioPCMBuffer(pcmFormat: self.pcmFormat, frameCapacity: outFrames) else { return }
             var supplied = false
             var err: NSError?
-            let st = conv.convert(to: outBuf, error: &err) { _, status in
+            let st = conv.convert(to: resampledBuf, error: &err) { _, status in
                 if supplied {
                     status.pointee = .noDataNow
                     return nil
@@ -315,24 +348,55 @@ final class LowLatencyAudioPlayer {
                 status.pointee = .haveData
                 return buf
             }
-            guard st != .error, outBuf.frameLength > 0, let ptr = outBuf.int16ChannelData?[0] else { return }
-            let sampleCount = Int(outBuf.frameLength) * 2
-            let rawSlice = UnsafeBufferPointer(start: ptr, count: sampleCount)
-            self.micSampleAccum.append(contentsOf: rawSlice)
+            guard st != .error, resampledBuf.frameLength > 0,
+                  let ch0 = resampledBuf.floatChannelData?[0] else { return }
+            let count = Int(resampledBuf.frameLength)
+            let ch1 = resampledBuf.floatChannelData?[1] ?? ch0
+            self.micLeftAccum.append(contentsOf: UnsafeBufferPointer(start: ch0, count: count))
+            self.micRightAccum.append(contentsOf: UnsafeBufferPointer(start: ch1, count: count))
 
-            // Emit 10ms stereo IMA-ADPCM chunks (480 stereo frames = 960 i16 -> 485 bytes, 4x smaller than raw PCM!)
-            let chunkStereoSamples = 480 * 2
-            while self.micSampleAccum.count >= chunkStereoSamples {
-                let frameSamples = Array(self.micSampleAccum.prefix(chunkStereoSamples))
-                self.micSampleAccum.removeFirst(chunkStereoSamples)
-                var sumSq: Double = 0
-                for s in frameSamples {
-                    let norm = Double(s) / 32768.0
-                    sumSq += norm * norm
+            let chunkFrames = self.micOpusFramesPerPacket
+            while self.micLeftAccum.count >= chunkFrames && self.micRightAccum.count >= chunkFrames {
+                guard let pcmChunk = AVAudioPCMBuffer(
+                    pcmFormat: self.pcmFormat,
+                    frameCapacity: AVAudioFrameCount(chunkFrames)
+                ), let dst0 = pcmChunk.floatChannelData?[0], let dst1 = pcmChunk.floatChannelData?[1] else {
+                    break
                 }
-                let rms = Float(min(1.0, sqrt(sumSq / Double(frameSamples.count)) * 3.2))
-                let encoded = ImaAdpcmDecoder.encodeStereoPacket(frameSamples)
-                self.onMicAudioChunk?(encoded, 480, rms)
+                pcmChunk.frameLength = AVAudioFrameCount(chunkFrames)
+                var sumSq: Double = 0
+                for i in 0..<chunkFrames {
+                    let l = self.micLeftAccum[i]
+                    let r = self.micRightAccum[i]
+                    dst0[i] = l
+                    dst1[i] = r
+                    sumSq += Double(l * l + r * r) * 0.5
+                }
+                self.micLeftAccum.removeFirst(chunkFrames)
+                self.micRightAccum.removeFirst(chunkFrames)
+                let rms = Float(min(1.0, sqrt(sumSq / Double(chunkFrames)) * 3.2))
+
+                let outCompressed = AVAudioCompressedBuffer(
+                    format: opusFmt,
+                    packetCapacity: 1,
+                    maximumPacketSize: 1024
+                )
+                var opusSupplied = false
+                var opusErr: NSError?
+                let opusStatus = opusConv.convert(to: outCompressed, error: &opusErr) { _, outStatus in
+                    if opusSupplied {
+                        outStatus.pointee = .noDataNow
+                        return nil
+                    }
+                    opusSupplied = true
+                    outStatus.pointee = .haveData
+                    return pcmChunk
+                }
+                guard opusStatus != .error, outCompressed.packetCount > 0 else { continue }
+                let byteLen = Int(outCompressed.packetDescriptions?[0].mDataByteSize ?? outCompressed.byteLength)
+                guard byteLen > 0, byteLen <= 1024 else { continue }
+                let opusData = Data(bytes: outCompressed.data, count: byteLen)
+                self.onMicAudioChunk?(opusData, UInt16(chunkFrames), rms)
             }
         }
     }
@@ -341,7 +405,10 @@ final class LowLatencyAudioPlayer {
         micLock.lock()
         micTapGeneration &+= 1
         micConverter = nil
-        micSampleAccum.removeAll(keepingCapacity: true)
+        micOpusConverter = nil
+        micOpusFormat = nil
+        micLeftAccum.removeAll(keepingCapacity: true)
+        micRightAccum.removeAll(keepingCapacity: true)
         micLock.unlock()
         tappedInput?.removeTap(onBus: 0)
         tappedInput = nil
@@ -385,73 +452,96 @@ final class LowLatencyAudioPlayer {
         }
     }
 
+    func enqueueOpus(_ opusData: Data) {
+        guard !opusData.isEmpty else { return }
+        queue.async { [weak self] in
+            guard let self else { return }
+            let seq = self.opusDownlinkSeq
+            self.opusDownlinkSeq &+= 1
+            let packet = AudioPacket(
+                frameId: seq,
+                timestampUs: UInt64(seq) * 10_000,
+                codec: .opus,
+                channels: 2,
+                sampleRate: 48_000,
+                sampleCount: 480,
+                data: opusData
+            )
+            self.enqueueOnQueue(packet: packet)
+        }
+    }
+
     func enqueue(packet: AudioPacket) {
         queue.async { [weak self] in
-            guard let self = self, self.isStarted, !self.playbackMuted else { return }
-
-            // Adaptive jitter ceiling: drop smoothly without latency drift
-            if self.scheduledCount >= self.targetMaxQueuedPackets {
-                return
-            }
-
-            let frameDistance = self.lastAudioFrameId.map { packet.frameId &- $0 } ?? 1
-            guard frameDistance > 0 && frameDistance < 0x8000_0000 else { return }
-
-            let buffer: AVAudioPCMBuffer?
-            switch packet.codec {
-            case .pcmS16Le:
-                buffer = self.decodePcmS16Le(packet.data)
-            case .imaAdpcm:
-                let samples = ImaAdpcmDecoder.decodeStereoPacket(packet.data)
-                buffer = self.makeBufferFromInt16(samples)
-            case .opus:
-                buffer = self.decodeOpusFrame(packet.data, expectedFrames: Int(packet.sampleCount))
-            }
-
-            guard let pcmBuf = buffer, pcmBuf.frameLength > 0 else { return }
-
-            let len = Int(pcmBuf.frameLength)
-            let needsFade = self.scheduledCount == 0
-            if frameDistance > 1 && frameDistance <= 8 && needsFade
-                    && (abs(self.lastTailL) > 0.002 || abs(self.lastTailR) > 0.002) {
-                    let gapFrames = min(480, self.lastPacketSamples * Int(frameDistance - 1))
-                    if let plcBuf = AVAudioPCMBuffer(
-                        pcmFormat: self.pcmFormat,
-                        frameCapacity: AVAudioFrameCount(gapFrames)
-                    ),
-                       let p0 = plcBuf.floatChannelData?[0],
-                       let p1 = plcBuf.floatChannelData?[1] {
-                        plcBuf.frameLength = AVAudioFrameCount(gapFrames)
-                        for i in 0..<gapFrames {
-                            let decay = exp(-4.5 * Float(i) / Float(gapFrames))
-                            p0[i] = self.lastTailL * decay
-                            p1[i] = self.lastTailR * decay
-                        }
-                        self.lastTailL *= exp(-4.5)
-                        self.lastTailR *= exp(-4.5)
-                        self.schedule(plcBuf)
-                    }
-            }
-            self.lastAudioFrameId = packet.frameId
-            self.lastPacketSamples = len
-
-            // Save tail sample for click-free underrun PLC & smooth boundary transitions
-            if let ch0 = pcmBuf.floatChannelData?[0], let ch1 = pcmBuf.floatChannelData?[1] {
-                if needsFade {
-                    // Brief 2ms (96-sample) fade-in after silence gap to prevent pop
-                    let fadeN = min(96, len)
-                    for i in 0..<fadeN {
-                        let g = Float(i) / Float(fadeN)
-                        ch0[i] = self.lastTailL * (1.0 - g) + ch0[i] * g
-                        ch1[i] = self.lastTailR * (1.0 - g) + ch1[i] * g
-                    }
-                }
-                self.lastTailL = ch0[len - 1]
-                self.lastTailR = ch1[len - 1]
-            }
-
-            self.schedule(pcmBuf)
+            self?.enqueueOnQueue(packet: packet)
         }
+    }
+
+    private func enqueueOnQueue(packet: AudioPacket) {
+        guard self.isStarted, !self.playbackMuted else { return }
+
+        // Adaptive jitter ceiling: drop smoothly without latency drift
+        if self.scheduledCount >= self.targetMaxQueuedPackets {
+            return
+        }
+
+        let frameDistance = self.lastAudioFrameId.map { packet.frameId &- $0 } ?? 1
+        guard frameDistance > 0 && frameDistance < 0x8000_0000 else { return }
+
+        let buffer: AVAudioPCMBuffer?
+        switch packet.codec {
+        case .pcmS16Le:
+            buffer = self.decodePcmS16Le(packet.data)
+        case .imaAdpcm:
+            let samples = ImaAdpcmDecoder.decodeStereoPacket(packet.data)
+            buffer = self.makeBufferFromInt16(samples)
+        case .opus:
+            buffer = self.decodeOpusFrame(packet.data, expectedFrames: Int(packet.sampleCount))
+        }
+
+        guard let pcmBuf = buffer, pcmBuf.frameLength > 0 else { return }
+
+        let len = Int(pcmBuf.frameLength)
+        let needsFade = self.scheduledCount == 0
+        if frameDistance > 1 && frameDistance <= 8 && needsFade
+                && (abs(self.lastTailL) > 0.002 || abs(self.lastTailR) > 0.002) {
+            let gapFrames = min(480, self.lastPacketSamples * Int(frameDistance - 1))
+            if let plcBuf = AVAudioPCMBuffer(
+                pcmFormat: self.pcmFormat,
+                frameCapacity: AVAudioFrameCount(gapFrames)
+            ),
+               let p0 = plcBuf.floatChannelData?[0],
+               let p1 = plcBuf.floatChannelData?[1] {
+                plcBuf.frameLength = AVAudioFrameCount(gapFrames)
+                for i in 0..<gapFrames {
+                    let decay = exp(-4.5 * Float(i) / Float(gapFrames))
+                    p0[i] = self.lastTailL * decay
+                    p1[i] = self.lastTailR * decay
+                }
+                self.lastTailL *= exp(-4.5)
+                self.lastTailR *= exp(-4.5)
+                self.schedule(plcBuf)
+            }
+        }
+        self.lastAudioFrameId = packet.frameId
+        self.lastPacketSamples = len
+
+        // Save tail sample for click-free underrun PLC & smooth boundary transitions
+        if let ch0 = pcmBuf.floatChannelData?[0], let ch1 = pcmBuf.floatChannelData?[1] {
+            if needsFade {
+                // Brief 2ms (96-sample) fade-in after silence gap to prevent pop
+                let fadeN = min(96, len)
+                for i in 0..<fadeN {
+                    let g = Float(i) / Float(fadeN)
+                    ch0[i] = self.lastTailL * (1.0 - g) + ch0[i] * g
+                    ch1[i] = self.lastTailR * (1.0 - g) + ch1[i] * g
+                }
+            }
+            self.lastTailL = ch0[len - 1]
+            self.lastTailR = ch1[len - 1]
+        }
+
+        self.schedule(pcmBuf)
     }
 
     private func decodePcmS16Le(_ data: Data) -> AVAudioPCMBuffer? {

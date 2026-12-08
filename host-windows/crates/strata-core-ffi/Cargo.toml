@@ -9,10 +9,14 @@ crate-type = ["staticlib"]
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true
+flate2.workspace = true
+hex.workspace = true
+hmac.workspace = true
 if-addrs.workspace = true
 lumadesk-proto = { path = "../lumadesk-proto" }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 socket2.workspace = true
 strata-core = { path = "../strata-core" }
 tokio.workspace = true

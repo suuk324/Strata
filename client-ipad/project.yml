@@ -49,6 +49,7 @@ targets:
         NSLocalNetworkUsageDescription: "叠境 (Strata) 需要访问本地网络以发现并高速直连你的 Windows 电脑。"
         NSBonjourServices:
           - _lumadesk._udp
+          - _strata-remote._udp
         NSCameraUsageDescription: "叠境 (Strata) 需要使用相机扫描电脑端二维码以一键安全配对。"
         NSMicrophoneUsageDescription: "叠境 (Strata) 仅在你主动开启语音麦克风回传时使用麦克风向电脑发送语音。"
         NSPhotoLibraryAddUsageDescription: "叠境 (Strata) 需要将远端无损桌面截图保存到你的相册。"

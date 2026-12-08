@@ -63,8 +63,93 @@ struct SavedHost: Identifiable, Codable, Equatable {
     var cachedQuickApps: [QuickAppInfo]? = nil
 
     var groupDeviceId: String? = nil
+    var osName: String? = "Windows"
+    var ed25519Hex: String? = nil
+    var pinSaltHex: String? = nil
+    var isManualDirect: Bool = false
+    var manualEndpoint: String? = nil
+
+    var isWindowsHost: Bool {
+        (osName ?? "Windows").caseInsensitiveCompare("Windows") == .orderedSame
+    }
+
+    var hasWiredMac: Bool {
+        guard let m = macAddress?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+        return m.split(whereSeparator: { $0 == ":" || $0 == "-" }).count == 6
+    }
 
     var isIpv6: Bool { hostIp.contains(":") }
+
+    init(
+        id: String,
+        deviceCode: String? = nil,
+        name: String,
+        hostIp: String,
+        candidateIps: [String]? = nil,
+        macAddress: String? = nil,
+        mediaPort: UInt16,
+        authToken: String? = nil,
+        lastPin: String? = nil,
+        pinnedIdentityPubB64: String? = nil,
+        pinnedIdentityFingerprint: String? = nil,
+        gpuName: String,
+        resolutionText: String? = nil,
+        thumbnailJpegB64: String? = nil,
+        cachedQuickApps: [QuickAppInfo]? = nil,
+        groupDeviceId: String? = nil,
+        osName: String? = "Windows",
+        ed25519Hex: String? = nil,
+        pinSaltHex: String? = nil,
+        isManualDirect: Bool = false,
+        manualEndpoint: String? = nil
+    ) {
+        self.id = id
+        self.deviceCode = deviceCode
+        self.name = name
+        self.hostIp = hostIp
+        self.candidateIps = candidateIps
+        self.macAddress = macAddress
+        self.mediaPort = mediaPort
+        self.authToken = authToken
+        self.lastPin = lastPin
+        self.pinnedIdentityPubB64 = pinnedIdentityPubB64
+        self.pinnedIdentityFingerprint = pinnedIdentityFingerprint
+        self.gpuName = gpuName
+        self.resolutionText = resolutionText
+        self.thumbnailJpegB64 = thumbnailJpegB64
+        self.cachedQuickApps = cachedQuickApps
+        self.groupDeviceId = groupDeviceId
+        self.osName = osName
+        self.ed25519Hex = ed25519Hex
+        self.pinSaltHex = pinSaltHex
+        self.isManualDirect = isManualDirect
+        self.manualEndpoint = manualEndpoint
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        deviceCode = try? c.decode(String.self, forKey: .deviceCode)
+        name = try c.decode(String.self, forKey: .name)
+        hostIp = try c.decode(String.self, forKey: .hostIp)
+        candidateIps = try? c.decode([String].self, forKey: .candidateIps)
+        macAddress = try? c.decode(String.self, forKey: .macAddress)
+        mediaPort = (try? c.decode(UInt16.self, forKey: .mediaPort)) ?? 47990
+        authToken = try? c.decode(String.self, forKey: .authToken)
+        lastPin = try? c.decode(String.self, forKey: .lastPin)
+        pinnedIdentityPubB64 = try? c.decode(String.self, forKey: .pinnedIdentityPubB64)
+        pinnedIdentityFingerprint = try? c.decode(String.self, forKey: .pinnedIdentityFingerprint)
+        gpuName = (try? c.decode(String.self, forKey: .gpuName)) ?? "Windows PC"
+        resolutionText = try? c.decode(String.self, forKey: .resolutionText)
+        thumbnailJpegB64 = try? c.decode(String.self, forKey: .thumbnailJpegB64)
+        cachedQuickApps = try? c.decode([QuickAppInfo].self, forKey: .cachedQuickApps)
+        groupDeviceId = try? c.decode(String.self, forKey: .groupDeviceId)
+        osName = (try? c.decode(String.self, forKey: .osName)) ?? "Windows"
+        ed25519Hex = try? c.decode(String.self, forKey: .ed25519Hex)
+        pinSaltHex = try? c.decode(String.self, forKey: .pinSaltHex)
+        isManualDirect = (try? c.decode(Bool.self, forKey: .isManualDirect)) ?? false
+        manualEndpoint = try? c.decode(String.self, forKey: .manualEndpoint)
+    }
 
     var allCandidateEndpoints: [String] {
         var list: [String] = []
@@ -108,6 +193,45 @@ struct ClientPreferences: Codable {
     var hasCompletedOnboarding: Bool = false
     var perHostPreferences: [String: PerHostPreference] = [:]
 
+    // v5 Advanced Network & Custom TURN (all inside Settings -> Advanced Network)
+    var assistWorkerUrl: String = ""
+    var customTurnHost: String = ""
+    var customTurnUsername: String = ""
+    var customTurnCredential: String = ""
+    var customTurnUdpPort: UInt16 = 3478
+    var customTurnTcpPort: UInt16 = 3478
+    var customTurnTlsPort: UInt16 = 443
+    var cloudflareTurnHost: String = ""
+    var cloudflareTurnUsername: String = ""
+    var cloudflareTurnCredential: String = ""
+
+    func turnConfigDictionary() -> [String: Any]? {
+        var root: [String: Any] = [:]
+        let customH = customTurnHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !customH.isEmpty {
+            root["custom"] = [
+                "host": customH,
+                "username": customTurnUsername.trimmingCharacters(in: .whitespacesAndNewlines),
+                "credential": customTurnCredential.trimmingCharacters(in: .whitespacesAndNewlines),
+                "udp_port": Int(customTurnUdpPort),
+                "tcp_port": Int(customTurnTcpPort),
+                "tls_port": Int(customTurnTlsPort),
+            ]
+        }
+        let cfH = cloudflareTurnHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cfH.isEmpty {
+            root["cloudflare"] = [
+                "host": cfH,
+                "username": cloudflareTurnUsername.trimmingCharacters(in: .whitespacesAndNewlines),
+                "credential": cloudflareTurnCredential.trimmingCharacters(in: .whitespacesAndNewlines),
+                "udp_port": 3478,
+                "tcp_port": 3478,
+                "tls_port": 443,
+            ]
+        }
+        return root.isEmpty ? nil : root
+    }
+
     init() {}
 
     init(from decoder: Decoder) throws {
@@ -143,7 +267,24 @@ struct ClientPreferences: Codable {
         pcKeyboardOpacity = (try? c.decode(Double.self, forKey: .pcKeyboardOpacity)) ?? 0.86
         hasCompletedOnboarding = (try? c.decode(Bool.self, forKey: .hasCompletedOnboarding)) ?? false
         perHostPreferences = (try? c.decode([String: PerHostPreference].self, forKey: .perHostPreferences)) ?? [:]
+        assistWorkerUrl = (try? c.decode(String.self, forKey: .assistWorkerUrl)) ?? ""
+        customTurnHost = (try? c.decode(String.self, forKey: .customTurnHost)) ?? ""
+        customTurnUsername = (try? c.decode(String.self, forKey: .customTurnUsername)) ?? ""
+        customTurnCredential = (try? c.decode(String.self, forKey: .customTurnCredential)) ?? ""
+        customTurnUdpPort = (try? c.decode(UInt16.self, forKey: .customTurnUdpPort)) ?? 3478
+        customTurnTcpPort = (try? c.decode(UInt16.self, forKey: .customTurnTcpPort)) ?? 3478
+        customTurnTlsPort = (try? c.decode(UInt16.self, forKey: .customTurnTlsPort)) ?? 443
+        cloudflareTurnHost = (try? c.decode(String.self, forKey: .cloudflareTurnHost)) ?? ""
+        cloudflareTurnUsername = (try? c.decode(String.self, forKey: .cloudflareTurnUsername)) ?? ""
+        cloudflareTurnCredential = (try? c.decode(String.self, forKey: .cloudflareTurnCredential)) ?? ""
     }
+}
+
+struct GroupScanConflict: Identifiable, Equatable {
+    let id = UUID()
+    let newCode: String
+    let newWorker: String
+    let scannedHost: SavedHost?
 }
 
 final class AppState: ObservableObject {
@@ -154,9 +295,13 @@ final class AppState: ObservableObject {
 
     @Published private(set) var groupConfiguration: StrataGroupConfiguration?
     @Published private(set) var groupDevices: [StrataGroupDevice] = []
+    @Published var pendingGroupConflict: GroupScanConflict?
+    @Published private(set) var diagReport: StrataV5DiagReport?
+    @Published private(set) var isRunningDiagnostics = false
     private var groupBridge: StrataCoreBridge?
     private var groupGeneration = UUID()
     private var groupEmptyClearWork: DispatchWorkItem?
+    private var injectedLanPeers: [String: [String: Any]] = [:]
 
     let clientId: String
     let clientName: String
@@ -192,6 +337,50 @@ final class AppState: ObservableObject {
                 self.groupDevices = cached
             }
             _ = openGroup(configuration, persist: false)
+        } else {
+            _ = openGroup(nil, persist: false)
+        }
+    }
+
+    func injectDiscoveredLanPeer(_ peer: [String: Any]) {
+        guard let id = peer["device_id"] as? String, !id.isEmpty else { return }
+        injectedLanPeers[id] = peer
+        groupBridge?.injectLanPeer(peer)
+    }
+
+    func removeDiscoveredLanPeer(id: String) {
+        injectedLanPeers.removeValue(forKey: id)
+        groupBridge?.removeLanPeer(deviceId: id)
+    }
+
+    func requestGroupJoinFromQr(code: String, worker: String, scannedHost: SavedHost? = nil) -> Bool {
+        guard let validCode = StrataCoreBridge.validatedCode(code) else { return false }
+        let cleanWorker = worker.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let existing = groupConfiguration, existing.code != validCode {
+            pendingGroupConflict = GroupScanConflict(newCode: validCode, newWorker: cleanWorker, scannedHost: scannedHost)
+            return false
+        }
+        let ok = joinGroup(code: validCode, worker: cleanWorker)
+        if ok, var host = scannedHost {
+            host.groupDeviceId = host.id
+            upsertHost(host)
+        }
+        return ok
+    }
+
+    func resolveGroupConflict(merge: Bool) {
+        guard let conflict = pendingGroupConflict else { return }
+        pendingGroupConflict = nil
+        if !merge {
+            groupDevices = []
+            UserDefaults.standard.removeObject(forKey: cachedGroupDevicesKey)
+            savedHosts.removeAll { $0.groupDeviceId != nil && $0.id != conflict.scannedHost?.id }
+            saveHosts()
+        }
+        if openGroup(.init(code: conflict.newCode, worker: conflict.newWorker), persist: true),
+           var host = conflict.scannedHost {
+            host.groupDeviceId = host.id
+            upsertHost(host)
         }
     }
 
@@ -208,39 +397,94 @@ final class AppState: ObservableObject {
         if groupConfiguration?.code == validCode && groupConfiguration?.worker == cleanWorker {
             return true
         }
+        if let existing = groupConfiguration, existing.code != validCode {
+            pendingGroupConflict = GroupScanConflict(newCode: validCode, newWorker: cleanWorker, scannedHost: nil)
+            return false
+        }
         return openGroup(.init(code: validCode, worker: cleanWorker), persist: true)
     }
 
-    private func openGroup(_ configuration: StrataGroupConfiguration, persist: Bool) -> Bool {
+    @discardableResult
+    func resetGroupSecret() -> Bool {
+        let freshCode = StrataCoreBridge.generateCode()
+        guard !freshCode.isEmpty else { return false }
+        groupDevices = []
+        UserDefaults.standard.removeObject(forKey: cachedGroupDevicesKey)
+        return openGroup(.init(code: freshCode, worker: groupConfiguration?.worker ?? ""), persist: true)
+    }
+
+    @discardableResult
+    func removeGroupDevice(deviceId: String) -> Bool {
+        let ok = groupBridge?.removeCard(targetDeviceID: deviceId) ?? false
+        groupDevices.removeAll { $0.id == deviceId }
+        removeHost(id: deviceId)
+        return ok
+    }
+
+    func runOneClickNetworkDiagnostics() {
+        isRunningDiagnostics = true
+        let turnDict = preferences.turnConfigDictionary()
+        if let bridge = groupBridge, bridge.diagnoseNetwork(turnConfig: turnDict) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 9.0) { [weak self] in
+                if self?.isRunningDiagnostics == true { self?.isRunningDiagnostics = false }
+            }
+            return
+        }
+        StrataCoreBridge.runDiagnostics(turnConfig: turnDict, queue: .main) { [weak self] report in
+            self?.diagReport = report
+            self?.isRunningDiagnostics = false
+        }
+    }
+
+    private func openGroup(_ configuration: StrataGroupConfiguration?, persist: Bool) -> Bool {
         let generation = UUID()
-        let switchingGroup = groupConfiguration != nil && groupConfiguration != configuration
+        let switchingGroup = (configuration != nil && groupConfiguration != nil && groupConfiguration != configuration)
         groupEmptyClearWork?.cancel()
         groupEmptyClearWork = nil
-        guard let bridge = StrataCoreBridge(configuration: configuration, id: clientId, queue: .main, receive: { [weak self] message in
-            guard let self, self.groupGeneration == generation,
-                  case let .event(1, data) = message,
-                  let devices = try? JSONDecoder().decode([StrataGroupDevice].self, from: data) else { return }
-            self.groupEmptyClearWork?.cancel()
-            self.groupEmptyClearWork = nil
-            if !devices.isEmpty {
-                self.groupDevices = devices
-                if let encoded = try? JSONEncoder().encode(devices) {
-                    UserDefaults.standard.set(encoded, forKey: self.cachedGroupDevicesKey)
+        guard let bridge = StrataCoreBridge(
+            configuration: configuration,
+            id: clientId,
+            deviceName: clientName,
+            queue: .main,
+            receive: { [weak self] message in
+                guard let self, self.groupGeneration == generation else { return }
+                switch message {
+                case .devices(let data):
+                    guard let devices = try? JSONDecoder().decode([StrataGroupDevice].self, from: data) else { return }
+                    self.groupEmptyClearWork?.cancel()
+                    self.groupEmptyClearWork = nil
+                    if !devices.isEmpty {
+                        self.groupDevices = devices
+                        if self.groupConfiguration != nil, let encoded = try? JSONEncoder().encode(devices) {
+                            UserDefaults.standard.set(encoded, forKey: self.cachedGroupDevicesKey)
+                        }
+                    } else if !self.groupDevices.isEmpty {
+                        let clearWork = DispatchWorkItem { [weak self] in
+                            guard let self, self.groupGeneration == generation else { return }
+                            self.groupDevices = []
+                            UserDefaults.standard.removeObject(forKey: self.cachedGroupDevicesKey)
+                        }
+                        self.groupEmptyClearWork = clearWork
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: clearWork)
+                    }
+                case .diag(let report):
+                    self.diagReport = report
+                    self.isRunningDiagnostics = false
+                default:
+                    break
                 }
-            } else if !self.groupDevices.isEmpty {
-                let clearWork = DispatchWorkItem { [weak self] in
-                    guard let self, self.groupGeneration == generation else { return }
-                    self.groupDevices = []
-                    UserDefaults.standard.removeObject(forKey: self.cachedGroupDevicesKey)
-                }
-                self.groupEmptyClearWork = clearWork
-                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: clearWork)
             }
-        }) else { return false }
-        guard !persist || configuration.store() else { return false }
+        ) else { return false }
+
+        if let configuration {
+            guard !persist || configuration.store() else { return false }
+        }
         groupGeneration = generation
         groupBridge = bridge
         groupConfiguration = configuration
+        for (_, peer) in injectedLanPeers {
+            bridge.injectLanPeer(peer)
+        }
         if switchingGroup {
             groupDevices = []
             UserDefaults.standard.removeObject(forKey: cachedGroupDevicesKey)
@@ -252,11 +496,10 @@ final class AppState: ObservableObject {
         guard StrataGroupConfiguration.remove() else { return false }
         groupEmptyClearWork?.cancel()
         groupEmptyClearWork = nil
-        groupGeneration = UUID()
-        groupBridge = nil
         groupConfiguration = nil
         groupDevices = []
         UserDefaults.standard.removeObject(forKey: cachedGroupDevicesKey)
+        _ = openGroup(nil, persist: false)
         return true
     }
 
@@ -295,6 +538,9 @@ final class AppState: ObservableObject {
             if merged.pinnedIdentityFingerprint == nil { merged.pinnedIdentityFingerprint = savedHosts[idx].pinnedIdentityFingerprint }
             if merged.macAddress == nil { merged.macAddress = savedHosts[idx].macAddress }
             if merged.groupDeviceId == nil { merged.groupDeviceId = savedHosts[idx].groupDeviceId }
+            if merged.ed25519Hex == nil { merged.ed25519Hex = savedHosts[idx].ed25519Hex }
+            if merged.pinSaltHex == nil { merged.pinSaltHex = savedHosts[idx].pinSaltHex }
+            if merged.osName == nil { merged.osName = savedHosts[idx].osName }
             if merged.candidateIps == nil || merged.candidateIps?.isEmpty == true {
                 merged.candidateIps = savedHosts[idx].candidateIps
             }

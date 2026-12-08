@@ -1,40 +1,57 @@
 #ifndef STRATA_CORE_FFI_H
 #define STRATA_CORE_FFI_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
-// Callbacks run serially on a Rust worker. Copy payloads before returning.
-// The callback context must stay valid until strata_group_destroy returns.
-// Call destroy once, from outside the worker callback.
-typedef struct {
-    // 1: devices JSON, 2: state JSON, 3: route JSON, 4: control payload,
-    // 5: ingress stats JSON, 6: input payload, 7: control send error.
-    void (*event)(void *, uint32_t, const uint8_t *, size_t);
-    // Annex B access unit. Codec is 264 or 265. Zero dimensions are unknown.
-    void (*video)(void *, const uint8_t *, size_t, uint32_t, uint8_t,
-                  uint64_t, uint32_t, uint32_t);
-    // 48 kHz stereo Opus packet.
-    void (*audio)(void *, const uint8_t *, size_t);
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct StrataGroupHandle StrataGroupHandle;
+typedef struct StrataRtcHandle StrataRtcHandle;
+
+typedef struct StrataCoreCallbacks {
+    void (*event)(void *ctx, uint32_t kind, const uint8_t *data, size_t len);
+    void (*video)(void *ctx, const uint8_t *data, size_t len, uint32_t flags, uint8_t codec, uint64_t pts_us, uint32_t width, uint32_t height);
+    void (*audio)(void *ctx, const uint8_t *data, size_t len);
 } StrataCoreCallbacks;
 
-// UTF-8 bytes without a NUL terminator. Returns the required capacity.
-size_t strata_group_generate_code(uint8_t *out, size_t capacity);
-uint8_t strata_group_validate_code(const uint8_t *code, size_t len);
+void strata_free_string(char *ptr);
 
-// Returns zero on failure. Use an empty worker URL for the MQTT fallback.
-uint64_t strata_group_start(const uint8_t *code, size_t code_len,
-                            const uint8_t *worker, size_t worker_len,
-                            const uint8_t *device, size_t device_len,
-                            StrataCoreCallbacks callbacks, void *context);
-void strata_group_destroy(uint64_t handle);
+char *strata_group_generate_code(void);
+bool strata_group_validate_code(const char *code);
 
-// One RTC connection per group handle. Return values indicate queue acceptance.
-uint8_t strata_rtc_connect(uint64_t handle, const uint8_t *target, size_t len);
-uint8_t strata_rtc_connect_with_codec(uint64_t handle, const uint8_t *target, size_t len, uint8_t prefer_hevc);
-uint8_t strata_rtc_disconnect(uint64_t handle);
-uint8_t strata_rtc_network_changed(uint64_t handle);
-uint8_t strata_rtc_send_input(uint64_t handle, const uint8_t *data, size_t len);
-uint8_t strata_rtc_send_control(uint64_t handle, const uint8_t *data, size_t len);
+StrataGroupHandle *strata_group_start(const char *config_json, StrataCoreCallbacks callbacks, void *ctx);
+bool strata_group_remove_card(StrataGroupHandle *handle, const char *target_device_id);
+bool strata_group_inject_lan_peer(StrataGroupHandle *handle, const char *peer_json);
+bool strata_group_remove_lan_peer(StrataGroupHandle *handle, const char *device_id);
+bool strata_group_diagnose_network(StrataGroupHandle *handle, const char *turn_json);
+void strata_group_destroy(StrataGroupHandle *handle);
+
+bool strata_diag_run(const char *turn_json, StrataCoreCallbacks callbacks, void *ctx);
+
+StrataRtcHandle *strata_rtc_connect(StrataGroupHandle *group, const char *peer_id, StrataCoreCallbacks callbacks, void *ctx);
+StrataRtcHandle *strata_rtc_connect_with_codec(StrataGroupHandle *group, const char *peer_id, const char *codec, StrataCoreCallbacks callbacks, void *ctx);
+StrataRtcHandle *strata_rtc_connect_v5(StrataGroupHandle *group, const char *options_json, StrataCoreCallbacks callbacks, void *ctx);
+StrataRtcHandle *strata_rtc_connect_assist(const char *options_json, StrataCoreCallbacks callbacks, void *ctx);
+StrataRtcHandle *strata_rtc_connect_manual(StrataGroupHandle *group, const char *options_json, StrataCoreCallbacks callbacks, void *ctx);
+StrataRtcHandle *strata_rtc_connect_headless(StrataGroupHandle *group, const char *options_json, StrataCoreCallbacks callbacks, void *ctx);
+
+void strata_rtc_disconnect(StrataRtcHandle *handle);
+void strata_rtc_network_changed(StrataRtcHandle *handle);
+
+bool strata_rtc_send_input(StrataRtcHandle *handle, const char *json_ptr);
+bool strata_rtc_send_input_bin(StrataRtcHandle *handle, const uint8_t *data, size_t len);
+bool strata_rtc_send_mic_opus(StrataRtcHandle *handle, const uint8_t *data, size_t len);
+bool strata_rtc_request_keyframe(StrataRtcHandle *handle, uint32_t last_good_frame_id, bool force_idr);
+bool strata_rtc_send_control(StrataRtcHandle *handle, const char *json_ptr);
+bool strata_rtc_send_control_stream(StrataRtcHandle *handle, uint8_t stream_id, const char *json_ptr);
+void strata_rtc_destroy(StrataRtcHandle *handle);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

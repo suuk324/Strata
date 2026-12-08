@@ -24,33 +24,6 @@ enum MainTab: String, CaseIterable, Identifiable {
     }
 }
 
-private struct WanHeartbeatTarget: Hashable {
-    let id: String
-    let publicKey: Data
-    let deviceCode: String
-
-    init?(host: SavedHost) {
-        guard let code = host.deviceCode, !code.isEmpty,
-              let encodedKey = host.pinnedIdentityPubB64,
-              let key = Data(base64Encoded: encodedKey), key.count == 32 else { return nil }
-        id = host.id
-        publicKey = key
-        deviceCode = code
-    }
-
-    func fetch() async -> Date? {
-        guard !Task.isCancelled else { return nil }
-        let client = WanSignalingClient()
-        return await withCheckedContinuation { continuation in
-            client.fetchHostBeaconViaEmqx(hostEd25519Pub: publicKey, deviceCode: deviceCode) { beacon in
-                continuation.resume(returning: beacon.map {
-                    Date(timeIntervalSince1970: TimeInterval($0.timestampUnix))
-                })
-            }
-        }
-    }
-}
-
 struct HomeView: View {
     @ObservedObject var appState: AppState
     @StateObject private var discovery = LanDiscoveryService()
@@ -59,12 +32,13 @@ struct HomeView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.scenePhase) private var scenePhase
 
-    @State private var wanHeartbeats: [WanHeartbeatTarget: Date] = [:]
     @State private var selectedTab: MainTab = .devices
     @State private var deviceNavPath: [String] = [] // NavigationStack push IDs -> DeviceDetailView (M03)
     @State private var searchText = ""
     @State private var showQRScanner = false
     @State private var showGroupScanner = false
+    @State private var showGroupManagerSheet = false
+    @State private var confirmResetGroupSecret = false
     @State private var groupCodeInput = ""
     @State private var groupWorkerInput = ""
     @State private var revealGroupCode = false
@@ -103,7 +77,7 @@ struct HomeView: View {
 
     private var validManualFingerprint: Bool {
         let value = manualFingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
-        return value.isEmpty || value.range(of: "^[0-9A-Fa-f]{16}$", options: .regularExpression) != nil
+        return value.isEmpty || value.range(of: "^([0-9A-Fa-f]{16}|[0-9A-Fa-f]{64})$", options: .regularExpression) != nil
     }
 
     private var validMobileAssistInput: Bool {
@@ -123,37 +97,6 @@ struct HomeView: View {
 
     private var shouldShowFloatingTabBar: Bool {
         isCompact && !(selectedTab == .devices && !deviceNavPath.isEmpty)
-    }
-
-    private var heartbeatTargets: [WanHeartbeatTarget] {
-        guard scenePhase == .active else { return [] }
-        return appState.savedHosts.compactMap(WanHeartbeatTarget.init(host:))
-    }
-
-    @MainActor
-    private func trackWanHeartbeats(for targets: [WanHeartbeatTarget]) async {
-        wanHeartbeats = wanHeartbeats.filter { targets.contains($0.key) }
-        guard !targets.isEmpty else { return }
-        while !Task.isCancelled {
-            await withTaskGroup(of: (WanHeartbeatTarget, Date?).self) { group in
-                var waiting = targets.makeIterator()
-                for _ in 0..<min(targets.count, 6) {
-                    if let target = waiting.next() { group.addTask { (target, await target.fetch()) } }
-                }
-                for await (target, stamp) in group {
-                    if Task.isCancelled { group.cancelAll(); return }
-                    if let stamp = stamp, stamp > (wanHeartbeats[target] ?? .distantPast) {
-                        wanHeartbeats[target] = stamp
-                    }
-                    if let next = waiting.next() { group.addTask { (next, await next.fetch()) } }
-                }
-            }
-            do {
-                try await Task.sleep(nanoseconds: 20_000_000_000)
-            } catch {
-                return
-            }
-        }
     }
 
     var body: some View {
@@ -194,15 +137,18 @@ struct HomeView: View {
         }
         .background(LumaTheme.canvas(scheme).ignoresSafeArea())
         .onAppear {
+            discovery.onPeerInjected = { [weak state = appState] peer in
+                state?.injectDiscoveredLanPeer(peer)
+            }
+            discovery.onPeerRemoved = { [weak state = appState] id in
+                state?.removeDiscoveredLanPeer(id: id)
+            }
             discovery.start()
             if !appState.preferences.hasCompletedOnboarding {
                 showOnboarding = true
             }
         }
         .onDisappear { discovery.stop() }
-        .task(id: heartbeatTargets) {
-            await trackWanHeartbeats(for: heartbeatTargets)
-        }
         .onChange(of: selectedTab) { _ in StrataHaptics.selection() }
         .sheet(isPresented: $showOnboarding, onDismiss: {
             if !appState.preferences.hasCompletedOnboarding {
@@ -248,9 +194,19 @@ struct HomeView: View {
                     thumbnailJpegB64: nil
                 )
                 if let groupCode = payload.groupCode,
-                   let validCode = StrataCoreBridge.validatedCode(groupCode),
-                   appState.ensureGroupJoined(code: validCode, worker: payload.groupWorker ?? "") {
-                    host.groupDeviceId = payload.hostId
+                   let validCode = StrataCoreBridge.validatedCode(groupCode) {
+                    let joined = appState.requestGroupJoinFromQr(
+                        code: validCode,
+                        worker: payload.groupWorker ?? "",
+                        scannedHost: host
+                    )
+                    if !joined && appState.pendingGroupConflict != nil {
+                        scannedHost = nil
+                        return
+                    }
+                    if joined {
+                        host.groupDeviceId = payload.hostId
+                    }
                 }
                 appState.upsertHost(host)
                 scannedHost = host
@@ -259,7 +215,43 @@ struct HomeView: View {
         .sheet(isPresented: $showGroupScanner) {
             QRScannerSheet(onGroupCode: { joinGroup($0) })
         }
-        .alert("无法更新叠境设备组", isPresented: $groupError) {
+        .sheet(isPresented: $showGroupManagerSheet) {
+            GroupSpaceManagerSheet(
+                appState: appState,
+                groupWorkerInput: $groupWorkerInput,
+                revealGroupCode: $revealGroupCode,
+                confirmResetGroupSecret: $confirmResetGroupSecret,
+                showGroupScanner: $showGroupScanner,
+                showToast: showToast
+            )
+        }
+        .alert(
+            "扫描到新的设备空间",
+            isPresented: Binding(
+                get: { appState.pendingGroupConflict != nil },
+                set: { if !$0 { appState.pendingGroupConflict = nil } }
+            ),
+            presenting: appState.pendingGroupConflict
+        ) { conflict in
+            Button("合并到当前空间（保留现有设备）") {
+                let pendingHost = conflict.scannedHost
+                appState.resolveGroupConflict(merge: true)
+                showToast("已合并至当前设备空间")
+                if let h = pendingHost { appState.launchHost(h, panel: .desktop) }
+            }
+            Button("切换到新空间（仅保留新空间）", role: .destructive) {
+                let pendingHost = conflict.scannedHost
+                appState.resolveGroupConflict(merge: false)
+                showToast("已切换至新设备空间")
+                if let h = pendingHost { appState.launchHost(h, panel: .desktop) }
+            }
+            Button("取消", role: .cancel) {
+                appState.pendingGroupConflict = nil
+            }
+        } message: { _ in
+            Text("当前已加入一个设备空间。请选择将新扫码设备合并加入，或切换到新的设备空间，防止误覆盖已有设备。")
+        }
+        .alert("无法更新设备空间", isPresented: $groupError) {
             Button("好", role: .cancel) {}
         } message: {
             Text("请检查同步码、Worker 地址和设备的钥匙串访问状态。")
@@ -503,6 +495,22 @@ struct HomeView: View {
                                     .font(.subheadline.bold())
                                     .foregroundStyle(.secondary)
                                 Spacer()
+                                Button {
+                                    StrataHaptics.light()
+                                    showGroupManagerSheet = true
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: appState.groupConfiguration != nil ? "checkmark.shield.fill" : "person.2.badge.key")
+                                            .font(.caption.weight(.semibold))
+                                        Text(appState.groupConfiguration != nil ? "设备空间 (\(appState.groupDevices.count))" : "加入设备空间")
+                                            .font(.caption.weight(.semibold))
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(LumaTheme.brandBlue.opacity(0.12), in: Capsule())
+                                    .foregroundStyle(LumaTheme.brandBlue)
+                                }
+                                .buttonStyle(.plain)
                             }
 
                             let cols = isCompact
@@ -515,14 +523,20 @@ struct HomeView: View {
                                     let subtitle = [merged.gpuName, merged.resolutionText ?? "高清桌面"]
                                         .filter { !$0.isEmpty }
                                         .joined(separator: " · ")
+                                    let lanOnline = entry.liveLan != nil || entry.group?.isLanReachable == true
+                                    let usbOnline = entry.liveLan?.isUsb == true || entry.group?.isUsbReachable == true
+                                    let groupOnline = entry.group?.online == true
+                                    let wolEligible = merged.isWindowsHost
+                                        && merged.hasWiredMac
+                                        && (entry.group?.isWolCapable == true || lanOnline || !merged.allCandidateEndpoints.isEmpty)
                                     DeviceCardView(
                                         title: merged.name,
                                         subtitle: subtitle,
                                         deviceCode: merged.deviceCode,
-                                        isLanOnline: entry.liveLan != nil,
-                                        isGroupOnline: entry.group?.online == true,
-                                        wanHeartbeat: entry.saved.flatMap(WanHeartbeatTarget.init(host:)).flatMap { wanHeartbeats[$0] },
-                                        hasMac: !(merged.macAddress ?? "").isEmpty,
+                                        isLanOnline: lanOnline,
+                                        isUsbOnline: usbOnline,
+                                        isGroupOnline: groupOnline,
+                                        hasMac: merged.hasWiredMac,
                                         thumbnailB64: merged.thumbnailJpegB64,
                                         onConnect: {
                                             launchResolvedEntry(entry, panel: .desktop)
@@ -536,32 +550,34 @@ struct HomeView: View {
                                         onTerminal: {
                                             launchResolvedEntry(entry, panel: .terminal)
                                         },
-                                        onWakeOnLan: { triggerWakeOnLan(for: merged) },
+                                        onWakeOnLan: wolEligible ? { triggerWakeOnLan(for: merged) } : nil,
                                         onRename: entry.saved.map { saved in
                                             {
                                                 renameText = saved.name
                                                 renameTarget = saved
                                             }
                                         },
-                                        onEditMac: entry.saved.map { saved in
-                                            {
-                                                macText = saved.macAddress ?? ""
-                                                macTarget = saved
-                                            }
-                                        },
+                                        onEditMac: merged.isWindowsHost ? {
+                                            macText = merged.macAddress ?? ""
+                                            macTarget = merged
+                                        } : nil,
                                         onDelete: entry.saved.map { saved in
                                             {
                                                 appState.removeHost(id: saved.id)
                                                 showToast("已移除「\(saved.name)」")
                                             }
-                                        }
+                                        },
+                                        onKickFromGroup: (entry.group != nil && (entry.group?.source != "lan")) ? {
+                                            _ = appState.removeGroupDevice(deviceId: entry.id)
+                                            showToast("已将「\(merged.name)」踢出设备空间")
+                                        } : nil
                                     )
                                 }
                             }
                         }
 
                         if !discoveredUnpaired.isEmpty {
-                            Text("局域网发现的新电脑 (\(discoveredUnpaired.count))")
+                            Text("附近可直接连接的设备 (\(discoveredUnpaired.count))")
                                 .font(.subheadline.bold())
                                 .foregroundStyle(.secondary)
                                 .padding(.top, 4)
@@ -569,19 +585,27 @@ struct HomeView: View {
                             VStack(spacing: 10) {
                                 ForEach(discoveredUnpaired) { d in
                                     HStack(spacing: 12) {
-                                        Image(systemName: "desktopcomputer")
+                                        Image(systemName: d.isUsb ? "cable.connector" : "desktopcomputer")
                                             .font(.title3)
                                             .foregroundStyle(LumaTheme.brandBlue)
                                             .frame(width: 42, height: 42)
                                             .background(LumaTheme.brandBlue.opacity(0.12), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                                         VStack(alignment: .leading, spacing: 2) {
-                                            Text(d.name).font(.subheadline.bold())
+                                            HStack(spacing: 6) {
+                                                Text(d.name).font(.subheadline.bold())
+                                                Text(d.isUsb ? "USB 直连" : "局域网")
+                                                    .font(.system(size: 10, weight: .semibold))
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 2)
+                                                    .background(LumaTheme.onlineGreen.opacity(0.14), in: Capsule())
+                                                    .foregroundStyle(LumaTheme.onlineGreen)
+                                            }
                                             Text("\(d.gpuName) · \(d.ip)")
                                                 .font(.caption)
                                                 .foregroundStyle(.secondary)
                                         }
                                         Spacer()
-                                        Button("配对") {
+                                        Button("连接") {
                                             StrataHaptics.light()
                                             pendingDiscoveredHost = d
                                             pendingLaunchPanel = .desktop
@@ -629,9 +653,15 @@ struct HomeView: View {
             }
             .navigationDestination(for: String.self) { hostId in
                 if let entry = resolvedDeviceEntry(for: hostId) {
+                    let lanOnline = entry.liveLan != nil || entry.group?.isLanReachable == true
+                    let usbOnline = entry.liveLan?.isUsb == true || entry.group?.isUsbReachable == true
+                    let wolEligible = entry.effective.isWindowsHost
+                        && entry.effective.hasWiredMac
+                        && (entry.group?.isWolCapable == true || lanOnline || !entry.effective.allCandidateEndpoints.isEmpty)
                     DeviceDetailView(
                         host: entry.effective,
-                        isLanOnline: entry.liveLan != nil,
+                        isLanOnline: lanOnline,
+                        isUsbOnline: usbOnline,
                         isGroupOnline: entry.group?.online == true,
                         onEnterDesktop: {
                             launchResolvedEntry(entry, panel: .desktop)
@@ -648,7 +678,7 @@ struct HomeView: View {
                         onLaunchApp: { app in
                             launchResolvedEntry(entry, panel: .launchApp(app))
                         },
-                        onWakeOnLan: { triggerWakeOnLan(for: entry.effective) },
+                        onWakeOnLan: wolEligible ? { triggerWakeOnLan(for: entry.effective) } : nil,
                         onRename: entry.saved.map { saved in
                             {
                                 renameText = saved.name
@@ -706,6 +736,14 @@ struct HomeView: View {
                     .foregroundStyle(.white)
             }
             .padding(.top, 4)
+            Button {
+                StrataHaptics.light()
+                showGroupManagerSheet = true
+            } label: {
+                Label(appState.groupConfiguration != nil ? "管理我的设备空间" : "加入已有设备空间", systemImage: "person.2.badge.key")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(LumaTheme.brandBlue)
+            }
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 52)
@@ -733,7 +771,7 @@ struct HomeView: View {
                 entries.append(entry)
             }
         }
-        for group in appState.groupDevices where !seen.contains(group.id) {
+        for group in appState.groupDevices where !seen.contains(group.id) && group.source != "lan" {
             seen.insert(group.id)
             if let entry = buildResolvedEntry(saved: nil,
                                               group: group,
@@ -759,25 +797,45 @@ struct HomeView: View {
                 if merged.deviceCode == nil, !group.deviceCode.isEmpty { merged.deviceCode = group.deviceCode }
                 if merged.macAddress == nil { merged.macAddress = group.macAddress }
                 if merged.pinnedIdentityPubB64 == nil { merged.pinnedIdentityPubB64 = group.identityPublicKey }
+                if merged.ed25519Hex == nil { merged.ed25519Hex = group.ed25519Hex }
+                if !group.os.isEmpty { merged.osName = group.os }
                 if merged.resolutionText == nil, !group.resolution.isEmpty { merged.resolutionText = group.resolution }
-                if group.online && group.allowDirect { merged.groupDeviceId = group.id }
+                if !group.gpuName.isEmpty, merged.gpuName.isEmpty || merged.gpuName == "Windows PC" {
+                    merged.gpuName = group.gpuName
+                }
+                if let port = group.mediaPort, port > 0, liveLan == nil { merged.mediaPort = port }
+                var combined = merged.candidateIps ?? []
+                for ep in (group.lanIps ?? []) + (group.ipv6Addrs ?? []) + (group.meshIps ?? []) where !combined.contains(ep) {
+                    combined.append(ep)
+                }
+                if !combined.isEmpty {
+                    merged.candidateIps = combined
+                    if merged.hostIp.isEmpty { merged.hostIp = combined[0] }
+                }
+                let isGroupMember = (group.source == "group" || group.source == "both" || group.source == nil)
+                if isGroupMember && group.online && group.allowDirect { merged.groupDeviceId = group.id }
             }
             return ResolvedDeviceEntry(id: saved.id, effective: merged, saved: saved, group: group, liveLan: liveLan)
         }
         guard let group else { return nil }
+        let groupEndpoints = (group.lanIps ?? []) + (group.ipv6Addrs ?? []) + (group.meshIps ?? [])
+        let candidateIps = liveLan?.candidateIps ?? (groupEndpoints.isEmpty ? nil : groupEndpoints)
+        let isGroupMember = (group.source == "group" || group.source == "both" || group.source == nil)
         let synthesized = SavedHost(
             id: group.id,
             deviceCode: group.deviceCode.isEmpty ? nil : group.deviceCode,
             name: group.hostName,
-            hostIp: liveLan?.ip ?? "",
-            candidateIps: liveLan?.candidateIps,
+            hostIp: liveLan?.ip ?? groupEndpoints.first ?? "",
+            candidateIps: candidateIps,
             macAddress: liveLan?.macAddress ?? group.macAddress,
-            mediaPort: liveLan?.mediaPort ?? 47990,
+            mediaPort: liveLan?.mediaPort ?? group.mediaPort ?? 47990,
             pinnedIdentityPubB64: group.identityPublicKey,
-            gpuName: liveLan?.gpuName ?? (group.gpuName.isEmpty ? "Windows PC" : group.gpuName),
+            gpuName: liveLan?.gpuName ?? (group.gpuName.isEmpty ? (group.os.isEmpty ? "Windows PC" : group.os) : group.gpuName),
             resolutionText: liveLan?.resolution ?? (group.resolution.isEmpty ? nil : group.resolution),
             thumbnailJpegB64: nil,
-            groupDeviceId: (group.online && group.allowDirect) ? group.id : nil
+            groupDeviceId: (isGroupMember && group.online && group.allowDirect) ? group.id : nil,
+            osName: liveLan?.os ?? (group.os.isEmpty ? "Windows" : group.os),
+            ed25519Hex: liveLan?.ed25519Hex ?? group.ed25519Hex
         )
         return ResolvedDeviceEntry(id: group.id, effective: synthesized, saved: nil, group: group, liveLan: liveLan)
     }
@@ -788,14 +846,14 @@ struct HomeView: View {
             appState.launchHost(entry.effective, panel: panel)
             return
         }
-        if entry.effective.groupDeviceId != nil {
+        if entry.effective.groupDeviceId != nil || entry.liveLan != nil || entry.group?.isLanReachable == true || entry.group?.isUsbReachable == true {
             appState.upsertHost(entry.effective)
             appState.launchHost(entry.effective, panel: panel)
         } else if let live = entry.liveLan {
             pendingDiscoveredHost = live
             pendingLaunchPanel = panel
         } else {
-            showToast("该设备未开启同组直连或暂不在线")
+            showToast("该设备当前离线或未开启同空间直连")
         }
     }
 
@@ -813,6 +871,8 @@ struct HomeView: View {
         m.mediaPort = live.mediaPort
         m.gpuName = live.gpuName
         m.resolutionText = live.resolution
+        m.osName = live.os
+        if let hex = live.ed25519Hex { m.ed25519Hex = hex }
         return m
     }
 
@@ -914,9 +974,9 @@ struct HomeView: View {
                     .buttonStyle(.plain)
 
                     VStack(alignment: .leading, spacing: 14) {
-                        Text("通过 9 位设备码连接")
+                        Text("通过 9 位设备码远程协助")
                             .font(.headline)
-                        Text("输入电脑端显示的 9 位设备码与 6 位安全验证码")
+                        Text("支持连接电脑与安卓手机，输入 9 位设备码与一次性 PIN 验证码即可快速发起协助")
                             .font(.caption)
                             .foregroundStyle(.secondary)
 
@@ -928,7 +988,7 @@ struct HomeView: View {
                                 .padding(12)
                                 .background(LumaTheme.surfaceSecondary(scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
-                            TextField("输入 6 位安全验证码 / 固定密码", text: $assistPin)
+                            TextField("输入 6 位一次性 PIN / 访问密码", text: $assistPin)
                                 .font(.system(size: 16, design: .monospaced))
                                 .padding(12)
                                 .background(LumaTheme.surfaceSecondary(scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -937,7 +997,7 @@ struct HomeView: View {
                         Button {
                             connectByDeviceCode()
                         } label: {
-                            Text("立即连接")
+                            Text("立即协助连接")
                                 .font(.headline)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 12)
@@ -1014,11 +1074,11 @@ struct HomeView: View {
                     .background(LumaTheme.card(scheme), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(LumaTheme.border(scheme)))
 
-                    DisclosureGroup("高级直连（自定义端口 / 域名连电脑）", isExpanded: $showAdvancedDirect) {
+                    DisclosureGroup("手动 IP / DDNS 直连（高级）", isExpanded: $showAdvancedDirect) {
                         VStack(spacing: 10) {
                             TextField("设备名称（可选）", text: $manualName)
                                 .textFieldStyle(.roundedBorder)
-                            TextField("IP / 公网 IPv6 / 域名", text: $manualIp)
+                            TextField("IP / 公网 IPv6 / DDNS 域名", text: $manualIp)
                                 .textFieldStyle(.roundedBorder)
                                 .autocorrectionDisabled()
                                 .textInputAutocapitalization(.never)
@@ -1027,37 +1087,56 @@ struct HomeView: View {
                                     .textFieldStyle(.roundedBorder)
                                     .keyboardType(.numberPad)
                                     .focused($manualPortFocused)
-                                TextField("6 位验证码 / 固定密码", text: $manualPin)
+                                TextField("访问密码 / 6 位 PIN", text: $manualPin)
                                     .textFieldStyle(.roundedBorder)
                             }
-                            TextField("设备指纹（连接手机或平板时必填）", text: $manualFingerprint)
+                            TextField("16 位指纹或 64 位 Ed25519 公钥（跨设备时填）", text: $manualFingerprint)
                                 .textFieldStyle(.roundedBorder)
                                 .autocorrectionDisabled()
                                 .textInputAutocapitalization(.characters)
                             Button {
                                 let cleanIp = manualIp.trimmingCharacters(in: .whitespacesAndNewlines)
                                 let port = UInt16(manualPort) ?? LumaConstants.defaultMediaPort
-                                let fingerprint = manualFingerprint.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-                                let id = fingerprint.isEmpty ? "manual-\(cleanIp)-\(port)" : "manual-\(cleanIp)-\(port)-\(fingerprint)"
+                                let rawFp = manualFingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
+                                let upperFp = rawFp.uppercased()
+                                let isFullHex = rawFp.count == 64 && rawFp.allSatisfy(\.isHexDigit)
+                                let endpoint: String
+                                if cleanIp.hasPrefix("[") || (cleanIp.contains(":") && cleanIp.filter({ $0 == ":" }).count == 1) {
+                                    endpoint = cleanIp
+                                } else if cleanIp.contains(":") {
+                                    endpoint = "[\(cleanIp)]:\(port)"
+                                } else {
+                                    endpoint = "\(cleanIp):\(port)"
+                                }
+                                let matchedSaved = appState.savedHosts.first {
+                                    $0.hostIp == cleanIp || ($0.candidateIps ?? []).contains(cleanIp)
+                                        || (!upperFp.isEmpty && $0.pinnedIdentityFingerprint == upperFp)
+                                }
+                                let matchedGroup = appState.groupDevices.first {
+                                    ($0.lanIps ?? []).contains(cleanIp) || ($0.ipv6Addrs ?? []).contains(cleanIp)
+                                }
+                                let id = matchedSaved?.id ?? matchedGroup?.id ?? (upperFp.isEmpty ? "manual-\(cleanIp)-\(port)" : "manual-\(cleanIp)-\(port)-\(upperFp)")
                                 let host = SavedHost(
                                     id: id,
-                                    deviceCode: nil,
-                                    name: manualName.isEmpty ? cleanIp : manualName,
+                                    deviceCode: matchedSaved?.deviceCode ?? matchedGroup?.deviceCode,
+                                    name: manualName.isEmpty ? (matchedSaved?.name ?? matchedGroup?.hostName ?? cleanIp) : manualName,
                                     hostIp: cleanIp,
                                     candidateIps: [cleanIp],
-                                    macAddress: nil,
+                                    macAddress: matchedSaved?.macAddress ?? matchedGroup?.macAddress,
                                     mediaPort: port,
-                                    authToken: nil,
-                                    lastPin: manualPin,
-                                    pinnedIdentityPubB64: nil,
-                                    pinnedIdentityFingerprint: fingerprint.isEmpty ? nil : fingerprint,
-                                    gpuName: fingerprint.isEmpty ? "Windows PC" : "",
-                                    resolutionText: nil,
-                                    thumbnailJpegB64: nil
+                                    authToken: matchedSaved?.authToken,
+                                    lastPin: manualPin.trimmingCharacters(in: .whitespacesAndNewlines),
+                                    pinnedIdentityPubB64: matchedSaved?.pinnedIdentityPubB64 ?? matchedGroup?.identityPublicKey,
+                                    pinnedIdentityFingerprint: upperFp.isEmpty ? matchedSaved?.pinnedIdentityFingerprint : upperFp,
+                                    gpuName: matchedSaved?.gpuName ?? matchedGroup?.gpuName ?? "Windows PC",
+                                    resolutionText: matchedSaved?.resolutionText ?? matchedGroup?.resolution,
+                                    thumbnailJpegB64: matchedSaved?.thumbnailJpegB64,
+                                    groupDeviceId: matchedGroup?.id ?? matchedSaved?.groupDeviceId,
+                                    osName: matchedGroup?.os ?? matchedSaved?.osName ?? "Windows",
+                                    ed25519Hex: isFullHex ? rawFp.lowercased() : (matchedSaved?.ed25519Hex ?? matchedGroup?.ed25519Hex),
+                                    isManualDirect: true,
+                                    manualEndpoint: endpoint
                                 )
-                                if fingerprint.isEmpty {
-                                    appState.upsertHost(host)
-                                }
                                 appState.launchHost(host, panel: .desktop)
                             } label: {
                                 Text("通过指定地址直连")
@@ -1142,7 +1221,12 @@ struct HomeView: View {
 
     private func connectByDeviceCode() {
         let code = cleanDigits(assistCode)
-        // Preserve existing TOFU pinned Ed25519 identity & authToken if this host is already bound!
+        let cleanPin = assistPin.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard code.count == 9 else {
+            showToast("请输入完整的 9 位设备码")
+            return
+        }
+        // Preserve existing TOFU pinned Ed25519 identity & authToken if this host is already locally discovered or paired!
         if let lanMatch = discovery.discoveredHosts.first(where: { $0.deviceCode == code }) {
             let existing = appState.savedHosts.first(where: { $0.id == lanMatch.id || $0.deviceCode == code })
             let host = SavedHost(
@@ -1153,20 +1237,22 @@ struct HomeView: View {
                 candidateIps: lanMatch.candidateIps,
                 macAddress: lanMatch.macAddress ?? existing?.macAddress,
                 mediaPort: lanMatch.mediaPort,
-                authToken: assistPin.trimmingCharacters(in: .whitespaces).isEmpty ? existing?.authToken : nil,
-                lastPin: assistPin.trimmingCharacters(in: .whitespaces).isEmpty ? existing?.lastPin : assistPin,
+                authToken: cleanPin.isEmpty ? existing?.authToken : nil,
+                lastPin: cleanPin.isEmpty ? existing?.lastPin : cleanPin,
                 pinnedIdentityPubB64: existing?.pinnedIdentityPubB64,
                 gpuName: lanMatch.gpuName,
                 resolutionText: lanMatch.resolution,
-                thumbnailJpegB64: existing?.thumbnailJpegB64
+                thumbnailJpegB64: existing?.thumbnailJpegB64,
+                osName: lanMatch.os,
+                ed25519Hex: lanMatch.ed25519Hex ?? existing?.ed25519Hex
             )
             appState.upsertHost(host)
             appState.launchHost(host, panel: .desktop)
             return
         }
         if var savedMatch = appState.savedHosts.first(where: { $0.deviceCode == code }) {
-            if !assistPin.trimmingCharacters(in: .whitespaces).isEmpty {
-                savedMatch.lastPin = assistPin
+            if !cleanPin.isEmpty {
+                savedMatch.lastPin = cleanPin
             }
             appState.upsertHost(savedMatch)
             appState.launchHost(savedMatch, panel: .desktop)
@@ -1177,41 +1263,80 @@ struct HomeView: View {
             launchResolvedEntry(entry, panel: .desktop)
             return
         }
-        showToast("首次连接异地新电脑请先扫一次二维码以安全交换身份密钥")
+        guard !cleanPin.isEmpty else {
+            showToast("请输入被控端显示的一次性 6 位 PIN 验证码")
+            return
+        }
+        let assistHost = SavedHost(
+            id: "assist-\(code)",
+            deviceCode: code,
+            name: "远程协助 \(LumaTheme.formatDeviceCode(code))",
+            hostIp: "",
+            candidateIps: nil,
+            macAddress: nil,
+            mediaPort: LumaConstants.defaultMediaPort,
+            authToken: nil,
+            lastPin: cleanPin,
+            pinnedIdentityPubB64: nil,
+            gpuName: "跨网远程协助",
+            resolutionText: nil,
+            thumbnailJpegB64: nil,
+            isManualDirect: false
+        )
+        assistPin = ""
+        appState.launchHost(assistHost, panel: .desktop)
     }
 
-    // MARK: - Page 3: 设置 (Figma M06 — Clean Real Controls, Zero Dead Switches)
+    // MARK: - Page 3: 设置 (Clean 3-Tab UX + 高级网络)
 
     private func joinGroup(_ code: String) {
-        groupError = !appState.joinGroup(code: code, worker: groupWorkerInput)
+        let trimmedWorker = groupWorkerInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let valid = StrataCoreBridge.validatedCode(code) else {
+            groupError = true
+            return
+        }
+        if let existing = appState.groupConfiguration, existing.code != valid {
+            _ = appState.requestGroupJoinFromQr(code: valid, worker: trimmedWorker)
+            groupCodeInput = ""
+            return
+        }
+        groupError = !appState.joinGroup(code: valid, worker: trimmedWorker)
         if !groupError { groupCodeInput = ""; revealGroupCode = false }
     }
 
     private var groupSettings: some View {
-        Section("叠境设备组") {
-            TextField("Cloudflare Worker 地址（可选）", text: $groupWorkerInput)
-                .keyboardType(.URL)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .onAppear { groupWorkerInput = appState.groupConfiguration?.worker ?? "" }
+        Section("我的设备空间") {
             if let configuration = appState.groupConfiguration {
-                Button("保存 Worker 地址") { joinGroup(configuration.code) }
-                Button(revealGroupCode ? "隐藏同步码" : "查看同步码") { revealGroupCode.toggle() }
-                if revealGroupCode { Text(configuration.code).font(.footnote.monospaced()).textSelection(.enabled) }
-                Button("复制同步码") { UIPasteboard.general.string = configuration.code }
-                Button("退出设备组", role: .destructive) {
+                Button("管理设备空间（\(appState.groupDevices.count) 台设备）") {
+                    showGroupManagerSheet = true
+                }
+                Button(revealGroupCode ? "隐藏空间恢复码" : "导出空间恢复码") { revealGroupCode.toggle() }
+                if revealGroupCode {
+                    Text(configuration.code)
+                        .font(.footnote.monospaced())
+                        .textSelection(.enabled)
+                }
+                Button("复制恢复码") {
+                    UIPasteboard.general.string = configuration.code
+                    showToast("已复制设备空间恢复码")
+                }
+                Button("扫码合并或切换新空间") { showGroupScanner = true }
+                Button("退出设备空间", role: .destructive) {
                     groupError = !appState.leaveGroup()
                     if !groupError { revealGroupCode = false }
                 }
             } else {
-                Button("创建设备组") { joinGroup(StrataCoreBridge.generateCode()) }
-                Button("扫描设备组二维码") { showGroupScanner = true }
-                SecureField("粘贴设备组同步码", text: $groupCodeInput)
+                Button("创建我的设备空间") { joinGroup(StrataCoreBridge.generateCode()) }
+                Button("扫一扫二维码一步入组") { showGroupScanner = true }
+                SecureField("粘贴恢复码加入空间", text: $groupCodeInput)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                Button("加入设备组") { joinGroup(groupCodeInput) }
+                Button("通过恢复码加入") { joinGroup(groupCodeInput) }
                     .disabled(groupCodeInput.isEmpty)
             }
+        }
+        .onAppear {
+            groupWorkerInput = appState.groupConfiguration?.worker ?? ""
         }
     }
 
@@ -1286,6 +1411,27 @@ struct HomeView: View {
                         }
                     }
                     Toggle("远控左侧显示极简传输 HUD", isOn: $appState.preferences.showStatsOverlay)
+                }
+
+                Section("网络与连接") {
+                    NavigationLink {
+                        AdvancedNetworkSettingsView(
+                            appState: appState,
+                            groupWorkerInput: $groupWorkerInput,
+                            showToast: showToast
+                        )
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "network.badge.shield.half.filled")
+                                .foregroundStyle(LumaTheme.brandBlue)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("高级网络与一键诊断")
+                                Text("网络体检、Worker 信令、Cloudflare / 自建 coturn 中继")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
                 }
 
                 Section {
@@ -1432,17 +1578,20 @@ private struct OnboardingWelcomeSheet: View {
 private struct DeviceDetailView: View {
     let host: SavedHost
     let isLanOnline: Bool
+    var isUsbOnline: Bool = false
     let isGroupOnline: Bool
     let onEnterDesktop: () -> Void
     let onViewOnly: () -> Void
     let onFiles: () -> Void
     let onTerminal: () -> Void
     let onLaunchApp: (QuickAppInfo) -> Void
-    let onWakeOnLan: () -> Void
+    let onWakeOnLan: (() -> Void)?
     let onRename: (() -> Void)?
     let onDelete: (() -> Void)?
 
     @Environment(\.colorScheme) private var scheme
+
+    private var isOnline: Bool { isLanOnline || isUsbOnline || isGroupOnline }
 
     private var quickApps: [QuickAppInfo] {
         host.cachedQuickApps ?? []
@@ -1464,9 +1613,9 @@ private struct DeviceDetailView: View {
                         HStack {
                             HStack(spacing: 6) {
                                 Circle()
-                                    .fill((isLanOnline || isGroupOnline) ? LumaTheme.onlineGreen : Color.white.opacity(0.5))
+                                    .fill(isOnline ? LumaTheme.onlineGreen : Color.white.opacity(0.45))
                                     .frame(width: 7, height: 7)
-                                Text(isLanOnline ? "局域网高速直连" : isGroupOnline ? "设备组在线直连" : "已绑定设备")
+                                Text(isUsbOnline ? "USB 高速直连" : isLanOnline ? "局域网高速直连" : isGroupOnline ? "设备空间在线" : "离线")
                                     .font(.caption.bold())
                                     .foregroundStyle(.white)
                             }
@@ -1483,24 +1632,27 @@ private struct DeviceDetailView: View {
                             onEnterDesktop()
                         } label: {
                             HStack(spacing: 7) {
-                                Image(systemName: "play.fill")
+                                Image(systemName: isOnline ? "play.fill" : "moon.zzz.fill")
                                     .font(.system(size: 13, weight: .bold))
-                                Text("进入桌面")
+                                Text(isOnline ? "进入桌面" : "设备离线")
                                     .font(.system(size: 16, weight: .bold))
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 12, weight: .bold))
+                                if isOnline {
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 12, weight: .bold))
+                                }
                             }
-                            .foregroundStyle(.white)
+                            .foregroundStyle(.white.opacity(isOnline ? 1.0 : 0.68))
                             .padding(.horizontal, 26)
                             .padding(.vertical, 13)
                             .strataCapsuleGlass(
-                                tint: LumaTheme.brandBlue.opacity(0.72),
-                                interactive: true,
+                                tint: (isOnline ? LumaTheme.brandBlue : Color.gray).opacity(0.72),
+                                interactive: isOnline,
                                 dark: true,
                                 shadowRadius: 16
                             )
                         }
                         .buttonStyle(.plain)
+                        .disabled(!isOnline)
 
                         Spacer()
 
@@ -1521,11 +1673,19 @@ private struct DeviceDetailView: View {
                 // Primary Action Strip: 文件传输 / 仅观看 / 远程终端 / 更多
                 HStack(spacing: 10) {
                     detailActionTile(icon: "folder.fill", title: "文件传输", tint: LumaTheme.brandBlue, action: onFiles)
+                        .disabled(!isOnline)
+                        .opacity(isOnline ? 1.0 : 0.48)
                     detailActionTile(icon: "eye.fill", title: "仅观看", tint: .teal, action: onViewOnly)
+                        .disabled(!isOnline)
+                        .opacity(isOnline ? 1.0 : 0.48)
                     detailActionTile(icon: "terminal.fill", title: "远程终端", tint: .indigo, action: onTerminal)
+                        .disabled(!isOnline)
+                        .opacity(isOnline ? 1.0 : 0.48)
 
                     Menu {
-                        Button("远程开机 (WOL)", systemImage: "power.circle", action: onWakeOnLan)
+                        if let onWakeOnLan = onWakeOnLan {
+                            Button("远程开机 (WOL)", systemImage: "power.circle", action: onWakeOnLan)
+                        }
                         if let onRename = onRename {
                             Button("修改备注名称", systemImage: "pencil", action: onRename)
                         }
@@ -1645,5 +1805,390 @@ private struct DeviceDetailView: View {
             .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(LumaTheme.border(scheme)))
         }
         .buttonStyle(.plain)
+    }
+}
+
+private struct GroupSpaceManagerSheet: View {
+    @ObservedObject var appState: AppState
+    @Binding var groupWorkerInput: String
+    @Binding var revealGroupCode: Bool
+    @Binding var confirmResetGroupSecret: Bool
+    @Binding var showGroupScanner: Bool
+    let showToast: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var pasteCode = ""
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if let config = appState.groupConfiguration {
+                    Section("设备空间恢复码（请妥善保管）") {
+                        Button(revealGroupCode ? "隐藏空间恢复码" : "查看空间恢复码") {
+                            revealGroupCode.toggle()
+                        }
+                        if revealGroupCode {
+                            Text(config.code)
+                                .font(.footnote.monospaced())
+                                .textSelection(.enabled)
+                        }
+                        Button {
+                            UIPasteboard.general.string = config.code
+                            StrataHaptics.success()
+                            showToast("已复制设备空间恢复码")
+                        } label: {
+                            Label("一键导出并复制恢复码", systemImage: "doc.on.doc")
+                        }
+                        Button {
+                            dismiss()
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                                showGroupScanner = true
+                            }
+                        } label: {
+                            Label("扫码加入或合并其他设备空间", systemImage: "qrcode.viewfinder")
+                        }
+                    }
+
+                    Section("空间成员（\(appState.groupDevices.count) 台）") {
+                        let groupMembers = appState.groupDevices.filter { $0.source != "lan" }
+                        if groupMembers.isEmpty {
+                            Text("暂未同步到其他设备名片，请保持至少一台电脑同时在线。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            ForEach(groupMembers) { dev in
+                                HStack(spacing: 10) {
+                                    Circle()
+                                        .fill(dev.online ? LumaTheme.onlineGreen : Color.gray.opacity(0.45))
+                                        .frame(width: 8, height: 8)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(dev.hostName.isEmpty ? dev.deviceID : dev.hostName)
+                                            .font(.subheadline.weight(.semibold))
+                                        Text("\(dev.os) · \(dev.online ? "在线" : "离线")")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    if dev.deviceID != appState.clientId {
+                                        Button("踢出", role: .destructive) {
+                                            _ = appState.removeGroupDevice(deviceId: dev.id)
+                                            StrataHaptics.warning()
+                                            showToast("已将「\(dev.hostName)」踢出设备空间")
+                                        }
+                                        .font(.caption.weight(.semibold))
+                                        .buttonStyle(.bordered)
+                                    } else {
+                                        Text("本机")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Section("安全维护") {
+                        Button("一键重置空间密钥", role: .destructive) {
+                            confirmResetGroupSecret = true
+                        }
+                        Button("退出当前设备空间", role: .destructive) {
+                            if appState.leaveGroup() {
+                                showToast("已退出设备空间")
+                                dismiss()
+                            }
+                        }
+                    }
+                } else {
+                    Section("加入或创建设备空间") {
+                        Button {
+                            dismiss()
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                                showGroupScanner = true
+                            }
+                        } label: {
+                            Label("扫一扫电脑二维码一步入组（推荐）", systemImage: "qrcode.viewfinder")
+                        }
+                        Button {
+                            let code = StrataCoreBridge.generateCode()
+                            if appState.joinGroup(code: code, worker: groupWorkerInput) {
+                                showToast("已创建新设备空间")
+                            }
+                        } label: {
+                            Label("创建全新设备空间", systemImage: "plus.circle")
+                        }
+                        HStack {
+                            SecureField("粘贴空间恢复码", text: $pasteCode)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                            Button("加入") {
+                                if appState.requestGroupJoinFromQr(code: pasteCode, worker: groupWorkerInput) {
+                                    pasteCode = ""
+                                    showToast("已加入设备空间")
+                                }
+                            }
+                            .disabled(pasteCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("我的设备空间")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .alert("确认重置空间密钥？", isPresented: $confirmResetGroupSecret) {
+                Button("确认重置", role: .destructive) {
+                    if appState.resetGroupSecret() {
+                        revealGroupCode = true
+                        showToast("已生成全新密钥，请让其他设备重新扫码入组")
+                    }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("重置后将生成全新端到端空间密钥，旧恢复码与未重新扫码的设备将自动失效。")
+            }
+        }
+    }
+}
+
+private struct AdvancedNetworkSettingsView: View {
+    @ObservedObject var appState: AppState
+    @Binding var groupWorkerInput: String
+    let showToast: (String) -> Void
+
+    @State private var showWorkerGuide = false
+    @State private var showCoturnGuide = false
+
+    private let dockerCoturnSample = """
+docker run -d --name strata-turn --restart unless-stopped --network host \\
+  coturn/coturn -n --log-file=stdout --lt-cred-mech \\
+  --user=strata:your-strong-secret \\
+  --realm=turn.example.com --listening-port=3478 --tls-listening-port=443
+"""
+
+    var body: some View {
+        Form {
+            Section("一键大白话网络体检") {
+                Button {
+                    StrataHaptics.light()
+                    appState.runOneClickNetworkDiagnostics()
+                } label: {
+                    HStack {
+                        if appState.isRunningDiagnostics {
+                            ProgressView()
+                                .padding(.trailing, 4)
+                            Text("正在检测 STUN / IPv6 / USB / TURN…")
+                        } else {
+                            Image(systemName: "stethoscope")
+                                .foregroundStyle(LumaTheme.brandBlue)
+                            Text("一键开始网络诊断")
+                        }
+                    }
+                }
+                .disabled(appState.isRunningDiagnostics)
+
+                if let report = appState.diagReport {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(report.summaryZh)
+                            .font(.subheadline.weight(.semibold))
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        if let err = report.error, !err.isEmpty {
+                            Text("诊断提示：\(err)")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            if let nat = report.natMapping {
+                                diagMetricRow("NAT 类型", value: nat + (report.portStride.map { " (步长 \($0))" } ?? ""))
+                            }
+                            if let ipv6 = report.ipv6Ready {
+                                diagMetricRow("IPv6 公网直连", value: ipv6 ? "已就绪 ✓" : "未开通")
+                            }
+                            if let usb = report.usbDetected {
+                                diagMetricRow("USB 有线共享", value: usb ? "已连接 ✓" : "未检测到")
+                            }
+                            if let clat = report.clatDetected, clat {
+                                diagMetricRow("5G NAT64 / CLAT", value: "已自动过滤对外通告")
+                            }
+                            if let proxy = report.proxyDetected, proxy {
+                                diagMetricRow("系统代理环境", value: "检测到代理/VPN，已优先直连探测")
+                            }
+                            if let rcv = report.udpRcvbufBytes, let snd = report.udpSndbufBytes {
+                                diagMetricRow("UDP 内核缓冲", value: "收 \(rcv / 1024)KB / 发 \(snd / 1024)KB")
+                            }
+                        }
+
+                        if let stunList = report.stun, !stunList.isEmpty {
+                            Divider()
+                            ForEach(stunList) { item in
+                                HStack {
+                                    Text(item.server)
+                                        .font(.caption.monospaced())
+                                        .lineLimit(1)
+                                    Spacer()
+                                    if item.ok {
+                                        Text(item.rttMs.map { "\(Int($0.rounded()))ms" } ?? "可用")
+                                            .font(.caption.monospaced())
+                                            .foregroundStyle(LumaTheme.onlineGreen)
+                                    } else {
+                                        Text("超时")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        }
+
+                        if let cf = report.cloudflareTurn {
+                            turnReportRow(title: "Cloudflare TURN", report: cf)
+                        }
+                        if let custom = report.customTurn {
+                            turnReportRow(title: "自建 TURN", report: custom)
+                        }
+
+                        if !report.recommendationsZh.isEmpty {
+                            Divider()
+                            ForEach(report.recommendationsZh, id: \.self) { rec in
+                                Label(rec, systemImage: "lightbulb.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+
+            Section("私有信令 Worker（可选）") {
+                TextField("设备空间同步 Worker 地址", text: $groupWorkerInput)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .onAppear { groupWorkerInput = appState.groupConfiguration?.worker ?? "" }
+
+                if let config = appState.groupConfiguration {
+                    Button("应用并重连设备空间") {
+                        if appState.joinGroup(code: config.code, worker: groupWorkerInput) {
+                            showToast("已更新设备空间 Worker 地址")
+                        }
+                    }
+                }
+
+                TextField("远程协助 9 位码信令地址（留空用默认）", text: $appState.preferences.assistWorkerUrl)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+            }
+
+            Section("Cloudflare TURN 免费中继（可选）") {
+                TextField("Cloudflare TURN 域名（如 turn.cloudflare.com）", text: $appState.preferences.cloudflareTurnHost)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                TextField("TURN 用户名", text: $appState.preferences.cloudflareTurnUsername)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                SecureField("TURN 密钥 / Credential", text: $appState.preferences.cloudflareTurnCredential)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+            }
+
+            Section("自建 coturn 中继服务器（可选）") {
+                TextField("域名或公网 IP（如 turn.example.com）", text: $appState.preferences.customTurnHost)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                TextField("用户名", text: $appState.preferences.customTurnUsername)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                SecureField("密码", text: $appState.preferences.customTurnCredential)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                HStack {
+                    Text("UDP / TCP / TLS 端口")
+                    Spacer()
+                    Text("\(appState.preferences.customTurnUdpPort) / \(appState.preferences.customTurnTcpPort) / \(appState.preferences.customTurnTlsPort)")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Section("3 分钟零成本部署指引") {
+                DisclosureGroup("Cloudflare Worker + Calls TURN 免费部署", isExpanded: $showWorkerGuide) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("1. 注册 Cloudflare 账号并进入 Workers & Pages，上传仓库 tools/cf-worker 脚本并绑定 KV 命名空间。")
+                        Text("2. 打开 Cloudflare Calls -> TURN Keys 创建免费凭据（每月免费 1TB 边缘中继，对称 NAT / 公司内网稳连）。")
+                        Text("3. 将 Worker 地址与 TURN 用户名/密钥填入上方，立即生效并每 15 秒尝试热升回 P2P。")
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 4)
+                }
+
+                DisclosureGroup("自有 VPS 1 分钟启动 Docker coturn", isExpanded: $showCoturnGuide) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("在公网 VPS 放行 UDP/TCP 3478 与 TCP 443 后执行：")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(dockerCoturnSample)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .textSelection(.enabled)
+                        Button("复制 Docker 启动命令") {
+                            UIPasteboard.general.string = dockerCoturnSample
+                            showToast("已复制 coturn 部署命令")
+                        }
+                        .font(.caption.weight(.semibold))
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+        }
+        .navigationTitle("高级网络与诊断")
+        .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: appState.preferences.assistWorkerUrl) { _ in appState.savePreferences() }
+        .onChange(of: appState.preferences.cloudflareTurnHost) { _ in appState.savePreferences() }
+        .onChange(of: appState.preferences.cloudflareTurnUsername) { _ in appState.savePreferences() }
+        .onChange(of: appState.preferences.cloudflareTurnCredential) { _ in appState.savePreferences() }
+        .onChange(of: appState.preferences.customTurnHost) { _ in appState.savePreferences() }
+        .onChange(of: appState.preferences.customTurnUsername) { _ in appState.savePreferences() }
+        .onChange(of: appState.preferences.customTurnCredential) { _ in appState.savePreferences() }
+    }
+
+    private func diagMetricRow(_ label: String, value: String) -> some View {
+        HStack {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Text(value)
+                .font(.caption.monospaced())
+        }
+    }
+
+    private func turnReportRow(title: String, report: StrataV5DiagTurnReport) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Divider()
+            Text("\(title) (\(report.host))")
+                .font(.caption.weight(.semibold))
+            ForEach(report.protocols) { p in
+                HStack {
+                    Text(p.protocolName.uppercased())
+                        .font(.caption2.monospaced())
+                    Spacer()
+                    if p.ok {
+                        Text(p.rttMs.map { "可用 · \(Int($0.rounded()))ms" } ?? "可用")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(LumaTheme.onlineGreen)
+                    } else {
+                        Text("不可达")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
     }
 }

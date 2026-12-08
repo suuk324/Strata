@@ -13,14 +13,42 @@ struct DiscoveredHost: Identifiable, Equatable {
     let gpuName: String
     let resolution: String
     let identityFingerprint: String
+    var ed25519Hex: String? = nil
+    var os: String = "Windows"
+    var lanIps: [String] = []
+    var ipv6Addrs: [String] = []
+    var meshIps: [String] = []
+    var isUsb: Bool = false
     var lastSeen: Date
+
+    func toLanPeerDictionary() -> [String: Any] {
+        var dict: [String: Any] = [
+            "device_id": id,
+            "device_code": deviceCode,
+            "host_name": name,
+            "os": os,
+            "gpu_name": gpuName,
+            "resolution": resolution,
+            "lan_ips": lanIps.isEmpty ? candidateIps.filter { !$0.contains(":") } : lanIps,
+            "ipv6_addrs": ipv6Addrs.isEmpty ? candidateIps.filter { $0.contains(":") } : ipv6Addrs,
+            "mesh_ips": meshIps,
+            "media_port": mediaPort,
+            "is_usb": isUsb,
+            "id_fp": identityFingerprint,
+        ]
+        if let macAddress, !macAddress.isEmpty {
+            dict["mac_addr"] = macAddress
+        }
+        if let ed25519Hex, !ed25519Hex.isEmpty {
+            dict["ed25519_hex"] = ed25519Hex
+        }
+        return dict
+    }
 }
 
-/// Free-Apple-ID-compatible LAN Discovery using Apple's native Bonjour `NWBrowser`
-/// (`_lumadesk._udp`, declared in `Info.plist` `NSBonjourServices` — zero paid multicast entitlement!).
-/// Stage 1 Fix (B2): Reads `lan_ips` / `ipv6_addrs` / `mesh_ips` / `mac` directly from Bonjour TXT
-/// records immediately without fragile connectionless UDP reverse-resolution, and preserves `%en0`
-/// scope on link-local IPv6 addresses when falling back to NWConnection resolution.
+/// Native Bonjour discovery via Apple `NWBrowser` on both `_strata-remote._udp` (v5) and
+/// `_lumadesk._udp` (rich host metadata), merging TXT fields + endpoint IPs and injecting
+/// discovered offline/USB peers directly into `strata-core-ffi`.
 final class LanDiscoveryService: ObservableObject {
     enum BrowseStatus: Equatable {
         case checking, ready, localNetworkDenied, unavailable
@@ -30,94 +58,92 @@ final class LanDiscoveryService: ObservableObject {
     @Published private(set) var browseStatus: BrowseStatus = .checking
 
     var localNetworkDeniedHint: Bool { browseStatus == .localNetworkDenied }
+    var onPeerInjected: (([String: Any]) -> Void)?
+    var onPeerRemoved: ((String) -> Void)?
 
-    private var browser: NWBrowser?
-    private let queue = DispatchQueue(label: "com.lumadesk.bonjour", qos: .utility)
+    private var browsers: [NWBrowser] = []
+    private let queue = DispatchQueue(label: "com.strata.bonjour", qos: .utility)
     private var activeResolvers: [String: NWConnection] = [:]
+    private var rawByServiceKey: [String: DiscoveredHost] = [:]
+    private var mergedById: [String: DiscoveredHost] = [:]
 
     func start() {
         queue.async { [weak self] in
-            guard let self, self.browser == nil else { return }
+            guard let self, self.browsers.isEmpty else { return }
             self.startBonjour()
         }
     }
 
     func stop() {
         queue.async { [weak self] in
-            self?.browser?.cancel()
-            self?.browser = nil
-            self?.publishBrowseStatus(.checking)
-            self?.activeResolvers.values.forEach { $0.cancel() }
-            self?.activeResolvers.removeAll()
+            guard let self else { return }
+            self.browsers.forEach { $0.cancel() }
+            self.browsers.removeAll()
+            self.activeResolvers.values.forEach { $0.cancel() }
+            self.activeResolvers.removeAll()
+            self.rawByServiceKey.removeAll()
         }
     }
 
     func probeNow() {
-        stop()
-        queue.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-            self?.startBonjour()
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.browsers.forEach { $0.cancel() }
+            self.browsers.removeAll()
+            self.startBonjour()
         }
     }
 
     private func startBonjour() {
-        browser?.cancel()
-        publishBrowseStatus(.checking)
-        let descriptor = NWBrowser.Descriptor.bonjourWithTXTRecord(type: "_lumadesk._udp", domain: nil)
-        let params = NWParameters.udp
-        params.includePeerToPeer = true
-        let b = NWBrowser(for: descriptor, using: params)
-
-        b.stateUpdateHandler = { [weak self, weak b] state in
-            guard let self, let b, self.browser === b else { return }
-            switch state {
-            case .ready:
-                self.publishBrowseStatus(.ready)
-            case .waiting(let error), .failed(let error):
-                if case .dns(let code) = error, code == -65570 {
-                    self.publishBrowseStatus(.localNetworkDenied)
-                } else {
-                    self.publishBrowseStatus(.unavailable)
-                }
-            default:
-                break
-            }
-        }
-
-        b.browseResultsChangedHandler = { [weak self] results, changes in
-            guard let self = self else { return }
-            var currentIds = Set<String>()
-            for res in results {
-                if case .bonjour(let record) = res.metadata,
-                   let hid = record.dictionary["host_id"], !hid.isEmpty {
-                    currentIds.insert(hid)
-                } else {
-                    currentIds.insert(res.endpoint.debugDescription)
-                }
-                self.handleBonjourResult(res)
-            }
-            for change in changes {
-                if case .removed(let oldRes) = change {
-                    let removedId: String
-                    if case .bonjour(let record) = oldRes.metadata,
-                       let hid = record.dictionary["host_id"], !hid.isEmpty {
-                        removedId = hid
+        for serviceType in ["_strata-remote._udp", "_lumadesk._udp"] {
+            let params = NWParameters()
+            params.includePeerToPeer = true
+            let descriptor = NWBrowser.Descriptor.bonjourWithTXTRecord(type: serviceType, domain: nil)
+            let b = NWBrowser(for: descriptor, using: params)
+            b.stateUpdateHandler = { [weak self] state in
+                guard let self else { return }
+                switch state {
+                case .ready:
+                    self.publishBrowseStatus(.ready)
+                case .failed(let err):
+                    if case .dns(let code) = err, code == -65570 {
+                        self.publishBrowseStatus(.localNetworkDenied)
                     } else {
-                        removedId = oldRes.endpoint.debugDescription
+                        self.publishBrowseStatus(.unavailable)
                     }
-                    DispatchQueue.main.async {
-                        self.discoveredHosts.removeAll { $0.id == removedId }
+                    self.queue.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+                        guard let self, self.browsers.contains(where: { $0 === b }) else { return }
+                        self.probeNow()
                     }
+                case .waiting(let err):
+                    if case .dns(let code) = err, code == -65570 {
+                        self.publishBrowseStatus(.localNetworkDenied)
+                    }
+                default:
+                    break
                 }
             }
-            DispatchQueue.main.async {
-                let cutoff = Date().addingTimeInterval(-10)
-                self.discoveredHosts.removeAll { h in
-                    !currentIds.contains(h.id) && h.lastSeen < cutoff
+            b.browseResultsChangedHandler = { [weak self] results, changes in
+                guard let self else { return }
+                self.publishBrowseStatus(.ready)
+                for change in changes {
+                    switch change {
+                    case .removed(let old):
+                        let key = "\(serviceType)|\(old.endpoint.debugDescription)"
+                        if let dropped = self.rawByServiceKey.removeValue(forKey: key) {
+                            self.rebuildAndNotify(removedCandidateId: dropped.id)
+                        }
+                    default:
+                        break
+                    }
+                }
+                for r in results {
+                    self.handleBonjourResult(r, serviceType: serviceType)
                 }
             }
+            b.start(queue: queue)
+            browsers.append(b)
         }
-        self.browser = b
-        b.start(queue: queue)
     }
 
     private func publishBrowseStatus(_ status: BrowseStatus) {
@@ -126,7 +152,7 @@ final class LanDiscoveryService: ObservableObject {
         }
     }
 
-    private func handleBonjourResult(_ result: NWBrowser.Result) {
+    private func handleBonjourResult(_ result: NWBrowser.Result, serviceType: String) {
         var txt: [String: String] = [:]
         if case .bonjour(let record) = result.metadata {
             for (k, v) in record.dictionary {
@@ -134,29 +160,30 @@ final class LanDiscoveryService: ObservableObject {
             }
         }
 
-        let hostId = txt["host_id"] ?? result.endpoint.debugDescription
+        let serviceKey = "\(serviceType)|\(result.endpoint.debugDescription)"
+        let hostId = nonEmpty(txt["device_id"]) ?? nonEmpty(txt["host_id"]) ?? result.endpoint.debugDescription
         let deviceCode = txt["device_code"] ?? ""
-        let hostName = txt["host_name"] ?? "Windows PC"
-        let gpu = txt["gpu"] ?? "Windows GPU"
-        let resText = txt["res"] ?? "1920x1080"
+        let endpointName: String = {
+            if case .service(let name, _, _, _) = result.endpoint { return name }
+            return "Windows PC"
+        }()
+        let hostName = nonEmpty(txt["host_name"]) ?? endpointName
+        let gpu = nonEmpty(txt["gpu"]) ?? ""
+        let resText = nonEmpty(txt["res"]) ?? ""
+        let osName = nonEmpty(txt["os"]) ?? "Windows"
         let idFp = txt["id_fp"] ?? ""
+        let edHex = nonEmpty(txt["ed25519"])
         let mediaPort = UInt16(txt["media_port"] ?? "") ?? LumaConstants.defaultMediaPort
-        let macAddr = txt["mac"]?.isEmpty == false ? txt["mac"] : nil
+        let macAddr = nonEmpty(txt["mac"])
 
-        // Parse direct TXT IP lists first (avoids broken UDP .service resolution on iOS)
-        var candidates: [String] = []
-        for key in ["lan_ips", "ipv6_addrs", "mesh_ips"] {
-            if let raw = txt[key] {
-                for item in raw.split(separator: ",").map({ String($0).trimmingCharacters(in: .whitespaces) }) {
-                    if !item.isEmpty && item != "127.0.0.1" && !candidates.contains(item) {
-                        candidates.append(item)
-                    }
-                }
-            }
-        }
+        let lanIps = splitIps(txt["lan_ips"])
+        let ipv6Addrs = splitIps(txt["ipv6_addrs"])
+        let meshIps = splitIps(txt["mesh_ips"])
+        let candidates = lanIps + ipv6Addrs + meshIps
+        let isUsb = candidates.contains { $0.hasPrefix("169.254.") || $0.hasPrefix("172.20.10.") }
 
         if let primaryIp = candidates.first {
-            let discovered = DiscoveredHost(
+            let entry = DiscoveredHost(
                 id: hostId,
                 deviceCode: deviceCode,
                 name: hostName,
@@ -167,44 +194,59 @@ final class LanDiscoveryService: ObservableObject {
                 gpuName: gpu,
                 resolution: resText,
                 identityFingerprint: idFp,
+                ed25519Hex: edHex,
+                os: osName,
+                lanIps: lanIps,
+                ipv6Addrs: ipv6Addrs,
+                meshIps: meshIps,
+                isUsb: isUsb,
                 lastSeen: Date()
             )
-            publishDiscovered(discovered)
+            rawByServiceKey[serviceKey] = entry
+            rebuildAndNotify(removedCandidateId: nil)
             return
         }
 
-        // Legacy fallback: resolve Bonjour endpoint via short-lived NWConnection
-        if activeResolvers[hostId] != nil { return }
+        // Resolve via NWConnection when _strata-remote._udp advertises without explicit TXT IPs
+        guard activeResolvers[serviceKey] == nil else { return }
         let conn = NWConnection(to: result.endpoint, using: .udp)
-        activeResolvers[hostId] = conn
-
+        activeResolvers[serviceKey] = conn
         conn.stateUpdateHandler = { [weak self] st in
-            guard let self = self else { return }
+            guard let self else { return }
             switch st {
             case .ready:
-                if let remote = conn.currentPath?.remoteEndpoint,
-                   case .hostPort(let host, let port) = remote {
-                    let ipStr = Self.cleanHostString(host)
-                    let resolvedPort = port.rawValue > 0 ? port.rawValue : mediaPort
-                    let discovered = DiscoveredHost(
+                if let path = conn.currentPath,
+                   case .hostPort(let nwHost, let nwPort) = path.remoteEndpoint {
+                    let ip = Self.cleanHostString(nwHost)
+                    let portVal = nwPort.rawValue > 0 ? nwPort.rawValue : mediaPort
+                    let isV6 = ip.contains(":")
+                    let usb = ip.hasPrefix("169.254.") || ip.hasPrefix("172.20.10.")
+                    let entry = DiscoveredHost(
                         id: hostId,
                         deviceCode: deviceCode,
                         name: hostName,
-                        ip: ipStr,
-                        candidateIps: [ipStr],
+                        ip: ip,
+                        candidateIps: [ip],
                         macAddress: macAddr,
-                        mediaPort: resolvedPort,
+                        mediaPort: portVal,
                         gpuName: gpu,
                         resolution: resText,
                         identityFingerprint: idFp,
+                        ed25519Hex: edHex,
+                        os: osName,
+                        lanIps: isV6 ? [] : [ip],
+                        ipv6Addrs: isV6 ? [ip] : [],
+                        meshIps: [],
+                        isUsb: usb,
                         lastSeen: Date()
                     )
-                    self.publishDiscovered(discovered)
+                    self.rawByServiceKey[serviceKey] = entry
+                    self.rebuildAndNotify(removedCandidateId: nil)
                 }
                 conn.cancel()
-                self.activeResolvers.removeValue(forKey: hostId)
+                self.activeResolvers.removeValue(forKey: serviceKey)
             case .failed, .cancelled:
-                self.activeResolvers.removeValue(forKey: hostId)
+                self.activeResolvers.removeValue(forKey: serviceKey)
             default:
                 break
             }
@@ -212,31 +254,86 @@ final class LanDiscoveryService: ObservableObject {
         conn.start(queue: queue)
     }
 
-    private func publishDiscovered(_ discovered: DiscoveredHost) {
-        DispatchQueue.main.async {
-            if let idx = self.discoveredHosts.firstIndex(where: { $0.id == discovered.id }) {
-                self.discoveredHosts[idx] = discovered
+    private func rebuildAndNotify(removedCandidateId: String?) {
+        var nextMerged: [String: DiscoveredHost] = [:]
+        for item in rawByServiceKey.values {
+            if let existing = nextMerged[item.id] {
+                let mergedLan = uniqueAppend(existing.lanIps, item.lanIps)
+                let mergedV6 = uniqueAppend(existing.ipv6Addrs, item.ipv6Addrs)
+                let mergedMesh = uniqueAppend(existing.meshIps, item.meshIps)
+                let all = mergedLan + mergedV6 + mergedMesh
+                nextMerged[item.id] = DiscoveredHost(
+                    id: item.id,
+                    deviceCode: nonEmpty(existing.deviceCode) ?? item.deviceCode,
+                    name: existing.name == "Windows PC" ? item.name : existing.name,
+                    ip: all.first ?? existing.ip,
+                    candidateIps: all.isEmpty ? existing.candidateIps : all,
+                    macAddress: existing.macAddress ?? item.macAddress,
+                    mediaPort: existing.mediaPort != LumaConstants.defaultMediaPort ? existing.mediaPort : item.mediaPort,
+                    gpuName: nonEmpty(existing.gpuName) ?? item.gpuName,
+                    resolution: nonEmpty(existing.resolution) ?? item.resolution,
+                    identityFingerprint: nonEmpty(existing.identityFingerprint) ?? item.identityFingerprint,
+                    ed25519Hex: existing.ed25519Hex ?? item.ed25519Hex,
+                    os: item.os,
+                    lanIps: mergedLan,
+                    ipv6Addrs: mergedV6,
+                    meshIps: mergedMesh,
+                    isUsb: existing.isUsb || item.isUsb,
+                    lastSeen: max(existing.lastSeen, item.lastSeen)
+                )
             } else {
-                self.discoveredHosts.append(discovered)
+                nextMerged[item.id] = item
+            }
+        }
+
+        if let removedCandidateId, nextMerged[removedCandidateId] == nil {
+            let removeCb = onPeerRemoved
+            DispatchQueue.main.async {
+                removeCb?(removedCandidateId)
+            }
+        }
+
+        mergedById = nextMerged
+        let list = Array(nextMerged.values).sorted { $0.name < $1.name }
+        let injectCb = onPeerInjected
+        DispatchQueue.main.async { [weak self] in
+            self?.discoveredHosts = list
+            for host in list {
+                injectCb?(host.toLanPeerDictionary())
             }
         }
     }
 
+    private func splitIps(_ raw: String?) -> [String] {
+        guard let raw else { return [] }
+        return raw.split(separator: ",")
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && $0 != "127.0.0.1" && $0 != "::1" }
+    }
+
+    private func uniqueAppend(_ a: [String], _ b: [String]) -> [String] {
+        var out = a
+        for x in b where !out.contains(x) {
+            out.append(x)
+        }
+        return out
+    }
+
+    private func nonEmpty(_ s: String?) -> String? {
+        guard let trimmed = s?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
     private static func cleanHostString(_ host: NWEndpoint.Host) -> String {
         switch host {
-        case .ipv4(let addr):
-            return "\(addr)".components(separatedBy: "%").first ?? "\(addr)"
+        case .ipv4(let addr): return "\(addr)"
         case .ipv6(let addr):
             let raw = "\(addr)"
-            // Preserve `%en0` interface scope for link-local fe80:: addresses so iOS can route them!
-            if raw.lowercased().hasPrefix("fe80:") {
-                return raw
-            }
-            return raw.components(separatedBy: "%").first ?? raw
-        case .name(let name, _):
-            return name
-        @unknown default:
-            return "\(host)"
+            return raw.split(separator: "%").first.map(String.init) ?? raw
+        case .name(let name, _): return name
+        @unknown default: return "\(host)"
         }
     }
 }

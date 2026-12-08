@@ -55,6 +55,10 @@ pub enum HubCommand {
         ciphertext: String,
     },
     RemoveCard,
+    #[serde(rename = "remove_card")]
+    RemoveCardTarget {
+        device_id: String,
+    },
     RtcSignal {
         target_device_id: String,
         session_id: String,
@@ -260,7 +264,7 @@ pub(super) fn remember_card(command: &HubCommand, card: &mut Option<String>) {
     match command {
         HubCommand::UpsertCard { ciphertext } => *card = Some(ciphertext.clone()),
         HubCommand::RemoveCard => *card = None,
-        HubCommand::RtcSignal { .. } => {}
+        HubCommand::RemoveCardTarget { .. } | HubCommand::RtcSignal { .. } => {}
     }
 }
 

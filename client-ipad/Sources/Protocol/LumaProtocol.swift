@@ -152,6 +152,11 @@ struct DisplayInfo: Codable, Identifiable, Equatable {
     let primary: Bool
     var id: UInt32 { index }
 
+    var isVirtualDisplay: Bool {
+        let lower = name.lowercased()
+        return lower.contains("virtual") || lower.contains("vdd") || name.contains("虚拟") || lower.contains("idd")
+    }
+
     enum CodingKeys: String, CodingKey {
         case index, name, width, height, primary
         case refreshHz = "refresh_hz"

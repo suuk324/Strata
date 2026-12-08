@@ -482,15 +482,15 @@ struct StreamView: View {
     private var minimalVerticalHud: some View {
         let bitrateStr = session.stats.bitrateMbps >= 1.0
             ? String(format: "%.1f Mbps", session.stats.bitrateMbps)
-            : String(format: "%.1f Kbps", session.stats.bitrateMbps * 1000.0)
+            : String(format: "%.0f Kbps", session.stats.bitrateMbps * 1000.0)
         return VStack(alignment: .leading, spacing: 2) {
             if let start = sessionStartDate { StreamElapsedClock(start: start) }
-            Text(session.activeRouteLabel)
+            Text(session.stats.upgrading ? "\(session.activeRouteLabel) ↗直连探测" : session.activeRouteLabel)
             Text("\(Int(session.stats.fps.rounded())) fps")
             Text(bitrateStr)
-            Text("\(Int(session.stats.rttMs.rounded())) ms")
+            Text("RTT \(Int(session.stats.rttMs.rounded()))ms · 抖动 \(String(format: "%.1f", session.stats.jitterMs))ms")
             Text(String(format: "%.1f ms dec", session.stats.decodeMs))
-            Text(String(format: "%.1f%% loss", session.stats.lossPct))
+            Text("丢包 \(String(format: "%.1f", session.stats.lossPct))% · FEC \(session.stats.fecRecovered)")
             Text(session.stats.resolutionText)
             Text(session.stats.codecText)
         }
@@ -1199,22 +1199,11 @@ struct StreamView: View {
             yuv444: appState.preferences.trueColor444 && !appState.preferences.hdrEnabled,
             hardwareCursor: appState.preferences.hardwareCursor
         )
-        if host.groupDeviceId != nil, let configuration = appState.groupConfiguration {
-            session.connectGroup(configuration: configuration, host: host, request: req)
-            return
-        }
-        session.connect(
-            hostIp: host.hostIp,
-            port: host.mediaPort,
-            candidateIps: host.allCandidateEndpoints,
-            deviceCode: host.deviceCode,
-            clientId: appState.clientId,
-            clientName: appState.clientName,
-            platform: appState.platformName,
-            pin: host.lastPin,
-            authToken: host.authToken,
-            pinnedIdentityPubB64: host.pinnedIdentityPubB64,
-            pinnedIdentityFingerprint: host.pinnedIdentityFingerprint,
+        session.connectV5(
+            host: host,
+            panel: initialPanel,
+            appState: appState,
+            discoveredLan: nil,
             streamConfig: req
         )
     }

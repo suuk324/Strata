@@ -10,8 +10,8 @@ struct DeviceCardView: View {
     let subtitle: String
     let deviceCode: String?
     let isLanOnline: Bool
+    var isUsbOnline: Bool = false
     var isGroupOnline: Bool = false
-    let wanHeartbeat: Date?
     let hasMac: Bool
     let thumbnailB64: String?
     let onConnect: () -> Void
@@ -22,14 +22,15 @@ struct DeviceCardView: View {
     let onRename: (() -> Void)?
     let onEditMac: (() -> Void)?
     let onDelete: (() -> Void)?
+    var onKickFromGroup: (() -> Void)? = nil
 
     @Environment(\.colorScheme) private var scheme
-    @State private var isWanOnline = false
 
-    private var isOnline: Bool { isLanOnline || isGroupOnline || isWanOnline }
+    private var isOnline: Bool { isLanOnline || isUsbOnline || isGroupOnline }
     private var statusText: String {
-        if isLanOnline { return "局域网在线" }
-        return (isGroupOnline || isWanOnline) ? "在线" : "离线"
+        if isUsbOnline { return "USB 直连" }
+        if isLanOnline { return "局域网直连" }
+        return isGroupOnline ? "在线" : "离线"
     }
 
     var body: some View {
@@ -97,28 +98,34 @@ struct DeviceCardView: View {
                     StrataHaptics.light()
                     onConnect()
                 } label: {
-                    Label(isOnline ? "进入桌面" : "尝试连接", systemImage: "play.fill")
+                    Label(isOnline ? "连接桌面" : "离线", systemImage: isOnline ? "play.fill" : "moon.zzz")
                         .font(.system(size: 13.5, weight: .semibold))
                         .frame(maxWidth: .infinity)
                         .frame(height: 37)
-                        .background(LumaTheme.brandBlue, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                        .foregroundStyle(.white)
+                        .background(
+                            isOnline ? LumaTheme.brandBlue : LumaTheme.surfaceSecondary(scheme),
+                            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        )
+                        .foregroundStyle(isOnline ? Color.white : Color.secondary)
                 }
                 .buttonStyle(.plain)
+                .disabled(!isOnline)
 
-                if !isOnline, let onWake = onWakeOnLan {
-                    Button {
-                        StrataHaptics.medium()
-                        onWake()
-                    } label: {
-                        Label("开机", systemImage: "power")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .padding(.horizontal, 13)
-                            .frame(height: 37)
-                            .background(LumaTheme.surfaceSecondary(scheme), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                            .foregroundStyle(.primary)
+                if !isOnline {
+                    if let onWake = onWakeOnLan {
+                        Button {
+                            StrataHaptics.medium()
+                            onWake()
+                        } label: {
+                            Label("开机", systemImage: "power")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .padding(.horizontal, 13)
+                                .frame(height: 37)
+                                .background(LumaTheme.surfaceSecondary(scheme), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                .foregroundStyle(.primary)
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 } else {
                     Button {
                         StrataHaptics.light()
@@ -126,7 +133,20 @@ struct DeviceCardView: View {
                     } label: {
                         Label("文件", systemImage: "folder.fill")
                             .font(.system(size: 12.5, weight: .semibold))
-                            .padding(.horizontal, 13)
+                            .padding(.horizontal, 11)
+                            .frame(height: 37)
+                            .background(LumaTheme.surfaceSecondary(scheme), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            .foregroundStyle(.primary)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        StrataHaptics.light()
+                        onTerminal()
+                    } label: {
+                        Label("终端", systemImage: "terminal.fill")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .padding(.horizontal, 11)
                             .frame(height: 37)
                             .background(LumaTheme.surfaceSecondary(scheme), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                             .foregroundStyle(.primary)
@@ -137,7 +157,9 @@ struct DeviceCardView: View {
                 Menu {
                     Button("设备详情与快速启动", systemImage: "info.circle", action: onOpenDetail ?? onConnect)
                     Button("文件传输", systemImage: "folder", action: onFiles)
+                        .disabled(!isOnline)
                     Button("远程终端", systemImage: "terminal", action: onTerminal)
+                        .disabled(!isOnline)
                     if let onWake = onWakeOnLan {
                         Button("远程开机 (WOL)", systemImage: "power.circle", action: onWake)
                     }
@@ -147,6 +169,10 @@ struct DeviceCardView: View {
                     }
                     if let onEditMac = onEditMac {
                         Button(hasMac ? "修改网卡 MAC 地址" : "设置远程开机 MAC", systemImage: "network", action: onEditMac)
+                    }
+                    if let onKickFromGroup {
+                        Divider()
+                        Button("踢出此设备（吊销空间访问）", systemImage: "person.badge.minus", role: .destructive, action: onKickFromGroup)
                     }
                     if let onDelete = onDelete {
                         Divider()
@@ -162,19 +188,6 @@ struct DeviceCardView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
-        }
-        .task(id: wanHeartbeat) {
-            guard !Task.isCancelled, let stamp = wanHeartbeat else {
-                if !Task.isCancelled { isWanOnline = false }
-                return
-            }
-            let remaining = stamp.addingTimeInterval(120).timeIntervalSinceNow
-            isWanOnline = remaining > 0
-            guard remaining > 0 else { return }
-            do {
-                try await Task.sleep(nanoseconds: UInt64(min(remaining, 120) * 1_000_000_000))
-                if !Task.isCancelled { isWanOnline = false }
-            } catch {}
         }
         .background(LumaTheme.card(scheme), in: RoundedRectangle(cornerRadius: 17, style: .continuous))
         .overlay(

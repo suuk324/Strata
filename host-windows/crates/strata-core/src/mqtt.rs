@@ -118,6 +118,10 @@ pub(super) async fn connected<S: AsyncRead + AsyncWrite + Unpin>(
                     match command {
                         HubCommand::UpsertCard { ciphertext } => publish_card(&mut socket, topics, &ciphertext).await?,
                         HubCommand::RemoveCard => publish(&mut socket, &topics.topic("card", &topics.device), b"", true).await?,
+                        HubCommand::RemoveCardTarget { device_id } => {
+                            ensure!(valid_id(&device_id), "invalid MQTT target");
+                            publish(&mut socket, &topics.topic("card", &device_id), b"", true).await?;
+                        }
                         HubCommand::RtcSignal { target_device_id, session_id, ciphertext } => {
                             let event = HubEvent::RtcSignal { device_id: topics.device.clone(), target_device_id, session_id, ciphertext };
                             if let HubEvent::RtcSignal { target_device_id, .. } = &event {

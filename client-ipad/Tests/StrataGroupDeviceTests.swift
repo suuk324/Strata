@@ -70,4 +70,39 @@ final class StrataGroupDeviceTests: XCTestCase {
         XCTAssertEqual(assembled, full)
         XCTAssertNil(assembler.push(id: "img2", index: 2, total: 2, dataB64: part0))
     }
+
+    func testDecodesV5MergedDeviceTelemetryAndDiagReport() throws {
+        let devJson = Data("""
+        [{"device_id":"win1","device_code":"987654321","host_name":"Studio","os":"Windows",
+          "gpu_name":"RTX 4060","resolution":"2560x1440","online":true,"mac_addr":"AA:BB:CC:DD:EE:FF",
+          "identity_pub_b64":null,"updated_at":9,"allow_direct":true,"lan_reachable":true,
+          "usb_reachable":false,"wol_capable":true,"source":"both","lan_ips":["192.168.1.10"],
+          "media_port":47990}]
+        """.utf8)
+        let devs = try JSONDecoder().decode([StrataGroupDevice].self, from: devJson)
+        XCTAssertEqual(devs.first?.source, "both")
+        XCTAssertEqual(devs.first?.isWolCapable, true)
+        XCTAssertEqual(devs.first?.isLanReachable, true)
+
+        let telemJson = Data("""
+        {"route":"5G 对撞直连","route_kind":"5g_punch","route_raw":"srflx","rtt_ms":21.5,
+         "jitter_ms":2.3,"fps":119.4,"bitrate_kbps":24500.0,"loss_pct":0.1,
+         "fec_recovered":3,"nack_retransmits":1,"rfi_sent":0,"codec":"hevc_10bit_hdr",
+         "resolution":"2560x1440","upgrading":false}
+        """.utf8)
+        let telem = try JSONDecoder().decode(StrataV5TelemetrySnapshot.self, from: telemJson)
+        XCTAssertEqual(telem.routeKind, "5g_punch")
+        XCTAssertEqual(telem.fecRecovered, 3)
+
+        let diagJson = Data("""
+        {"summary_zh":"检测为对称型 NAT（Symmetric）","nat_mapping":"symmetric","port_stride":4,
+         "ipv6_ready":true,"usb_detected":false,"lan_ipv4":["192.168.1.2"],"ipv6_globals":["2408::1"],
+         "clat_detected":true,"proxy_detected":false,"udp_rcvbuf_bytes":4194304,"udp_sndbuf_bytes":2097152,
+         "stun":[{"server":"stun.miwifi.com:3478","ok":true,"mapped":"1.2.3.4:5000","rtt_ms":22.0}],
+         "recommendations_zh":["建议开启 IPv6"]}
+        """.utf8)
+        let diag = try JSONDecoder().decode(StrataV5DiagReport.self, from: diagJson)
+        XCTAssertEqual(diag.natMapping, "symmetric")
+        XCTAssertEqual(diag.clatDetected, true)
+    }
 }
