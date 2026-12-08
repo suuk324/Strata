@@ -81,6 +81,7 @@ pub struct ArqStreamEngine {
     ack_dirty: bool,
     pub max_window: usize,
     pub rto: Duration,
+    chunk_payload: usize,
     srtt_ms: f64,
     rttvar_ms: f64,
 }
@@ -99,9 +100,21 @@ impl ArqStreamEngine {
             ack_dirty: false,
             max_window: if stream_id == STREAM_FILE { 32 } else { 64 },
             rto: Duration::from_millis(if stream_id == STREAM_FILE { 120 } else { 90 }),
+            chunk_payload: MAX_ARQ_CHUNK_PAYLOAD,
             srtt_ms: 0.0,
             rttvar_ms: 0.0,
         }
+    }
+
+    /// Sets a smaller fragmentation ceiling for a new transport path.
+    pub fn with_chunk_payload(mut self, ceiling: usize) -> Self {
+        self.set_chunk_payload(ceiling);
+        self
+    }
+
+    /// Sets the chunk ceiling for new messages without reassigning existing sequence numbers.
+    pub fn set_chunk_payload(&mut self, ceiling: usize) {
+        self.chunk_payload = ceiling.clamp(1, usize::from(u16::MAX) - ARQ_HEADER_LEN);
     }
 
     pub fn set_max_window(&mut self, max_window: usize) {
@@ -133,7 +146,7 @@ impl ArqStreamEngine {
         if message.is_empty() {
             return;
         }
-        let chunks: Vec<&[u8]> = message.chunks(MAX_ARQ_CHUNK_PAYLOAD).collect();
+        let chunks: Vec<&[u8]> = message.chunks(self.chunk_payload).collect();
         let total = chunks.len();
         for (idx, chunk) in chunks.into_iter().enumerate() {
             let mut flags = 0u8;
@@ -255,6 +268,17 @@ impl ArqStreamEngine {
 
     /// Bounded variant of `poll_transmit` that caps newly dequeued packets per tick (for bulk file QoS pacing).
     pub fn poll_transmit_budget(&mut self, now: Instant, max_new_pkts: usize) -> Vec<ArqPacket> {
+        self.poll_transmit_limits(now, max_new_pkts, usize::MAX, |_| 0)
+    }
+
+    /// Accounts for the wire budget before mutating queues, including retries and ACKs.
+    pub fn poll_transmit_limits(
+        &mut self,
+        now: Instant,
+        max_new_pkts: usize,
+        mut bytes: usize,
+        wire_size: impl Fn(usize) -> usize,
+    ) -> Vec<ArqPacket> {
         let mut out = Vec::new();
         let ack = self.cumulative_ack();
         let sack = self.sack_mask();
@@ -268,6 +292,11 @@ impl ArqStreamEngine {
             let elapsed = now.duration_since(chunk.last_sent);
             let fast_due = chunk.sack_holes >= fast_retx_threshold && elapsed >= min_fast_gap;
             if fast_due || elapsed >= eff_rto {
+                let cost = wire_size(ARQ_HEADER_LEN + chunk.pkt.payload.len());
+                if cost > bytes {
+                    break;
+                }
+                bytes -= cost;
                 chunk.pkt.ack_seq = ack;
                 chunk.pkt.ack_sack_mask = sack;
                 chunk.last_sent = now;
@@ -281,9 +310,15 @@ impl ArqStreamEngine {
         // 2. Send new queued chunks up to window & per-tick burst limit
         let mut sent_new = 0usize;
         while self.in_flight.len() < self.max_window && sent_new < max_new_pkts {
-            let Some(mut pkt) = self.pending_tx.pop_front() else {
+            let Some(next) = self.pending_tx.front() else {
                 break;
             };
+            let cost = wire_size(ARQ_HEADER_LEN + next.payload.len());
+            if cost > bytes {
+                break;
+            }
+            bytes -= cost;
+            let mut pkt = self.pending_tx.pop_front().expect("pending chunk exists");
             pkt.ack_seq = ack;
             pkt.ack_sack_mask = sack;
             let seq = pkt.msg_seq;
@@ -303,7 +338,7 @@ impl ArqStreamEngine {
         }
 
         // 3. Send standalone ACK if needed
-        if self.ack_dirty {
+        if self.ack_dirty && wire_size(ARQ_HEADER_LEN) <= bytes {
             self.ack_dirty = false;
             out.push(ArqPacket {
                 stream_id: self.stream_id,

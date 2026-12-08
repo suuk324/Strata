@@ -204,9 +204,15 @@ impl DualUdpSocket {
                 let _ = sock.set_only_v6(true);
             }
             let _ = sock.set_reuse_address(true);
-            let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
-            let _ = sock.set_recv_buffer_size(2 * 1024 * 1024);
             sock.bind(&addr.into())?;
+            let _ = sock.set_send_buffer_size(2 * 1024 * 1024);
+            for target in [4, 2, 1].map(|size| size * 1024 * 1024) {
+                if sock.set_recv_buffer_size(target).is_ok()
+                    && sock.recv_buffer_size().is_ok_and(|actual| actual >= target)
+                {
+                    break;
+                }
+            }
             let std_udp: std::net::UdpSocket = sock.into();
             disable_udp_connreset(&std_udp);
             std_udp.set_nonblocking(true)?;

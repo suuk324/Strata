@@ -1,6 +1,6 @@
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
+    atomic::{AtomicBool, AtomicU32, Ordering},
+    Arc, Mutex,
 };
 use std::time::{Duration, Instant};
 
@@ -14,14 +14,36 @@ use lumadesk_input::gamepad::{VirtualGamepadBridge, XUsbReport};
 use lumadesk_input::{get_clipboard_text, lock_workstation, set_clipboard_text, InputInjector};
 use lumadesk_net::privacy::{apply_privacy_mode, disable_privacy_curtain};
 use lumadesk_net::server::{fit_stream_resolution, HostServer};
+use lumadesk_proto::media::CursorPosPacket;
 use lumadesk_proto::media::{InputEvent, VideoCodecId};
 use serde_json::{json, Value};
-use strata_core::rtc::Codec;
+use std::collections::VecDeque;
+use strata_core::v5::{
+    pacer::HighResFrameTimer,
+    session::{
+        CursorShape, RfiRequest, VideoFrame, VideoMetadata, FULL_RANGE, HDR10, KEYFRAME, YUV444,
+    },
+    signal::StreamProfile,
+};
+use windows::Win32::System::Power::{
+    SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Codec {
+    H264,
+    H265,
+}
+
+pub struct CapturedVideo {
+    pub frame: VideoFrame,
+    pub recovery: Option<RfiRequest>,
+}
 use tokio::sync::mpsc;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
 pub enum CaptureFrame {
-    Video(Codec, u64, Vec<u8>),
+    Cursor(CursorPosPacket, Option<CursorShape>),
     Audio(u64, Vec<u8>),
     Control(Value),
     Failed(String),
@@ -29,6 +51,7 @@ pub enum CaptureFrame {
 
 pub enum CaptureCommand {
     Keyframe,
+    Recovery(RfiRequest),
     Bitrate(u32),
     Format {
         full_range: bool,
@@ -54,25 +77,38 @@ pub enum CaptureCommand {
 
 pub struct CaptureWorker {
     pub frames: mpsc::Receiver<CaptureFrame>,
+    pub video: tokio::sync::watch::Receiver<Option<Arc<CapturedVideo>>>,
     commands: mpsc::Sender<CaptureCommand>,
+    policy: tokio::sync::watch::Sender<lumadesk_net::HostSettings>,
     stop: Arc<AtomicBool>,
     release: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl CaptureWorker {
-    pub fn start(server: Arc<HostServer>, codec: Codec) -> Result<Self> {
-        let (tx, frames) = mpsc::channel(36);
+    pub fn start(server: Arc<HostServer>, profile: StreamProfile) -> Result<Self> {
+        let (tx, frames) = mpsc::channel(128);
+        let (video_tx, video) = tokio::sync::watch::channel(None);
         let (commands, rx) = mpsc::channel(128);
+        let (policy, settings) = tokio::sync::watch::channel(server.store.settings());
         let stop = Arc::new(AtomicBool::new(false));
         let release = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
         let worker_release = release.clone();
         let thread = std::thread::Builder::new()
-            .name("strata-webrtc-capture".into())
+            .name("strata-v5-capture".into())
             .spawn(move || {
                 let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-                let result = capture(server, codec, &tx, rx, worker_stop, worker_release);
+                let result = capture(
+                    server,
+                    profile,
+                    &tx,
+                    video_tx,
+                    settings,
+                    rx,
+                    worker_stop,
+                    worker_release,
+                );
                 if let Err(error) = result {
                     let _ = tx.try_send(CaptureFrame::Failed(format!("{error:#}")));
                 }
@@ -82,11 +118,17 @@ impl CaptureWorker {
             })?;
         Ok(Self {
             frames,
+            video,
             commands,
+            policy,
             stop,
             release,
             thread: Some(thread),
         })
+    }
+
+    pub fn update_policy(&self, settings: lumadesk_net::HostSettings) {
+        self.policy.send_replace(settings);
     }
 
     pub fn command(&self, command: CaptureCommand) {
@@ -130,15 +172,55 @@ impl Drop for PrivacyCurtain {
     }
 }
 
-#[derive(Default)]
-struct HostMute(bool);
+struct HostMute {
+    active: bool,
+    restore: fn() -> bool,
+}
+
+impl Default for HostMute {
+    fn default() -> Self {
+        Self {
+            active: false,
+            restore: lumadesk_audio::mute::restore_original_audio_endpoint,
+        }
+    }
+}
+
+impl HostMute {
+    fn apply(&mut self, enable: impl FnOnce() -> Result<()>) -> Result<()> {
+        match enable() {
+            Ok(()) => {
+                self.active = true;
+                Ok(())
+            }
+            Err(error) => {
+                (self.restore)();
+                Err(error)
+            }
+        }
+    }
+}
 
 impl Drop for HostMute {
     fn drop(&mut self) {
-        if self.0 {
-            lumadesk_audio::mute::restore_original_audio_endpoint();
+        if self.active {
+            (self.restore)();
         }
     }
+}
+
+fn recover_reference(
+    request: RfiRequest,
+    history: &VecDeque<(u32, u64)>,
+    invalidate: impl FnOnce(u64) -> bool,
+) -> bool {
+    request
+        .last_good_frame_id
+        .and_then(|id| {
+            let at = history.iter().position(|(frame, _)| *frame == id)?;
+            history.get(at + 1).map(|(_, timestamp)| *timestamp)
+        })
+        .is_some_and(invalidate)
 }
 
 struct CapturePath {
@@ -158,10 +240,11 @@ impl CapturePath {
         fps: u32,
         bitrate: u32,
         color: ColorMode,
+        hardware_cursor: bool,
     ) -> Result<Self> {
         let create = |hdr10| match window {
             Some(hwnd) => ScreenCapturer::new_for_window(display, hwnd),
-            None => ScreenCapturer::new_with_options(display, hdr10, true),
+            None => ScreenCapturer::new_with_options(display, hdr10, hardware_cursor),
         };
         let encode = |source: &ScreenCapturer, codec: Codec, hdr10: bool, yuv444: bool| {
             let (width, height) = source.native_size();
@@ -240,41 +323,40 @@ impl CapturePath {
     }
 }
 
-#[link(name = "winmm")]
-extern "system" {
-    fn timeBeginPeriod(uPeriod: u32) -> u32;
-    fn timeEndPeriod(uPeriod: u32) -> u32;
-}
+struct CaptureAwake;
 
-struct HighResTimerGuard;
-
-impl HighResTimerGuard {
+impl CaptureAwake {
     fn new() -> Self {
         unsafe {
-            timeBeginPeriod(1);
-        }
+            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)
+        };
         Self
     }
 }
 
-impl Drop for HighResTimerGuard {
+impl Drop for CaptureAwake {
     fn drop(&mut self) {
-        unsafe {
-            timeEndPeriod(1);
-        }
+        unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
     }
 }
 
 fn capture(
     server: Arc<HostServer>,
-    mut codec: Codec,
+    profile: StreamProfile,
     tx: &mpsc::Sender<CaptureFrame>,
+    video: tokio::sync::watch::Sender<Option<Arc<CapturedVideo>>>,
+    mut policy: tokio::sync::watch::Receiver<lumadesk_net::HostSettings>,
     mut commands: mpsc::Receiver<CaptureCommand>,
     stop: Arc<AtomicBool>,
     release: Arc<AtomicBool>,
 ) -> Result<()> {
-    let _timer_guard = HighResTimerGuard::new();
-    let settings = server.store.settings();
+    let _awake = CaptureAwake::new();
+    let mut codec = if profile.codec == "hevc" {
+        Codec::H265
+    } else {
+        Codec::H264
+    };
+    let mut settings = policy.borrow_and_update().clone();
     let displays = enumerate_displays()?;
     let mut display = displays
         .iter()
@@ -283,30 +365,55 @@ fn capture(
         .context("未找到可捕获的显示器")?
         .info
         .index;
-    let mut fps = settings.max_fps.clamp(15, 120);
-    let mut bitrate = settings.default_bitrate_kbps.clamp(500, 50_000);
-    let mut color = ColorMode::default();
-    let mut path = Some(CapturePath::new(display, None, codec, fps, bitrate, color)?);
+    let mut fps = u32::from(profile.fps).clamp(15, settings.max_fps.clamp(15, 120));
+    let mut bitrate = profile.bitrate_kbps.clamp(500, 50_000);
+    let mut color = ColorMode {
+        full_range: profile.full_range_sdr,
+        hdr10: profile.hdr,
+        yuv444: profile.true_color_444 && !profile.hdr,
+        width: u32::from(profile.width),
+        height: u32::from(profile.height),
+    };
+    let hardware_cursor = profile.hardware_cursor;
+    let mut path = Some(CapturePath::new(
+        display,
+        None,
+        codec,
+        fps,
+        bitrate,
+        color,
+        hardware_cursor,
+    )?);
     let mut format_changed = true;
     let mut privacy = PrivacyCurtain::default();
     let mut host_mute = HostMute::default();
+    if settings.host_mute_enabled {
+        if let Err(error) = host_mute.apply(|| lumadesk_audio::mute::enable_host_mute().map(|_| ()))
+        {
+            server.report_host_mute_failure(error.to_string());
+        }
+    }
     let mut injector = InputInjector::new(path.as_ref().unwrap().source.target.rect);
     let mut window = None;
     let mut keyframe = true;
     let started = Instant::now();
     let mut audio = None;
-    let mut interval = Duration::from_secs_f64(1.0 / f64::from(fps));
+    let mut timer = HighResFrameTimer::new(fps)?;
+    let cursor_sampler = CursorSampler::start(tx.clone())?;
+    let mut frame_id = 0u32;
+    let mut history = VecDeque::<(u32, u64)>::new();
+    let mut recovery = None;
     let mut last_frame = Instant::now();
     let mut last_input = Instant::now();
     let mut last_pad_input = last_input;
     let mut gamepad = None;
     let mut gamepad_retry = last_input;
     while !stop.load(Ordering::Acquire) {
-        let settings = server.store.settings();
-        if !settings.allow_remote_control
-            || settings.require_manual_approval
-            || server.store.telemetry().connected
-        {
+        timer.wait_next();
+        if policy.has_changed().unwrap_or(false) {
+            settings = policy.borrow_and_update().clone();
+        }
+        if !settings.allow_remote_control {
             break;
         }
         let release_pending = release.swap(false, Ordering::AcqRel);
@@ -323,7 +430,7 @@ fn capture(
         if last_pad_input.elapsed() > Duration::from_millis(750) {
             gamepad.take();
         }
-        if settings.audio_enabled && audio.is_none() {
+        if profile.audio_enabled && settings.audio_enabled && audio.is_none() {
             let mut opus = LowLatencyOpusEncoder::new(128_000)?;
             let audio_tx = tx.clone();
             audio = Some(AudioCapturer::start(move |pcm| {
@@ -340,6 +447,17 @@ fn capture(
         while let Ok(command) = commands.try_recv() {
             match command {
                 CaptureCommand::Keyframe => keyframe = true,
+                CaptureCommand::Recovery(request) => {
+                    let recovered = recover_reference(request, &history, |lost| {
+                        path.as_mut()
+                            .is_some_and(|path| path.encoder.invalidate_ref_frame(lost))
+                    });
+                    if recovered {
+                        recovery = Some(request);
+                    } else {
+                        keyframe = true;
+                    }
+                }
                 CaptureCommand::Bitrate(kbps) if bitrate != kbps => {
                     bitrate = kbps;
                     if let Some(p) = path.as_mut() {
@@ -369,22 +487,36 @@ fn capture(
                     if next_color != color || fps != next_fps || codec != next_codec {
                         // Drop existing DXGI OutputDuplication before re-creating so Windows
                         // never rejects DuplicateOutput and forces a fallback to slower WGC.
-                        path.take();
+                        drop(path.take());
+                        history.clear();
+                        recovery = None;
                         match CapturePath::new(
-                            display, window, next_codec, next_fps, bitrate, next_color,
+                            display,
+                            window,
+                            next_codec,
+                            next_fps,
+                            bitrate,
+                            next_color,
+                            hardware_cursor,
                         ) {
                             Ok(next) => {
                                 path = Some(next);
                                 color = next_color;
                                 codec = next_codec;
                                 fps = next_fps;
-                                interval = Duration::from_secs_f64(1.0 / f64::from(fps));
+                                timer = HighResFrameTimer::new(fps)?;
                                 format_changed = true;
                                 keyframe = true;
                             }
                             Err(_) => {
                                 path = Some(CapturePath::new(
-                                    display, window, codec, fps, bitrate, color,
+                                    display,
+                                    window,
+                                    codec,
+                                    fps,
+                                    bitrate,
+                                    color,
+                                    hardware_cursor,
                                 )?);
                             }
                         }
@@ -397,9 +529,9 @@ fn capture(
                         tx.try_send(CaptureFrame::Control(json!({"type":"privacy","mode":mode})));
                 }
                 CaptureCommand::HostMute(mute) if settings.allow_input_control => {
-                    if mute && !host_mute.0 {
+                    if mute && !host_mute.active {
                         match lumadesk_audio::mute::enable_host_mute() {
-                            Ok(_) => host_mute.0 = true,
+                            Ok(_) => host_mute.active = true,
                             Err(error) => {
                                 lumadesk_audio::mute::restore_original_audio_endpoint();
                                 let _ = tx.try_send(CaptureFrame::Control(
@@ -407,17 +539,20 @@ fn capture(
                                 ));
                             }
                         }
-                    } else if !mute && host_mute.0 {
+                    } else if !mute && host_mute.active {
                         lumadesk_audio::mute::restore_original_audio_endpoint();
-                        host_mute.0 = false;
+                        host_mute.active = false;
                     }
                     let _ = tx.try_send(CaptureFrame::Control(
-                        json!({"type":"host_mute","muted":host_mute.0}),
+                        json!({"type":"host_mute","muted":host_mute.active}),
                     ));
                 }
                 CaptureCommand::Display(index) => {
-                    path.take();
-                    match CapturePath::new(index, None, codec, fps, bitrate, color) {
+                    drop(path.take());
+                    history.clear();
+                    recovery = None;
+                    match CapturePath::new(index, None, codec, fps, bitrate, color, hardware_cursor)
+                    {
                         Ok(next) => {
                             injector.release_all();
                             injector.set_display_rect(next.source.target.rect);
@@ -429,14 +564,30 @@ fn capture(
                         }
                         Err(_) => {
                             path = Some(CapturePath::new(
-                                display, window, codec, fps, bitrate, color,
+                                display,
+                                window,
+                                codec,
+                                fps,
+                                bitrate,
+                                color,
+                                hardware_cursor,
                             )?);
                         }
                     }
                 }
                 CaptureCommand::Window(hwnd) => {
-                    path.take();
-                    match CapturePath::new(display, Some(hwnd), codec, fps, bitrate, color) {
+                    drop(path.take());
+                    history.clear();
+                    recovery = None;
+                    match CapturePath::new(
+                        display,
+                        Some(hwnd),
+                        codec,
+                        fps,
+                        bitrate,
+                        color,
+                        hardware_cursor,
+                    ) {
                         Ok(next) => {
                             if let Some(rect) = next.source.current_window_rect(hwnd) {
                                 injector.release_all();
@@ -447,13 +598,25 @@ fn capture(
                                 keyframe = true;
                             } else {
                                 path = Some(CapturePath::new(
-                                    display, window, codec, fps, bitrate, color,
+                                    display,
+                                    window,
+                                    codec,
+                                    fps,
+                                    bitrate,
+                                    color,
+                                    hardware_cursor,
                                 )?);
                             }
                         }
                         Err(_) => {
                             path = Some(CapturePath::new(
-                                display, window, codec, fps, bitrate, color,
+                                display,
+                                window,
+                                codec,
+                                fps,
+                                bitrate,
+                                color,
+                                hardware_cursor,
                             )?);
                         }
                     }
@@ -473,12 +636,10 @@ fn capture(
                         json!({"type":"sources","displays":displays,"windows":windows}),
                     ));
                 }
-                CaptureCommand::Input(events)
-                    if settings.allow_input_control
-                        && server.store.settings().allow_input_control =>
-                {
+                CaptureCommand::Input(events) if settings.allow_input_control => {
                     if let Some(hwnd) = window {
-                        let Some(rect) = path.as_ref().unwrap().source.current_window_rect(hwnd) else {
+                        let Some(rect) = path.as_ref().unwrap().source.current_window_rect(hwnd)
+                        else {
                             continue;
                         };
                         injector.set_display_rect(rect);
@@ -543,17 +704,7 @@ fn capture(
             }
         }
 
-        let elapsed = last_frame.elapsed();
-        if elapsed < interval {
-            let rem = interval - elapsed;
-            if rem > Duration::from_millis(2) {
-                std::thread::sleep(Duration::from_millis(1));
-            } else {
-                std::thread::yield_now();
-            }
-            continue;
-        }
-        let texture = match path.as_mut().unwrap().source.capture_frame(8)? {
+        let texture = match path.as_mut().unwrap().source.capture_frame(0)? {
             CaptureResult::Frame(texture) => Some(texture),
             CaptureResult::Timeout
                 if keyframe || last_frame.elapsed() >= Duration::from_millis(500) =>
@@ -562,15 +713,52 @@ fn capture(
             }
             CaptureResult::Timeout => None,
             CaptureResult::DeviceLost => {
-                path.take();
+                drop(path.take());
+                history.clear();
+                recovery = None;
                 path = Some(CapturePath::new(
-                    display, window, codec, fps, bitrate, color,
+                    display,
+                    window,
+                    codec,
+                    fps,
+                    bitrate,
+                    color,
+                    hardware_cursor,
                 )?);
                 format_changed = true;
                 keyframe = true;
                 None
             }
         };
+        let source = &mut path.as_mut().unwrap().source;
+        if source.backend_name == "DXGI" {
+            if let Some(cursor) = source.take_cursor_update() {
+                cursor_sampler
+                    .target
+                    .lock()
+                    .unwrap()
+                    .replace((source.target.rect, cursor.shape_id));
+                if let Some(shape) = cursor.shape_changed {
+                    let shape = CursorShape {
+                        id: shape.shape_id,
+                        width: shape.width,
+                        height: shape.height,
+                        hotspot_x: shape.hotspot_x,
+                        hotspot_y: shape.hotspot_y,
+                        rgba_deflate: lumadesk_net::pacer::compress_raw_deflate(&shape.rgba32),
+                    };
+                    let position = CursorPosPacket {
+                        cursor_seq: cursor_sampler.sequence.fetch_add(1, Ordering::Relaxed),
+                        shape_id: if cursor.visible { cursor.shape_id } else { 0 },
+                        x_norm: cursor.x_norm,
+                        y_norm: cursor.y_norm,
+                    };
+                    let _ = tx.try_send(CaptureFrame::Cursor(position, Some(shape)));
+                }
+            }
+        } else {
+            cursor_sampler.target.lock().unwrap().take();
+        }
         if format_changed {
             if tx.try_send(path.as_ref().unwrap().format()).is_err() {
                 continue;
@@ -584,22 +772,396 @@ fn capture(
             }
             keyframe = false;
             let timestamp = started.elapsed().as_micros() as u64;
-            for frame in p.encoder.encode_d3d11_texture(&p.source.context, &texture, timestamp)? {
-                if tx
-                    .try_send(CaptureFrame::Video(
-                        p.codec,
-                        frame.timestamp_us,
-                        frame.data,
-                    ))
-                    .is_err()
-                {
-                    keyframe = true;
-                    break;
+            for frame in p
+                .encoder
+                .encode_d3d11_texture(&p.source.context, &texture, timestamp)?
+            {
+                frame_id = frame_id.wrapping_add(1);
+                history.push_back((frame_id, frame.timestamp_us));
+                if history.len() > 240 {
+                    history.pop_front();
                 }
+                let mut flags = 0;
+                if frame.is_keyframe {
+                    flags |= KEYFRAME;
+                }
+                if p.full_range {
+                    flags |= FULL_RANGE;
+                }
+                if p.encoder.is_hdr10 {
+                    flags |= HDR10;
+                }
+                if p.encoder.is_yuv444 {
+                    flags |= YUV444;
+                }
+                video.send_replace(Some(Arc::new(CapturedVideo {
+                    frame: VideoFrame {
+                        metadata: VideoMetadata {
+                            frame_id,
+                            pts_us: frame.timestamp_us,
+                            width: p.width as u16,
+                            height: p.height as u16,
+                            codec: if p.codec == Codec::H265 {
+                                VideoCodecId::Hevc
+                            } else {
+                                VideoCodecId::H264
+                            },
+                            flags,
+                        },
+                        bytes: frame.data,
+                    },
+                    recovery: recovery.take(),
+                })));
             }
             last_frame = Instant::now();
         }
     }
     injector.release_all();
     Ok(())
+}
+
+type CursorTarget = (windows::Win32::Foundation::RECT, u32);
+
+struct CursorSampler {
+    target: Arc<Mutex<Option<CursorTarget>>>,
+    sequence: Arc<AtomicU32>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl CursorSampler {
+    fn start(tx: mpsc::Sender<CaptureFrame>) -> Result<Self> {
+        use windows::Win32::UI::WindowsAndMessaging::{GetCursorInfo, CURSORINFO, CURSOR_SHOWING};
+        let timer = HighResFrameTimer::new(240)?;
+        let target = Arc::new(Mutex::new(None::<CursorTarget>));
+        let sequence = Arc::new(AtomicU32::new(1));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (worker_target, worker_seq, worker_stop) =
+            (target.clone(), sequence.clone(), stop.clone());
+        let thread = std::thread::Builder::new()
+            .name("strata-v5-cursor".into())
+            .spawn(move || {
+                let mut timer = timer;
+                let mut previous = None;
+                while !worker_stop.load(Ordering::Acquire) {
+                    timer.wait_next();
+                    let state = *worker_target.lock().unwrap();
+                    let next = state.and_then(|(rect, shape_id)| {
+                        let mut info = CURSORINFO {
+                            cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+                            ..Default::default()
+                        };
+                        unsafe { GetCursorInfo(&mut info) }.ok()?;
+                        let (x, y) = (info.ptScreenPos.x, info.ptScreenPos.y);
+                        if (info.flags.0 & CURSOR_SHOWING.0) == 0
+                            || x < rect.left
+                            || y < rect.top
+                            || x >= rect.right
+                            || y >= rect.bottom
+                        {
+                            return None;
+                        }
+                        let norm = |value: i32, edge: i32, limit: i32| {
+                            (((value - edge) as f64 / f64::from((limit - edge).max(1)))
+                                * f64::from(u16::MAX)) as u16
+                        };
+                        Some((
+                            shape_id,
+                            norm(x, rect.left, rect.right),
+                            norm(y, rect.top, rect.bottom),
+                        ))
+                    });
+                    if next != previous {
+                        let (shape_id, x_norm, y_norm) = next.unwrap_or_default();
+                        let cursor = CursorPosPacket {
+                            cursor_seq: worker_seq.fetch_add(1, Ordering::Relaxed),
+                            shape_id,
+                            x_norm,
+                            y_norm,
+                        };
+                        if tx.try_send(CaptureFrame::Cursor(cursor, None)).is_ok() {
+                            previous = next;
+                        }
+                    }
+                }
+            })?;
+        Ok(Self {
+            target,
+            sequence,
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for CursorSampler {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn rfi_selects_first_lost_encoder_timestamp() {
+        let history = VecDeque::from([(19, 110), (20, 120), (21, 130)]);
+        assert!(recover_reference(
+            RfiRequest {
+                last_good_frame_id: Some(19)
+            },
+            &history,
+            |lost| {
+                assert_eq!(lost, 120);
+                true
+            }
+        ));
+        assert!(!recover_reference(
+            RfiRequest {
+                last_good_frame_id: None
+            },
+            &history,
+            |_| panic!("requires IDR")
+        ));
+        assert!(!recover_reference(
+            RfiRequest {
+                last_good_frame_id: Some(19)
+            },
+            &history,
+            |_| false
+        ));
+    }
+
+    #[test]
+    fn active_mute_is_restored_on_drop() {
+        static RESTORES: AtomicUsize = AtomicUsize::new(0);
+        fn restore() -> bool {
+            RESTORES.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        let mut mute = HostMute {
+            active: false,
+            restore,
+        };
+        let mut enabled = false;
+        mute.apply(|| {
+            enabled = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(enabled && mute.active);
+        drop(mute);
+        assert_eq!(RESTORES.load(Ordering::Relaxed), 1);
+    }
+
+    fn process_cpu_time_100ns() -> u64 {
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        let mut created = FILETIME::default();
+        let mut exited = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        unsafe {
+            let _ = GetProcessTimes(
+                GetCurrentProcess(),
+                &mut created,
+                &mut exited,
+                &mut kernel,
+                &mut user,
+            );
+        }
+        let to_u64 = |ft: FILETIME| ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+        to_u64(kernel) + to_u64(user)
+    }
+
+    #[test]
+    #[ignore]
+    fn m2_rtx4060_hardware_capture_2k_120hz_rfi_and_idle_cpu_gate() -> Result<()> {
+        let displays = enumerate_displays()?;
+        let primary = displays
+            .iter()
+            .find(|d| d.info.primary)
+            .or(displays.first())
+            .context("no display found")?;
+        println!(
+            "Display: {} ({}x{} @{}Hz, adapter={})",
+            primary.info.name,
+            primary.info.width,
+            primary.info.height,
+            primary.info.refresh_hz,
+            primary.adapter_name
+        );
+
+        let color = ColorMode {
+            full_range: true,
+            hdr10: false,
+            yuv444: false,
+            width: 2560,
+            height: 1440,
+        };
+        let mut path = CapturePath::new(primary.info.index, None, Codec::H265, 120, 24_000, color, true)?;
+        println!(
+            "Init OK (single pass): backend={}, encoder={}, hw={}, zero_copy={}, rfi_enabled={}, out={}x{}",
+            path.source.backend_name,
+            path.encoder.encoder_name,
+            path.encoder.is_hardware,
+            path.encoder.is_zero_copy_d3d11,
+            path.encoder.rfi_enabled,
+            path.width,
+            path.height
+        );
+        assert_eq!(path.source.backend_name, "DXGI", "unexpected fallback away from DXGI");
+        assert!(path.encoder.is_hardware, "expected hardware encoder");
+        assert!(path.encoder.is_zero_copy_d3d11, "expected zero-copy D3D11");
+        assert!(
+            path.encoder.encoder_name.contains("Native NVENC"),
+            "expected Native NVENC, got {}",
+            path.encoder.encoder_name
+        );
+        assert!(path.encoder.rfi_enabled, "expected NVENC RFI enabled");
+
+        // Ensure at least one initial DXGI desktop surface is captured before 120Hz loop
+        let init_deadline = Instant::now() + Duration::from_secs(2);
+        while path.source.last_frame().is_none() && Instant::now() < init_deadline {
+            let _ = path.source.capture_frame(50)?;
+        }
+        assert!(path.source.last_frame().is_some(), "missing initial DXGI frame");
+
+        let mut timer = HighResFrameTimer::new(120)?;
+        let mut history: VecDeque<(u32, u64)> = VecDeque::with_capacity(256);
+        let mut tick_us: Vec<f64> = Vec::with_capacity(400);
+        let mut prev_tick = Instant::now();
+        let start = prev_tick;
+        let run_for = Duration::from_secs(3);
+
+        let mut frame_id = 0u32;
+        let mut encoded_frames = 0u32;
+        let mut total_bytes = 0usize;
+        let mut dxgi_new = 0u32;
+        let mut dxgi_timeout = 0u32;
+        let mut rfi_invoked = false;
+        let mut rfi_ok = false;
+        let mut post_rfi_frames = 0u32;
+
+        while start.elapsed() < run_for {
+            timer.wait_next();
+            let now = Instant::now();
+            if encoded_frames > 0 {
+                tick_us.push(now.duration_since(prev_tick).as_secs_f64() * 1_000_000.0);
+            }
+            prev_tick = now;
+
+            let tex = match path.source.capture_frame(0)? {
+                CaptureResult::Frame(tex) => {
+                    dxgi_new += 1;
+                    tex
+                }
+                CaptureResult::Timeout => {
+                    dxgi_timeout += 1;
+                    path.source.last_frame().context("missing cached DXGI frame")?
+                }
+                CaptureResult::DeviceLost => anyhow::bail!("unexpected DXGI DeviceLost"),
+            };
+
+            let ts_us = start.elapsed().as_micros() as u64;
+            for frame in path
+                .encoder
+                .encode_d3d11_texture(&path.source.context, &tex, ts_us)?
+            {
+                frame_id = frame_id.wrapping_add(1);
+                encoded_frames += 1;
+                total_bytes += frame.data.len();
+                if rfi_ok {
+                    post_rfi_frames += 1;
+                }
+                history.push_back((frame_id, frame.timestamp_us));
+                if history.len() > 240 {
+                    history.pop_front();
+                }
+            }
+
+            if !rfi_invoked && encoded_frames >= 60 && history.len() >= 10 {
+                rfi_invoked = true;
+                let good_id = frame_id.saturating_sub(2);
+                rfi_ok = recover_reference(
+                    RfiRequest {
+                        last_good_frame_id: Some(good_id),
+                    },
+                    &history,
+                    |lost_ts| path.encoder.invalidate_ref_frame(lost_ts),
+                );
+            }
+        }
+        let elapsed_s = start.elapsed().as_secs_f64();
+        let output_fps = f64::from(encoded_frames) / elapsed_s;
+        tick_us.sort_by(|a, b| a.total_cmp(b));
+        let avg_ms = tick_us.iter().sum::<f64>() / (tick_us.len().max(1) as f64) / 1000.0;
+        let p50_ms = tick_us[tick_us.len() / 2] / 1000.0;
+        let p95_ms = tick_us[(tick_us.len() * 95) / 100] / 1000.0;
+        let p99_ms = tick_us[(tick_us.len() * 99) / 100] / 1000.0;
+        let max_ms = *tick_us.last().unwrap_or(&0.0) / 1000.0;
+
+        println!(
+            "3s 2K@120Hz Capture+NVENC: encoded={} frames in {:.3}s ({:.2} fps), bytes={}, dxgi_new={}, dxgi_timeout={}",
+            encoded_frames, elapsed_s, output_fps, total_bytes, dxgi_new, dxgi_timeout
+        );
+        println!(
+            "HighResFrameTimer(120) intervals: avg={:.3}ms p50={:.3}ms p95={:.3}ms p99={:.3}ms max={:.3}ms (target=8.333ms)",
+            avg_ms, p50_ms, p95_ms, p99_ms, max_ms
+        );
+        println!(
+            "NVENC RFI: invoked={}, ok={}, post_rfi_frames={}",
+            rfi_invoked, rfi_ok, post_rfi_frames
+        );
+
+        assert!(output_fps >= 118.0, "output fps {output_fps:.2} < 118.0");
+        assert!(total_bytes > 50_000, "unexpectedly small bitstream {total_bytes}");
+        assert!(rfi_invoked && rfi_ok, "NVENC invalidate_ref_frame failed");
+        assert!(post_rfi_frames >= 250, "expected >=250 frames after RFI, got {post_rfi_frames}");
+        drop(path);
+
+        // Verify idle non-streaming host background loops have no CPU busy-spin
+        let temp_dir = std::env::temp_dir().join(format!("strata-idle-cpu-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&temp_dir)?;
+        let store = lumadesk_net::HostStateStore::load_or_create(temp_dir.join("host.json"));
+        let mut settings = store.settings();
+        settings.signaling_mode = "direct_only".into();
+        store.update_settings(settings);
+        let server = Arc::new(HostServer::new(store));
+        let group = crate::device_group::DeviceGroup::new(server.clone());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+        let t1 = rt.spawn(group.clone().run());
+        let t2 = rt.spawn(group.clone().run_v5_lan());
+        let t3 = rt.spawn(group.clone().run_v5_assist());
+        std::thread::sleep(Duration::from_millis(200));
+
+        let cpu_before = process_cpu_time_100ns();
+        let wall_before = Instant::now();
+        std::thread::sleep(Duration::from_millis(1500));
+        let wall_100ns = (wall_before.elapsed().as_nanos() / 100) as f64;
+        let cpu_delta = process_cpu_time_100ns().saturating_sub(cpu_before) as f64;
+        let idle_cpu_pct = (cpu_delta / wall_100ns.max(1.0)) * 100.0;
+        println!(
+            "Idle host background threads CPU (1.5s wall, 1-core normalized): {:.3}%",
+            idle_cpu_pct
+        );
+        assert!(
+            idle_cpu_pct < 2.0,
+            "idle background CPU too high: {idle_cpu_pct:.3}%"
+        );
+
+        t1.abort();
+        t2.abort();
+        t3.abort();
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        Ok(())
+    }
 }

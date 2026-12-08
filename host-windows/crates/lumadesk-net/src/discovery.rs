@@ -339,6 +339,19 @@ fn register_bonjour_service(
                 warn!("Bonjour mDNS register failed: {e}");
                 return false;
             }
+            let v5_props = HashMap::from([
+                ("v".to_string(), "5".to_string()),
+                ("device_id".to_string(), st.host_id.clone()),
+                ("ed25519".to_string(), store.identity().public_bytes()
+                    .iter().map(|byte| format!("{byte:02x}")).collect::<String>()),
+            ]);
+            if let Ok(info) = ServiceInfo::new("_strata-remote._udp.local.", &instance_name,
+                &safe_fqdn, inv.lan_ipv4s.as_slice(), st.settings.media_port, Some(v5_props))
+            {
+                if let Err(error) = mdns.register(info) {
+                    warn!("v5 Bonjour registration failed: {error}");
+                }
+            }
             info!(
                 "Bonjour mDNS active: {} ({}) -> {}:{} (lan={:?})",
                 service_type, instance_name, primary_ip, st.settings.media_port, inv.lan_ipv4s

@@ -29,6 +29,7 @@ pub enum UdpChannel {
     GamepadHaptics = 0x19,
     SessionClose = 0x1A,
     Microphone = 0x1B,
+    ReliableBulk = 0x1C,
 }
 
 impl TryFrom<u8> for UdpChannel {
@@ -49,6 +50,7 @@ impl TryFrom<u8> for UdpChannel {
             0x19 => Ok(Self::GamepadHaptics),
             0x1A => Ok(Self::SessionClose),
             0x1B => Ok(Self::Microphone),
+            0x1C => Ok(Self::ReliableBulk),
             _ => Err(anyhow!("unknown UDP channel: 0x{v:02x}")),
         }
     }

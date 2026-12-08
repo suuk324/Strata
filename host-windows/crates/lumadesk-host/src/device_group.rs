@@ -16,7 +16,8 @@ use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::group_session::HostSession;
+mod v5;
+use strata_core::v5::{session::V5Telemetry, signal::V5Signal};
 
 #[derive(Clone, Deserialize, Serialize)]
 struct DeviceCard {
@@ -97,6 +98,11 @@ pub struct DeviceGroup {
     reload: watch::Sender<u64>,
     disconnect: tokio::sync::Notify,
     configure: Mutex<()>,
+    telemetry: watch::Sender<Option<V5Telemetry>>,
+    topology: Arc<Mutex<Option<Value>>>,
+    pin_gate: Arc<Mutex<v5::PinGate>>,
+    #[cfg(test)]
+    test_hooks: Mutex<v5::AssistTestHooks>,
 }
 
 impl DeviceGroup {
@@ -107,6 +113,11 @@ impl DeviceGroup {
             reload: watch::channel(0).0,
             disconnect: tokio::sync::Notify::new(),
             configure: Mutex::new(()),
+            telemetry: watch::channel(None).0,
+            topology: Arc::new(Mutex::new(None)),
+            pin_gate: Arc::new(Mutex::new(v5::PinGate::default())),
+            #[cfg(test)]
+            test_hooks: Mutex::default(),
         })
     }
 
@@ -122,6 +133,7 @@ impl DeviceGroup {
                 secret_dpapi: protect_bytes_b64(secret.code().as_bytes())?,
                 worker: String::new(),
                 allow_direct: true,
+                member_keys: Default::default(),
             }))?;
         self.reload
             .send_modify(|version| *version = version.wrapping_add(1));
@@ -171,7 +183,7 @@ impl DeviceGroup {
                     self.state.lock().unwrap().host_active,
                     "当前无设备组远程会话"
                 );
-                self.disconnect.notify_one();
+                self.disconnect.notify_waiters();
                 Ok(json!({"ok":true}))
             }
             "code" => {
@@ -211,6 +223,11 @@ impl DeviceGroup {
                             secret_dpapi: protect_bytes_b64(secret.code().as_bytes())?,
                             worker: worker.to_owned(),
                             allow_direct: input.allow_direct,
+                            member_keys: self
+                                .settings()
+                                .ok()
+                                .filter(|(_, old_secret)| old_secret.room_id() == secret.room_id())
+                                .map_or_else(Default::default, |(old, _)| old.member_keys),
                         }))?;
                 }
                 self.reload
@@ -307,43 +324,18 @@ impl DeviceGroup {
                     tracing::warn!("Device group synchronization ended: {error:#}");
                 }
             }
-            *self.state.lock().unwrap() = Runtime::default();
+            {
+                let mut state = self.state.lock().unwrap();
+                let host_active = state.host_active;
+                *state = Runtime {
+                    host_active,
+                    ..Runtime::default()
+                };
+            }
             if *reload.borrow() == version && reload.changed().await.is_err() {
                 break;
             }
         }
-    }
-
-    fn ice_servers(&self) -> Vec<IceServer> {
-        let settings = self.server.store.settings();
-        let mut servers = vec![IceServer {
-            urls: settings
-                .stun_servers
-                .into_iter()
-                .take(6)
-                .map(|server| format!("stun:{server}"))
-                .collect(),
-            username: None,
-            credential: None,
-        }];
-        if settings.turn_mode == "cloudflare" {
-            if let Some(ice) = self.server.turn_mgr.active_ice_credentials() {
-                if lumadesk_net::turn::parse_turn_udp_host_port(&ice.turn_url)
-                    .is_ok_and(|(host, _)| host.eq_ignore_ascii_case("turn.cloudflare.com"))
-                {
-                    servers.push(IceServer {
-                        urls: vec![
-                            "turn:turn.cloudflare.com:3478?transport=udp".into(),
-                            "turns:turn.cloudflare.com:443?transport=tcp".into(),
-                        ],
-                        username: Some(ice.username),
-                        credential: Some(ice.credential),
-                    });
-                }
-            }
-        }
-        servers.retain(|server| !server.urls.is_empty());
-        servers
     }
 
     async fn publish_card(
@@ -406,13 +398,9 @@ impl DeviceGroup {
             hub_task.abort();
             return Err(error);
         }
-        let mut packets = self.server.attach_webrtc_transport();
-        let mut active: Option<HostSession> = None;
-        let mut next_wake = Instant::now() + Duration::from_millis(5);
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut active: Option<v5::Active> = None;
         loop {
-            let wake_at = tokio::time::Instant::from_std(
-                next_wake.min(Instant::now() + Duration::from_millis(5)),
-            );
             tokio::select! {
                 _ = reload.changed() => {
                     let next = self.settings().ok();
@@ -428,11 +416,16 @@ impl DeviceGroup {
                     break;
                 }
                 _ = self.disconnect.notified() => {
-                    if let Some(host) = active.take() {
-                        let reply = encrypted_signal(&secret, &local, &host.remote, &host.id, &Signal::Close)?;
-                        let _ = commands.try_send(reply);
+                    if let Some(host) = active.as_ref() {
+                        tasks.abort_all();
+                        self.telemetry.send_replace(None);
+                        let close = V5Signal::SessionClose(strata_core::v5::signal::SessionClose {
+                            session_id: host.session_id, reason: "host_disconnect".into(),
+                        });
+                        if let Ok(reply) = encrypted_signal(&secret, &local, &host.peer, &host.id, &close) {
+                            let _ = commands.try_send(reply);
+                        }
                     }
-                    self.state.lock().unwrap().host_active = false;
                 }
                 event = events.recv() => {
                     let Some(event) = event else { break };
@@ -442,9 +435,34 @@ impl DeviceGroup {
                             state.connected = true;
                             state.devices.clear();
                             for card in cards { update_card(&mut state, &secret, &local, card); }
+                            let identities: Vec<_> = state.devices.values().filter_map(|device| {
+                                let key = device.card.identity_pub_b64.as_ref()?;
+                                v5::decode_key(key)?;
+                                Some((device.device_id.clone(), key.clone()))
+                            }).collect();
+                            drop(state);
+                            for (id, key) in identities {
+                                let _ = self.server.store.update_group_member_key(&cfg.secret_dpapi, &id, Some(&key));
+                            }
                         }
-                        HubEvent::CardUpdated(card) => update_card(&mut self.state.lock().unwrap(), &secret, &local, card),
-                        HubEvent::CardRemoved { device_id } => { self.state.lock().unwrap().devices.remove(&device_id); }
+                        HubEvent::CardUpdated(card) => {
+                            let id = card.device_id.clone();
+                            let key = {
+                                let mut state = self.state.lock().unwrap();
+                                update_card(&mut state, &secret, &local, card);
+                                state.devices.get(&id).and_then(|device| device.card.identity_pub_b64.clone())
+                            };
+                            if let Some(key) = key.filter(|key| v5::decode_key(key).is_some()) {
+                                let _ = self.server.store.update_group_member_key(&cfg.secret_dpapi, &id, Some(&key));
+                            }
+                        },
+                        HubEvent::CardRemoved { device_id } => {
+                            let _ = self.server.store.update_group_member_key(&cfg.secret_dpapi, &device_id, None);
+                            self.state.lock().unwrap().devices.remove(&device_id);
+                            if active.as_ref().is_some_and(|host| host.peer == device_id) {
+                                tasks.abort_all();
+                            }
+                        }
                         HubEvent::Presence { device_id, online } => {
                             if let Some(device) = self.state.lock().unwrap().devices.get_mut(&device_id) {
                                 device.online = online;
@@ -458,149 +476,80 @@ impl DeviceGroup {
                         HubEvent::RtcSignal { device_id, target_device_id, session_id, ciphertext } => {
                             if target_device_id != local || device_id == local { continue; }
                             let context = EnvelopeContext::Signal { sender: &device_id, recipient: &local, session: &session_id };
-                            let Ok(signal) = secret.open::<Signal>(&context, &ciphertext) else { continue };
                             {
                                 let mut state = self.state.lock().unwrap();
                                 if let Some(viewer) = state.viewers.get_mut(&session_id).filter(|viewer| viewer.peer == device_id) {
-                                    if viewer.events.len() < 128 { viewer.events.push_back(signal); }
+                                    if viewer.events.len() < 128 {
+                                        if let Ok(signal) = secret.open::<Signal>(&context, &ciphertext) {
+                                            viewer.events.push_back(signal);
+                                        }
+                                    }
                                     continue;
                                 }
                             }
                             if !cfg.allow_direct { continue; }
-                            if matches!(signal, Signal::Prepare) {
-                                let servers = self.ice_servers();
-                                let has_turn = servers.iter().any(|s| s.username.is_some());
-                                tracing::info!(
-                                    "Sending IceServers to {} (session={}, servers={}, has_turn={})",
-                                    device_id,
-                                    session_id,
-                                    servers.len(),
-                                    has_turn
-                                );
-                                let reply = Signal::IceServers { servers };
-                                let _ = commands.try_send(encrypted_signal(&secret, &local, &device_id, &session_id, &reply)?);
+                            let Ok(signal) = secret.open::<V5Signal>(&context, &ciphertext) else {
+                                if matches!(secret.open::<Signal>(&context, &ciphertext), Ok(Signal::Prepare | Signal::Offer { .. })) {
+                                    let reject = Signal::Reject { message: "此设备空间宿主需要 v5 控制端".into() };
+                                    if let Ok(message) = encrypted_signal(&secret, &local, &device_id, &session_id, &reject) {
+                                        let _ = commands.try_send(message);
+                                    }
+                                }
                                 continue;
-                            }
-                            let same_session = active.as_ref().is_some_and(|host| host.matches(&device_id, &session_id));
-                            if same_session && matches!(signal, Signal::Close) {
-                                if let Some(host) = active.take() {
-                                    tracing::info!("WebRTC session closed by peer ({})", host.diagnostics_summary());
+                            };
+                            match signal {
+                                V5Signal::SessionOffer(offer) if active.is_none() && !self.state.lock().unwrap().host_active => {
+                                    if offer.client_device_id != device_id || v5::session_label(&offer.session_id) != session_id {
+                                        continue;
+                                    }
+                                    let key = self.server.store.state().device_group
+                                        .and_then(|group| group.member_keys.get(&device_id).and_then(|key| v5::decode_key(key)));
+                                    let Some(key) = key else { continue; };
+                                    let (updates, rx) = mpsc::channel(16);
+                                    active = Some(v5::Active { peer: device_id.clone(), id: session_id.clone(), session_id: offer.session_id, updates });
+                                    self.state.lock().unwrap().host_active = true;
+                                    tasks.spawn(v5::serve_offer(
+                                        self.server.clone(), local.clone(), device_id, session_id,
+                                        secret.code(), commands.clone(), rx, self.telemetry.clone(), self.topology.clone(), offer, key,
+                                    ));
                                 }
-                                self.state.lock().unwrap().host_active = false;
-                            } else if same_session {
-                                let host = active.as_mut().unwrap();
-                                if let Ok(Some(reply)) = host.signal(signal) {
-                                    let _ = commands.try_send(encrypted_signal(&secret, &local, &device_id, &session_id, &reply)?);
-                                }
-                            } else if let Signal::Offer { sdp } = signal {
-                                if let Some(prev) = active.as_ref() {
-                                    if should_replace_webrtc_session(prev, &device_id) {
-                                        tracing::info!(
-                                            "Replacing previous WebRTC session ({}) with new offer from {} ({})",
-                                            prev.diagnostics_summary(), device_id, session_id
-                                        );
-                                        active.take();
-                                        self.state.lock().unwrap().host_active = false;
+                                V5Signal::PunchUpdate(update) => {
+                                    if let Some(host) = active.as_ref().filter(|host|
+                                        host.peer == device_id && host.id == session_id && host.session_id == update.session_id
+                                    ) {
+                                        let _ = host.updates.try_send(update.candidates);
                                     }
                                 }
-                                let reply = if active.is_some() {
-                                    Signal::Reject { message: "宿主已有 WebRTC 会话".into() }
-                                } else {
-                                    match HostSession::new(&self.server, device_id.clone(), session_id.clone(), &sdp) {
-                                        Ok((session, response)) => {
-                                            tracing::info!("Accepted WebRTC offer from {} (session={})", device_id, session_id);
-                                            active = Some(session);
-                                            self.state.lock().unwrap().host_active = true;
-                                            response
-                                        }
-                                        Err(error) => {
-                                            tracing::warn!("Failed to start WebRTC session for {}: {error:#}", device_id);
-                                            Signal::Reject { message: format!("无法建立 WebRTC 会话：{error}") }
-                                        }
+                                V5Signal::SessionClose(close) => {
+                                    if active.as_ref().is_some_and(|host|
+                                        host.peer == device_id && host.id == session_id && host.session_id == close.session_id
+                                    ) {
+                                        tasks.abort_all();
                                     }
-                                };
-                                let _ = commands.try_send(encrypted_signal(&secret, &local, &device_id, &session_id, &reply)?);
-                            }
-                        }
-                    }
-                }
-                _ = tokio::time::sleep_until(wake_at), if active.is_some() => {
-                    let host = active.as_mut().unwrap();
-                    match host.tick(&self.server, &secret, &local).await {
-                        Ok((candidates, next)) => {
-                            next_wake = next;
-                            for signal in candidates {
-                                let _ = commands.try_send(encrypted_signal(&secret, &local, &host.remote, &host.id, &signal)?);
-                            }
-                        }
-                        Err(error) => {
-                            tracing::info!("WebRTC host session ended ({}): {error:#}", host.diagnostics_summary());
-                            let signal = Signal::Reject { message: error.to_string() };
-                            if let Ok(command) = encrypted_signal(&secret, &local, &host.remote, &host.id, &signal) {
-                                let _ = commands.try_send(command);
-                            }
-                            active.take();
-                            self.state.lock().unwrap().host_active = false;
-                        }
-                    }
-                }
-                frame = recv_active_capture(&mut active), if active.is_some() => {
-                    if let (Some(host), Some(frame)) = (active.as_mut(), frame) {
-                        match host.ingest_capture_frame(frame, &self.server, &secret, &local).await {
-                            Ok(next) => next_wake = next,
-                            Err(error) => {
-                                tracing::info!("WebRTC host session ended ({}): {error:#}", host.diagnostics_summary());
-                                let signal = Signal::Reject { message: error.to_string() };
-                                if let Ok(command) = encrypted_signal(&secret, &local, &host.remote, &host.id, &signal) {
-                                    let _ = commands.try_send(command);
                                 }
-                                active.take();
-                                self.state.lock().unwrap().host_active = false;
+                                _ => {}
                             }
                         }
                     }
                 }
-                packet = packets.recv() => {
-                    if let (Some(host), Some(packet)) = (active.as_mut(), packet) {
-                        host.receive(packet);
-                        for _ in 0..64 {
-                            match packets.try_recv() {
-                                Ok(pkt) => host.receive(pkt),
-                                Err(_) => break,
-                            }
-                        }
-                        match host.poll_outputs(&self.server, &secret, &local).await {
-                            Ok(next) => next_wake = next,
-                            Err(error) => {
-                                tracing::info!("WebRTC host session ended ({}): {error:#}", host.diagnostics_summary());
-                                let signal = Signal::Reject { message: error.to_string() };
-                                if let Ok(command) = encrypted_signal(&secret, &local, &host.remote, &host.id, &signal) {
-                                    let _ = commands.try_send(command);
-                                }
-                                active.take();
-                                self.state.lock().unwrap().host_active = false;
-                            }
-                        }
+                ended = tasks.join_next(), if !tasks.is_empty() => {
+                    if let Some(Ok(Err(error))) = ended {
+                        tracing::info!("v5 group session ended: {error:#}");
                     }
+                    active = None;
+                    self.telemetry.send_replace(None);
+                    self.state.lock().unwrap().host_active = false;
                 }
             }
+        }
+        if active.is_some() {
+            tasks.shutdown().await;
+            self.telemetry.send_replace(None);
+            self.state.lock().unwrap().host_active = false;
         }
         hub_task.abort();
         Ok(())
     }
-}
-
-async fn recv_active_capture(
-    active: &mut Option<HostSession>,
-) -> Option<crate::group_capture::CaptureFrame> {
-    match active.as_mut() {
-        Some(host) => host.recv_capture_frame().await,
-        None => std::future::pending().await,
-    }
-}
-
-fn should_replace_webrtc_session(prev: &HostSession, new_remote: &str) -> bool {
-    !prev.is_authenticated() || prev.remote == new_remote
 }
 
 fn encrypted_signal(
@@ -608,7 +557,7 @@ fn encrypted_signal(
     sender: &str,
     recipient: &str,
     session: &str,
-    signal: &Signal,
+    signal: &impl Serialize,
 ) -> Result<HubCommand> {
     let context = EnvelopeContext::Signal {
         sender,
@@ -743,39 +692,6 @@ mod tests {
             session: "different",
         };
         assert!(secret.open::<Signal>(&wrong, &ciphertext).is_err());
-    }
-
-    #[test]
-    fn same_device_or_unauthenticated_webrtc_offer_replaces_active_session() {
-        let directory = std::env::temp_dir().join(format!("strata-offer-replace-{}", Uuid::new_v4()));
-        std::fs::create_dir(&directory).unwrap();
-        let path = directory.join("host_config.json");
-        let store = HostStateStore::load_or_create(&path);
-        let server = Arc::new(HostServer::new(store));
-
-        let mut peer_a = strata_core::rtc::Peer::new(Instant::now(), false);
-        let offer_a = peer_a.offer(strata_core::rtc::Direction::RecvOnly).unwrap();
-        let (mut host, answer) =
-            HostSession::new(&server, "device-a".into(), "sess-1".into(), &offer_a).unwrap();
-        assert!(matches!(answer, Signal::Answer { .. }));
-        assert!(!host.is_authenticated());
-        // Unauthenticated session is replaced even when a different device sends an offer.
-        assert!(should_replace_webrtc_session(&host, "device-b"));
-
-        // Once authenticated for device-a, only device-a may replace it; device-b must be rejected.
-        host.mark_authenticated_for_test();
-        assert!(should_replace_webrtc_session(&host, "device-a"));
-        assert!(!should_replace_webrtc_session(&host, "device-b"));
-
-        let mut peer_a2 = strata_core::rtc::Peer::new(Instant::now(), false);
-        let offer_a2 = peer_a2.offer(strata_core::rtc::Direction::RecvOnly).unwrap();
-        let (replacement, answer2) =
-            HostSession::new(&server, "device-a".into(), "sess-2".into(), &offer_a2).unwrap();
-        assert!(matches!(answer2, Signal::Answer { .. }));
-        assert_eq!(replacement.id, "sess-2");
-
-        std::fs::remove_file(path).unwrap();
-        std::fs::remove_dir(directory).unwrap();
     }
 
     #[test]

@@ -82,10 +82,11 @@ struct EncryptedSignalEnvelope: Codable {
 final class WanSignalingClient {
     static let defaultEmqxUrl = "wss://broker-cn.emqx.io:8084/mqtt"
     static let defaultStunHosts: [(String, UInt16)] = [
+        ("stun.douyucdn.cn", 18000),
+        ("stun.hitv.com", 3478),
         ("stun.chat.bilibili.com", 3478),
         ("stun.miwifi.com", 3478),
-        ("stun.yy.com", 3478),
-        ("stun.cloudflare.com", 3478),
+        ("stun.l.google.com", 19302),
     ]
 
     static func deriveHiddenTopic(hostEd25519Pub: Data, deviceCode: String) -> String {

@@ -154,10 +154,15 @@ export class GroupHub {
         }, socket);
         break;
       }
-      case "remove_card":
-        this.ctx.storage.sql.exec("DELETE FROM cards WHERE device_id = ?", deviceId);
-        this.send(this.ctx.getWebSockets(), { type: "card_removed", device_id: deviceId }, socket);
+      case "remove_card": {
+        // The secret-derived room URL is the existing group capability.
+        // A missing target preserves the legacy self-removal command.
+        const target = envelope.device_id === undefined ? deviceId : envelope.device_id;
+        if (!isIdentifier(deviceId) || !isIdentifier(target)) return;
+        this.ctx.storage.sql.exec("DELETE FROM cards WHERE device_id = ?", target);
+        this.send(this.ctx.getWebSockets(), { type: "card_removed", device_id: target });
         break;
+      }
       case "rtc_signal":
         if (!isIdentifier(envelope.target_device_id) || !isIdentifier(envelope.session_id) ||
             !isCiphertext(envelope.ciphertext)) return;

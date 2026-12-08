@@ -611,10 +611,11 @@ async fn recv_v6(
 }
 
 const DEFAULT_STUN_SERVERS: &[&str] = &[
-    "stun.miwifi.com:3478",
+    "stun.douyucdn.cn:18000",
+    "stun.hitv.com:3478",
     "stun.chat.bilibili.com:3478",
-    "stun.yy.com:3478",
-    "stun.cloudflare.com:3478",
+    "stun.miwifi.com:3478",
+    "stun.l.google.com:19302",
 ];
 
 struct StunProbe {

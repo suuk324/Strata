@@ -514,7 +514,7 @@ impl ScreenCapturer {
     fn new_with_source(
         display_index: u32,
         prefer_fp16: bool,
-        hardware_cursor: bool,
+        _hardware_cursor: bool,
         window: Option<HWND>,
     ) -> Result<Self> {
         ensure_dpi_aware();
@@ -626,7 +626,7 @@ impl ScreenCapturer {
                     }
                     Err(dxgi_err) => {
                         warn!("DXGI Desktop Duplication unavailable ({dxgi_err}), trying Windows.Graphics.Capture (WGC)...");
-                        match WgcBackend::new(&device, target.rect, None, !hardware_cursor) {
+                        match WgcBackend::new(&device, target.rect, None, true) {
                             Ok(wgc) => {
                                 info!("Capture backend: Windows.Graphics.Capture (WGC GPU)");
                                 (CaptureBackend::Wgc(wgc), "WGC")

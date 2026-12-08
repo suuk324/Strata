@@ -630,6 +630,8 @@ pub struct HostServer {
     native_controller_fixture: Option<native_controller_loopback::SyntheticDesktop>,
     udp_socket_ref: Arc<Mutex<Option<Arc<DualUdpSocket>>>>,
     webrtc_packets: Mutex<Option<mpsc::Sender<WebRtcDatagram>>>,
+    v5_lan_packets: Mutex<Option<mpsc::Sender<(SocketAddr, Vec<u8>)>>>,
+    v5_lan_peer: Mutex<Option<SocketAddr>>,
 }
 
 struct DisconnectRequest {
@@ -696,6 +698,8 @@ impl HostServer {
             native_controller_fixture: None,
             udp_socket_ref: Arc::new(Mutex::new(None)),
             webrtc_packets: Mutex::new(None),
+            v5_lan_packets: Mutex::new(None),
+            v5_lan_peer: Mutex::new(None),
         }
     }
 
@@ -709,6 +713,27 @@ impl HostServer {
 
     pub fn build_host_state_sync(&self) -> HostStateSync {
         build_host_state_sync_from_store(&self.store)
+    }
+
+    pub fn attach_v5_lan_transport(&self) -> mpsc::Receiver<(SocketAddr, Vec<u8>)> {
+        let (tx, rx) = mpsc::channel(1024);
+        *self.v5_lan_packets.lock().unwrap() = Some(tx);
+        rx
+    }
+
+    pub fn set_v5_lan_peer(&self, address: Option<SocketAddr>) {
+        *self.v5_lan_peer.lock().unwrap() = address;
+    }
+
+    fn offer_v5_lan_datagram(&self, peer: SocketAddr, data: &[u8]) -> bool {
+        let reserved = *self.v5_lan_peer.lock().unwrap() == Some(peer);
+        if data.len() > 1360 || (!reserved && data.starts_with(&lumadesk_proto::UDP_MAGIC)) {
+            return false;
+        }
+        if let Some(tx) = &*self.v5_lan_packets.lock().unwrap() {
+            let _ = tx.try_send((peer, data.to_vec()));
+        }
+        reserved
     }
 
     pub fn attach_webrtc_transport(&self) -> mpsc::Receiver<WebRtcDatagram> {
@@ -1260,6 +1285,9 @@ impl HostServer {
                         Some(ref v) => v.as_slice(),
                         None => &buf[..raw_len],
                     };
+                    if !via_turn && self.offer_v5_lan_datagram(peer, pkt_slice) {
+                        continue;
+                    }
                     if !pkt_slice.starts_with(&lumadesk_proto::UDP_MAGIC) {
                         self.offer_webrtc_datagram(peer, via_turn, pkt_slice);
                         continue;

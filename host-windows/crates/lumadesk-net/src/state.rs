@@ -147,11 +147,11 @@ fn default_signaling_mode() -> String { "emqx_cn_e2ee".to_string() }
 fn default_turn_mode() -> String { "off".to_string() }
 fn default_stun_servers() -> Vec<String> {
     vec![
+        "stun.douyucdn.cn:18000".into(),
+        "stun.hitv.com:3478".into(),
         "stun.chat.bilibili.com:3478".into(),
         "stun.miwifi.com:3478".into(),
-        "stun.yy.com:3478".into(),
-        "stun.cloudflare.com:3478".into(),
-        "stun.syncthing.net:3478".into(),
+        "stun.l.google.com:19302".into(),
     ]
 }
 fn default_save_dir() -> String {
@@ -215,6 +215,8 @@ pub struct DeviceGroupConfig {
     pub secret_dpapi: String,
     pub worker: String,
     pub allow_direct: bool,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub member_keys: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -358,6 +360,7 @@ pub struct HostStateStore {
     telemetry: Arc<RwLock<StreamTelemetry>>,
     input_revocations: Arc<watch::Sender<u64>>,
     terminal_revocations: Arc<watch::Sender<u64>>,
+    state_watch: Arc<watch::Sender<u64>>,
     audit_log: Arc<RwLock<VecDeque<AuditEvent>>>,
 }
 
@@ -413,6 +416,7 @@ impl HostStateStore {
             telemetry: Arc::new(RwLock::new(StreamTelemetry::default())),
             input_revocations: Arc::new(watch::Sender::new(0)),
             terminal_revocations: Arc::new(watch::Sender::new(0)),
+            state_watch: Arc::new(watch::Sender::new(0)),
             audit_log: Arc::new(RwLock::new(VecDeque::with_capacity(200))),
         };
         let _ = store.save();
@@ -445,10 +449,38 @@ impl HostStateStore {
         self.inner.read().unwrap().clone()
     }
 
+    pub fn subscribe_state(&self) -> watch::Receiver<u64> {
+        self.state_watch.subscribe()
+    }
+
+    fn notify_state_changed(&self) {
+        self.state_watch.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
     pub fn save_device_group(&self, group: Option<DeviceGroupConfig>) -> Result<()> {
         let mut current = self.inner.write().unwrap();
         let mut updated = current.clone();
         updated.device_group = group;
+        self.write_state(&updated)?;
+        *current = updated;
+        Ok(())
+    }
+
+    pub fn update_group_member_key(&self, group_secret_dpapi: &str, device: &str, key: Option<&str>) -> Result<()> {
+        let mut current = self.inner.write().unwrap();
+        let Some(group) = current.device_group.as_ref() else { return Ok(()); };
+        if group.secret_dpapi != group_secret_dpapi { return Ok(()); }
+        let changed = match key {
+            Some(_) => !group.member_keys.contains_key(device) && group.member_keys.len() < 128,
+            None => group.member_keys.contains_key(device),
+        };
+        if !changed { return Ok(()); }
+        let mut updated = current.clone();
+        let keys = &mut updated.device_group.as_mut().unwrap().member_keys;
+        match key {
+            Some(key) => { keys.insert(device.into(), key.into()); }
+            None => { keys.remove(device); }
+        }
         self.write_state(&updated)?;
         *current = updated;
         Ok(())
@@ -518,7 +550,20 @@ impl HostStateStore {
             g.pin = new_pin.clone();
         }
         let _ = self.save();
+        self.notify_state_changed();
         new_pin
+    }
+
+    pub fn consume_v5_pin(&self, pin: &str) -> bool {
+        let mut current = self.inner.write().unwrap();
+        if current.pin != pin { return false; }
+        let mut updated = current.clone();
+        while updated.pin == pin { updated.pin = generate_pin(); }
+        if self.write_state(&updated).is_err() { return false; }
+        *current = updated;
+        drop(current);
+        self.notify_state_changed();
+        true
     }
 
     pub fn set_fixed_pin(&self, plain_pin: &str) {
@@ -548,6 +593,7 @@ impl HostStateStore {
             g.settings = settings;
         }
         let _ = self.save();
+        self.notify_state_changed();
     }
 
     /// Applies and persists a UI patch before publishing it to running sessions.
@@ -573,6 +619,8 @@ impl HostStateStore {
         self.write_state(&persisted)?;
         self.record_permission_revocations(&previous, &settings);
         guard.settings = settings.clone();
+        drop(guard);
+        self.notify_state_changed();
         Ok((previous, settings))
     }
 
@@ -603,43 +651,41 @@ impl HostStateStore {
         }
         self.write_state(&persisted)?;
         guard.settings = persisted.settings;
+        drop(guard);
+        self.notify_state_changed();
         Ok(())
     }
 
     /// Decrypts the active BYOR TURN provider specification via Windows DPAPI.
     pub fn resolved_turn_spec(&self) -> crate::turn::TurnProviderSpec {
         let st = self.state().settings;
-        match st.turn_mode.as_str() {
-            "cloudflare" => {
-                let token = unprotect_bytes_b64(&st.cf_turn_api_token_dpapi_b64)
-                    .ok()
-                    .and_then(|b| String::from_utf8(b).ok())
-                    .unwrap_or_default();
-                if st.cf_turn_key_id.trim().is_empty() || token.trim().is_empty() {
-                    crate::turn::TurnProviderSpec::Off
-                } else {
-                    crate::turn::TurnProviderSpec::Cloudflare {
-                        key_id: st.cf_turn_key_id.trim().to_string(),
-                        api_token: token.trim().to_string(),
-                    }
-                }
+        if !matches!(st.turn_mode.as_str(), "custom" | "cloudflare" | "auto") {
+            return crate::turn::TurnProviderSpec::Off;
+        }
+        let credential = unprotect_bytes_b64(&st.turn_credential_dpapi_b64)
+            .ok().and_then(|bytes| String::from_utf8(bytes).ok()).unwrap_or_default();
+        let valid_custom = crate::turn::parse_turn_udp_host_port(&st.turn_server_url)
+            .is_ok_and(|(_, port)| port != 0);
+        if valid_custom
+            && (st.turn_mode == "custom" || (!st.turn_username.trim().is_empty() && !credential.trim().is_empty()))
+        {
+            return crate::turn::TurnProviderSpec::Custom {
+                turn_url: st.turn_server_url.trim().to_string(),
+                username: st.turn_username.trim().to_string(),
+                credential: credential.trim().to_string(),
+            };
+        }
+        let token = unprotect_bytes_b64(&st.cf_turn_api_token_dpapi_b64)
+            .ok().and_then(|bytes| String::from_utf8(bytes).ok()).unwrap_or_default();
+        if matches!(st.turn_mode.as_str(), "auto" | "cloudflare")
+            && !st.cf_turn_key_id.trim().is_empty() && !token.trim().is_empty()
+        {
+            crate::turn::TurnProviderSpec::Cloudflare {
+                key_id: st.cf_turn_key_id.trim().to_string(),
+                api_token: token.trim().to_string(),
             }
-            "custom" => {
-                let cred = unprotect_bytes_b64(&st.turn_credential_dpapi_b64)
-                    .ok()
-                    .and_then(|b| String::from_utf8(b).ok())
-                    .unwrap_or_default();
-                if st.turn_server_url.trim().is_empty() {
-                    crate::turn::TurnProviderSpec::Off
-                } else {
-                    crate::turn::TurnProviderSpec::Custom {
-                        turn_url: st.turn_server_url.trim().to_string(),
-                        username: st.turn_username.trim().to_string(),
-                        credential: cred.trim().to_string(),
-                    }
-                }
-            }
-            _ => crate::turn::TurnProviderSpec::Off,
+        } else {
+            crate::turn::TurnProviderSpec::Off
         }
     }
 

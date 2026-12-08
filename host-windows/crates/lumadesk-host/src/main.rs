@@ -305,6 +305,8 @@ fn respond_custom_protocol(
                     | "/api/export-diagnostics"
                     | "/api/toggle-privacy"
                     | "/api/toggle-input-pause"
+                    | "/api/v5/diagnose"
+                    | "/api/v5/group/remove-device"
             ));
     if is_async_req {
         let shared = shared.clone();
@@ -350,6 +352,22 @@ fn handle_custom_protocol(
     }
     if method == "GET" && path == "/api/brand-icon.png" {
         return build_resp(200, "image/png", BRAND_ICON_64_PNG.to_vec());
+    }
+
+    if path.starts_with("/api/v5/") {
+        let origin = request.headers().get("origin").and_then(|value| value.to_str().ok());
+        let local_origin = origin.is_none_or(|value| value == "http://lumadesk.localhost");
+        let json_type = request.headers().get("content-type").and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("application/json"));
+        if !local_origin || request.body().len() > 8192 {
+            return group_response(Err(anyhow::anyhow!("无效的 v5 本地请求")));
+        }
+        return group_response(match (method, path) {
+            ("GET", "/api/v5/status") => shared.device_group.v5_status(),
+            ("POST", "/api/v5/diagnose") => shared.device_group.v5_diagnose(),
+            ("POST", "/api/v5/group/remove-device") if json_type => shared.device_group.v5_remove_device(request.body()),
+            _ => Err(anyhow::anyhow!("不支持的 v5 请求")),
+        });
     }
 
     if let Some(action) = path.strip_prefix("/api/group/") {
@@ -695,7 +713,7 @@ fn handle_custom_protocol(
         }
         ("POST", "/api/turn-config") => {
             let (status, ok, message) = match serde_json::from_str::<lumadesk_net::state::TurnConfigPatch>(&body_str) {
-                Ok(patch) if matches!(patch.turn_mode.as_str(), "off" | "cloudflare" | "custom") => {
+                Ok(patch) if matches!(patch.turn_mode.as_str(), "off" | "cloudflare" | "custom" | "auto") => {
                     let enabled = patch.turn_mode != "off";
                     match server.store.save_turn_config(patch) {
                         Ok(()) => {
@@ -1233,6 +1251,8 @@ fn run_app(headless: bool) -> Result<()> {
         .context("初始化 Tokio 异步运行时失败")?;
 
     rt.spawn(shared.device_group.clone().run());
+    rt.spawn(shared.device_group.clone().run_v5_lan());
+    rt.spawn(shared.device_group.clone().run_v5_assist());
 
     let srv_bg = server.clone();
     rt.spawn(async move {

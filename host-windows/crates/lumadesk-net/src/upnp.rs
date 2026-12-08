@@ -177,16 +177,7 @@ async fn add_udp_mapping(
         return None;
     }
     let port = lease.external_port;
-    let add_body = format!(
-        "<NewRemoteHost></NewRemoteHost>\
-         <NewExternalPort>{port}</NewExternalPort>\
-         <NewProtocol>UDP</NewProtocol>\
-         <NewInternalPort>{port}</NewInternalPort>\
-         <NewInternalClient>{local_ip}</NewInternalClient>\
-         <NewEnabled>1</NewEnabled>\
-         <NewPortMappingDescription>Strata</NewPortMappingDescription>\
-         <NewLeaseDuration>1800</NewLeaseDuration>"
-    );
+    let add_body = udp_mapping_body(port, local_ip);
     soap_call(
         client,
         &lease.control_url,
@@ -424,5 +415,51 @@ mod tests {
         let (st, ctrl) = parse_igd_control_url(&loc, xml).unwrap();
         assert_eq!(st, "urn:schemas-upnp-org:service:WANIPConnection:1");
         assert_eq!(ctrl, "http://192.168.1.1:1900/ctl/IPConn");
+    }
+}
+
+fn udp_mapping_body(port: u16, local_ip: Ipv4Addr) -> String {
+    format!(
+        "<NewRemoteHost></NewRemoteHost>\
+         <NewExternalPort>{port}</NewExternalPort>\
+         <NewProtocol>UDP</NewProtocol>\
+         <NewInternalPort>{port}</NewInternalPort>\
+         <NewInternalClient>{local_ip}</NewInternalClient>\
+         <NewEnabled>1</NewEnabled>\
+         <NewPortMappingDescription>Strata</NewPortMappingDescription>\
+         <NewLeaseDuration>1800</NewLeaseDuration>"
+    )
+}
+
+/// A v5 attempt uses a private UDP endpoint, so the legacy listener's public
+/// mapping cannot be advertised as one of its candidates.
+pub struct SessionUdpLease {
+    pub endpoint: std::net::SocketAddrV4,
+    lease: MappedLease,
+    client: reqwest::Client,
+}
+
+pub async fn map_session_udp(local_ip: Ipv4Addr, port: u16, public_ip: Ipv4Addr) -> Option<SessionUdpLease> {
+    let mut lease = ACTIVE_UPNP_LEASE.lock().unwrap().clone()?;
+    if lease.external_port == port || UPNP_STOP.load(Ordering::Acquire) {
+        return None;
+    }
+    lease.external_port = port;
+    let client = reqwest::Client::builder().timeout(Duration::from_millis(400)).build().ok()?;
+    let body = udp_mapping_body(port, local_ip);
+    soap_call(&client, &lease.control_url, &lease.service_type, "AddPortMapping", &body).await?;
+    Some(SessionUdpLease { endpoint: std::net::SocketAddrV4::new(public_ip, port), lease, client })
+}
+
+impl Drop for SessionUdpLease {
+    fn drop(&mut self) {
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let client = self.client.clone();
+            let lease = self.lease.clone();
+            runtime.spawn(async move {
+                let body = format!("<NewRemoteHost></NewRemoteHost><NewExternalPort>{}</NewExternalPort><NewProtocol>UDP</NewProtocol>", lease.external_port);
+                let _ = soap_call(&client, &lease.control_url, &lease.service_type, "DeletePortMapping", &body).await;
+            });
+        }
     }
 }

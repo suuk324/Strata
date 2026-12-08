@@ -43,6 +43,22 @@ impl EphemeralKeyPair {
         Self { secret, public }
     }
 
+    /// Derives independent controller-to-host and host-to-controller v5 keys.
+    pub fn derive_v5_keys(
+        &self,
+        peer_public: &[u8; 32],
+        session_id: &[u8; 16],
+    ) -> Result<([u8; 32], [u8; 32])> {
+        let shared = self.secret.diffie_hellman(&PublicKey::from(*peer_public));
+        anyhow::ensure!(shared.was_contributory(), "invalid v5 X25519 public key");
+        let hk = Hkdf::<Sha256>::new(Some(session_id), shared.as_bytes());
+        let mut keys = [0u8; 64];
+        hk.expand(b"strata-v5-aead", &mut keys)
+            .map_err(|_| anyhow!("invalid v5 HKDF output length"))?;
+        let (c2s, s2c) = keys.split_at(32);
+        Ok((c2s.try_into()?, s2c.try_into()?))
+    }
+
     pub fn derive_session_key(&self, peer_public: &[u8; 32], salt: &[u8]) -> Result<[u8; 32]> {
         let peer_pk = PublicKey::from(*peer_public);
         let shared = self.secret.diffie_hellman(&peer_pk);
@@ -146,6 +162,18 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     out.copy_from_slice(&mac.finalize().into_bytes());
     out
+}
+
+/// Derives the v5 assistance proof key. Use inside an authenticated ephemeral
+/// channel so a passive observer cannot test guessed PINs against a transcript.
+pub fn derive_v5_pin_key(pin: &str, salt: &[u8; 16]) -> Result<[u8; 32]> {
+    anyhow::ensure!(
+        pin.len() == 6 && pin.bytes().all(|byte| byte.is_ascii_digit()),
+        "invalid assistance PIN format"
+    );
+    let mut key = [0; 32];
+    pbkdf2_hmac::<Sha256>(pin.as_bytes(), salt, 100_000, &mut key);
+    Ok(key)
 }
 
 pub fn hash_password(password: &str) -> String {
