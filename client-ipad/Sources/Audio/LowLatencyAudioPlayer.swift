@@ -58,8 +58,8 @@ final class LowLatencyAudioPlayer {
     private var micLeftAccum: [Float] = []
     private var micRightAccum: [Float] = []
     private var opusDownlinkSeq: UInt32 = 1
-    private var onMicAudioChunk: ((Data, UInt16, Float) -> Void)?
-    private var onMicCaptureEvent: ((MicrophoneCaptureEvent) -> Void)?
+    var onMicAudioChunk: ((Data, UInt16, Float) -> Void)?
+    var onMicCaptureEvent: ((MicrophoneCaptureEvent) -> Void)?
 
     deinit {
         NotificationCenter.default.removeObserver(self)

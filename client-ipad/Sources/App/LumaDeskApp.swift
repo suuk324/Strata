@@ -15,7 +15,7 @@ struct LumaDeskApp: App {
                         initialPanel: appState.activeLaunchPanel,
                         appState: appState
                     ) { outcome in
-                        exitNotice = outcome.message
+                        exitNotice = outcome.warningNotice
                         appState.activeHost = nil
                         appState.activeLaunchPanel = .desktop
                     }

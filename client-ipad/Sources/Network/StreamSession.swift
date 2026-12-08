@@ -672,10 +672,15 @@ final class LumaStreamSession: ObservableObject {
         switch typeName {
         case "stream_started":
             if let started = try? JSONDecoder().decode(StreamStartedResponse.self, from: data) {
-                let firstDisplay = started.displays.first(where: \.primary) ?? started.displays.first
+                let parsedDisplays = (value["displays"].flatMap { try? JSONSerialization.data(withJSONObject: $0) })
+                    .flatMap { try? JSONDecoder().decode([DisplayInfo].self, from: $0) }
                 DispatchQueue.main.async {
-                    self.displays = started.displays
-                    if let d = firstDisplay { self.activeDisplayIndex = d.index }
+                    if let parsedDisplays, !parsedDisplays.isEmpty {
+                        self.displays = parsedDisplays
+                        if let d = parsedDisplays.first(where: \.primary) ?? parsedDisplays.first {
+                            self.activeDisplayIndex = d.index
+                        }
+                    }
                     self.stats.resolutionText = "\(started.width)x\(started.height)"
                     self.actualCodec = started.codec
                     self.state = .streaming
@@ -893,7 +898,7 @@ final class LumaStreamSession: ObservableObject {
         netQueue.async { [weak self] in
             guard let self, self.connected else { return }
             let cur = self.targetStreamReq
-            let updated: (codec: String, fps: UInt32, bps: UInt32, yuv444: Bool, hdr10: Bool, fullRange: Bool, w: UInt16?, h: UInt16?)
+            let updated: (codec: String, fps: UInt32, bps: UInt32, yuv444: Bool, hdr10: Bool, fullRange: Bool, w: UInt32?, h: UInt32?)
             switch preset {
             case "office_444":
                 updated = ("hevc", 60, 18_000, true, false, true, cur?.width, cur?.height)
@@ -925,8 +930,8 @@ final class LumaStreamSession: ObservableObject {
     }
 
     func updateQuality(
-        width: UInt16? = nil,
-        height: UInt16? = nil,
+        width: UInt32? = nil,
+        height: UInt32? = nil,
         fps: UInt32? = nil,
         bitrateKbps: UInt32? = nil,
         codec: String? = nil
@@ -990,8 +995,8 @@ final class LumaStreamSession: ObservableObject {
         fullRange: Bool,
         hdr10: Bool,
         yuv444: Bool,
-        width: UInt16?,
-        height: UInt16?,
+        width: UInt32?,
+        height: UInt32?,
         fps: UInt32?,
         codec: String?
     ) {
@@ -1206,8 +1211,8 @@ final class LumaStreamSession: ObservableObject {
         switch event {
         case .starting:
             publishMicrophone(.startingCapture, request: request)
-        case .paused(let reason):
-            publishMicrophone(.paused(reason), request: request)
+        case .interrupted:
+            publishMicrophone(.paused("音频会话已中断"), request: request)
         case .failed(let reason):
             failMicrophone(reason)
         }
@@ -1327,7 +1332,9 @@ final class LumaStreamSession: ObservableObject {
         netQueue.async { [weak self] in
             guard let self else { return }
             if let inc = self.incomingFile {
-                self.cancelFileOnHost(inc.id)
+                if let incId = inc.id {
+                    self.cancelFileOnHost(incId)
+                }
                 self.incomingFile = nil
             }
             if let out = self.outgoingFile {
@@ -1347,8 +1354,10 @@ final class LumaStreamSession: ObservableObject {
         do {
             let inc = try IncomingFileTransfer(entry: next)
             incomingFile = inc
+            let transferId = inc.id ?? UUID().uuidString
+            inc.id = transferId
             sendTypedBulk("file_download_req", body: FileDownloadReqMsg(
-                transferId: inc.id,
+                transferId: transferId,
                 remotePath: next.path,
                 offset: 0
             ))
