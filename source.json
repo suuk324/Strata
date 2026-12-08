@@ -15,6 +15,15 @@
       "tintColor": "#007AFF",
       "versions": [
         {
+          "version": "4.0.3",
+          "buildVersion": "21",
+          "date": "2026-12-08T00:18:00Z",
+          "localizedDescription": "Strata 叠境 v4.0.3 (Build 21) — 根治跨网 WebRTC 超时：MQTT 3.1.1 按 remaining_length 拆解 EMQX 粘包并等待 SUBACK 确认、iOS 彻底改为独立原生 IPv4 + IPv6 双 UDP Socket（绕开苹果 5G CLAT ::ffff: 内核黑洞）、超时错误直接显示实时阶段诊断计数；保持单 Target、零第三方 Swift 依赖、iOS 16.0+（SideStore 免费签名兼容）。",
+          "downloadURL": "https://github.com/suuk324/Strata/releases/download/v4.0.3/Strata.ipa",
+          "size": 8000159,
+          "minOSVersion": "16.0"
+        },
+        {
           "version": "4.0.2",
           "buildVersion": "20",
           "date": "2026-12-07T23:34:00Z",
