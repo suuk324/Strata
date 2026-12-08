@@ -378,6 +378,8 @@ impl HostSession {
             }
             Signal::Restart { sdp } if self.authenticated => {
                 let sdp = self.peer.answer(&sdp)?;
+                self.started = Instant::now();
+                self.connected = false;
                 self.next_gather = Instant::now();
                 self.candidates.clear();
                 self.selected_route = None;
@@ -411,7 +413,11 @@ impl HostSession {
         if now < self.next_gather {
             return Vec::new();
         }
-        self.next_gather = now + Duration::from_secs(2);
+        self.next_gather = if self.connected {
+            now + Duration::from_secs(2)
+        } else {
+            now + Duration::from_millis(400)
+        };
         if self.sockets.is_none() {
             if let Some(socket) = server.shared_udp_socket() {
                 self.sockets = UdpSockets::new(Some(socket.v4.clone()), socket.v6.clone()).ok();
@@ -441,12 +447,16 @@ impl HostSession {
                 }
             }
         }
-        if let Some(relay) = server
-            .live_turn_relay_addr()
-            .and_then(|addr| addr.parse::<SocketAddr>().ok())
-        {
-            if let Some(base) = if relay.is_ipv4() { self.base_v4 } else { self.base_v6 } {
-                found.extend(sockets.relayed(base.ip(), relay));
+        // Direct-first 1.5s head start: only advertise TURN relay if direct Host/Srflx
+        // P2P has not connected within 1.5s, preventing premature Relay nomination on 5G.
+        if !self.connected && self.started.elapsed() >= Duration::from_millis(1500) {
+            if let Some(relay) = server
+                .live_turn_relay_addr()
+                .and_then(|addr| addr.parse::<SocketAddr>().ok())
+            {
+                if let Some(base) = if relay.is_ipv4() { self.base_v4 } else { self.base_v6 } {
+                    found.extend(sockets.relayed(base.ip(), relay));
+                }
             }
         }
         let mut signals = Vec::new();

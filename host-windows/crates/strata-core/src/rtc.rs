@@ -38,7 +38,8 @@ impl Peer {
             .enable_h264(true)
             .enable_h265(hevc)
             .enable_opus(true, false)
-            .enable_bwe(Some(str0m::bwe::Bitrate::kbps(12_000)))
+            // Use NullPacer (0ms pacing delay) for ultra-low-latency 120Hz desktop/game streaming.
+            .enable_bwe(None)
             .set_stats_interval(Some(Duration::from_secs(1)))
             .build(now);
         Self {

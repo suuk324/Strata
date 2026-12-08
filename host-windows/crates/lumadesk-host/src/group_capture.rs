@@ -240,6 +240,31 @@ impl CapturePath {
     }
 }
 
+#[link(name = "winmm")]
+extern "system" {
+    fn timeBeginPeriod(uPeriod: u32) -> u32;
+    fn timeEndPeriod(uPeriod: u32) -> u32;
+}
+
+struct HighResTimerGuard;
+
+impl HighResTimerGuard {
+    fn new() -> Self {
+        unsafe {
+            timeBeginPeriod(1);
+        }
+        Self
+    }
+}
+
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        unsafe {
+            timeEndPeriod(1);
+        }
+    }
+}
+
 fn capture(
     server: Arc<HostServer>,
     mut codec: Codec,
@@ -248,6 +273,7 @@ fn capture(
     stop: Arc<AtomicBool>,
     release: Arc<AtomicBool>,
 ) -> Result<()> {
+    let _timer_guard = HighResTimerGuard::new();
     let settings = server.store.settings();
     let displays = enumerate_displays()?;
     let mut display = displays
@@ -487,8 +513,14 @@ fn capture(
             }
         }
 
-        if last_frame.elapsed() < interval {
-            std::thread::sleep(Duration::from_millis(2));
+        let elapsed = last_frame.elapsed();
+        if elapsed < interval {
+            let rem = interval - elapsed;
+            if rem > Duration::from_millis(2) {
+                std::thread::sleep(Duration::from_millis(1));
+            } else {
+                std::thread::yield_now();
+            }
             continue;
         }
         let texture = match path.source.capture_frame(8)? {

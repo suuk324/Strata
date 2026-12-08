@@ -72,6 +72,10 @@ struct Session {
     relay: Option<turn::Relay>,
     control_queue: VecDeque<Vec<u8>>,
     stats: std::collections::HashMap<strata_core::rtc::Mid, (u64, Instant)>,
+    started: Instant,
+    connected: bool,
+    pending_relay_candidate: Option<Candidate>,
+    video_mid: Option<strata_core::rtc::Mid>,
     got_answer: bool,
     got_ice_servers: bool,
     sent_srflx: bool,
@@ -102,6 +106,10 @@ impl Session {
             relay: None,
             control_queue: VecDeque::new(),
             stats: Default::default(),
+            started: Instant::now(),
+            connected: false,
+            pending_relay_candidate: None,
+            video_mid: None,
             got_answer: false,
             got_ice_servers: false,
             sent_srflx: false,
@@ -168,6 +176,9 @@ impl Session {
         let sdp = self.peer.restart_with_candidates(false)?;
         link.send(self, Signal::Restart { sdp })?;
         self.refresh_candidates = true;
+        self.started = Instant::now();
+        self.connected = false;
+        self.pending_relay_candidate = None;
         self.stun = None;
         self.waiting_answer = true;
         self.restart_pending = false;
@@ -307,7 +318,6 @@ impl Session {
         if let Some(probe) = &mut self.stun {
             probe.tick(sockets, &self.bases).await;
         }
-        let mut candidate = None;
         if let Some(relay) = &mut self.relay {
             for _ in 0..128 {
                 match relay.incoming.try_recv() {
@@ -316,7 +326,8 @@ impl Session {
                         if let Some(base) = self.bases.iter().find(|base| {
                             base.is_ipv4() == address.is_ipv4() && !base.ip().is_loopback()
                         }) {
-                            candidate = Some(Candidate::relayed(address, *base, "udp")?);
+                            self.pending_relay_candidate =
+                                Some(Candidate::relayed(address, *base, "udp")?);
                         }
                     }
                     Ok(turn::Event::Packet(from, bytes)) => {
@@ -328,16 +339,20 @@ impl Session {
                 }
             }
         }
-        if let Some(candidate) = candidate {
-            if self.peer.add_local(candidate.clone()) {
-                self.sent_relay = true;
-                link.send(
-                    self,
-                    Signal::Candidate {
-                        candidate: candidate.to_sdp_string(),
-                        username_fragment: None,
-                    },
-                )?;
+        // Direct-first 1.5s head start: keep TURN pre-warmed, only advertise Relay
+        // if direct Host/Srflx P2P has not connected within 1.5s.
+        if !self.connected && self.started.elapsed() >= Duration::from_millis(1500) {
+            if let Some(candidate) = self.pending_relay_candidate.take() {
+                if self.peer.add_local(candidate.clone()) {
+                    self.sent_relay = true;
+                    link.send(
+                        self,
+                        Signal::Candidate {
+                            candidate: candidate.to_sdp_string(),
+                            username_fragment: None,
+                        },
+                    )?;
+                }
             }
         }
         self.peer.timeout(Instant::now())?;
@@ -362,16 +377,21 @@ impl Session {
             );
         }
         match event {
-            Event::Connected => sink.state("authenticating", None),
+            Event::Connected => {
+                self.connected = true;
+                sink.state("authenticating", None);
+            }
             Event::IceConnectionStateChange(state)
                 if self.authenticated && state.is_disconnected() =>
             {
+                self.connected = false;
                 self.deadline = Some(Instant::now() + Duration::from_secs(30));
                 sink.state("reconnecting", None);
             }
             Event::IceConnectionStateChange(state)
                 if self.authenticated && state.is_connected() =>
             {
+                self.connected = true;
                 self.deadline = None;
                 sink.state("connected", None);
             }
@@ -447,6 +467,7 @@ impl Session {
             }
             Event::MediaData(data) if self.authenticated => match data.params.spec().codec {
                 Codec::H264 | Codec::H265 => {
+                    self.video_mid = Some(data.mid);
                     if let Some(callback) = sink.callbacks.video {
                         let codec = if data.params.spec().codec == Codec::H264 {
                             264
@@ -472,7 +493,9 @@ impl Session {
                 }
                 _ => {}
             },
-            Event::MediaIngressStats(stats) if self.authenticated => {
+            Event::MediaIngressStats(stats)
+                if self.authenticated && self.video_mid == Some(stats.mid) =>
+            {
                 if let Some((bytes, timestamp)) = self
                     .stats
                     .get(&stats.mid)
@@ -483,7 +506,7 @@ impl Session {
                         / (stats.timestamp - timestamp).as_secs_f64();
                     sink.event(
                         5,
-                        json!({"kbps":kbps,"loss":stats.loss})
+                        json!({"kbps":kbps,"loss":stats.loss.unwrap_or(0.0)})
                             .to_string()
                             .as_bytes(),
                     );

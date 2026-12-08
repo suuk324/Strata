@@ -458,7 +458,13 @@ final class LumaStreamSession: ObservableObject {
                             guard let self else { return }
                             let frames = self.groupVideoFrames
                             self.groupVideoFrames = 0
-                            DispatchQueue.main.async { self.stats.fps = Double(frames) }
+                            let avgDec = self.decodeCount > 0 ? self.decodeMsAccum / Double(self.decodeCount) : 0.0
+                            self.decodeMsAccum = 0
+                            self.decodeCount = 0
+                            DispatchQueue.main.async {
+                                self.stats.fps = Double(frames)
+                                self.stats.decodeMs = avgDec
+                            }
                             if self.localInputEnabled { self.groupRTC?.send(["type": "input_keepalive"], control: true) }
                             let now = CACurrentMediaTime()
                             self.expireRemoteTerminalIfNeeded(now: now)
@@ -495,9 +501,20 @@ final class LumaStreamSession: ObservableObject {
             case 3:
                 guard let route = try? JSONDecoder().decode(StrataRouteSnapshot.self, from: data) else { return }
                 selectedRouteUsesRelay = (route.local == .relay || route.remote == .relay)
+                if let rtt = route.rttMs {
+                    if self.lastRttMs > 0 {
+                        let diff = abs(rtt - self.lastRttMs)
+                        self.rttJitterMs = self.rttJitterMs == 0 ? diff : (self.rttJitterMs * 0.75 + diff * 0.25)
+                    }
+                    self.lastRttMs = rtt
+                }
+                let jitter = self.rttJitterMs
                 DispatchQueue.main.async {
                     self.activeRouteLabel = route.label
-                    if let rtt = route.rttMs { self.stats.rttMs = rtt }
+                    if let rtt = route.rttMs {
+                        self.stats.rttMs = rtt
+                        self.stats.jitterMs = jitter
+                    }
                 }
             case 4:
                 switch value["type"] as? String {
