@@ -28,8 +28,8 @@ android {
         applicationId = "com.strata.remote"
         minSdk = 26
         targetSdk = 36
-        versionCode = 29
-        versionName = "5.0.4"
+        versionCode = 30
+        versionName = "5.0.5"
         ndk { abiFilters += setOf("armeabi-v7a", "arm64-v8a", "x86_64") }
     }
 

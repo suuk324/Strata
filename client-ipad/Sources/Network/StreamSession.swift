@@ -126,6 +126,7 @@ final class LumaStreamSession: ObservableObject {
     @Published private(set) var actualFullRange = false
     @Published private(set) var hdrFallbackNoticeGeneration: UInt64 = 0
     @Published private(set) var hdrFallbackNotice: String = ""
+    @Published private(set) var yuv444FallbackGeneration: UInt64 = 0
     @Published private(set) var actualYuv444 = false
     @Published private(set) var activeScenePreset: String? = nil
     @Published private(set) var activePrivacyMode: String = "off"
@@ -188,7 +189,8 @@ final class LumaStreamSession: ObservableObject {
     private var lastStreamNativeSize: CGSize = .zero
     private var lastStreamFormatRevision: UInt64 = 0
     private var heldInputReleases = Set<InputEvent>()
-    private var localInputEnabled = false
+    private var foregroundInputAllowed = false
+    private var canSendLocalInput: Bool { connected && foregroundInputAllowed }
     private var localAudioMuted = false
 
     private var groupImageClipboard = GroupImageClipboardAssembler()
@@ -243,11 +245,11 @@ final class LumaStreamSession: ObservableObject {
 
     private func scheduleDecodeRecovery() {
         guard decodeRecoveryWork == nil else { return }
-        let delay = max(0, 0.4 - (CACurrentMediaTime() - lastDecodeRecoveryRequest))
+        let delay = max(0, 0.5 - (CACurrentMediaTime() - lastDecodeRecoveryRequest))
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.decodeRecoveryWork = nil
-            guard self.connected, !self.userRequestedDisconnect, !self.recoveringVideo else { return }
+            guard self.connected, !self.userRequestedDisconnect else { return }
             self.lastDecodeRecoveryRequest = CACurrentMediaTime()
             self.bridge?.requestKeyframe(forceIDR: true)
         }
@@ -597,7 +599,6 @@ final class LumaStreamSession: ObservableObject {
         connected = false
         firstFramePresentedAt = nil
         heldInputReleases.removeAll()
-        localInputEnabled = false
         incomingFile = nil
         outgoingFile = nil
         queuedDownloads.removeAll()
@@ -726,7 +727,6 @@ final class LumaStreamSession: ObservableObject {
                 uploadNeedsResume = true
                 pumpUpload()
             }
-            localInputEnabled = true
             let modeIsHeadless = isHeadlessSession || st.mode == "headless"
             if !modeIsHeadless {
                 audioPlayer.start()
@@ -761,7 +761,6 @@ final class LumaStreamSession: ObservableObject {
         case "disconnected":
             let detail = st.detail ?? "连接已断开"
             connected = false
-            localInputEnabled = false
             stopMicrophone()
             if !userRequestedDisconnect {
                 DispatchQueue.main.async {
@@ -1018,7 +1017,6 @@ final class LumaStreamSession: ObservableObject {
                 ?? "连接已被设备空间内其他设备接管"
             userRequestedDisconnect = true
             connected = false
-            localInputEnabled = false
             stopMicrophone()
             DispatchQueue.main.async {
                 self.takenOverReason = reason
@@ -1061,7 +1059,7 @@ final class LumaStreamSession: ObservableObject {
     func setLocalInputEnabled(_ enabled: Bool) {
         netQueue.async { [weak self] in
             guard let self else { return }
-            self.localInputEnabled = enabled
+            self.foregroundInputAllowed = enabled
             if !enabled {
                 self.queueHeldInputReleases()
             }
@@ -1072,19 +1070,10 @@ final class LumaStreamSession: ObservableObject {
         guard !events.isEmpty else { return }
         netQueue.async { [weak self] in
             guard let self, self.connected else { return }
-            if !self.localInputEnabled {
-                let releases = events.filter(\.isRelease)
-                if !releases.isEmpty {
-                    self.bridge?.sendInputBatch(releases)
-                }
-                return
-            }
-            for ev in events {
-                if let rel = ev.trackedRelease {
-                    if ev.isRelease { self.heldInputReleases.remove(rel) } else { self.heldInputReleases.insert(rel) }
-                }
-            }
-            self.bridge?.sendInputBatch(events)
+            let allowed = self.canSendLocalInput ? events : events.filter(\.isRelease)
+            guard !allowed.isEmpty else { return }
+            self.trackHeldInputReleasesOnNetQueue(allowed)
+            self.bridge?.sendInputBatch(allowed)
         }
     }
 
@@ -1110,19 +1099,25 @@ final class LumaStreamSession: ObservableObject {
     }
 
     func sendKeyboardInput(_ events: [InputEvent]) {
+        guard !events.isEmpty else { return }
         netQueue.async { [weak self] in
             guard let self, self.connected else { return }
-            let allowed = self.localInputEnabled ? events : events.filter(\.isRelease)
-            for event in allowed {
-                if let release = event.trackedRelease {
-                    if event.isRelease {
-                        self.heldInputReleases.remove(release)
-                    } else {
-                        self.heldInputReleases.insert(release)
-                    }
+            let allowed = self.canSendLocalInput ? events : events.filter(\.isRelease)
+            guard !allowed.isEmpty else { return }
+            self.trackHeldInputReleasesOnNetQueue(allowed)
+            self.sendControlInputOnNetQueue(allowed)
+        }
+    }
+
+    private func trackHeldInputReleasesOnNetQueue(_ events: [InputEvent]) {
+        for event in events {
+            if let release = event.trackedRelease {
+                if event.isRelease {
+                    heldInputReleases.remove(release)
+                } else {
+                    heldInputReleases.insert(release)
                 }
             }
-            self.sendControlInputOnNetQueue(allowed)
         }
     }
 
@@ -1246,13 +1241,18 @@ final class LumaStreamSession: ObservableObject {
     func handleDecoderYuv444Fallback() {
         netQueue.async { [weak self] in
             guard let self else { return }
-            DispatchQueue.main.async {
-                if self.actualYuv444 {
-                    self.latestHostNotice = "当前设备硬件不支持 YUV 4:4:4，已自动降级为 4:2:0"
-                }
+            let reqHadYuv444 = (self.targetStreamReq?.yuv444 == true)
+            if reqHadYuv444 && self.connected {
+                self.applyColorModeOnNetQueue(hdr10: self.targetStreamReq?.hdr10 ?? false, yuv444: false)
             }
-            if self.actualYuv444 {
-                self.updateColorMode(hdr10: self.actualHdr10, yuv444: false)
+            DispatchQueue.main.async {
+                if reqHadYuv444 || self.actualYuv444 {
+                    if !reqHadYuv444 {
+                        self.updateColorMode(hdr10: self.actualHdr10, yuv444: false)
+                    }
+                    self.actualYuv444 = false
+                    self.yuv444FallbackGeneration &+= 1
+                }
             }
         }
     }
@@ -1260,21 +1260,25 @@ final class LumaStreamSession: ObservableObject {
     func updateColorMode(hdr10: Bool, yuv444: Bool) {
         netQueue.async { [weak self] in
             guard let self, self.connected else { return }
-            let nextHdr = hdr10
-            let nextYuv = nextHdr ? false : yuv444
-            let fullRange = nextHdr ? true : self.actualFullRange
-            self.sendQualityPayload(
-                bitrateKbps: self.targetStreamReq?.bitrateKbps ?? 15_000,
-                fullRange: fullRange,
-                hdr10: nextHdr,
-                yuv444: nextYuv,
-                width: self.targetStreamReq?.width,
-                height: self.targetStreamReq?.height,
-                fps: self.targetStreamReq?.fps,
-                codec: "hevc",
-                scenePreset: nil
-            )
+            self.applyColorModeOnNetQueue(hdr10: hdr10, yuv444: yuv444)
         }
+    }
+
+    private func applyColorModeOnNetQueue(hdr10: Bool, yuv444: Bool) {
+        let nextHdr = hdr10
+        let nextYuv = nextHdr ? false : yuv444
+        let fullRange = nextHdr ? true : (self.targetStreamReq?.fullRangeSdr ?? self.actualFullRange)
+        self.sendQualityPayload(
+            bitrateKbps: self.targetStreamReq?.bitrateKbps ?? 15_000,
+            fullRange: fullRange,
+            hdr10: nextHdr,
+            yuv444: nextYuv,
+            width: self.targetStreamReq?.width,
+            height: self.targetStreamReq?.height,
+            fps: self.targetStreamReq?.fps,
+            codec: "hevc",
+            scenePreset: nil
+        )
     }
 
     func updateFullRangeSdr(_ fullRange: Bool) {
@@ -1965,6 +1969,13 @@ final class LumaStreamSession: ObservableObject {
             guard let self else { return }
             let fp = Self.primaryPathFingerprint(path)
             self.netQueue.async {
+                if fp == "unsatisfied" {
+                    // Do not overwrite last committed interface during transient handoff drops.
+                    self.pendingPathFingerprint = nil
+                    self.pathDebounceWork?.cancel()
+                    self.pathDebounceWork = nil
+                    return
+                }
                 guard self.lastCommittedPathFingerprint != nil else {
                     self.lastCommittedPathFingerprint = fp
                     return
@@ -1975,6 +1986,7 @@ final class LumaStreamSession: ObservableObject {
                 let work = DispatchWorkItem { [weak self] in
                     guard let self else { return }
                     self.pendingPathFingerprint = nil
+                    self.pathDebounceWork = nil
                     guard fp != self.lastCommittedPathFingerprint else { return }
                     self.lastCommittedPathFingerprint = fp
                     if self.connected && !self.userRequestedDisconnect {
@@ -1982,7 +1994,7 @@ final class LumaStreamSession: ObservableObject {
                     }
                 }
                 self.pathDebounceWork = work
-                self.netQueue.asyncAfter(deadline: .now() + 0.35, execute: work)
+                self.netQueue.asyncAfter(deadline: .now() + 0.45, execute: work)
             }
         }
         pathMonitor.start(queue: netQueue)

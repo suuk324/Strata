@@ -25,7 +25,7 @@ use strata_core::group::{EnvelopeContext, GroupSecret};
 use strata_core::hub::{GroupHubClient, HubCommand, HubEvent, Role as HubRole};
 use strata_core::v5::assist::{connect_assist, AssistConnectConfig, AssistSignaling};
 use strata_core::v5::lan::{connect_offline, resolve_manual, ControllerAuth, OfflinePeer};
-use strata_core::v5::nat::{probe_default_nat, DirectPath, PunchCoordinator};
+use strata_core::v5::nat::{probe_default_nat, DirectPath, PunchCoordinator, LONG_PUNCH_WINDOW};
 use strata_core::v5::relay::{
     classify_direct_path_kind, is_usb_socket_addr, ConnectionPath, HotUpgradeController,
     MigratingRoute, TransportEvent, TurnNode, TurnTransportRace,
@@ -2009,7 +2009,7 @@ async fn establish_v5_session(target: &ConnectTarget) -> Result<EstablishedContr
             } else {
                 let direct = tokio::time::timeout(
                     Duration::from_secs(8),
-                    coordinator.run(&answer.candidates),
+                    coordinator.run_with_window(&answer.candidates, LONG_PUNCH_WINDOW),
                 )
                 .await
                 .context("P2P 打洞超时")?

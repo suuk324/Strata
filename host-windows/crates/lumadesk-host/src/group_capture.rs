@@ -279,18 +279,27 @@ impl Drop for HostMute {
     }
 }
 
+const DPB_SAFE_DEPTH: usize = 3;
+
 fn recover_reference(
     request: RfiRequest,
     history: &VecDeque<(u32, u64)>,
-    invalidate: impl FnOnce(u64) -> bool,
+    mut invalidate: impl FnMut(u64) -> bool,
 ) -> bool {
-    request
-        .last_good_frame_id
-        .and_then(|id| {
-            let at = history.iter().position(|(frame, _)| *frame == id)?;
-            history.get(at + 1).map(|(_, timestamp)| *timestamp)
-        })
-        .is_some_and(invalidate)
+    let Some(id) = request.last_good_frame_id else {
+        return false;
+    };
+    let Some(at) = history.iter().position(|(frame, _)| *frame == id) else {
+        return false;
+    };
+    let missing_count = history.len() - 1 - at;
+    if !(1..=DPB_SAFE_DEPTH).contains(&missing_count) {
+        return false;
+    }
+    history
+        .iter()
+        .skip(at + 1)
+        .all(|(_, timestamp)| invalidate(*timestamp))
 }
 
 struct CapturePath {
@@ -557,6 +566,7 @@ fn capture(
                     if recovered {
                         recovery = Some(request);
                     } else {
+                        recovery = None;
                         keyframe = true;
                     }
                 }
@@ -1097,31 +1107,82 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     #[test]
-    fn rfi_selects_first_lost_encoder_timestamp() {
+    fn rfi_invalidates_all_dirty_frames_within_dpb_depth_and_forces_idr_beyond() {
+        // missing_count = 2 (within 1..=3): must invalidate both 120 and 130 in order.
         let history = VecDeque::from([(19, 110), (20, 120), (21, 130)]);
+        let mut invalidated = Vec::new();
         assert!(recover_reference(
             RfiRequest {
                 last_good_frame_id: Some(19)
             },
             &history,
             |lost| {
-                assert_eq!(lost, 120);
+                invalidated.push(lost);
                 true
             }
+        ));
+        assert_eq!(invalidated, vec![120, 130]);
+
+        // missing_count = 3 (boundary of 4-frame DPB): invalidates all 3 dirty frames.
+        let history3 = VecDeque::from([(19, 110), (20, 120), (21, 130), (22, 140)]);
+        let mut invalidated3 = Vec::new();
+        assert!(recover_reference(
+            RfiRequest {
+                last_good_frame_id: Some(19)
+            },
+            &history3,
+            |lost| {
+                invalidated3.push(lost);
+                true
+            }
+        ));
+        assert_eq!(invalidated3, vec![120, 130, 140]);
+
+        // If any dirty frame fails to invalidate, must return false to trigger forced IDR.
+        let mut calls = 0;
+        assert!(!recover_reference(
+            RfiRequest {
+                last_good_frame_id: Some(19)
+            },
+            &history3,
+            |_| {
+                calls += 1;
+                calls != 2
+            }
+        ));
+        assert_eq!(calls, 2);
+
+        // missing_count >= 4 (evicted from 4-frame DPB): must return false without invalidating.
+        let history4 = VecDeque::from([(19, 110), (20, 120), (21, 130), (22, 140), (23, 150)]);
+        assert!(!recover_reference(
+            RfiRequest {
+                last_good_frame_id: Some(19)
+            },
+            &history4,
+            |_| panic!("missing_count >= 4 must trigger IDR directly")
+        ));
+
+        // missing_count == 0, unknown frame_id, and None must return false.
+        assert!(!recover_reference(
+            RfiRequest {
+                last_good_frame_id: Some(23)
+            },
+            &history4,
+            |_| panic!("missing_count == 0 must trigger IDR")
+        ));
+        assert!(!recover_reference(
+            RfiRequest {
+                last_good_frame_id: Some(999)
+            },
+            &history4,
+            |_| panic!("unknown frame_id must trigger IDR")
         ));
         assert!(!recover_reference(
             RfiRequest {
                 last_good_frame_id: None
             },
             &history,
-            |_| panic!("requires IDR")
-        ));
-        assert!(!recover_reference(
-            RfiRequest {
-                last_good_frame_id: Some(19)
-            },
-            &history,
-            |_| false
+            |_| panic!("None requires IDR")
         ));
     }
 

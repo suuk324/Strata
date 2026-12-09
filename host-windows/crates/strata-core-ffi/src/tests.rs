@@ -1081,3 +1081,480 @@ fn v5_0_3_hot_upgrade_single_switch_and_client_silent_timeout() {
         Duration::from_secs(15)
     ));
 }
+
+#[tokio::test]
+async fn v5_0_5_recover_with_backoff_schedule_and_instant_disconnect_cancel() {
+    use crate::session_runner::{recover_with_backoff, CancelReason, RecoveryOutcome};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    // 1) Retry schedule: attempt 1 -> +450ms -> attempt 2 -> +900ms -> attempt 3 succeeds.
+    let (_tx1, mut rx1) = mpsc::channel(8);
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let timestamps = Arc::new(Mutex::new(Vec::<Instant>::new()));
+    let a_clone = attempts.clone();
+    let t_clone = timestamps.clone();
+    let outcome = recover_with_backoff(&mut rx1, || {
+        let a = a_clone.clone();
+        let t = t_clone.clone();
+        async move {
+            t.lock().unwrap().push(Instant::now());
+            let n = a.fetch_add(1, Ordering::SeqCst) + 1;
+            if n < 3 {
+                anyhow::bail!("transient failure {n}");
+            }
+            Ok(42usize)
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(outcome, RecoveryOutcome::Connected(42)));
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    let ts = timestamps.lock().unwrap();
+    assert_eq!(ts.len(), 3);
+    let gap1 = ts[1].duration_since(ts[0]);
+    let gap2 = ts[2].duration_since(ts[1]);
+    assert!(
+        gap1 >= Duration::from_millis(400),
+        "expected >=450ms first backoff, got {gap1:?}"
+    );
+    assert!(
+        gap2 >= Duration::from_millis(820),
+        "expected >=900ms second backoff, got {gap2:?}"
+    );
+
+    // 2) Disconnect during 450ms backoff sleep aborts immediately without waiting 450ms.
+    let (tx2, mut rx2) = mpsc::channel(8);
+    let started = Instant::now();
+    let trigger = tx2.clone();
+    let outcome2 = recover_with_backoff(&mut rx2, || {
+        let trigger = trigger.clone();
+        async move {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let _ = trigger.send(SessionCommand::Disconnect).await;
+            });
+            Err::<(), _>(anyhow::anyhow!("nic not ready"))
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        outcome2,
+        RecoveryOutcome::Cancelled(CancelReason::Disconnected)
+    ));
+    assert!(
+        started.elapsed() < Duration::from_millis(300),
+        "Disconnect during backoff took too long: {:?}",
+        started.elapsed()
+    );
+
+    // 3) Disconnect preceded by InputEvents during a stalled attempt aborts immediately.
+    let (tx3, mut rx3) = mpsc::channel(8);
+    tx3.send(SessionCommand::InputEvents(Vec::new())).await.unwrap();
+    let trigger3 = tx3.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let _ = trigger3.send(SessionCommand::Disconnect).await;
+    });
+    let started3 = Instant::now();
+    let outcome3 = recover_with_backoff(&mut rx3, || async {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        outcome3,
+        RecoveryOutcome::Cancelled(CancelReason::Disconnected)
+    ));
+    assert!(
+        started3.elapsed() < Duration::from_millis(250),
+        "Disconnect during hung attempt took too long: {:?}",
+        started3.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn v5_0_5_recovering_group_wan_ignores_shared_hub_and_opens_fresh_socket() {
+    use crate::session_runner::{build_stream_profile, connect_mode_group_wan};
+
+    let secret = GroupSecret::generate();
+    let host_id = HostIdentity::generate();
+    let ctrl_id = HostIdentity::generate();
+    let host_dev = "host-rec-1";
+    let ctrl_dev = "ctrl-rec-1";
+
+    let secret_srv = GroupSecret::from_code(&secret.code()).unwrap();
+    let host_srv = host_id.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_url = format!("http://{}", listener.local_addr().unwrap());
+
+    let server_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        while let Some(Ok(Message::Text(txt))) = ws.next().await {
+            let cmd: Value = serde_json::from_str(&txt).unwrap();
+            if cmd["type"] == "rtc_signal" {
+                let target = cmd["target_device_id"].as_str().unwrap();
+                let session_label = cmd["session_id"].as_str().unwrap();
+                let ciphertext = cmd["ciphertext"].as_str().unwrap();
+                if target == host_dev {
+                    let V5Signal::SessionOffer(offer) = secret_srv
+                        .open(
+                            &EnvelopeContext::Signal {
+                                sender: ctrl_dev,
+                                recipient: host_dev,
+                                session: session_label,
+                            },
+                            ciphertext,
+                        )
+                        .unwrap()
+                    else {
+                        panic!("expected SessionOffer");
+                    };
+                    let rejected = reject_offer(
+                        &offer,
+                        &host_srv,
+                        "fresh-owned-hub-used",
+                        NatProfile {
+                            mapping: Mapping::Cone,
+                            port_stride: None,
+                        },
+                        offer.initial_stream_profile.clone(),
+                    )
+                    .unwrap();
+                    let reply_cipher = secret_srv
+                        .seal(
+                            &EnvelopeContext::Signal {
+                                sender: host_dev,
+                                recipient: ctrl_dev,
+                                session: session_label,
+                            },
+                            &V5Signal::SessionAnswer(rejected),
+                        )
+                        .unwrap();
+                    let relay_event = json!({
+                        "type": "rtc_signal",
+                        "device_id": host_dev,
+                        "target_device_id": ctrl_dev,
+                        "session_id": session_label,
+                        "ciphertext": reply_cipher,
+                    });
+                    ws.send(Message::Text(relay_event.to_string())).await.unwrap();
+                    break;
+                }
+            }
+        }
+    });
+
+    // Provide a stale Shared hub channel that never reads or emits events; recovering=true must bypass it.
+    let (stale_cmd_tx, mut stale_cmd_rx) = mpsc::channel(8);
+    let (stale_sig_tx, _) = broadcast::channel(8);
+    let group_ctx = GroupContextSnapshot {
+        group_code: secret.code().to_string(),
+        worker_url: ws_url,
+        mqtt_url: String::new(),
+        local_device_id: ctrl_dev.into(),
+        identity: Some(ctrl_id.clone()),
+        pinned_peer: Some(host_id.public_bytes()),
+        offline: None,
+        hub_cmd_tx: Some(stale_cmd_tx),
+        hub_signal_tx: Some(stale_sig_tx),
+    };
+    let opts = ConnectOptions {
+        mode: "group_wan".into(),
+        peer_id: host_dev.into(),
+        local_device_id: ctrl_dev.into(),
+        group_code: secret.code().to_string(),
+        ..Default::default()
+    };
+    let cap = CapturedEvents::default();
+    let (cbs, ctx) = cap.callbacks();
+    let sink = CallbackSink::new(cbs.into(), ctx, Arc::new(AtomicBool::new(true)));
+    let profile = build_stream_profile(&opts);
+
+    let err = match tokio::time::timeout(
+        Duration::from_secs(5),
+        connect_mode_group_wan(
+            &opts,
+            &group_ctx,
+            &secret,
+            ctrl_dev,
+            &ctrl_id,
+            &profile,
+            &sink,
+            true,
+        ),
+    )
+    .await
+    .unwrap()
+    {
+        Ok(_) => panic!("expected rejected offer from fresh owned hub"),
+        Err(err) => err,
+    };
+
+    server_task.await.unwrap();
+    assert!(
+        format!("{err:#}").contains("fresh-owned-hub-used"),
+        "expected fresh owned hub response, got: {err:#}"
+    );
+    assert!(
+        stale_cmd_rx.try_recv().is_err(),
+        "recovering=true must not publish SessionOffer onto the stale Shared hub"
+    );
+}
+
+#[tokio::test]
+async fn v5_0_5_try_network_roam_two_waves_and_aead_validation() {
+    use crate::session_runner::{try_network_roam, ActiveTransport, EstablishedSession};
+    use strata_core::v5::lan::{connect_offline, OfflinePeer};
+    use strata_core::v5::session::{Role as SessionRole, Route, Session};
+    use strata_core::v5::signal::{Candidates, PendingOffer, StreamMode, StreamProfile};
+
+    let host_id = HostIdentity::generate();
+    let ctrl_id = HostIdentity::generate();
+    let group = GroupSecret::generate();
+
+    let host_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let host_addr = host_sock.local_addr().unwrap();
+    let ctrl_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+
+    let profile = StreamProfile {
+        codec: "hevc".into(),
+        width: 1280,
+        height: 720,
+        fps: 60,
+        bitrate_kbps: 4000,
+        hdr: false,
+        true_color_444: false,
+        full_range_sdr: false,
+        audio_enabled: false,
+        hardware_cursor: false,
+        scene_preset: "balanced".into(),
+        mode: StreamMode::Headless,
+    };
+    let pending = PendingOffer::new(
+        &ctrl_id,
+        "ctrl".into(),
+        NatProfile {
+            mapping: Mapping::Cone,
+            port_stride: None,
+        },
+        Candidates::default(),
+        profile.clone(),
+    )
+    .unwrap();
+    let sid = pending.offer().session_id;
+    let to_host = OfflinePeer {
+        local_id: "ctrl",
+        peer_id: "host",
+        pinned_peer: host_id.public_bytes(),
+    };
+    let to_ctrl = OfflinePeer {
+        local_id: "host",
+        peer_id: "ctrl",
+        pinned_peer: ctrl_id.public_bytes(),
+    };
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let (ctrl_est, host_est) = tokio::join!(
+        connect_offline(
+            &ctrl_sock,
+            host_addr,
+            &to_host,
+            pending,
+            strata_core::v5::lan::ControllerAuth::Group(&group),
+            deadline,
+        ),
+        accept_offline(
+            &host_sock,
+            &to_ctrl,
+            &host_id,
+            HostAuth::Group(&group),
+            profile,
+            NatProfile {
+                mapping: Mapping::Cone,
+                port_stride: None,
+            },
+            deadline,
+        ),
+    );
+    let ctrl_est = ctrl_est.unwrap();
+    let mut host_session = host_est.unwrap().session;
+    host_session.set_route(Route::Lan);
+
+    // Host drops the first UdpPing (t=0ms), sends a forged/unauthenticated packet,
+    // and only echoes the second UdpPing (sent at t=180ms).
+    let host_task = tokio::spawn(async move {
+        let mut buf = [0u8; 1500];
+        let mut ping_count = 0usize;
+        while let Ok((n, from)) = host_sock.recv_from(&mut buf).await {
+            if let Ok(Received::Realtime(UdpChannel::UdpPing, challenge)) =
+                host_session.receive(&buf[..n])
+            {
+                ping_count += 1;
+                if ping_count == 1 {
+                    continue;
+                }
+                let _ = host_sock.send_to(b"forged-unauthenticated-pong", from).await;
+                let pong = host_session.reply_heartbeat(&challenge).unwrap();
+                let _ = host_sock.send_to(&pong, from).await;
+                break;
+            }
+        }
+    });
+
+    let mut est = EstablishedSession {
+        session: ctrl_est.session,
+        peer_addresses: vec![host_addr],
+        transport: ActiveTransport::Offline {
+            udp: ctrl_sock,
+            remote: host_addr,
+            is_usb: false,
+            buf: vec![0u8; 2048],
+        },
+        session_id: sid,
+        upgrade_rx: None,
+        _upgrade_job: None,
+        _hub_guard: None,
+    };
+
+    let started = std::time::Instant::now();
+    let ok = try_network_roam(&mut est, &ConnectOptions::default(), &GroupContextSnapshot::default())
+        .await
+        .unwrap();
+    host_task.await.unwrap();
+    assert!(ok, "try_network_roam should recover via second probe at 180ms");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(160) && elapsed < Duration::from_millis(600),
+        "unexpected roam timing: {elapsed:?}"
+    );
+    let _ = SessionRole::Host;
+    let _ = Session::new;
+}
+
+#[tokio::test]
+async fn v5_0_5_network_changed_sends_hub_reconnect_and_supports_disconnect() {
+    use crate::session_runner::run_v5_session;
+    use strata_core::hub::HubCommand;
+
+    let host_id = HostIdentity::generate();
+    let ctrl_id = HostIdentity::generate();
+    let group = GroupSecret::generate();
+    let host_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let host_addr = host_sock.local_addr().unwrap();
+
+    let host_id_clone = host_id.clone();
+    let ctrl_id_clone = ctrl_id.clone();
+    let group_clone = GroupSecret::from_code(&group.code()).unwrap();
+    let host_task = tokio::spawn(async move {
+        let to_ctrl = OfflinePeer {
+            local_id: "host-net",
+            peer_id: "ctrl-net",
+            pinned_peer: ctrl_id_clone.public_bytes(),
+        };
+        let profile = strata_core::v5::signal::StreamProfile {
+            codec: "hevc".into(),
+            width: 1280,
+            height: 720,
+            fps: 60,
+            bitrate_kbps: 4000,
+            hdr: false,
+            true_color_444: false,
+            full_range_sdr: false,
+            audio_enabled: false,
+            hardware_cursor: false,
+            scene_preset: "balanced".into(),
+            mode: strata_core::v5::signal::StreamMode::Headless,
+        };
+        let _ = accept_offline(
+            &host_sock,
+            &to_ctrl,
+            &host_id_clone,
+            HostAuth::Group(&group_clone),
+            profile,
+            NatProfile {
+                mapping: Mapping::Cone,
+                port_stride: None,
+            },
+            tokio::time::Instant::now() + Duration::from_secs(3),
+        )
+        .await;
+        // Intentionally stop answering UDP pings so try_network_roam fails and triggers WAN rebuild.
+    });
+
+    let (hub_cmd_tx, mut hub_cmd_rx) = mpsc::channel(8);
+    let (hub_signal_tx, _) = broadcast::channel(8);
+    // Unused listener immediately drops accepted sockets so recover_with_backoff fails fast if reached.
+    let dead_ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_ws_url = format!("http://{}", dead_ws.local_addr().unwrap());
+    drop(dead_ws);
+
+    let group_ctx = GroupContextSnapshot {
+        group_code: group.code().to_string(),
+        worker_url: dead_ws_url,
+        mqtt_url: String::new(),
+        local_device_id: "ctrl-net".into(),
+        identity: Some(ctrl_id),
+        pinned_peer: Some(host_id.public_bytes()),
+        offline: None,
+        hub_cmd_tx: Some(hub_cmd_tx),
+        hub_signal_tx: Some(hub_signal_tx),
+    };
+    let opts = ConnectOptions {
+        mode: "auto".into(),
+        stream_mode: "headless".into(),
+        peer_id: "host-net".into(),
+        local_device_id: "ctrl-net".into(),
+        group_code: group.code().to_string(),
+        lan_peer: Some(LanPeerInput {
+            device_id: "host-net".into(),
+            lan_ips: vec![host_addr.ip().to_string()],
+            media_port: host_addr.port(),
+            ed25519_hex: Some(hex::encode(host_id.public_bytes())),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let cap = Arc::new(CapturedEvents::default());
+    let (cbs, ctx) = cap.callbacks();
+    let sink = CallbackSink::new(cbs.into(), ctx, Arc::new(AtomicBool::new(true)));
+    let (cmd_tx, cmd_rx) = mpsc::channel(16);
+    let session_task = tokio::spawn(run_v5_session(opts, group_ctx, cmd_rx, sink));
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !cap
+            .json_events(EVENT_STATE)
+            .iter()
+            .any(|s| s["state"] == "connected_lan")
+        {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    host_task.await.unwrap();
+
+    cmd_tx.send(SessionCommand::NetworkChanged).await.unwrap();
+    let hub_cmd = tokio::time::timeout(Duration::from_secs(2), hub_cmd_rx.recv())
+        .await
+        .expect("timed out waiting for HubCommand::Reconnect")
+        .expect("hub_cmd_rx closed");
+    assert!(
+        matches!(hub_cmd, HubCommand::Reconnect),
+        "expected HubCommand::Reconnect on NetworkChanged fallback, got {hub_cmd:?}"
+    );
+
+    cmd_tx.send(SessionCommand::Disconnect).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), session_task)
+        .await
+        .expect("Disconnect must abort NetworkChanged recovery immediately")
+        .unwrap();
+    assert!(cap
+        .json_events(EVENT_STATE)
+        .iter()
+        .any(|s| s["state"] == "disconnected"));
+}

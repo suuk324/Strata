@@ -902,6 +902,8 @@ struct VideoState {
     last_good: Option<u32>,
     retired: Option<u32>,
     rfi_at: Option<Instant>,
+    rfi_started_at: Option<Instant>,
+    rfi_last_good_attempts: u8,
 }
 
 fn later(frame: u32, earlier: u32) -> bool {
@@ -1459,6 +1461,8 @@ impl Session {
             }
         } else {
             video.rfi_at = None;
+            video.rfi_started_at = None;
+            video.rfi_last_good_attempts = 0;
             video.last_good = Some(id);
         }
         self.metrics.frames += 1;
@@ -1512,7 +1516,11 @@ impl Session {
     }
 
     fn queue_rfi(&mut self, last_good_frame_id: Option<u32>, now: Instant) -> Result<()> {
-        let retry = self.recovery_timing().1.max(NACK_DELAY);
+        let (_, rtt, _) = self.recovery_timing();
+        let retry = rtt.max(NACK_DELAY);
+        let idr_escalate_after = rtt
+            .saturating_mul(2)
+            .clamp(Duration::from_millis(180), Duration::from_millis(450));
         let video = self
             .video
             .as_mut()
@@ -1523,9 +1531,23 @@ impl Session {
         {
             return Ok(());
         }
+        let started_at = *video.rfi_started_at.get_or_insert(now);
+        let effective_last_good = match last_good_frame_id {
+            Some(id) => {
+                let timed_out = now.saturating_duration_since(started_at) >= idr_escalate_after;
+                let attempts_exhausted = video.rfi_last_good_attempts >= 2;
+                if timed_out || attempts_exhausted {
+                    None
+                } else {
+                    video.rfi_last_good_attempts = video.rfi_last_good_attempts.saturating_add(1);
+                    Some(id)
+                }
+            }
+            None => None,
+        };
         video.rfi_at = Some(now);
         let mut payload = RFI_TAG.to_vec();
-        if let Some(id) = last_good_frame_id {
+        if let Some(id) = effective_last_good {
             payload.extend(id.to_le_bytes());
         }
         let bytes = self.seal(UdpChannel::KeyframeReq, &payload)?;
@@ -1846,5 +1868,184 @@ impl Session {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::group::GroupSecret;
+    use crate::v5::lan::{open_group_signal, seal_group_signal};
+    use crate::v5::signal::{accept_offer, Candidates, Mapping, NatProfile, PendingOffer, StreamProfile, V5Signal};
+    use lumadesk_proto::crypto::HostIdentity;
+    use lumadesk_proto::media::UdpEnvelopeHeader;
+
+    fn make_pair() -> (Session, Session) {
+        let client = HostIdentity::generate();
+        let host = HostIdentity::generate();
+        let profile = StreamProfile {
+            codec: "hevc".into(),
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate_kbps: 12_000,
+            hdr: false,
+            true_color_444: false,
+            full_range_sdr: false,
+            audio_enabled: false,
+            hardware_cursor: true,
+            scene_preset: "office".into(),
+            mode: StreamMode::Stream,
+        };
+        let nat = NatProfile {
+            mapping: Mapping::Cone,
+            port_stride: None,
+        };
+        let pending = PendingOffer::new(&client, "client".into(), nat, Candidates::default(), profile.clone()).unwrap();
+        let id = pending.offer().session_id;
+        let auth = GroupSecret::generate();
+        let label = hex::encode(id);
+        let sealed = seal_group_signal(&auth, "client", "host", &label, &V5Signal::SessionOffer(pending.offer().clone())).unwrap();
+        let V5Signal::SessionOffer(offer) = open_group_signal(&auth, "client", "host", &label, &sealed).unwrap() else {
+            unreachable!();
+        };
+        let (answer, host_keys) = accept_offer(&offer, &client.public_bytes(), &host, nat, Candidates::default(), profile).unwrap();
+        let client_keys = pending.finish(&answer, &host.public_bytes()).unwrap();
+        (
+            Session::new(id, StreamMode::Stream, Route::Wan, Role::Host, host_keys),
+            Session::new(id, StreamMode::Stream, Route::Wan, Role::Controller, client_keys),
+        )
+    }
+
+    fn mk_frame(id: u32, flags: u8) -> VideoFrame {
+        VideoFrame {
+            metadata: VideoMetadata {
+                frame_id: id,
+                pts_us: u64::from(id) * 8_333,
+                width: 1920,
+                height: 1080,
+                codec: VideoCodecId::Hevc,
+                flags,
+            },
+            bytes: vec![0xAA; 200],
+        }
+    }
+
+    fn drain_rfis(client: &mut Session, host: &mut Session, now: Instant) -> Vec<RfiRequest> {
+        client
+            .poll_runtime(now, 0, 0)
+            .unwrap()
+            .datagrams
+            .into_iter()
+            .filter(|p| UdpEnvelopeHeader::from_bytes(&p.bytes).unwrap().channel == UdpChannel::KeyframeReq)
+            .map(|p| match host.receive(&p.bytes).unwrap() {
+                Received::Rfi(req) => req,
+                _ => panic!("expected RFI"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rfi_escalates_to_forced_idr_after_two_attempts_and_resets_on_recovery() {
+        let (mut host, mut client) = make_pair();
+        let t0 = Instant::now();
+        client.record_rtt(Duration::from_millis(20));
+
+        // Frame 1 (keyframe) establishes last_good = Some(1).
+        for pkt in host.packetize_video(&mk_frame(1, KEYFRAME)).unwrap() {
+            client.receive_at(&pkt, t0).unwrap();
+        }
+
+        // Frame 2 lost; Frame 3 (P-frame without recovery_base) triggers 1st last_good RFI.
+        for pkt in host.packetize_video(&mk_frame(3, 0)).unwrap() {
+            client.receive_at(&pkt, t0 + Duration::from_millis(25)).unwrap();
+        }
+        assert_eq!(
+            drain_rfis(&mut client, &mut host, t0 + Duration::from_millis(25)),
+            vec![RfiRequest { last_good_frame_id: Some(1) }]
+        );
+
+        // Throttled inside rtt (20ms): Frame 4 at +35ms must NOT emit another RFI.
+        for pkt in host.packetize_video(&mk_frame(4, 0)).unwrap() {
+            client.receive_at(&pkt, t0 + Duration::from_millis(35)).unwrap();
+        }
+        assert!(drain_rfis(&mut client, &mut host, t0 + Duration::from_millis(35)).is_empty());
+
+        // Frame 5 at +46ms sends 2nd last_good RFI.
+        for pkt in host.packetize_video(&mk_frame(5, 0)).unwrap() {
+            client.receive_at(&pkt, t0 + Duration::from_millis(46)).unwrap();
+        }
+        assert_eq!(
+            drain_rfis(&mut client, &mut host, t0 + Duration::from_millis(46)),
+            vec![RfiRequest { last_good_frame_id: Some(1) }]
+        );
+
+        // Frame 6 at +70ms: 2 last_good attempts already failed -> escalates to forced IDR (None).
+        for pkt in host.packetize_video(&mk_frame(6, 0)).unwrap() {
+            client.receive_at(&pkt, t0 + Duration::from_millis(70)).unwrap();
+        }
+        assert_eq!(
+            drain_rfis(&mut client, &mut host, t0 + Duration::from_millis(70)),
+            vec![RfiRequest { last_good_frame_id: None }]
+        );
+
+        // Receiving a KEYFRAME clears rfi_started_at and rfi_last_good_attempts.
+        for pkt in host.packetize_video(&mk_frame(7, KEYFRAME)).unwrap() {
+            client.receive_at(&pkt, t0 + Duration::from_millis(90)).unwrap();
+        }
+        // Future loss (frame 8 dropped, frame 9 arrives) starts fresh with Some(7).
+        for pkt in host.packetize_video(&mk_frame(9, 0)).unwrap() {
+            client.receive_at(&pkt, t0 + Duration::from_millis(110)).unwrap();
+        }
+        assert_eq!(
+            drain_rfis(&mut client, &mut host, t0 + Duration::from_millis(110)),
+            vec![RfiRequest { last_good_frame_id: Some(7) }]
+        );
+    }
+
+    #[test]
+    fn rfi_escalates_to_forced_idr_on_time_budget_and_resets_on_acknowledged_recovery() {
+        let (mut host, mut client) = make_pair();
+        let t0 = Instant::now();
+        // rtt = 120ms -> idr_escalate_after = (120 * 2).clamp(180, 450) = 240ms.
+        client.record_rtt(Duration::from_millis(120));
+
+        for pkt in host.packetize_video(&mk_frame(1, KEYFRAME)).unwrap() {
+            client.receive_at(&pkt, t0).unwrap();
+        }
+        // 1st RFI at t = 10ms with Some(1).
+        for pkt in host.packetize_video(&mk_frame(3, 0)).unwrap() {
+            client.receive_at(&pkt, t0 + Duration::from_millis(10)).unwrap();
+        }
+        assert_eq!(
+            drain_rfis(&mut client, &mut host, t0 + Duration::from_millis(10)),
+            vec![RfiRequest { last_good_frame_id: Some(1) }]
+        );
+
+        // Only 1 attempt so far, but elapsed (250 - 10 = 240ms) >= 240ms -> must escalate to None!
+        for pkt in host.packetize_video(&mk_frame(4, 0)).unwrap() {
+            client.receive_at(&pkt, t0 + Duration::from_millis(250)).unwrap();
+        }
+        assert_eq!(
+            drain_rfis(&mut client, &mut host, t0 + Duration::from_millis(250)),
+            vec![RfiRequest { last_good_frame_id: None }]
+        );
+
+        // acknowledged_recovery (recovery_base = Some(1)) clears pending RFI state too.
+        for pkt in host
+            .packetize_rfi_video(&mk_frame(5, 0), RfiRequest { last_good_frame_id: Some(1) })
+            .unwrap()
+        {
+            client.receive_at(&pkt, t0 + Duration::from_millis(270)).unwrap();
+        }
+        assert!(drain_rfis(&mut client, &mut host, t0 + Duration::from_millis(270)).is_empty());
+
+        for pkt in host.packetize_video(&mk_frame(7, 0)).unwrap() {
+            client.receive_at(&pkt, t0 + Duration::from_millis(400)).unwrap();
+        }
+        assert_eq!(
+            drain_rfis(&mut client, &mut host, t0 + Duration::from_millis(400)),
+            vec![RfiRequest { last_good_frame_id: Some(5) }]
+        );
     }
 }

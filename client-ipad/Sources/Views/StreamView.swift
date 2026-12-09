@@ -50,6 +50,8 @@ struct StreamView: View {
     @State private var noticeToast: String? = nil
     @State private var showRouteLogs = false
     @State private var isExiting = false
+    @State private var appIsActive: Bool = (UIApplication.shared.applicationState == .active)
+    @State private var inputResyncToken: UInt64 = 0
 
     init(host: SavedHost, initialPanel: LaunchPanel = .desktop, appState: AppState, onExit: @escaping (SessionExitOutcome) -> Void) {
         self.host = host
@@ -59,7 +61,11 @@ struct StreamView: View {
     }
 
     private var canControl: Bool {
-        !viewOnly && session.hostState?.allowInputControl != false && scenePhase == .active && session.state == .streaming
+        !viewOnly
+            && session.hostState?.allowInputControl != false
+            && appIsActive
+            && scenePhase == .active
+            && session.state == .streaming
     }
 
     private var keyboardSelection: Binding<ActiveKeyboardMode> {
@@ -114,20 +120,25 @@ struct StreamView: View {
         .onDisappear {
             cleanupOnDisappear()
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            appIsActive = true
+            pipManager.setPreparingForBackground(false)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            appIsActive = false
+            pipManager.setPreparingForBackground(true)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+            appIsActive = false
+            pipManager.setPreparingForBackground(true)
+        }
         .onChange(of: scenePhase) { phase in
             pipManager.setPreparingForBackground(phase != .active)
-            let inputEnabled = phase == .active && canControl
-            setForegroundInputEnabled(inputEnabled)
             if phase == .active {
                 session.handleForegroundResume()
-            } else {
-                selectKeyboard(.hidden)
-                releaseAllControlState()
             }
         }
         .onChange(of: session.state) { newState in
-            let inputEnabled = newState == .streaming && !viewOnly && scenePhase == .active && session.hostState?.allowInputControl != false
-            setForegroundInputEnabled(inputEnabled)
             if case .reconnecting = newState {
                 // Keep the existing picture and PiP layer during route migration.
             } else {
@@ -146,20 +157,15 @@ struct StreamView: View {
                 releaseAllControlState()
             }
         }
-        .onChange(of: viewOnly) { locked in
-            setForegroundInputEnabled(canControl)
-            if locked {
-                editVirtualGamepad = false
-                selectKeyboard(.hidden)
-                releaseAllControlState()
-            }
-        }
         .onChange(of: showVirtualGamepad) { shown in
             if !shown { editVirtualGamepad = false }
             scheduleRightRailCollapse()
         }
         .onChange(of: canControl) { allowed in
-            if !allowed { editVirtualGamepad = false }
+            applyForegroundControlState(allowed)
+        }
+        .onChange(of: inputResyncToken) { _ in
+            applyForegroundControlState(canControl)
         }
         .onChange(of: editVirtualGamepad) { editing in
             if editing {
@@ -183,6 +189,15 @@ struct StreamView: View {
         }
         .onChange(of: session.hdrFallbackNoticeGeneration) { _ in
             showToast(session.hdrFallbackNotice)
+        }
+        .onChange(of: session.yuv444FallbackGeneration) { _ in
+            if appState.preferences.trueColor444 {
+                appState.preferences.trueColor444 = false
+                appState.savePreferences()
+                showToast("当前设备硬件不支持 YUV 4:4:4，已自动关闭并降级为 4:2:0")
+            } else {
+                showToast("当前设备硬件不支持 YUV 4:4:4，已自动降级为 4:2:0")
+            }
         }
         .onChange(of: session.takenOverReason) { reason in
             guard let reason, !reason.isEmpty else { return }
@@ -210,13 +225,6 @@ struct StreamView: View {
         .onChange(of: appState.preferences.pointerSensitivity) { hardwareInput?.pointerSensitivity = $0 }
         .onChange(of: appState.preferences.naturalScrolling) { hardwareInput?.naturalScrolling = $0 }
         .onChange(of: appState.preferences.autoClipboardSync) { session.configureClipboardSync($0) }
-        .onChange(of: session.hostState?.allowInputControl) { _ in
-            setForegroundInputEnabled(canControl)
-            if !canControl {
-                selectKeyboard(.hidden)
-                releaseAllControlState()
-            }
-        }
         .onReceive(session.$displays) { displays in
             guard let name = session.authenticatedHostName else { return }
             appState.updateHostDetails(id: host.id, name: name, gpuName: session.hostCapabilities?.gpuName ?? "",
@@ -726,6 +734,7 @@ struct StreamView: View {
     // MARK: - Session Lifecycle & Helpers
 
     private func setupOnAppear() {
+        appIsActive = (UIApplication.shared.applicationState == .active)
         orientation.onOrientationDenied = { msg in showToast(msg) }
         orientation.enterStream(preferredMode: appState.preferences.streamOrientationMode)
         restorePerHostPreferences()
@@ -744,10 +753,19 @@ struct StreamView: View {
             showFileTransfer = false
             showRemoteTerminal = false
             orientation.syncCurrentInterfaceOrientation()
+            DispatchQueue.main.async {
+                resyncForegroundInput()
+            }
             return true
         }
         pipManager.onPiPStateChanged = { active in
-            if active { showToast("已进入系统画中画小窗") }
+            if active {
+                showToast("已进入系统画中画小窗")
+            } else {
+                DispatchQueue.main.async {
+                    resyncForegroundInput()
+                }
+            }
         }
         if initialPanel == .viewOnly {
             viewOnly = true
@@ -1098,6 +1116,24 @@ struct StreamView: View {
         } else {
             hardwareInput?.stop()
         }
+    }
+
+    private func applyForegroundControlState(_ allowed: Bool) {
+        setForegroundInputEnabled(allowed)
+        if allowed {
+            surfaceBridge.releaseAllActiveInputs()
+            updateHardwareCapture()
+        } else {
+            editVirtualGamepad = false
+            selectKeyboard(.hidden)
+            releaseAllControlState()
+        }
+    }
+
+    private func resyncForegroundInput() {
+        guard !isExiting else { return }
+        appIsActive = (UIApplication.shared.applicationState == .active)
+        inputResyncToken &+= 1
     }
 
     private func updateHardwareCapture() {

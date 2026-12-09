@@ -983,7 +983,7 @@ impl HotUpgradeController {
     ) -> io::Result<()> {
         let max_jitter = self.max_jitter;
         self.run(
-            || coordinator.run(candidates),
+            || coordinator.run_with_window(candidates, super::nat::LONG_PUNCH_WINDOW),
             |path| async move {
                 coordinator
                     .validate_upgrade(&path, validation_budget, max_jitter)

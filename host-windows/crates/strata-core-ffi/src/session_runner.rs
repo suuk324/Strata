@@ -19,7 +19,9 @@ use strata_core::hub::{GroupHubClient, HubCommand, HubEvent, Role as HubRole};
 use strata_core::v5::assist::{connect_assist, AssistConnectConfig, AssistSignaling};
 use strata_core::v5::diag::{diagnose_network, TurnStatus, V5DiagReport};
 use strata_core::v5::lan::{connect_offline, resolve_manual, ControllerAuth, OfflinePeer};
-use strata_core::v5::nat::{probe_default_nat, DirectKind, DirectPath, PunchCoordinator};
+use strata_core::v5::nat::{
+    probe_default_nat, DirectKind, DirectPath, PunchCoordinator, LONG_PUNCH_WINDOW,
+};
 use strata_core::v5::pacer::MAX_BURST_BYTES;
 use strata_core::v5::relay::{
     classify_direct_path_kind, is_lan_socket_addr, is_mesh_socket_addr, is_usb_socket_addr,
@@ -643,17 +645,17 @@ pub fn telemetry_json(
     })
 }
 
-struct EstablishedSession {
-    session: Session,
-    peer_addresses: Vec<SocketAddr>,
-    transport: ActiveTransport,
-    session_id: [u8; 16],
-    upgrade_rx: Option<watch::Receiver<Option<DirectPath>>>,
-    _upgrade_job: Option<AbortGuard>,
-    _hub_guard: Option<AbortGuard>,
+pub(crate) struct EstablishedSession {
+    pub(crate) session: Session,
+    pub(crate) peer_addresses: Vec<SocketAddr>,
+    pub(crate) transport: ActiveTransport,
+    pub(crate) session_id: [u8; 16],
+    pub(crate) upgrade_rx: Option<watch::Receiver<Option<DirectPath>>>,
+    pub(crate) _upgrade_job: Option<AbortGuard>,
+    pub(crate) _hub_guard: Option<AbortGuard>,
 }
 
-struct AbortGuard(tokio::task::JoinHandle<()>);
+pub(crate) struct AbortGuard(pub(crate) tokio::task::JoinHandle<()>);
 impl Drop for AbortGuard {
     fn drop(&mut self) {
         self.0.abort();
@@ -758,6 +760,76 @@ pub(crate) fn is_peer_silent_timed_out(
 }
 
 const PEER_SILENCE_TIMEOUT: Duration = Duration::from_secs(15);
+const RECOVERY_BACKOFFS_MS: [u64; 2] = [450, 900];
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(crate) enum CancelReason {
+    Disconnected,
+    ChannelClosed,
+}
+
+impl CancelReason {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Disconnected => "已主动断开",
+            Self::ChannelClosed => "连接已释放",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum RecoveryOutcome<T> {
+    Connected(T),
+    Cancelled(CancelReason),
+}
+
+pub(crate) async fn wait_for_cancel(cmd_rx: &mut mpsc::Receiver<SessionCommand>) -> CancelReason {
+    loop {
+        match cmd_rx.recv().await {
+            Some(SessionCommand::Disconnect) => return CancelReason::Disconnected,
+            None => return CancelReason::ChannelClosed,
+            Some(_) => {}
+        }
+    }
+}
+
+pub(crate) async fn recover_with_backoff<T, F, Fut>(
+    cmd_rx: &mut mpsc::Receiver<SessionCommand>,
+    mut attempt_fn: F,
+) -> Result<RecoveryOutcome<T>>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let mut last_err = None;
+    for attempt in 0..=RECOVERY_BACKOFFS_MS.len() {
+        if attempt > 0 {
+            let delay = Duration::from_millis(RECOVERY_BACKOFFS_MS[attempt - 1]);
+            tokio::select! {
+                biased;
+                cancel = wait_for_cancel(cmd_rx) => {
+                    return Ok(RecoveryOutcome::Cancelled(cancel));
+                }
+                _ = tokio::time::sleep(delay) => {}
+            }
+        }
+        let res = tokio::select! {
+            biased;
+            cancel = wait_for_cancel(cmd_rx) => {
+                return Ok(RecoveryOutcome::Cancelled(cancel));
+            }
+            res = attempt_fn() => res,
+        };
+        match res {
+            Ok(val) => return Ok(RecoveryOutcome::Connected(val)),
+            Err(err) => {
+                eprintln!("v5 network recovery attempt {} failed: {err:#}", attempt + 1);
+                last_err = Some(err);
+            }
+        }
+    }
+    Err(last_err.expect("at least one recovery attempt ran"))
+}
 
 async fn run_v5_session_inner(
     opts: &ConnectOptions,
@@ -766,7 +838,11 @@ async fn run_v5_session_inner(
     sink: &CallbackSink,
 ) -> Result<String> {
     let profile = build_stream_profile(opts);
-    let mut est = establish_session(opts, group_ctx, &profile, sink, false).await?;
+    let mut est = tokio::select! {
+        biased;
+        cancel = wait_for_cancel(cmd_rx) => return Ok(cancel.message().into()),
+        res = establish_session(opts, group_ctx, &profile, sink, false) => res?,
+    };
     let mut last_codec_flags = 0u32;
     let mut upgrade_gate: PendingUpgradeGate<DirectPath> = PendingUpgradeGate::default();
     let mut last_peer_rx = std::time::Instant::now();
@@ -863,7 +939,19 @@ async fn run_v5_session_inner(
                     }
                     SessionCommand::NetworkChanged => {
                         emit_state(&est.transport, "reconnecting", Some("网络变更，正在校验通道"), sink);
-                        if !try_network_roam(&mut est, opts, group_ctx).await.unwrap_or(false) {
+                        let roamed = tokio::select! {
+                            biased;
+                            cancel = wait_for_cancel(cmd_rx) => {
+                                return Ok(cancel.message().into());
+                            }
+                            res = try_network_roam(&mut est, opts, group_ctx) => {
+                                res.unwrap_or(false)
+                            }
+                        };
+                        if !roamed {
+                            if let Some(tx) = &group_ctx.hub_cmd_tx {
+                                let _ = tx.try_send(HubCommand::Reconnect);
+                            }
                             let mut recovery_opts = opts.clone();
                             if matches!(opts.mode.trim().to_ascii_lowercase().as_str(), "lan" | "usb")
                                 && !non_empty(&opts.group_code, &group_ctx.group_code).is_empty()
@@ -877,11 +965,14 @@ async fn run_v5_session_inner(
                                     recovery_opts.mode = "auto".into();
                                 }
                             }
-                            est = match establish_session(&recovery_opts, group_ctx, &profile, sink, true).await {
-                                Ok(replacement) => replacement,
-                                Err(first_error) => {
-                                    eprintln!("v5 network recovery attempt failed: {first_error:#}");
-                                    establish_session(&recovery_opts, group_ctx, &profile, sink, true).await?
+                            est = match recover_with_backoff(cmd_rx, || {
+                                establish_session(&recovery_opts, group_ctx, &profile, sink, true)
+                            })
+                            .await?
+                            {
+                                RecoveryOutcome::Connected(replacement) => replacement,
+                                RecoveryOutcome::Cancelled(reason) => {
+                                    return Ok(reason.message().into());
                                 }
                             };
                             last_codec_flags = 0;
@@ -1063,7 +1154,7 @@ fn direct_peer_addresses(candidates: &Candidates) -> Vec<SocketAddr> {
         .collect()
 }
 
-async fn try_network_roam(
+pub(crate) async fn try_network_roam(
     est: &mut EstablishedSession,
     opts: &ConnectOptions,
     group_ctx: &GroupContextSnapshot,
@@ -1088,31 +1179,51 @@ async fn try_network_roam(
 
     let udp = Arc::new(DualUdp::bind(0)?);
     let challenge = lumadesk_proto::crypto::random_bytes::<16>();
-    let ping = est.session.send_realtime(UdpChannel::UdpPing, &challenge)?;
+    let ping1 = est.session.send_realtime(UdpChannel::UdpPing, &challenge)?;
+    let ping2 = est.session.send_realtime(UdpChannel::UdpPing, &challenge)?;
     let sent_at = std::time::Instant::now();
-    let result = tokio::time::timeout(Duration::from_millis(750), async {
+    let result = tokio::time::timeout(Duration::from_millis(600), async {
         let mut probes = tokio::task::JoinSet::new();
         for &peer in &peers {
             let udp = udp.clone();
-            let ping = ping.clone();
+            let ping = ping1.clone();
             probes.spawn(async move {
                 let _ = udp.send_to(&ping, peer).await;
             });
         }
+        let second_wave = tokio::time::sleep(Duration::from_millis(180));
+        tokio::pin!(second_wave);
+        let mut second_sent = false;
         let mut buf = [0; 1500];
         loop {
-            let (count, peer) = udp.recv_from(&mut buf).await?;
-            if peers.contains(&peer)
-                && lumadesk_proto::media::UdpEnvelopeHeader::from_bytes(&buf[..count])
-                    .is_ok_and(|header| header.channel == UdpChannel::UdpPong)
-                && matches!(
-                est.session.receive(&buf[..count]),
-                Ok(Received::Realtime(UdpChannel::UdpPong, echo)) if echo == challenge
-            ) {
-                return Ok::<_, std::io::Error>(peer);
+            tokio::select! {
+                _ = &mut second_wave, if !second_sent => {
+                    second_sent = true;
+                    for &peer in &peers {
+                        let udp = udp.clone();
+                        let ping = ping2.clone();
+                        probes.spawn(async move {
+                            let _ = udp.send_to(&ping, peer).await;
+                        });
+                    }
+                }
+                recv = udp.recv_from(&mut buf) => {
+                    let (count, peer) = recv?;
+                    if peers.contains(&peer)
+                        && lumadesk_proto::media::UdpEnvelopeHeader::from_bytes(&buf[..count])
+                            .is_ok_and(|header| header.channel == UdpChannel::UdpPong)
+                        && matches!(
+                            est.session.receive(&buf[..count]),
+                            Ok(Received::Realtime(UdpChannel::UdpPong, echo)) if echo == challenge
+                        )
+                    {
+                        return Ok::<_, std::io::Error>(peer);
+                    }
+                }
             }
         }
-    }).await;
+    })
+    .await;
     let Ok(result) = result else {
         return Ok(false);
     };
@@ -1267,7 +1378,7 @@ async fn establish_session(
                 // Complete at most one handshake at a time. Racing handshakes
                 // for the same device can preempt the route that already won.
                 let res = if recovering {
-                    match tokio::time::timeout(Duration::from_millis(850), local_attempt).await {
+                    match tokio::time::timeout(Duration::from_millis(350), local_attempt).await {
                         Ok(result) => result,
                         Err(error) => Err(error.into()),
                     }
@@ -1290,7 +1401,17 @@ async fn establish_session(
     }
 
     let secret = secret.ok_or_else(|| anyhow!("请先加入设备空间，或使用远程协助/局域网直连"))?;
-    connect_mode_group_wan(opts, group_ctx, &secret, &local_id, &identity, profile, sink).await
+    connect_mode_group_wan(
+        opts,
+        group_ctx,
+        &secret,
+        &local_id,
+        &identity,
+        profile,
+        sink,
+        recovering,
+    )
+    .await
 }
 
 async fn connect_mode_assist(
@@ -1518,7 +1639,8 @@ async fn connect_offline_candidates(
     Err(last_err)
 }
 
-async fn connect_mode_group_wan(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn connect_mode_group_wan(
     opts: &ConnectOptions,
     group_ctx: &GroupContextSnapshot,
     secret: &GroupSecret,
@@ -1526,6 +1648,7 @@ async fn connect_mode_group_wan(
     identity: &HostIdentity,
     profile: &StreamProfile,
     sink: &CallbackSink,
+    recovering: bool,
 ) -> Result<EstablishedSession> {
     let peer_id = opts.peer_id.trim().to_string();
     if peer_id.is_empty() {
@@ -1601,7 +1724,8 @@ async fn connect_mode_group_wan(
         }
     }
 
-    let can_reuse_hub = group_ctx.hub_cmd_tx.is_some()
+    let can_reuse_hub = !recovering
+        && group_ctx.hub_cmd_tx.is_some()
         && group_ctx.hub_signal_tx.is_some()
         && secret.code().as_str() == group_ctx.group_code.trim()
         && local_id == group_ctx.local_device_id.trim()
@@ -1716,7 +1840,7 @@ async fn connect_mode_group_wan(
     let path = if !opts.prefer_relay && !has_turn {
         let d = tokio::time::timeout(
             Duration::from_secs(8),
-            coordinator.run(&answer.candidates),
+            coordinator.run_with_window(&answer.candidates, LONG_PUNCH_WINDOW),
         )
         .await
         .context("P2P 打洞超时")?

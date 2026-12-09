@@ -6,7 +6,7 @@ use strata_core::v5::{
         AssistSignalEnvelope, AssistSignaling,
     },
     diag::{diagnose_network, V5DiagReport},
-    nat::{probe_default_nat, PunchCoordinator},
+    nat::{probe_default_nat, PunchCoordinator, StunSample, LONG_PUNCH_WINDOW},
     relay::{ConnectionPath, HotUpgradeController, MigratingRoute, TurnNode, TurnTransportRace},
     session::{Role as SessionRole, Route, Session},
     signal::{
@@ -324,6 +324,42 @@ async fn serve_wan_offer(
     }
 }
 
+fn cached_nat_from_topology(topology: &Mutex<Option<Value>>) -> Option<NatProfile> {
+    topology
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|report| report.get("nat"))
+        .and_then(|nat| serde_json::from_value::<NatProfile>(nat.clone()).ok())
+}
+
+fn resolve_local_nat(measured: Option<NatProfile>, cached: Option<NatProfile>) -> NatProfile {
+    measured.or(cached).unwrap_or(NatProfile {
+        mapping: Mapping::Symmetric,
+        port_stride: None,
+    })
+}
+
+fn record_nat_probe_in_topology(
+    topology: &Mutex<Option<Value>>,
+    profile: Option<NatProfile>,
+    samples: &[StunSample],
+) {
+    let mut latest = topology.lock().unwrap();
+    let report = latest.get_or_insert_with(|| json!({}));
+    if let Some(profile) = profile {
+        report["nat"] = json!(profile);
+    }
+    report["stun"] = json!(samples
+        .iter()
+        .map(|sample| json!({
+            "server": sample.server,
+            "mapped": sample.mapped,
+            "rtt_ms": sample.rtt.as_secs_f64() * 1000.0,
+        }))
+        .collect::<Vec<_>>());
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn serve_wan_offer_inner(
     server: Arc<HostServer>,
@@ -395,19 +431,12 @@ async fn serve_wan_offer_inner(
     if let Some(ref lease) = lease {
         candidates.upnp_v4.push(lease.endpoint);
     }
-    let local_nat = measurement.profile.unwrap_or(NatProfile {
-        mapping: Mapping::Symmetric,
-        port_stride: None,
-    });
+    let cached_nat = (!skip_stun)
+        .then(|| cached_nat_from_topology(&topology))
+        .flatten();
+    let local_nat = resolve_local_nat(measurement.profile, cached_nat);
     let mut samples = measurement.samples;
-    {
-        let mut latest = topology.lock().unwrap();
-        let report = latest.get_or_insert_with(|| json!({}));
-        report["nat"] = json!(measurement.profile);
-        report["stun"] = json!(samples.iter().map(|sample| json!({
-            "server":sample.server,"mapped":sample.mapped,"rtt_ms":sample.rtt.as_secs_f64()*1000.0,
-        })).collect::<Vec<_>>());
-    }
+    record_nat_probe_in_topology(&topology, measurement.profile, &samples);
     samples.sort_unstable_by_key(|sample| sample.rtt);
     for sample in samples {
         if let SocketAddr::V4(endpoint) = sample.mapped {
@@ -457,7 +486,7 @@ async fn serve_wan_offer_inner(
     } else {
         let direct = tokio::time::timeout(
             Duration::from_secs(8),
-            coordinator.run(&offer.candidates),
+            coordinator.run_with_window(&offer.candidates, LONG_PUNCH_WINDOW),
         )
         .await
         .map_err(|_| anyhow!("直连穿透超时（8s）且未配置 TURN 中继"))?
@@ -1867,6 +1896,31 @@ mod tests {
         host_task.abort();
         signal_task.abort();
         Ok(())
+    }
+
+    #[test]
+    fn cached_nat_profile_fallback_prevents_symmetric_misclassification() {
+        let topology = Mutex::new(None);
+        // 1) Completely no history -> falls back to Symmetric.
+        assert_eq!(
+            resolve_local_nat(None, cached_nat_from_topology(&topology)).mapping,
+            Mapping::Symmetric
+        );
+        // 2) Valid Cone probe caches into topology["nat"].
+        let cone = NatProfile {
+            mapping: Mapping::Cone,
+            port_stride: None,
+        };
+        let one_sample = vec![StunSample {
+            server: "198.51.100.1:3478".parse().unwrap(),
+            mapped: "203.0.113.5:50000".parse().unwrap(),
+            rtt: Duration::from_millis(18),
+        }];
+        record_nat_probe_in_topology(&topology, Some(cone), &one_sample);
+        // 3) Subsequent transient STUN loss (profile = None, 1 srflx sample) keeps Cone.
+        record_nat_probe_in_topology(&topology, None, &one_sample);
+        let fallback = resolve_local_nat(None, cached_nat_from_topology(&topology));
+        assert_eq!(fallback, cone);
     }
 }
 

@@ -29,7 +29,7 @@ use tokio_tungstenite::{
 use zeroize::Zeroizing;
 
 use super::{
-    nat::{probe_default_nat, probe_nat, DirectPath, PunchCoordinator},
+    nat::{probe_default_nat, probe_nat, DirectPath, PunchCoordinator, LONG_PUNCH_WINDOW},
     relay::{ConnectionPath, HotUpgradeController, MigratingRoute, TurnNode, TurnTransportRace},
     session::{Role as SessionRole, Route, Session},
     signal::{
@@ -695,7 +695,7 @@ pub async fn connect_assist(config: AssistConnectConfig) -> Result<AssistConnect
     } else {
         let direct = tokio::time::timeout(
             Duration::from_secs(8),
-            coordinator.run(&peer_candidates),
+            coordinator.run_with_window(&peer_candidates, LONG_PUNCH_WINDOW),
         )
         .await
         .map_err(|_| anyhow!("直连穿透超时（8s）且未配置 TURN 中继"))?

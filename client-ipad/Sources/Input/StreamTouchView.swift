@@ -497,6 +497,10 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
 
         var releases: [InputEvent] = indirectButtons.map { .mouseButton(button: $0, down: false) }
         indirectButtons.removeAll()
+        if usingIndirectPointer {
+            usingIndirectPointer = false
+            updateRemoteCursorVisibility()
+        }
         if leftButtonHeldByTouch {
             leftButtonHeldByTouch = false
             releases.append(.mouseButton(button: 1, down: false))
@@ -523,14 +527,9 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
         fingerTouches.removeAll()
         fingerStartPoints.removeAll()
         fingerLastPoints.removeAll()
-        singlePhase = .none
-        twoFingerArbiter = nil
-        twoFingerIntent = .undecided
-        pinchAnchor = nil
-        threeFingerStartY = nil
-        threeFingerTriggered = false
-        pointerAccel.reset()
-        scrollAccum.reset()
+        lastTrackpadTapUpTime = 0
+        lastTrackpadTapUpPoint = .zero
+        resetTransientGestureState()
     }
 
     // MARK: - Unified 120Hz Touch & Apple Pencil Pipeline
@@ -1087,8 +1086,14 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
         twoFingerArbiter = nil
         twoFingerIntent = .undecided
         pinchAnchor = nil
+        twoFingerInitialDistance = 1
+        twoFingerLastCentroid = .zero
+        twoFingerStartTime = 0
+        twoFingerMovedExceedTap = false
         threeFingerStartY = nil
         threeFingerTriggered = false
+        fingerStartTime = 0
+        lastMoveTime = 0
         pointerAccel.reset()
         scrollAccum.reset()
     }
