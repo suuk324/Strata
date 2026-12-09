@@ -1036,7 +1036,7 @@ struct StreamView: View {
                 HStack(spacing: 8) {
                     ProgressView().tint(.white).scaleEffect(0.8)
                     Text(msg).font(.caption.bold()).foregroundStyle(.white)
-                    Button("退出", action: disconnectAndExit)
+                    Button("退出") { disconnectAndExit() }
                         .font(.caption.bold())
                         .foregroundStyle(.white)
                         .padding(.leading, 6)
