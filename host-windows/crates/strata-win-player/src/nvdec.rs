@@ -742,7 +742,7 @@ impl NvdecDecoder {
             DXGI_FORMAT_R8G8_UNORM
         };
         self.ensure_registered_plane(0, coded_w, coded_h, y_fmt)?;
-        self.ensure_registered_plane(1, coded_w / 2, coded_h / 2, uv_fmt)?;
+        self.ensure_registered_plane(1, coded_w.div_ceil(2), coded_h.div_ceil(2), uv_fmt)?;
         copy_cuda_plane_to_d3d11(
             &self.api,
             self.planes[0].as_ref().unwrap().cu_res,
@@ -757,8 +757,8 @@ impl NvdecDecoder {
             self.planes[1].as_ref().unwrap().cu_res,
             uv_src,
             pitch as usize,
-            ((coded_w / 2) as usize) * elem_bytes * 2,
-            (coded_h / 2) as usize,
+            ((coded_w.div_ceil(2)) as usize) * elem_bytes * 2,
+            (coded_h.div_ceil(2)) as usize,
         )?;
 
         // Reuse Yuv444Planes? Wait: for 4:2:0, let's pack UV or return Yuv444Planes only for 444;
@@ -1007,6 +1007,7 @@ unsafe extern "system" fn nvdec_sequence_cb(
     let target_w = if disp_w > 0 { disp_w } else { fmt.coded_width };
     let target_h = if disp_h > 0 { disp_h } else { fmt.coded_height };
 
+    state.ready_frames.clear();
     if !state.decoder.is_null() {
         let _ = (api.cuvid_destroy_decoder)(state.decoder);
         state.decoder = ptr::null_mut();

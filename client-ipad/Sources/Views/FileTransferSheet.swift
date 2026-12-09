@@ -106,7 +106,7 @@ struct FileTransferSheet: View {
                                 showChevron: true
                             )
                         }
-                        .disabled(session.canPauseFileTransfer)
+                        .disabled(session.canCancelFileTransfer || pendingPhoto != nil)
 
                         Button {
                             StrataHaptics.light()
@@ -122,7 +122,7 @@ struct FileTransferSheet: View {
                             )
                         }
                         .buttonStyle(.plain)
-                        .disabled(pendingPhoto != nil)
+                        .disabled(session.canCancelFileTransfer || pendingPhoto != nil)
                     }
 
                     // Transfer History & Queue
@@ -348,6 +348,7 @@ private struct RemoteFilePickerView: View {
                             .font(.caption.bold())
                             .foregroundStyle(LumaTheme.brandBlue)
                     }
+                    .disabled(session.canCancelFileTransfer || session.isLoadingFileList || session.fileListError != nil)
                 }
             }
             .padding(.horizontal, 14)
@@ -370,13 +371,16 @@ private struct RemoteFilePickerView: View {
             }
 
             List {
-                if session.isLoadingFileList && session.remoteFileEntries.isEmpty {
+                if let error = session.fileListError {
+                    Label(error, systemImage: "exclamationmark.circle")
+                        .foregroundStyle(.orange)
+                } else if session.isLoadingFileList && session.remoteFileEntries.isEmpty {
                     HStack(spacing: 10) {
                         ProgressView()
                         Text("正在读取电脑端目录...").font(.subheadline).foregroundStyle(.secondary)
                     }
                 } else if session.remoteFileEntries.isEmpty {
-                    Text("此目录为空或无访问权限")
+                    Text("此目录为空")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 } else {

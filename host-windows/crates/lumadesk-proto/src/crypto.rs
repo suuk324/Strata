@@ -308,16 +308,17 @@ impl ReplayWindow {
             return true;
         }
         if seq > self.max_seq {
-            let shift = (seq - self.max_seq) as usize;
+            let shift = (seq - self.max_seq).min(256) as usize;
             self.shift_left(shift);
             self.bitmap[0] |= 1;
             self.max_seq = seq;
             return true;
         }
-        let diff = (self.max_seq - seq) as usize;
+        let diff = self.max_seq - seq;
         if diff >= 256 {
             return false;
         }
+        let diff = diff as usize;
         let word = diff / 64;
         let bit = diff % 64;
         let mask = 1u64 << bit;

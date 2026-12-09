@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <d3d11.h>
 #include "nvEncodeAPI.h"
 
 typedef NVENCSTATUS (NVENCAPI* PFN_NvEncodeAPICreateInstance)(NV_ENCODE_API_FUNCTION_LIST*);
@@ -211,7 +212,7 @@ NvencShimHandle* nvenc_shim_create(
     h->enc_config.rcParams.averageBitRate = bps;
     h->enc_config.rcParams.maxBitRate = bps;
     /* Tight 1.5-frame VBV buffer for ultra-low latency without keyframe spikes */
-    h->enc_config.rcParams.vbvBufferSize = (bps / fps) * 2u;
+    h->enc_config.rcParams.vbvBufferSize = (bps / fps) * 3u / 2u;
     h->enc_config.rcParams.vbvInitialDelay = h->enc_config.rcParams.vbvBufferSize;
     h->enc_config.rcParams.zeroReorderDelay = 1;
     h->enc_config.rcParams.lowDelayKeyFrameScale = 2;
@@ -339,7 +340,13 @@ static NV_ENC_REGISTERED_PTR get_or_register_d3d11_tex(
 
     /* Evict oldest entry if ring cache is full */
     if (h->reg_count >= MAX_REG_CACHE) {
-        h->api.nvEncUnregisterResource(h->encoder, h->reg_cache[0].reg_ptr);
+        NVENCSTATUS status = h->api.nvEncUnregisterResource(h->encoder, h->reg_cache[0].reg_ptr);
+        if (status != NV_ENC_SUCCESS) {
+            *out_st = status;
+            return NULL;
+        }
+        ID3D11Texture2D* texture = h->reg_cache[0].d3d11_tex;
+        texture->lpVtbl->Release(texture);
         memmove(&h->reg_cache[0], &h->reg_cache[1], sizeof(RegEntry) * (MAX_REG_CACHE - 1));
         h->reg_count = MAX_REG_CACHE - 1;
     }
@@ -362,6 +369,8 @@ static NV_ENC_REGISTERED_PTR get_or_register_d3d11_tex(
         return NULL;
     }
 
+    ID3D11Texture2D* texture = d3d11_tex;
+    texture->lpVtbl->AddRef(texture);
     h->reg_cache[h->reg_count].d3d11_tex = d3d11_tex;
     h->reg_cache[h->reg_count].reg_ptr = rr.registeredResource;
     h->reg_count++;
@@ -462,7 +471,7 @@ int nvenc_shim_reconfigure_bitrate(NvencShimHandle* h, uint32_t bitrate_kbps, ui
     h->fps = f;
     h->enc_config.rcParams.averageBitRate = bps;
     h->enc_config.rcParams.maxBitRate = bps;
-    h->enc_config.rcParams.vbvBufferSize = (bps / f) * 2u;
+    h->enc_config.rcParams.vbvBufferSize = (bps / f) * 3u / 2u;
     h->enc_config.rcParams.vbvInitialDelay = h->enc_config.rcParams.vbvBufferSize;
     h->init_params.frameRateNum = f;
     h->init_params.encodeConfig = &h->enc_config;
@@ -491,6 +500,10 @@ void nvenc_shim_destroy(NvencShimHandle* h) {
             h->api.nvEncDestroyBitstreamBuffer(h->encoder, h->bitstream_buf);
         }
         h->api.nvEncDestroyEncoder(h->encoder);
+    }
+    for (int i = 0; i < h->reg_count; ++i) {
+        ID3D11Texture2D* texture = h->reg_cache[i].d3d11_tex;
+        texture->lpVtbl->Release(texture);
     }
     if (h->dll) {
         FreeLibrary(h->dll);

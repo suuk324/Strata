@@ -725,9 +725,17 @@ impl HostServer {
         *self.v5_lan_peer.lock().unwrap() = address;
     }
 
+    pub fn v5_lan_peer(&self) -> Option<SocketAddr> {
+        *self.v5_lan_peer.lock().unwrap()
+    }
+
     fn offer_v5_lan_datagram(&self, peer: SocketAddr, data: &[u8]) -> bool {
-        let reserved = *self.v5_lan_peer.lock().unwrap() == Some(peer);
-        if data.len() > 1360 || (!reserved && data.starts_with(&lumadesk_proto::UDP_MAGIC)) {
+        let active_peer = self.v5_lan_peer();
+        let reserved = active_peer == Some(peer);
+        let roam = active_peer.is_some()
+            && UdpEnvelopeHeader::from_bytes(data)
+                .is_ok_and(|header| header.channel == UdpChannel::UdpPing);
+        if data.len() > 1360 || (!reserved && !roam && data.starts_with(&lumadesk_proto::UDP_MAGIC)) {
             return false;
         }
         if let Some(tx) = &*self.v5_lan_packets.lock().unwrap() {
@@ -2414,8 +2422,12 @@ impl HostServer {
                     if let Ok(ic) = serde_json::from_slice::<ImageClipboardSync>(mbody) {
                         if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&ic.png_b64) {
                             if raw.len() <= MAX_CLIPBOARD_IMAGE_BYTES {
-                                *sess.last_remote_img_hash.lock().unwrap() = sha256_bytes(&raw);
-                                let _ = set_clipboard_image_png(&raw);
+                                let mut remote_hash = sess.last_remote_img_hash.lock().unwrap();
+                                if set_clipboard_image_png(&raw).is_ok() {
+                                    *remote_hash = get_clipboard_image_png(MAX_CLIPBOARD_IMAGE_BYTES)
+                                        .map(|png| sha256_bytes(&png))
+                                        .unwrap_or_default();
+                                }
                             }
                         }
                     }
@@ -3647,7 +3659,7 @@ fn start_stream_pipeline(
 #[allow(clippy::too_many_arguments)]
 fn run_video_pipeline<F1, F2>(
     display_index: u32,
-    capture_hwnd: Option<u64>,
+    mut capture_hwnd: Option<u64>,
     requested_codec: VideoCodecId,
     req_w: u32,
     req_h: u32,
@@ -3677,7 +3689,7 @@ where
     let init_fps = target_fps.load(Ordering::Relaxed);
     let init_br = effective_bitrate.load(Ordering::Relaxed);
 
-    let build_path = |try_hdr, br, fps| -> Result<_> {
+    let build_path = |capture_hwnd, try_hdr, br, fps| -> Result<_> {
         let mut cap = if let Some(hwnd) = capture_hwnd {
             ScreenCapturer::new_for_window(display_index, hwnd)?
         } else {
@@ -3734,7 +3746,7 @@ where
         Ok((cap, encoder, codec, w, h))
     };
 
-    let (mut capturer, mut encoder, mut codec_id, mut out_w, mut out_h) = match build_path(hdr10, init_br, init_fps) {
+    let (mut capturer, mut encoder, mut codec_id, mut out_w, mut out_h) = match build_path(capture_hwnd, hdr10, init_br, init_fps) {
         Ok(path) => path,
         Err(e) => {
             if let Some(tx) = init_tx {
@@ -3875,11 +3887,20 @@ where
                 drop(encoder);
                 drop(capturer);
                 std::thread::sleep(Duration::from_millis(250));
-                match build_path(hdr10, last_applied_br, cur_fps)
+                let rebuilt = build_path(capture_hwnd, hdr10, last_applied_br, cur_fps)
                     .or_else(|_| {
                         std::thread::sleep(Duration::from_millis(250));
-                        build_path(false, last_applied_br, cur_fps)
-                    }) {
+                        build_path(capture_hwnd, false, last_applied_br, cur_fps)
+                    })
+                    .or_else(|error| {
+                        if capture_hwnd.take().is_some() {
+                            queue_window_notice(&sess, "所选窗口已不可用，已恢复整个桌面的采集");
+                            build_path(None, false, last_applied_br, cur_fps)
+                        } else {
+                            Err(error)
+                        }
+                    });
+                match rebuilt {
                     Ok((new_cap, new_enc, new_codec, next_w, next_h)) => {
                         out_w = next_w;
                         out_h = next_h;
@@ -3926,10 +3947,6 @@ where
                         if let Ok(p) = encode_control_payload(ControlMsgType::StreamStarted, &refreshed) {
                             sess.arq_control.lock().unwrap().queue_message(&p);
                         }
-                    }
-                    Err(e) if capture_hwnd.is_some() => {
-                        queue_window_notice(&sess, "所选窗口已不可用，请选择其他窗口或恢复整个桌面");
-                        return Err(e.context("window capture rebuild failed"));
                     }
                     Err(e) => return Err(e.context("video pipeline rebuild failed")),
                 }

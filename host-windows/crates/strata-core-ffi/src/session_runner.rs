@@ -645,6 +645,7 @@ pub fn telemetry_json(
 
 struct EstablishedSession {
     session: Session,
+    peer_addresses: Vec<SocketAddr>,
     transport: ActiveTransport,
     session_id: [u8; 16],
     upgrade_rx: Option<watch::Receiver<Option<DirectPath>>>,
@@ -765,7 +766,7 @@ async fn run_v5_session_inner(
     sink: &CallbackSink,
 ) -> Result<String> {
     let profile = build_stream_profile(opts);
-    let mut est = establish_session(opts, group_ctx, &profile, sink).await?;
+    let mut est = establish_session(opts, group_ctx, &profile, sink, false).await?;
     let mut last_codec_flags = 0u32;
     let mut upgrade_gate: PendingUpgradeGate<DirectPath> = PendingUpgradeGate::default();
     let mut last_peer_rx = std::time::Instant::now();
@@ -861,7 +862,35 @@ async fn run_v5_session_inner(
                         est.session.queue_reliable(stream, &bytes);
                     }
                     SessionCommand::NetworkChanged => {
-                        handle_network_changed(&mut est, sink).await;
+                        emit_state(&est.transport, "reconnecting", Some("网络变更，正在校验通道"), sink);
+                        if !try_network_roam(&mut est, opts, group_ctx).await.unwrap_or(false) {
+                            let mut recovery_opts = opts.clone();
+                            if matches!(opts.mode.trim().to_ascii_lowercase().as_str(), "lan" | "usb")
+                                && !non_empty(&opts.group_code, &group_ctx.group_code).is_empty()
+                            {
+                                if recovery_opts.peer_id.is_empty() {
+                                    if let Some(peer) = build_offline_endpoints(opts, group_ctx) {
+                                        recovery_opts.peer_id = peer.device_id;
+                                    }
+                                }
+                                if !recovery_opts.peer_id.is_empty() {
+                                    recovery_opts.mode = "auto".into();
+                                }
+                            }
+                            est = match establish_session(&recovery_opts, group_ctx, &profile, sink, true).await {
+                                Ok(replacement) => replacement,
+                                Err(first_error) => {
+                                    eprintln!("v5 network recovery attempt failed: {first_error:#}");
+                                    establish_session(&recovery_opts, group_ctx, &profile, sink, true).await?
+                                }
+                            };
+                            last_codec_flags = 0;
+                            est.session.queue_reliable(ReliableStream::Control, br#"{"type":"sources"}"#);
+                        }
+                        upgrade_gate = PendingUpgradeGate::default();
+                        last_peer_rx = std::time::Instant::now();
+                        est.session.queue_reliable(ReliableStream::Control, br#"{"type":"keyframe"}"#);
+                        emit_state(&est.transport, est.transport.state_name(), None, sink);
                     }
                 }
             }
@@ -1024,15 +1053,87 @@ fn switch_to_direct(
     emit_state(&est.transport, est.transport.state_name(), None, sink);
 }
 
-async fn handle_network_changed(
+fn direct_peer_addresses(candidates: &Candidates) -> Vec<SocketAddr> {
+    candidates.lan_v4.iter().chain(&candidates.usb_v4)
+        .chain(&candidates.upnp_v4).chain(&candidates.srflx_v4)
+        .copied().map(SocketAddr::V4)
+        .chain(candidates.global_v6.iter().copied().map(SocketAddr::V6))
+        .chain(candidates.mesh_ips.iter().copied())
+        .take(24)
+        .collect()
+}
+
+async fn try_network_roam(
     est: &mut EstablishedSession,
-    sink: &CallbackSink,
-) {
-    emit_state(&est.transport, "reconnecting", Some("网络变更，正在校验通道"), sink);
-    if let Ok(Some(ping)) = est.session.poll_heartbeat(std::time::Instant::now()) {
-        let _ = est.transport.send(ping).await;
+    opts: &ConnectOptions,
+    group_ctx: &GroupContextSnapshot,
+) -> Result<bool> {
+    let mut peers = est.peer_addresses.clone();
+    match &est.transport {
+        ActiveTransport::Offline { remote, .. } => peers.push(*remote),
+        ActiveTransport::Migrating { route, .. } => {
+            if let Some(path) = route.direct_path() {
+                peers.push(path.remote_addr);
+            }
+        }
     }
-    emit_state(&est.transport, est.transport.state_name(), None, sink);
+    if let Some(offline) = build_offline_endpoints(opts, group_ctx) {
+        peers.extend(offline.addrs);
+    }
+    peers.sort_unstable();
+    peers.dedup();
+    if peers.is_empty() {
+        return Ok(false);
+    }
+
+    let udp = Arc::new(DualUdp::bind(0)?);
+    let challenge = lumadesk_proto::crypto::random_bytes::<16>();
+    let ping = est.session.send_realtime(UdpChannel::UdpPing, &challenge)?;
+    let sent_at = std::time::Instant::now();
+    let result = tokio::time::timeout(Duration::from_millis(750), async {
+        let mut probes = tokio::task::JoinSet::new();
+        for &peer in &peers {
+            let udp = udp.clone();
+            let ping = ping.clone();
+            probes.spawn(async move {
+                let _ = udp.send_to(&ping, peer).await;
+            });
+        }
+        let mut buf = [0; 1500];
+        loop {
+            let (count, peer) = udp.recv_from(&mut buf).await?;
+            if peers.contains(&peer)
+                && lumadesk_proto::media::UdpEnvelopeHeader::from_bytes(&buf[..count])
+                    .is_ok_and(|header| header.channel == UdpChannel::UdpPong)
+                && matches!(
+                est.session.receive(&buf[..count]),
+                Ok(Received::Realtime(UdpChannel::UdpPong, echo)) if echo == challenge
+            ) {
+                return Ok::<_, std::io::Error>(peer);
+            }
+        }
+    }).await;
+    let Ok(result) = result else {
+        return Ok(false);
+    };
+    let peer = result?;
+    let kind = if is_lan_socket_addr(peer) {
+        DirectKind::Lan
+    } else if peer.is_ipv6() {
+        DirectKind::Ipv6
+    } else {
+        DirectKind::Reflexive
+    };
+    let route = MigratingRoute::direct(DirectPath::rebound(udp, peer, kind));
+    est.session.set_route(route.current_route());
+    est.session.record_rtt(sent_at.elapsed());
+    est.transport = ActiveTransport::Migrating {
+        route,
+        route_detail: classify_direct_path_kind(kind, peer),
+    };
+    est.upgrade_rx = None;
+    est._upgrade_job = None;
+    Ok(true)
 }
 
 async fn send_disconnect_ctrl(est: &mut EstablishedSession) {
@@ -1062,6 +1163,7 @@ async fn establish_session(
     group_ctx: &GroupContextSnapshot,
     profile: &StreamProfile,
     sink: &CallbackSink,
+    recovering: bool,
 ) -> Result<EstablishedSession> {
     let identity = if !opts.ed25519_seed_b64.trim().is_empty() {
         decode_identity_from_b64(&opts.ed25519_seed_b64)
@@ -1151,7 +1253,7 @@ async fn establish_session(
                     device_code: &ep.device_code,
                     is_usb: ep.is_usb,
                 };
-                let res = connect_offline_candidates(
+                let local_attempt = connect_offline_candidates(
                     &ep.addrs,
                     &local_id,
                     &ep.device_id,
@@ -1161,8 +1263,17 @@ async fn establish_session(
                     auth_cfg,
                     sink,
                     None,
-                )
-                .await;
+                );
+                // Complete at most one handshake at a time. Racing handshakes
+                // for the same device can preempt the route that already won.
+                let res = if recovering {
+                    match tokio::time::timeout(Duration::from_millis(850), local_attempt).await {
+                        Ok(result) => result,
+                        Err(error) => Err(error.into()),
+                    }
+                } else {
+                    local_attempt.await
+                };
                 match res {
                     Ok(est) => return Ok(est),
                     Err(e) if mode == "lan" || mode == "usb" || secret.is_none() => {
@@ -1225,6 +1336,7 @@ async fn connect_mode_assist(
 
     Ok(EstablishedSession {
         session: conn.session,
+        peer_addresses: direct_peer_addresses(&conn.peer_candidates),
         transport: ActiveTransport::Migrating {
             route_detail: conn
                 .route
@@ -1334,7 +1446,6 @@ async fn connect_offline_candidates(
     for remote in ordered.into_iter().take(6) {
         let udp = DualUdp::bind(0)?;
         let sock = udp.socket(remote.is_ipv6());
-        let local_port = sock.local_addr()?.port();
         let pending = PendingOffer::new(
             identity,
             local_id.to_string(),
@@ -1342,7 +1453,7 @@ async fn connect_offline_candidates(
                 mapping: Mapping::Cone,
                 port_stride: None,
             },
-            udp.inventory().candidates(local_port),
+            Candidates::default(),
             profile.clone(),
         )?;
         let sid = pending.offer().session_id;
@@ -1382,6 +1493,7 @@ async fn connect_offline_candidates(
                 let remote_usb = is_usb || is_usb_socket_addr(est.remote_addr);
                 return Ok(EstablishedSession {
                     session: est.session,
+                    peer_addresses: addrs.to_vec(),
                     transport: ActiveTransport::Offline {
                         udp: sock,
                         remote: est.remote_addr,
@@ -1469,6 +1581,26 @@ async fn connect_mode_group_wan(
         Owned(mpsc::Receiver<HubEvent>),
     }
 
+    impl SignalSource {
+        async fn recv_until(&mut self, deadline: tokio::time::Instant) -> Result<Option<HubEvent>> {
+            loop {
+                match self {
+                    Self::Shared(rx) => match tokio::time::timeout_at(deadline, rx.recv()).await {
+                        Ok(Ok(event)) => return Ok(Some(event)),
+                        Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                        Ok(Err(broadcast::error::RecvError::Closed)) => anyhow::bail!("设备空间信令连接已断开"),
+                        Err(_) => return Ok(None),
+                    },
+                    Self::Owned(rx) => match tokio::time::timeout_at(deadline, rx.recv()).await {
+                        Ok(Some(event)) => return Ok(Some(event)),
+                        Ok(None) => anyhow::bail!("设备空间信令连接已断开"),
+                        Err(_) => return Ok(None),
+                    },
+                }
+            }
+        }
+    }
+
     let can_reuse_hub = group_ctx.hub_cmd_tx.is_some()
         && group_ctx.hub_signal_tx.is_some()
         && secret.code().as_str() == group_ctx.group_code.trim()
@@ -1507,21 +1639,7 @@ async fn connect_mode_group_wan(
         } else {
             deadline
         };
-        let ev_opt = match &mut signal_source {
-            SignalSource::Shared(rx) => match tokio::time::timeout_at(step_deadline, rx.recv()).await {
-                Ok(Ok(ev)) => Some(ev),
-                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
-                Ok(Err(broadcast::error::RecvError::Closed)) => {
-                    anyhow::bail!("设备空间信令连接已断开");
-                }
-                Err(_) => None,
-            },
-            SignalSource::Owned(rx) => match tokio::time::timeout_at(step_deadline, rx.recv()).await {
-                Ok(Some(ev)) => Some(ev),
-                Ok(None) => anyhow::bail!("设备空间信令连接已断开"),
-                Err(_) => None,
-            },
-        };
+        let ev_opt = signal_source.recv_until(step_deadline).await?;
         let Some(ev) = ev_opt else {
             if next_resend < resend_at.len() && tokio::time::Instant::now() < deadline {
                 next_resend += 1;
@@ -1649,12 +1767,30 @@ async fn connect_mode_group_wan(
                 }),
             )
             .await;
-            let peer_relay = answer
-                .candidates
-                .relay_v4
-                .first()
-                .copied()
-                .ok_or_else(|| anyhow!("对端未返回 TURN 中继候选"))?;
+            let peer_relay = if let Some(relay) = answer.candidates.relay_v4.first() {
+                *relay
+            } else {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                loop {
+                    let event = signal_source.recv_until(deadline).await?
+                        .context("等待对端 TURN 中继候选超时")?;
+                    let HubEvent::RtcSignal { device_id, session_id, ciphertext, .. } = event else {
+                        continue;
+                    };
+                    if device_id != peer_id || session_id != s_label {
+                        continue;
+                    }
+                    match open_group_signal(secret, &peer_id, local_id, &s_label, &ciphertext) {
+                        Ok(V5Signal::PunchUpdate(update)) if update.session_id == sid => {
+                            if let Some(relay) = update.candidates.relay_v4.first() {
+                                break *relay;
+                            }
+                        }
+                        Ok(V5Signal::SessionClose(close)) => anyhow::bail!(close.reason),
+                        _ => {}
+                    }
+                }
+            };
             let route = MigratingRoute::new(alloc.attach(peer_relay.into()).await?);
             session.set_route(Route::Relay);
             let (utx, urx) = watch::channel(None);
@@ -1678,6 +1814,7 @@ async fn connect_mode_group_wan(
 
     Ok(EstablishedSession {
         session,
+        peer_addresses: direct_peer_addresses(&answer.candidates),
         transport,
         session_id: sid,
         upgrade_rx,

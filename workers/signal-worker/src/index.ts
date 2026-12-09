@@ -68,7 +68,12 @@ export class SignalRoom {
     }
 
     for (const peer of this.state.getWebSockets(host ? "client" : "host")) {
-      if (peer.readyState === WebSocket.OPEN) peer.send(message);
+      if (peer.readyState !== WebSocket.OPEN) continue;
+      try {
+        peer.send(message);
+      } catch {
+        // Continue broadcasting to the other connected peers.
+      }
     }
   }
 
@@ -84,6 +89,9 @@ export class SignalRoom {
 
 const identifier = /^[A-Za-z0-9_-]{1,128}$/;
 const maxCiphertextLength = 64 * 1024;
+const cardTtlMs = 7 * 24 * 60 * 60 * 1000;
+const cardSweepMs = 60 * 60 * 1000;
+const maxCards = 256;
 
 function isIdentifier(value: unknown): value is string {
   return typeof value === "string" && identifier.test(value);
@@ -101,7 +109,7 @@ export class GroupHub {
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }
 
-  fetch(request: Request): Response {
+  async fetch(request: Request): Promise<Response> {
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
       return new Response("Expected WebSocket", { status: 426 });
     }
@@ -114,19 +122,32 @@ export class GroupHub {
 
     const wasOnline = this.online(deviceId);
     const [client, server] = Object.values(new WebSocketPair());
-    this.ctx.acceptWebSocket(server, [deviceId]);
+    this.ctx.acceptWebSocket(server, [deviceId, `role:${role}`]);
+    await this.scheduleCardSweep();
+    const online = new Set(
+      this.ctx.getWebSockets()
+        .filter((socket) => socket.readyState === WebSocket.OPEN)
+        .map((socket) => this.ctx.getTags(socket)[0]),
+    );
     const cards = this.ctx.storage.sql
       .exec<{ device_id: string; ciphertext: string; updated_at: number }>(
-        "SELECT device_id, ciphertext, updated_at FROM cards ORDER BY device_id",
+        "SELECT device_id, ciphertext, updated_at FROM cards ORDER BY updated_at DESC LIMIT ?",
+        maxCards,
       )
       .toArray()
-      .map((card) => ({ ...card, online: this.online(card.device_id) }));
-    server.send(JSON.stringify({ type: "cards", cards }));
-    if (!wasOnline) this.presence(deviceId, true, server);
+      .map((card) => ({ ...card, online: online.has(card.device_id) }));
+    const snapshot = JSON.stringify({ type: "cards", cards });
+    if (new TextEncoder().encode(snapshot).byteLength <= 512 * 1024) {
+      this.sendPayload([server], snapshot);
+    } else {
+      this.send([server], { type: "cards", cards: [] });
+      for (const card of cards) this.send([server], { type: "card_updated", ...card });
+    }
+    if (!wasOnline && server.readyState === WebSocket.OPEN) this.presence(deviceId, true, server);
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): void {
+  async webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
     if (typeof message !== "string" || message.length > maxCiphertextLength + 1024) return;
     let parsed: unknown;
     try {
@@ -137,6 +158,7 @@ export class GroupHub {
     if (typeof parsed !== "object" || parsed === null) return;
     const envelope = parsed as Record<string, unknown>;
     const [deviceId] = this.ctx.getTags(socket);
+    if (!isIdentifier(deviceId)) return;
     switch (envelope.type) {
       case "upsert_card": {
         if (!isCiphertext(envelope.ciphertext)) return;
@@ -145,6 +167,11 @@ export class GroupHub {
           "INSERT INTO cards VALUES (?, ?, ?) ON CONFLICT(device_id) DO UPDATE SET ciphertext = excluded.ciphertext, updated_at = excluded.updated_at",
           deviceId, envelope.ciphertext, updatedAt,
         );
+        await this.scheduleCardSweep();
+        const overflow = this.ctx.storage.sql.exec<{ device_id: string }>(
+          "SELECT device_id FROM cards ORDER BY updated_at DESC, device_id LIMIT -1 OFFSET ?", maxCards,
+        ).toArray();
+        for (const card of overflow) this.removeCard(card.device_id);
         this.send(this.ctx.getWebSockets(), {
           type: "card_updated",
           device_id: deviceId,
@@ -158,9 +185,8 @@ export class GroupHub {
         // The secret-derived room URL is the existing group capability.
         // A missing target preserves the legacy self-removal command.
         const target = envelope.device_id === undefined ? deviceId : envelope.device_id;
-        if (!isIdentifier(deviceId) || !isIdentifier(target)) return;
-        this.ctx.storage.sql.exec("DELETE FROM cards WHERE device_id = ?", target);
-        this.send(this.ctx.getWebSockets(), { type: "card_removed", device_id: target });
+        if (!isIdentifier(target) || (target !== deviceId && this.online(target))) return;
+        this.removeCard(target);
         break;
       }
       case "rtc_signal":
@@ -178,13 +204,46 @@ export class GroupHub {
   }
 
   webSocketClose(socket: WebSocket, code: number): void {
-    if (code !== 1006) socket.close();
-    this.disconnected(socket);
+    try {
+      if (code !== 1006 && socket.readyState === WebSocket.OPEN) socket.close();
+    } catch {
+      // The peer may close between the readyState check and close.
+    } finally {
+      this.disconnected(socket);
+    }
   }
 
   webSocketError(socket: WebSocket): void {
-    socket.close(1011, "WebSocket error");
-    this.disconnected(socket);
+    try {
+      if (socket.readyState === WebSocket.OPEN) socket.close(1011, "WebSocket error");
+    } catch {
+      // Preserve the presence update if the socket was already closed.
+    } finally {
+      this.disconnected(socket);
+    }
+  }
+
+  async alarm(): Promise<void> {
+    const expired = this.ctx.storage.sql.exec<{ device_id: string }>(
+      "SELECT device_id FROM cards WHERE updated_at <= ?", Date.now() - cardTtlMs,
+    ).toArray();
+    for (const card of expired) {
+      if (!this.online(card.device_id)) this.removeCard(card.device_id);
+    }
+    if (this.ctx.storage.sql.exec("SELECT 1 FROM cards LIMIT 1").toArray().length > 0) {
+      await this.ctx.storage.setAlarm(Date.now() + cardSweepMs);
+    }
+  }
+
+  private async scheduleCardSweep(): Promise<void> {
+    if (await this.ctx.storage.getAlarm() === null) {
+      await this.ctx.storage.setAlarm(Date.now() + cardSweepMs);
+    }
+  }
+
+  private removeCard(deviceId: string): void {
+    this.ctx.storage.sql.exec("DELETE FROM cards WHERE device_id = ?", deviceId);
+    this.send(this.ctx.getWebSockets(), { type: "card_removed", device_id: deviceId });
   }
 
   private disconnected(socket: WebSocket): void {
@@ -202,9 +261,17 @@ export class GroupHub {
   }
 
   private send(sockets: WebSocket[], event: object, except?: WebSocket): void {
-    const payload = JSON.stringify(event);
+    this.sendPayload(sockets, JSON.stringify(event), except);
+  }
+
+  private sendPayload(sockets: WebSocket[], payload: string, except?: WebSocket): void {
     for (const socket of sockets) {
-      if (socket !== except && socket.readyState === WebSocket.OPEN) socket.send(payload);
+      if (socket === except || socket.readyState !== WebSocket.OPEN) continue;
+      try {
+        socket.send(payload);
+      } catch {
+        // A failed recipient must not interrupt the other deliveries.
+      }
     }
   }
 }

@@ -16,10 +16,7 @@ use anyhow::{anyhow, Context, Result};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use lumadesk_proto::crypto::HostIdentity;
-use lumadesk_proto::media::{
-    CursorPosPacket, InputEvent, VIDEO_FLAG_FULL_RANGE, VIDEO_FLAG_HDR10, VIDEO_FLAG_KEYFRAME,
-    VIDEO_FLAG_YUV444,
-};
+use lumadesk_proto::media::{CursorPosPacket, InputEvent};
 use lumadesk_proto::signaling::{sanitize_worker_url, DEFAULT_EMQX_WSS_URL};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -33,7 +30,9 @@ use strata_core::v5::relay::{
     classify_direct_path_kind, is_usb_socket_addr, ConnectionPath, HotUpgradeController,
     MigratingRoute, TransportEvent, TurnNode, TurnTransportRace,
 };
+use strata_core::v5::pacer::MAX_BURST_BYTES;
 use strata_core::v5::session::{
+    FULL_RANGE, HDR10, KEYFRAME, YUV444,
     CursorShape, Received, ReliableStream, Role as SessionRole, Route, Session, VideoFrame,
 };
 use strata_core::v5::signal::{
@@ -241,6 +240,7 @@ enum TransportCommand {
     SendInput(Vec<InputEvent>),
     SendMic(Vec<u8>),
     SendControl(Value),
+    UploadFinished(String),
     SetHostClipboardText(String),
     SendClipboardImage(Vec<u8>),
     UploadFile { local_path: PathBuf, target_dir: Option<String> },
@@ -259,7 +259,8 @@ pub(crate) enum RenderCommand {
 }
 
 struct RenderQueue {
-    latest_video: Option<VideoFrame>,
+    video: VecDeque<VideoFrame>,
+    waiting_for_keyframe: bool,
     cmds: VecDeque<RenderCommand>,
     shutdown: bool,
 }
@@ -304,7 +305,8 @@ impl PlayerSessionHandle {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let render_queue = Arc::new((
             Mutex::new(RenderQueue {
-                latest_video: None,
+                video: VecDeque::new(),
+                waiting_for_keyframe: false,
                 cmds: VecDeque::new(),
                 shutdown: false,
             }),
@@ -411,8 +413,20 @@ impl PlayerSessionHandle {
         let mut q = lock.lock().unwrap();
         match cmd {
             RenderCommand::Video(frame) => {
-                // Keep latest video frame to ensure zero frame queueing bloat.
-                q.latest_video = Some(frame);
+                let keyframe = frame.metadata.flags & KEYFRAME != 0;
+                if q.video.len() == 8 {
+                    q.video.clear();
+                    q.waiting_for_keyframe = true;
+                    if !keyframe {
+                        let _ = self.cmd_tx.send(TransportCommand::SendControl(json!({"type":"keyframe"})));
+                    }
+                }
+                if keyframe {
+                    q.waiting_for_keyframe = false;
+                }
+                if !q.waiting_for_keyframe {
+                    q.video.push_back(frame);
+                }
             }
             RenderCommand::CursorPos(pos) => {
                 // Coalesce pending cursor moves to keep 240Hz latency near 0ms.
@@ -682,14 +696,14 @@ fn run_render_loop(
         let (pending_video, cmds, shutdown) = {
             let (lock, cv) = &*handle.render_queue;
             let mut q = lock.lock().unwrap();
-            while q.latest_video.is_none() && q.cmds.is_empty() && !q.shutdown {
+            while q.video.is_empty() && q.cmds.is_empty() && !q.shutdown {
                 let (ng, _) = cv.wait_timeout(q, Duration::from_millis(250)).unwrap();
                 q = ng;
-                if q.latest_video.is_none() && q.cmds.is_empty() && !q.shutdown {
+                if q.video.is_empty() && q.cmds.is_empty() && !q.shutdown {
                     break;
                 }
             }
-            let v = q.latest_video.take();
+            let v = q.video.pop_front();
             let cmds: Vec<_> = q.cmds.drain(..).collect();
             (v, cmds, q.shutdown)
         };
@@ -738,12 +752,12 @@ fn run_render_loop(
                 codec: meta.codec,
                 width: u32::from(meta.width),
                 height: u32::from(meta.height),
-                hdr10: (meta.flags & VIDEO_FLAG_HDR10) != 0,
-                yuv444: (meta.flags & VIDEO_FLAG_YUV444) != 0,
-                full_range: (meta.flags & VIDEO_FLAG_FULL_RANGE) != 0,
+                hdr10: (meta.flags & HDR10) != 0,
+                yuv444: (meta.flags & YUV444) != 0,
+                full_range: (meta.flags & FULL_RANGE) != 0,
                 allow_nvdec: true,
             };
-            let is_kf = (meta.flags & VIDEO_FLAG_KEYFRAME) != 0;
+            let is_kf = (meta.flags & KEYFRAME) != 0;
             match decoder.decode_frame(cfg, &vf.bytes, is_kf, meta.pts_us) {
                 Ok(Some(decoded)) => {
                     let decode_ms = decoded.decode_us as f64 / 1000.0;
@@ -838,7 +852,12 @@ async fn run_session_loop(
     // Ask host for initial sources list & request keyframe cleanly if video mode
     let send_ctrl_json = |session: &mut Session, val: &Value| {
         if let Ok(bytes) = serde_json::to_vec(val) {
-            let _ = session.queue_reliable(ReliableStream::Control, &bytes);
+            let stream = match val.get("type").and_then(Value::as_str).unwrap_or_default() {
+                "image_clipboard" | "thumbnail" | "thumbnail_req" | "thumbnail_resp" => ReliableStream::Bulk,
+                kind if kind.starts_with("file_") => ReliableStream::Bulk,
+                _ => ReliableStream::Control,
+            };
+            let _ = session.queue_reliable(stream, &bytes);
         }
     };
     send_ctrl_json(&mut established.session, &json!({"type": "sources"}));
@@ -847,6 +866,7 @@ async fn run_session_loop(
     }
 
     let mut incoming_images: HashMap<String, (usize, Vec<Option<Vec<u8>>>)> = HashMap::new();
+    let mut active_upload = None;
     let mut active_downloads: HashMap<String, DownloadWriter> = HashMap::new();
 
     let mut keepalive_tick = tokio::time::interval(Duration::from_millis(250));
@@ -911,7 +931,7 @@ async fn run_session_loop(
                     }
                     TransportCommand::SendClipboardImage(png) => {
                         let id = Uuid::new_v4().simple().to_string();
-                        let chunks: Vec<&[u8]> = png.chunks(16 * 1024).collect();
+                        let chunks: Vec<&[u8]> = png.chunks(96 * 1024).collect();
                         let total = chunks.len().max(1);
                         for (idx, chunk) in chunks.into_iter().enumerate() {
                             let msg = json!({
@@ -927,14 +947,38 @@ async fn run_session_loop(
                         }
                     }
                     TransportCommand::UploadFile { local_path, target_dir } => {
+                        if active_upload.is_some() {
+                            continue;
+                        }
+                        let transfer_id = Uuid::new_v4().simple().to_string();
+                        let (reply_tx, reply_rx) = std::sync::mpsc::channel::<Value>();
+                        active_upload = Some((transfer_id.clone(), reply_tx));
                         let tx = handle.cmd_tx.clone();
                         let st = handle.state.clone();
                         let on_n = on_notify.clone();
                         tokio::task::spawn_blocking(move || {
-                            if let Err(e) = stream_upload_file(&local_path, target_dir.as_deref(), &tx, &st, &on_n) {
-                                tracing::warn!("File upload failed: {e:#}");
+                            let outcome = stream_upload_file(
+                                &local_path, target_dir.as_deref(), &transfer_id, &tx, &reply_rx, &st,
+                            );
+                            if let Err(error) = outcome {
+                                let mut state = st.lock().unwrap();
+                                if let Some(progress) = state.transfers.iter_mut()
+                                    .find(|entry| entry.transfer_id == transfer_id)
+                                {
+                                    progress.completed = true;
+                                    progress.ok = false;
+                                    progress.error = Some(error.to_string());
+                                }
+                                tracing::warn!("File upload failed: {error:#}");
                             }
+                            let _ = tx.send(TransportCommand::UploadFinished(transfer_id));
+                            on_n(PlayerUiNotification::StateChanged);
                         });
+                    }
+                    TransportCommand::UploadFinished(id) => {
+                        if active_upload.as_ref().is_some_and(|(active, _)| *active == id) {
+                            active_upload = None;
+                        }
                     }
                     TransportCommand::DownloadFile { remote_path, save_path } => {
                         let transfer_id = Uuid::new_v4().simple().to_string();
@@ -942,12 +986,15 @@ async fn run_session_loop(
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_else(|| "download.bin".into());
-                        let tmp_path = save_path.with_extension("strata-part");
-                        if let Ok(file) = File::create(&tmp_path) {
+                        let mut temp_name = save_path.as_os_str().to_os_string();
+                        temp_name.push(format!(".strata-part.{transfer_id}"));
+                        let tmp_path = PathBuf::from(temp_name);
+                        if let Ok(file) = File::options().write(true).create_new(true).open(&tmp_path) {
                             active_downloads.insert(transfer_id.clone(), DownloadWriter {
                                 save_path,
                                 tmp_path,
-                                file,
+                                file: Some(file),
+                                error: None,
                                 hasher: Sha256::new(),
                                 received: 0,
                                 total: 0,
@@ -1003,6 +1050,14 @@ async fn run_session_loop(
                             if let Ok(msg) = serde_json::from_slice::<Value>(&raw) {
                                 if msg.get("type").and_then(|v| v.as_str()) == Some("route_drain") {
                                     route_drain_seen = true;
+                                }
+                                if let Some((id, reply)) = &active_upload {
+                                    if msg["transfer_id"] == id.as_str()
+                                        && matches!(msg["type"].as_str(), Some("file_chunk_ack" | "file_complete"))
+                                    {
+                                        let _ = reply.send(msg);
+                                        continue;
+                                    }
                                 }
                                 if let Some(reason) = handle_host_json_message(
                                     &msg,
@@ -1087,7 +1142,7 @@ async fn run_session_loop(
 
 async fn flush_session_outbound(est: &mut EstablishedController, handle: &Arc<PlayerSessionHandle>) {
     let now = Instant::now();
-    if let Ok(out) = est.session.poll_runtime(now, 8, 8) {
+    if let Ok(out) = est.session.poll_runtime(now, MAX_BURST_BYTES, MAX_BURST_BYTES) {
         if let Some(t) = out.telemetry {
             let mut st = handle.state.lock().unwrap();
             st.fec_recovered = t.fec_recovered;
@@ -1103,10 +1158,18 @@ async fn flush_session_outbound(est: &mut EstablishedController, handle: &Arc<Pl
 struct DownloadWriter {
     save_path: PathBuf,
     tmp_path: PathBuf,
-    file: File,
+    file: Option<File>,
+    error: Option<String>,
     hasher: Sha256,
     received: u64,
     total: u64,
+}
+
+impl Drop for DownloadWriter {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        let _ = std::fs::remove_file(&self.tmp_path);
+    }
 }
 
 fn handle_host_json_message(
@@ -1269,7 +1332,17 @@ fn handle_host_json_message(
             if let Some(dw) = active_downloads.get_mut(id) {
                 if let Some(b64) = msg.get("data_b64").and_then(|v| v.as_str()) {
                     if let Ok(bytes) = B64.decode(b64) {
-                        let _ = dw.file.write_all(&bytes);
+                        if dw.error.is_some() {
+                            return None;
+                        }
+                        if msg.get("offset").and_then(Value::as_u64) != Some(dw.received) {
+                            dw.error = Some("下载分块偏移不连续".into());
+                            return None;
+                        }
+                        if let Err(error) = dw.file.as_mut().unwrap().write_all(&bytes) {
+                            dw.error = Some(error.to_string());
+                            return None;
+                        }
                         dw.hasher.update(&bytes);
                         dw.received += bytes.len() as u64;
                         if let Some(tot) = msg.get("total_size").and_then(|v| v.as_u64()) {
@@ -1299,16 +1372,24 @@ fn handle_host_json_message(
         "file_complete" => {
             let id = msg.get("transfer_id").and_then(|v| v.as_str()).unwrap_or("");
             if let Some(mut dw) = active_downloads.remove(id) {
-                let _ = dw.file.flush();
-                let digest = hex::encode(dw.hasher.finalize());
-                let expected = msg.get("sha256_hex").and_then(|v| v.as_str()).unwrap_or("");
-                let remote_ok = msg.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-                let ok = remote_ok && (expected.is_empty() || expected.eq_ignore_ascii_case(&digest));
-                if ok {
-                    let _ = std::fs::rename(&dw.tmp_path, &dw.save_path);
-                } else {
-                    let _ = std::fs::remove_file(&dw.tmp_path);
-                }
+                let digest = hex::encode(dw.hasher.clone().finalize());
+                let expected = msg.get("sha256_hex").and_then(Value::as_str).unwrap_or("");
+                let remote_ok = msg.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                let error = dw.error.take().or_else(|| {
+                    let result = (|| -> Result<()> {
+                        anyhow::ensure!(remote_ok
+                            && msg.get("total_size").and_then(Value::as_u64) == Some(dw.received)
+                            && expected.eq_ignore_ascii_case(&digest),
+                            "文件校验失败或远端传输中止");
+                        let mut file = dw.file.take().unwrap();
+                        file.flush()?;
+                        drop(file);
+                        std::fs::rename(&dw.tmp_path, &dw.save_path)?;
+                        Ok(())
+                    })();
+                    result.err().map(|err| err.to_string())
+                });
+                let ok = error.is_none();
                 update_transfer(
                     &handle.state,
                     TransferProgress {
@@ -1323,7 +1404,7 @@ fn handle_host_json_message(
                         done_size: dw.received,
                         completed: true,
                         ok,
-                        error: (!ok).then(|| "文件校验失败或远端传输中止".into()),
+                        error,
                     },
                 );
                 on_notify(PlayerUiNotification::StateChanged);
@@ -1398,9 +1479,10 @@ fn update_transfer(state: &Arc<Mutex<PlayerLiveState>>, tp: TransferProgress) {
 fn stream_upload_file(
     local_path: &Path,
     target_dir: Option<&str>,
+    transfer_id: &str,
     cmd_tx: &mpsc::UnboundedSender<TransportCommand>,
+    replies: &std::sync::mpsc::Receiver<Value>,
     state: &Arc<Mutex<PlayerLiveState>>,
-    on_notify: &Arc<dyn Fn(PlayerUiNotification) + Send + Sync>,
 ) -> Result<()> {
     let mut file = File::open(local_path).context("Cannot open local file to upload")?;
     let total_size = file.metadata()?.len();
@@ -1408,7 +1490,27 @@ fn stream_upload_file(
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .ok_or_else(|| anyhow!("Invalid file name"))?;
-    let transfer_id = Uuid::new_v4().simple().to_string();
+    update_transfer(state, TransferProgress {
+        transfer_id: transfer_id.into(),
+        file_name: file_name.clone(),
+        direction: "upload".into(),
+        total_size,
+        done_size: 0,
+        completed: false,
+        ok: false,
+        error: None,
+    });
+    let wait = |expected_type: &str, offset: u64| -> Result<()> {
+        let reply = replies.recv_timeout(Duration::from_secs(12))
+            .context("上传等待远端确认超时或连接已断开")?;
+        if reply["type"] == "file_complete" && reply["ok"] != true {
+            anyhow::bail!("{}", reply["error"].as_str().unwrap_or("远端拒绝上传"));
+        }
+        anyhow::ensure!(reply["type"] == expected_type
+            && (expected_type == "file_complete" || reply["offset"].as_u64() == Some(offset)),
+            "上传确认与请求不匹配");
+        Ok(())
+    };
 
     let init = json!({
         "type": "file_upload_init",
@@ -1419,6 +1521,7 @@ fn stream_upload_file(
         "offset": 0,
     });
     cmd_tx.send(TransportCommand::SendControl(init))?;
+    wait("file_chunk_ack", 0)?;
 
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; CHUNK_RAW_BYTES];
@@ -1436,11 +1539,12 @@ fn stream_upload_file(
             "data_b64": B64.encode(&buf[..n]),
         });
         cmd_tx.send(TransportCommand::SendControl(chunk))?;
+        wait("file_chunk_ack", offset)?;
         offset += n as u64;
         update_transfer(
             state,
             TransferProgress {
-                transfer_id: transfer_id.clone(),
+                transfer_id: transfer_id.into(),
                 file_name: file_name.clone(),
                 direction: "upload".into(),
                 total_size,
@@ -1450,7 +1554,6 @@ fn stream_upload_file(
                 error: None,
             },
         );
-        std::thread::sleep(Duration::from_millis(2));
     }
 
     let sha256_hex = hex::encode(hasher.finalize());
@@ -1461,10 +1564,11 @@ fn stream_upload_file(
         "sha256_hex": sha256_hex,
         "ok": true,
     })))?;
+    wait("file_complete", offset)?;
     update_transfer(
         state,
         TransferProgress {
-            transfer_id,
+            transfer_id: transfer_id.into(),
             file_name,
             direction: "upload".into(),
             total_size,
@@ -1474,7 +1578,6 @@ fn stream_upload_file(
             error: None,
         },
     );
-    on_notify(PlayerUiNotification::StateChanged);
     Ok(())
 }
 
@@ -1549,7 +1652,9 @@ impl ActiveRoute {
                     if src != *remote {
                         continue;
                     }
-                    let ev = session.ingest(&buf[..n], Instant::now())?;
+                    let Ok(ev) = session.ingest(&buf[..n], Instant::now()) else {
+                        continue;
+                    };
                     return Ok(TransportEvent::Session(ev));
                 }
             }
@@ -1660,7 +1765,8 @@ async fn establish_v5_session(target: &ConnectTarget) -> Result<EstablishedContr
             if *headless {
                 p.mode = StreamMode::Headless;
             }
-            let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
+            let bind_addr = if remote.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+            let socket = tokio::net::UdpSocket::bind(bind_addr).await?;
             let pending = PendingOffer::new(
                 identity,
                 local_device_id.clone(),
@@ -1735,7 +1841,8 @@ async fn establish_v5_session(target: &ConnectTarget) -> Result<EstablishedContr
 
             // Mode 1/2 fast path: try direct offline LAN socket first when mDNS saw the peer locally
             if let Some(remote) = *lan_addr {
-                if let Ok(socket) = tokio::net::UdpSocket::bind("0.0.0.0:0").await {
+                let bind_addr = if remote.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+                if let Ok(socket) = tokio::net::UdpSocket::bind(bind_addr).await {
                     if let Ok(pending) = PendingOffer::new(
                         identity,
                         local_device_id.clone(),
@@ -1939,12 +2046,35 @@ async fn establish_v5_session(target: &ConnectTarget) -> Result<EstablishedContr
                             },
                         }))
                         .await;
-                    let peer_relay = answer
-                        .candidates
-                        .relay_v4
-                        .first()
-                        .copied()
-                        .ok_or_else(|| anyhow!("对端未返回 TURN 中继候选"))?;
+                    let peer_relay = if let Some(relay) = answer.candidates.relay_v4.first() {
+                        *relay
+                    } else {
+                        tokio::time::timeout(Duration::from_secs(5), async {
+                            while let Some(event) = ev_rx.recv().await {
+                                let HubEvent::RtcSignal { device_id, session_id, ciphertext, .. } = event else {
+                                    continue;
+                                };
+                                if device_id != *peer_device_id || session_id != s_label {
+                                    continue;
+                                }
+                                let ctx = EnvelopeContext::Signal {
+                                    sender: peer_device_id,
+                                    recipient: local_device_id,
+                                    session: &s_label,
+                                };
+                                match secret.open::<V5Signal>(&ctx, &ciphertext) {
+                                    Ok(V5Signal::PunchUpdate(update)) if update.session_id == sid => {
+                                        if let Some(relay) = update.candidates.relay_v4.first() {
+                                            return Ok(*relay);
+                                        }
+                                    }
+                                    Ok(V5Signal::SessionClose(close)) => anyhow::bail!(close.reason),
+                                    _ => {}
+                                }
+                            }
+                            anyhow::bail!("设备空间信令连接已断开")
+                        }).await.context("等待对端 TURN 中继候选超时")??
+                    };
                     let route = MigratingRoute::new(allocation.attach(peer_relay.into()).await?);
                     session.set_route(Route::Relay);
                     let (utx, urx) = watch::channel(None);

@@ -286,9 +286,22 @@ impl HostSession {
                         return Ok(());
                     }
                 }
-                received = route.recv() => {
-                    let bytes = received?;
+                received = route.recv_for_roaming() => {
+                    let (bytes, roaming_peer) = received?;
+                    if roaming_peer.is_some() && !is_roaming_ping(&bytes) {
+                        continue;
+                    }
                     if let Ok(message) = self.wire.ingest(&bytes, Instant::now()) {
+                        if let Some(peer) = roaming_peer {
+                            route.adopt_authenticated_peer(peer);
+                            self.current_route = route.current_route();
+                            self.wire.set_route(self.current_route);
+                            self.update_bitrate();
+                            let mtu = self.current_route.mtu();
+                            control_waiting.retain(|packet: &PacedPacket| packet.bytes.len() <= mtu);
+                            bulk_waiting.retain(|packet: &PacedPacket| packet.bytes.len() <= mtu);
+                            self.capture_command(CaptureCommand::Keyframe);
+                        }
                         last_received = Instant::now();
                         self.receive(message, &server)?;
                         if draining && self.route_drained {
@@ -450,7 +463,24 @@ pub enum HostRoute {
     },
 }
 
+fn is_roaming_ping(bytes: &[u8]) -> bool {
+    lumadesk_proto::media::UdpEnvelopeHeader::from_bytes(bytes)
+        .is_ok_and(|header| header.channel == UdpChannel::UdpPing)
+}
+
 impl HostRoute {
+    fn adopt_authenticated_peer(&mut self, source: std::net::SocketAddr) {
+        match self {
+            Self::Network(route) => route.adopt_authenticated_peer(source),
+            Self::SharedLan { server, peer, .. } => {
+                *peer = source;
+                server.set_v5_lan_peer(Some(source));
+            }
+            #[cfg(test)]
+            Self::TestSocket(_, peer) => *peer = source,
+        }
+    }
+
     fn current_route(&self) -> Route {
         match self {
             Self::Network(route) => route.current_route(),
@@ -493,22 +523,22 @@ impl HostRoute {
         }
     }
 
-    async fn recv(&mut self) -> Result<Vec<u8>> {
+    async fn recv_for_roaming(&mut self) -> Result<(Vec<u8>, Option<std::net::SocketAddr>)> {
         match self {
-            Self::Network(route) => route.recv().await,
+            Self::Network(route) => route.recv_for_roaming().await,
             #[cfg(test)]
             Self::TestSocket(socket, remote) => loop {
                 let mut bytes = vec![0; 1500];
                 let (count, peer) = socket.recv_from(&mut bytes).await?;
-                if peer == *remote {
-                    bytes.truncate(count);
-                    return Ok(bytes);
+                bytes.truncate(count);
+                if peer == *remote || is_roaming_ping(&bytes) {
+                    return Ok((bytes, (peer != *remote).then_some(peer)));
                 }
             },
             Self::SharedLan { peer, packets, .. } => loop {
                 let (source, data) = packets.recv().await.context("LAN UDP receiver closed")?;
-                if source == *peer {
-                    return Ok(data);
+                if source == *peer || is_roaming_ping(&data) {
+                    return Ok((data, (source != *peer).then_some(source)));
                 }
             },
         }
@@ -695,6 +725,29 @@ mod tests {
         let (_upgrade, upgrade) = watch::channel(None);
         let route = HostRoute::TestSocket(socket, local.remote_addr);
         let mut task = tokio::spawn(host.run(route, status, upgrade));
+        let rebound = UdpSocket::bind("127.0.0.1:0").await?;
+        let challenge = [11; 16];
+        let probe = wire.send_realtime(UdpChannel::UdpPing, &challenge)?;
+        let mut bad_probe = probe.clone();
+        *bad_probe.last_mut().unwrap() ^= 1;
+        rebound.send_to(&bad_probe, remote).await?;
+        let mut buffer = [0; 1500];
+        assert!(tokio::time::timeout(Duration::from_millis(60), rebound.recv(&mut buffer))
+            .await.is_err());
+        rebound.send_to(&probe, remote).await?;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let n = rebound.recv(&mut buffer).await?;
+                if lumadesk_proto::media::UdpEnvelopeHeader::from_bytes(&buffer[..n])
+                    .is_ok_and(|header| header.channel == UdpChannel::UdpPong)
+                    && matches!(wire.receive(&buffer[..n]),
+                        Ok(Received::Realtime(UdpChannel::UdpPong, echo)) if echo == challenge)
+                {
+                    break Ok::<_, anyhow::Error>(());
+                }
+            }
+        }).await??;
+        let client = rebound;
         let stock = b"v5 offline headless file";
         let hash: String = sha256_bytes(stock)
             .iter()
@@ -712,7 +765,7 @@ mod tests {
         ] {
             wire.queue_reliable(ReliableStream::Bulk, &command(value));
         }
-        let result = tokio::time::timeout(Duration::from_secs(8), async {
+        let result = tokio::time::timeout(Duration::from_secs(12), async {
             let mut pulse = tokio::time::interval(Duration::from_millis(5));
             let mut bytes = [0; 1500];
             let mut ready = false;

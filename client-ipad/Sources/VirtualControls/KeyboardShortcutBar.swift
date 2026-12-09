@@ -111,7 +111,7 @@ struct KeyboardShortcutBarView: View {
         PCKeySpec("End", sc: 0x4F, ext: true, showPopup: false),
         PCKeySpec("PgDn", sc: 0x51, ext: true, showPopup: false),
         PCKeySpec("PrtSc", sc: 0x37, ext: true, showPopup: false),
-        PCKeySpec("Pause", sc: 0x45, showPopup: false)
+        PCKeySpec("Pause", sc: 0, showPopup: false)
     ]
 
     var body: some View {
@@ -325,7 +325,7 @@ struct KeyboardShortcutBarView: View {
             HStack(spacing: spacing) {
                 ForEach(keys) { spec in
                     HoldRepeatKeyCap(spec: spec, height: height) { down, isRepeat in
-                        handleRegularKeyEdge(scancode: spec.scancode, extended: spec.extended, down: down, isAutoRepeat: isRepeat)
+                        handleRegularKeyEdge(vk: spec.label == "Pause" ? 0x13 : 0, scancode: spec.scancode, extended: spec.extended, down: down, isAutoRepeat: isRepeat)
                     }
                     .frame(width: usableW * (spec.weight / max(totalWeight, 0.01)))
                 }
@@ -334,8 +334,8 @@ struct KeyboardShortcutBarView: View {
         .frame(height: height)
     }
 
-    private func handleRegularKeyEdge(scancode: UInt16, extended: Bool, down: Bool, isAutoRepeat: Bool) {
-        sendInput([.keyEvent(vk: 0, scancode: scancode, down: down, extended: extended)])
+    private func handleRegularKeyEdge(vk: UInt16 = 0, scancode: UInt16, extended: Bool, down: Bool, isAutoRepeat: Bool) {
+        sendInput([.keyEvent(vk: vk, scancode: scancode, down: down, extended: extended)])
         // Preserve sticky modifiers (e.g. Shift+Arrow / Ctrl+Backspace) throughout hold-repeat until finger lifts!
         if !down && !isAutoRepeat {
             releaseAllStickyModifiers()

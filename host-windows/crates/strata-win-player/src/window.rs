@@ -469,7 +469,7 @@ unsafe extern "system" fn player_wnd_proc(
             // Send abs position first when not relative so clicks land precisely
             send_abs_pos_from_lparam(state, lparam);
             state.callbacks.on_input(vec![InputEvent::MouseButton {
-                button: 0,
+                button: 1,
                 down: true,
             }]);
             LRESULT(0)
@@ -477,7 +477,7 @@ unsafe extern "system" fn player_wnd_proc(
         WM_LBUTTONUP => {
             send_abs_pos_from_lparam(state, lparam);
             state.callbacks.on_input(vec![InputEvent::MouseButton {
-                button: 0,
+                button: 1,
                 down: false,
             }]);
             LRESULT(0)
@@ -486,7 +486,7 @@ unsafe extern "system" fn player_wnd_proc(
             let _ = SetFocus(hwnd);
             send_abs_pos_from_lparam(state, lparam);
             state.callbacks.on_input(vec![InputEvent::MouseButton {
-                button: 1,
+                button: 2,
                 down: true,
             }]);
             LRESULT(0)
@@ -494,7 +494,7 @@ unsafe extern "system" fn player_wnd_proc(
         WM_RBUTTONUP => {
             send_abs_pos_from_lparam(state, lparam);
             state.callbacks.on_input(vec![InputEvent::MouseButton {
-                button: 1,
+                button: 2,
                 down: false,
             }]);
             LRESULT(0)
@@ -503,7 +503,7 @@ unsafe extern "system" fn player_wnd_proc(
             let _ = SetFocus(hwnd);
             send_abs_pos_from_lparam(state, lparam);
             state.callbacks.on_input(vec![InputEvent::MouseButton {
-                button: 2,
+                button: 3,
                 down: true,
             }]);
             LRESULT(0)
@@ -511,14 +511,14 @@ unsafe extern "system" fn player_wnd_proc(
         WM_MBUTTONUP => {
             send_abs_pos_from_lparam(state, lparam);
             state.callbacks.on_input(vec![InputEvent::MouseButton {
-                button: 2,
+                button: 3,
                 down: false,
             }]);
             LRESULT(0)
         }
         WM_XBUTTONDOWN => {
             let xb = ((wparam.0 >> 16) & 0xFFFF) as u16;
-            let button = if xb == 2 { 4 } else { 3 };
+            let button = if xb == 2 { 5 } else { 4 };
             state
                 .callbacks
                 .on_input(vec![InputEvent::MouseButton { button, down: true }]);
@@ -526,7 +526,7 @@ unsafe extern "system" fn player_wnd_proc(
         }
         WM_XBUTTONUP => {
             let xb = ((wparam.0 >> 16) & 0xFFFF) as u16;
-            let button = if xb == 2 { 4 } else { 3 };
+            let button = if xb == 2 { 5 } else { 4 };
             state
                 .callbacks
                 .on_input(vec![InputEvent::MouseButton { button, down: false }]);

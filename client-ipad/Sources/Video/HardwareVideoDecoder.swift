@@ -32,6 +32,7 @@ final class HardwareVideoDecoder {
     private var backgroundObserver: NSObjectProtocol?
     private var inlineDecodingSuspended = false
     private var needsKeyframe = true
+    private var consecutiveDecodeErrors = 0
     private var decoderGeneration: UInt64 = 0
 
     init() {
@@ -55,6 +56,7 @@ final class HardwareVideoDecoder {
 
     private func resetInlineDecoder() {
         decoderGeneration &+= 1
+        consecutiveDecodeErrors = 0
         if let decoder = session { VTDecompressionSessionInvalidate(decoder) }
         session = nil
         needsKeyframe = true
@@ -72,6 +74,21 @@ final class HardwareVideoDecoder {
     private func recoverInlineDecoder(generation: UInt64) {
         guard decoderGeneration == generation, !inlineDecodingSuspended else { return }
         resetInlineDecoder()
+        onDecodeError?()
+    }
+
+    func resetInlineForRecovery(completion: @escaping () -> Void) {
+        decodeQueue.async { [weak self] in
+            guard let self else { return }
+            self.resetInlineDecoder()
+            completion()
+        }
+    }
+
+    private func handleDecodeFailure() {
+        needsKeyframe = true
+        consecutiveDecodeErrors += 1
+        if consecutiveDecodeErrors >= 2 { resetInlineDecoder() }
         onDecodeError?()
     }
 
@@ -276,10 +293,10 @@ final class HardwareVideoDecoder {
                         self.needsKeyframe = true
                         DispatchQueue.main.async { self.onYuv444Fallback?() }
                     } else {
-                        self.needsKeyframe = true
-                        self.onDecodeError?()
+                        self.handleDecodeFailure()
                     }
                 } else if let pb = imageBuffer {
+                    self.consecutiveDecodeErrors = 0
                     let ms = (CACurrentMediaTime() - t0) * 1000.0
                     self.onDecodedFrame?(pb, ms, fullRangeCopy, hdr10Copy, connectionGeneration)
                 }
@@ -288,8 +305,7 @@ final class HardwareVideoDecoder {
         if decodeStatus == kVTInvalidSessionErr {
             recoverInlineDecoder(generation: generation)
         } else if decodeStatus != noErr {
-            needsKeyframe = true
-            onDecodeError?()
+            handleDecodeFailure()
         }
     }
 

@@ -31,7 +31,13 @@ pub struct LanPeerCard {
 
 pub struct LanDiscoveryWatcher {
     peers: Arc<Mutex<HashMap<String, LanPeerCard>>>,
-    _stop: tokio::sync::watch::Sender<bool>,
+    stop: tokio::sync::watch::Sender<bool>,
+}
+
+impl Drop for LanDiscoveryWatcher {
+    fn drop(&mut self) {
+        let _ = self.stop.send(true);
+    }
 }
 
 impl LanDiscoveryWatcher {
@@ -83,7 +89,7 @@ impl LanDiscoveryWatcher {
                         guard.retain(|_, p| p.seen_at.elapsed() < Duration::from_secs(45));
                     }
 
-                    if stop_rx.has_changed().unwrap_or(false) && *stop_rx.borrow_and_update() {
+                    if stop_rx.has_changed().unwrap_or(true) && *stop_rx.borrow_and_update() {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(250));
@@ -95,7 +101,7 @@ impl LanDiscoveryWatcher {
 
         Self {
             peers,
-            _stop: stop_tx,
+            stop: stop_tx,
         }
     }
 

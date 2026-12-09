@@ -668,16 +668,15 @@ impl D3D11Renderer {
     /// Re-presents the cached last video frame plus updated 240Hz cursor / HUD overlay.
     pub fn present_cached(&mut self) -> Result<()> {
         let start = Instant::now();
+        let Some(rtv) = self.rtv.as_ref() else {
+            return Ok(());
+        };
 
         if !self.waitable_object.is_invalid() {
             unsafe {
                 let _ = WaitForSingleObjectEx(self.waitable_object, 16, false);
             }
         }
-
-        let Some(rtv) = self.rtv.as_ref() else {
-            return Ok(());
-        };
 
         let clear = [0.03f32, 0.04, 0.06, 1.0];
         let vp = D3D11_VIEWPORT {
@@ -1048,9 +1047,12 @@ impl D3D11Renderer {
             flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32;
         }
         unsafe {
-            self.swap_chain
+            if let Err(error) = self.swap_chain
                 .ResizeBuffers(2, width, height, target_fmt, DXGI_SWAP_CHAIN_FLAG(flags as i32))
-                .context("SwapChain::ResizeBuffers failed")?;
+            {
+                let _ = self.recreate_rtv();
+                return Err(error).context("SwapChain::ResizeBuffers failed");
+            }
             let cs = if hdr10 {
                 DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
             } else {
@@ -1114,7 +1116,13 @@ impl D3D11Renderer {
                 ..Default::default()
             };
             let mut bits: *mut c_void = ptr::null_mut();
-            let dib = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
+            let dib = match CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(dib) => dib,
+                Err(error) => {
+                    let _ = DeleteDC(dc);
+                    return Err(error.into());
+                }
+            };
             let old_bmp = SelectObject(dc, dib);
 
             let bg_brush = CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x001E1712));

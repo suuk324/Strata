@@ -19,10 +19,10 @@ use windows::Win32::Media::Audio::{
     eCapture, eCommunications, eConsole, eRender, IAudioCaptureClient, IAudioClient,
     IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT,
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX,
+    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
 
 const SAMPLE_RATE: u32 = 48_000;
@@ -56,9 +56,18 @@ impl AudioPlayback {
         let thread = thread::Builder::new()
             .name("strata-wasapi-render".into())
             .spawn(move || {
-                if let Err(err) = run_wasapi_render(ring_t, muted_t, stop_t) {
-                    tracing::warn!("WASAPI audio render stopped: {err:#}");
+                if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
+                    return;
                 }
+                while !stop_t.load(Ordering::Acquire) {
+                    if let Err(err) = run_wasapi_render(ring_t.clone(), muted_t.clone(), stop_t.clone()) {
+                        tracing::warn!("WASAPI render restarting: {err:#}");
+                    }
+                    if !stop_t.load(Ordering::Acquire) {
+                        thread::sleep(Duration::from_millis(250));
+                    }
+                }
+                unsafe { CoUninitialize() };
             })
             .context("Failed to spawn WASAPI render thread")?;
 
@@ -81,13 +90,17 @@ impl AudioPlayback {
     }
 
     pub fn push_opus_frame(&mut self, frame: &OpusFrame) {
-        if frame.opus.is_empty() || self.muted.load(Ordering::Acquire) {
+        if frame.opus.is_empty() {
             return;
         }
+        let muted = self.muted.load(Ordering::Acquire);
         // Gap concealment for missing sequence packets when RED couldn't recover one
         if let Some(prev) = self.last_seq {
             let gap = frame.sequence.wrapping_sub(prev);
-            if gap > 1 && gap <= 4 {
+            if gap == 0 || gap >= (1 << 31) {
+                return;
+            }
+            if !muted && gap > 1 && gap <= 4 {
                 for _ in 0..(gap - 1) {
                     self.push_silence_or_fade();
                 }
@@ -100,6 +113,9 @@ impl AudioPlayback {
             MAX_PACKET_SAMPLES,
             &mut self.decode_scratch,
         ) {
+            if muted {
+                return;
+            }
             let count = samples * CHANNELS;
             let mut guard = self.ring.lock().unwrap();
             let cur_len = guard.len();
@@ -148,9 +164,18 @@ impl MicCapture {
         let thread = thread::Builder::new()
             .name("strata-wasapi-mic".into())
             .spawn(move || {
-                if let Err(err) = run_wasapi_mic(en_t, stop_t, on_opus_packet) {
-                    tracing::warn!("WASAPI mic capture stopped: {err:#}");
+                if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
+                    return;
                 }
+                while !stop_t.load(Ordering::Acquire) {
+                    if let Err(err) = run_wasapi_mic(en_t.clone(), stop_t.clone(), on_opus_packet.clone()) {
+                        tracing::warn!("WASAPI mic capture restarting: {err:#}");
+                    }
+                    if !stop_t.load(Ordering::Acquire) {
+                        thread::sleep(Duration::from_millis(250));
+                    }
+                }
+                unsafe { CoUninitialize() };
             })
             .context("Failed to spawn WASAPI mic thread")?;
 
@@ -193,7 +218,6 @@ fn run_wasapi_render(
     stop: Arc<AtomicBool>,
 ) -> Result<()> {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
@@ -211,6 +235,7 @@ fn run_wasapi_render(
         let render: IAudioRenderClient = client.GetService()?;
         client.Start()?;
 
+        let mut primed = false;
         while !stop.load(Ordering::Acquire) {
             let padding = client.GetCurrentPadding()?;
             let avail = buffer_frames.saturating_sub(padding);
@@ -220,10 +245,13 @@ fn run_wasapi_render(
                     std::slice::from_raw_parts_mut(ptr as *mut f32, (avail as usize) * CHANNELS);
                 let is_muted = muted.load(Ordering::Acquire);
                 if is_muted {
+                    primed = false;
                     out_slice.fill(0.0);
                 } else {
                     let mut guard = ring.lock().unwrap();
-                    let take = guard.len().min(out_slice.len());
+                    primed |= guard.len() >= OPUS_FRAME_SAMPLES * CHANNELS;
+                    let take = if primed { guard.len().min(out_slice.len()) } else { 0 };
+                    primed &= take == out_slice.len();
                     for sample in out_slice[..take].iter_mut() {
                         *sample = guard.pop_front().unwrap_or(0.0);
                     }
@@ -250,7 +278,6 @@ fn run_wasapi_mic(
     on_opus_packet: Arc<dyn Fn(&[u8]) + Send + Sync>,
 ) -> Result<()> {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let device = enumerator.GetDefaultAudioEndpoint(eCapture, eCommunications)?;
@@ -265,15 +292,21 @@ fn run_wasapi_mic(
             &fmt,
             None,
         );
-        let (capture_rate, capture_channels, is_float) = if init_res.is_ok() {
-            (SAMPLE_RATE, CHANNELS as u16, true)
+        let (capture_rate, capture_channels, sample_bytes, is_float) = if init_res.is_ok() {
+            (SAMPLE_RATE, CHANNELS as u16, 4, true)
         } else {
             let mix_ptr = client.GetMixFormat()?;
             let mix = ptr::read_unaligned(mix_ptr);
-            client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 300_000, 0, mix_ptr, None)?;
+            let is_float = mix.wFormatTag == WAVE_FORMAT_IEEE_FLOAT
+                || (mix.wFormatTag == 0xfffe && mix.cbSize >= 22 && {
+                    let ext = ptr::read_unaligned(mix_ptr.cast::<WAVEFORMATEXTENSIBLE>());
+                    let format = ext.SubFormat;
+                    format == windows::core::GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71)
+                });
+            let initialized = client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 300_000, 0, mix_ptr, None);
             CoTaskMemFree(Some(mix_ptr.cast()));
-            let f = mix.wFormatTag == WAVE_FORMAT_IEEE_FLOAT || mix.wBitsPerSample == 32;
-            (mix.nSamplesPerSec, mix.nChannels, f)
+            initialized?;
+            (mix.nSamplesPerSec, mix.nChannels, usize::from(mix.wBitsPerSample / 8), is_float)
         };
 
         let capture: IAudioCaptureClient = client.GetService()?;
@@ -309,19 +342,14 @@ fn run_wasapi_mic(
                 continue;
             }
 
-            while let Ok(next_frames) = capture.GetNextPacketSize() {
-                if next_frames == 0 {
+            loop {
+                if capture.GetNextPacketSize()? == 0 {
                     break;
                 }
                 let mut pdata = ptr::null_mut();
                 let mut num_frames = 0u32;
                 let mut flags = 0u32;
-                if capture
-                    .GetBuffer(&mut pdata, &mut num_frames, &mut flags, None, None)
-                    .is_err()
-                {
-                    break;
-                }
+                capture.GetBuffer(&mut pdata, &mut num_frames, &mut flags, None, None)?;
                 if (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || pdata.is_null() {
                     let count = ((num_frames as u64 * SAMPLE_RATE as u64) / capture_rate.max(1) as u64)
                         as usize
@@ -333,6 +361,7 @@ fn run_wasapi_mic(
                         num_frames as usize,
                         capture_rate,
                         capture_channels as usize,
+                        sample_bytes,
                         is_float,
                         &mut pcm_accum,
                     );
@@ -360,19 +389,17 @@ unsafe fn append_converted_mic_samples(
     frames: usize,
     src_rate: u32,
     src_channels: usize,
+    sample_bytes: usize,
     is_float: bool,
     out: &mut Vec<f32>,
 ) {
     if frames == 0 || src_channels == 0 {
         return;
     }
-    let read_sample = |f_idx: usize, ch: usize| -> f32 {
-        let idx = f_idx * src_channels + ch;
-        if is_float {
-            *(pdata as *const f32).add(idx)
-        } else {
-            f32::from(*(pdata as *const i16).add(idx)) / 32768.0
-        }
+    let pcm = std::slice::from_raw_parts(pdata, frames * src_channels * sample_bytes);
+    let read_sample = |frame: usize, channel: usize| -> f32 {
+        let offset = (frame * src_channels + channel) * sample_bytes;
+        lumadesk_audio::pcm_sample(&pcm[offset..offset + sample_bytes], is_float)
     };
 
     if src_rate == SAMPLE_RATE {

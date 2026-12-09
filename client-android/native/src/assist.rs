@@ -15,10 +15,8 @@ use lumadesk_proto::media::InputEvent;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-thread_local! {
-    static SESSION: RefCell<Option<RecoverableStream>> = const { RefCell::new(None) };
-    static ASSISTANCE: RefCell<Option<AssistSocket>> = const { RefCell::new(None) };
-}
+static SESSION: std::sync::Mutex<Option<RecoverableStream>> = std::sync::Mutex::new(None);
+static ASSISTANCE: std::sync::Mutex<Option<AssistSocket>> = std::sync::Mutex::new(None);
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -67,7 +65,7 @@ pub extern "system" fn Java_com_strata_remote_NativeClient_connect(
         let raw: String = env.get_string(&raw)?.into();
         let request: ConnectRequest = serde_json::from_str(&raw)?;
         let payload = connection_callbacks(&mut env, &stop, &notice, |stopped, notify| {
-            SESSION.with(|session| connect(session, request, stopped, notify))
+            connect(request, stopped, notify)
         })?;
         Ok(env.new_string(payload.to_string())?.into_raw())
     })();
@@ -83,10 +81,12 @@ fn connection_callbacks<T>(
     let env = RefCell::new(env);
     operation(
         &|| {
-            env.borrow_mut()
-                .call_method(stop, "getAsBoolean", "()Z", &[])
+            let mut env = env.borrow_mut();
+            let stopped = env.call_method(stop, "getAsBoolean", "()Z", &[])
                 .and_then(|result| result.z())
-                .unwrap_or(true)
+                .unwrap_or(true);
+            super::clear_pending_exception(&mut env);
+            stopped
         },
         &mut |message| {
             let mut env = env.borrow_mut();
@@ -99,17 +99,17 @@ fn connection_callbacks<T>(
                     &[JValue::Object(text.as_ref())],
                 );
             }
+            super::clear_pending_exception(&mut env);
         },
     )
 }
 
 fn connect(
-    session: &RefCell<Option<RecoverableStream>>,
     request: ConnectRequest,
     stopped: impl Fn() -> bool,
     notice: impl FnMut(&str),
 ) -> Result<Value> {
-    ensure!(session.borrow().is_none(), "已有一个远控会话");
+    ensure!(SESSION.lock().map_err(|_| anyhow!("远控会话锁不可用"))?.is_none(), "已有一个远控会话");
     let credential = match (&request.pin, &request.token) {
         (Some(pin), _) => Credential::Pin(pin),
         (None, Some(token)) => Credential::Token(token),
@@ -146,7 +146,9 @@ fn connect(
         (1280, 720, 30)
     };
     client.start_with_audio(width, height, fps, true)?;
-    *session.borrow_mut() = Some(RecoverableStream::new(
+    let mut session = SESSION.lock().map_err(|_| anyhow!("远控会话锁不可用"))?;
+    ensure!(session.is_none(), "已有一个远控会话");
+    *session = Some(RecoverableStream::new(
         client,
         &request.address,
         identity,
@@ -250,7 +252,7 @@ pub extern "system" fn Java_com_strata_remote_NativeClient_close(
     _class: JClass,
     await_receipt: jboolean,
 ) -> jint {
-    let client = SESSION.with(|session| session.borrow_mut().take());
+    let client = SESSION.lock().ok().and_then(|mut session| session.take());
     if await_receipt == 0 {
         return 0;
     }
@@ -270,7 +272,8 @@ pub extern "system" fn Java_com_strata_remote_NativeAssist_command(
     let outcome = (|| -> Result<jstring> {
         let raw: String = env.get_string(&raw)?.into();
         let command = serde_json::from_str(&raw)?;
-        let reply = ASSISTANCE.with(|state| assist_command(&mut state.borrow_mut(), command))?;
+        let mut state = ASSISTANCE.lock().map_err(|_| anyhow!("协助会话锁不可用"))?;
+        let reply = assist_command(&mut state, command)?;
         Ok(env.new_string(reply.to_string())?.into_raw())
     })();
     report(&mut env, outcome, ptr::null_mut())
@@ -338,23 +341,18 @@ pub extern "system" fn Java_com_strata_remote_NativeAssist_frame(
 ) {
     let outcome = (|| -> Result<()> {
         let frame = env.convert_byte_array(data)?;
-        ASSISTANCE.with(|state| {
-            state
-                .borrow_mut()
-                .as_mut()
-                .ok_or_else(|| anyhow!("当前没有协助会话"))?
-                .video(id as u32, u64::try_from(timestamp)?, key != 0, &frame)
-        })
+        ASSISTANCE.lock().map_err(|_| anyhow!("协助会话锁不可用"))?
+            .as_mut()
+            .ok_or_else(|| anyhow!("当前没有协助会话"))?
+            .video(id as u32, u64::try_from(timestamp)?, key != 0, &frame)
     })();
     report(&mut env, outcome, ());
 }
 
 fn with_client<T>(run: impl FnOnce(&mut RecoverableStream) -> Result<T>) -> Result<T> {
-    SESSION.with(|session| {
-        let mut slot = session.borrow_mut();
-        let client = slot.as_mut().ok_or_else(|| anyhow!("当前没有远控会话"))?;
-        run(client)
-    })
+    let mut slot = SESSION.lock().map_err(|_| anyhow!("远控会话锁不可用"))?;
+    let client = slot.as_mut().ok_or_else(|| anyhow!("当前没有远控会话"))?;
+    run(client)
 }
 
 fn report<T>(env: &mut JNIEnv, outcome: Result<T>, fallback: T) -> T {

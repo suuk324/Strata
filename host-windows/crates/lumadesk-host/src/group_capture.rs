@@ -294,8 +294,8 @@ fn recover_reference(
 }
 
 struct CapturePath {
-    source: ScreenCapturer,
     encoder: VideoEncoder,
+    source: ScreenCapturer,
     full_range: bool,
     codec: Codec,
     width: u32,
@@ -484,6 +484,10 @@ fn capture(
     )?);
     let mut format_changed = true;
     let mut privacy = PrivacyCurtain::default();
+    if settings.privacy_mode != "off" {
+        apply_privacy_mode(&settings.privacy_mode);
+        privacy.0 = true;
+    }
     let mut host_mute = HostMute::default();
     if settings.host_mute_enabled {
         if let Err(error) = host_mute.apply(|| lumadesk_audio::mute::enable_host_mute().map(|_| ()))
@@ -519,9 +523,6 @@ fn capture(
             || !settings.allow_input_control
             || last_input.elapsed() > Duration::from_secs(3)
         {
-            if release_pending {
-                while commands.try_recv().is_ok() {}
-            }
             injector.release_all();
             gamepad.take();
         }
@@ -543,6 +544,9 @@ fn capture(
             audio.take();
         }
         while let Ok(command) = commands.try_recv() {
+            if release_pending && matches!(&command, CaptureCommand::Input(_)) {
+                continue;
+            }
             match command {
                 CaptureCommand::Keyframe => keyframe = true,
                 CaptureCommand::Recovery(request) => {
@@ -804,7 +808,8 @@ fn capture(
                         };
                         injector.set_display_rect(rect);
                     }
-                    for event in &events {
+                    let mut input_start = 0;
+                    for (index, event) in events.iter().enumerate() {
                         if let InputEvent::GamepadState {
                             buttons,
                             lt,
@@ -815,6 +820,8 @@ fn capture(
                             ry,
                         } = *event
                         {
+                            injector.apply_events(&events[input_start..index]);
+                            input_start = index + 1;
                             if gamepad.is_none()
                                 && Instant::now() >= gamepad_retry
                                 && !event.is_release()
@@ -834,10 +841,9 @@ fn capture(
                                 });
                                 last_pad_input = Instant::now();
                             }
-                        } else {
-                            injector.apply_event(event);
                         }
                     }
+                    injector.apply_events(&events[input_start..]);
                     last_input = Instant::now();
                 }
                 CaptureCommand::Release => {
@@ -876,15 +882,20 @@ fn capture(
                 drop(path.take());
                 history.clear();
                 recovery = None;
-                path = Some(CapturePath::new(
-                    display,
-                    window,
-                    codec,
-                    fps,
-                    bitrate,
-                    color,
-                    hardware_cursor,
-                )?);
+                let next = match CapturePath::new(
+                    display, window, codec, fps, bitrate, color, hardware_cursor,
+                ) {
+                    Ok(next) => next,
+                    Err(error) if window.is_some() => {
+                        tracing::warn!("Window capture unavailable, restoring desktop capture: {error:#}");
+                        window = None;
+                        injector.release_all();
+                        CapturePath::new(display, None, codec, fps, bitrate, color, hardware_cursor)?
+                    }
+                    Err(error) => return Err(error),
+                };
+                injector.set_display_rect(next.source.target.rect);
+                path = Some(next);
                 format_changed = true;
                 keyframe = true;
                 None

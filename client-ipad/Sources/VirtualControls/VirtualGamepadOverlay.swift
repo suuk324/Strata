@@ -159,21 +159,23 @@ struct VirtualGamepadOverlayView: View {
                                     .tint(LumaTheme.brandCyan)
                                 }
 
-                                Picker(
-                                    "触发",
-                                    selection: Binding(
-                                        get: { item.triggerMode },
-                                        set: { value in
-                                            updateItem(selId) { $0.triggerMode = value }
-                                        }
-                                    )
-                                ) {
-                                    Text("按住").tag(KeyTriggerMode.hold)
-                                    Text("切换").tag(KeyTriggerMode.toggle)
-                                    Text("连发").tag(KeyTriggerMode.turbo)
+                                if item.kind == .keyButton || item.kind == .mouseButton {
+                                    Picker(
+                                        "触发",
+                                        selection: Binding(
+                                            get: { item.triggerMode },
+                                            set: { value in
+                                                updateItem(selId) { $0.triggerMode = value }
+                                            }
+                                        )
+                                    ) {
+                                        Text("按住").tag(KeyTriggerMode.hold)
+                                        Text("切换").tag(KeyTriggerMode.toggle)
+                                        Text("连发").tag(KeyTriggerMode.turbo)
+                                    }
+                                    .pickerStyle(.segmented)
+                                    .frame(width: 140)
                                 }
-                                .pickerStyle(.segmented)
-                                .frame(width: 140)
 
                                 Button(role: .destructive) {
                                     store.updateItems(forPhoneLandscape: isPhoneLandscape) { $0.removeAll { $0.id == selId } }

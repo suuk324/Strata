@@ -99,6 +99,11 @@ struct MicrophoneProgress {
         }
     }
 
+    mutating func suspendCapture(at now: TimeInterval) {
+        lastSampleAt = nil
+        deadline = now + 15
+    }
+
     func failure(at now: TimeInterval) -> String? {
         if let lastSampleAt, now - lastSampleAt >= 3 {
             return "本机麦克风已停止提供采样，请检查输入设备"

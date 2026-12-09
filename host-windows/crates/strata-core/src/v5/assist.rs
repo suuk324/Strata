@@ -294,6 +294,7 @@ pub struct AssistRoomClient {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
     kind: TransportKind,
     buffered: VecDeque<AssistSignalEnvelope>,
+    pending_pong: Option<Vec<u8>>,
 }
 
 #[allow(deprecated)] // Explicitly uses ring TLS provider without process-global state.
@@ -431,6 +432,7 @@ impl AssistRoomClient {
             socket,
             kind,
             buffered,
+            pending_pong: None,
         })
     }
 
@@ -442,16 +444,21 @@ impl AssistRoomClient {
                 Message::Binary(mqtt311::build_publish(publish_topic, &json, false))
             }
         };
-        self.socket.send(msg).await?;
+        tokio::time::timeout(Duration::from_secs(4), self.socket.send(msg)).await??;
         Ok(())
     }
 
     pub async fn send_keepalive(&mut self) -> Result<()> {
-        let msg = match &self.kind {
-            TransportKind::Worker => Message::Ping(Vec::new()),
-            TransportKind::Mqtt { .. } => Message::Binary(mqtt311::build_pingreq().to_vec()),
+        ensure!(self.pending_pong.is_none(), "assist signaling keepalive timed out");
+        let (msg, expected) = match &self.kind {
+            TransportKind::Worker => {
+                let challenge = lumadesk_proto::crypto::random_bytes::<8>().to_vec();
+                (Message::Ping(challenge.clone()), challenge)
+            }
+            TransportKind::Mqtt { .. } => (Message::Binary(mqtt311::build_pingreq().to_vec()), Vec::new()),
         };
-        self.socket.send(msg).await?;
+        tokio::time::timeout(Duration::from_secs(4), self.socket.send(msg)).await??;
+        self.pending_pong = Some(expected);
         Ok(())
     }
 
@@ -475,6 +482,9 @@ impl AssistRoomClient {
                 }
                 (TransportKind::Mqtt { subscribe_topic, .. }, Message::Binary(raw)) => {
                     for pkt in mqtt311::parse_packets(&raw) {
+                        if matches!(pkt, mqtt311::MqttPacket::PingResp) {
+                            self.pending_pong = None;
+                        }
                         if let mqtt311::MqttPacket::Publish { topic, payload } = pkt {
                             if topic == *subscribe_topic && payload.len() <= MAX_SIGNAL_ROOM_BYTES {
                                 if let Ok(env) =
@@ -486,8 +496,13 @@ impl AssistRoomClient {
                         }
                     }
                 }
+                (TransportKind::Worker, Message::Pong(payload))
+                    if self.pending_pong.as_deref() == Some(payload.as_slice()) =>
+                {
+                    self.pending_pong = None;
+                }
                 (_, Message::Ping(p)) => {
-                    self.socket.send(Message::Pong(p)).await?;
+                    tokio::time::timeout(Duration::from_secs(4), self.socket.send(Message::Pong(p))).await??;
                 }
                 (_, Message::Close(_)) => anyhow::bail!("assist signaling closed by peer"),
                 _ => {}

@@ -936,7 +936,7 @@ struct ControlCenterOverlay: View {
                         HStack {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(window.title).lineLimit(2)
-                                Text("\(window.processName) · \(window.width) × \(window.height)")
+                                Text(window.width > 0 && window.height > 0 ? "\(window.processName) · \(window.width) × \(window.height)" : window.processName)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }

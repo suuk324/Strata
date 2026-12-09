@@ -405,8 +405,11 @@ document.getElementById('stage').addEventListener('mousedown', (ev) => {
   if (ev.target.id === 'stage' && openPop) closePops();
 });
 
+let previousExpanded;
 function updateExpandState() {
   const expanded = Boolean(openPop || openDrawerTab || (liveState && (liveState.connecting || liveState.headless || liveState.phase === 'failed')));
+  if (expanded === previousExpanded) return;
+  previousExpanded = expanded;
   overlayIpcSend(expanded ? 'overlay_expand:full' : 'overlay_expand:bar');
 }
 
@@ -449,6 +452,10 @@ function toggleDrawer(tab) {
 
 function closeDrawer() {
   if (liveState && liveState.headless) return;
+  if (currentTermId) {
+    sendCtrl({ type: 'terminal_close', term_id: currentTermId });
+    currentTermId = null;
+  }
   openDrawerTab = null;
   document.getElementById('drawer').classList.remove('open');
   updateExpandState();
@@ -518,7 +525,8 @@ function downloadRemoteFile(remotePath, name) {
 }
 
 function openTerminal() {
-  currentTermId = 't-' + Date.now();
+  if (currentTermId) sendCtrl({ type: 'terminal_close', term_id: currentTermId });
+  currentTermId = (Date.now() >>> 0) || 1;
   sendCtrl({ type: 'terminal_open', term_id: currentTermId, cols: 110, rows: 32 });
   document.getElementById('termOut').textContent = '正在启动远程终端会话...\n';
 }

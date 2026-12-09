@@ -4,6 +4,7 @@ import Foundation
 import UniformTypeIdentifiers
 
 enum TransferIOError: LocalizedError {
+    case sendFailed
     case unsafeName
     case unreadableSource
     case sourceChanged
@@ -13,6 +14,7 @@ enum TransferIOError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
+        case .sendFailed: return "无法将文件消息加入发送队列"
         case .unsafeName: return "文件名无效"
         case .unreadableSource: return "无法打开文件"
         case .sourceChanged: return "源文件在传输中发生变化"

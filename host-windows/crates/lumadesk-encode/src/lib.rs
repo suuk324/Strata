@@ -390,6 +390,7 @@ pub fn list_encoders(codec: VideoCodecId) -> Vec<(String, bool)> {
                         out.push((name, is_hw));
                     }
                 }
+                std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(activates, count as usize));
                 CoTaskMemFree(Some(activates as *const _));
             }
         }
@@ -433,6 +434,7 @@ pub struct VideoEncoder {
     codec_api: Option<ICodecAPI>,
     is_async: bool,
     mft_provides_samples: bool,
+    pending_input_event: bool,
     output_buf_size: u32,
     gpu_converter: Option<GpuNv12Converter>,
     nv12_buf: Vec<u8>,
@@ -475,6 +477,7 @@ impl VideoEncoder {
                         codec_api: None,
                         is_async: false,
                         mft_provides_samples: false,
+                        pending_input_event: false,
                         output_buf_size: 0,
                         gpu_converter: None,
                         nv12_buf: Vec::new(),
@@ -694,6 +697,7 @@ impl VideoEncoder {
                 codec_api,
                 is_async,
                 mft_provides_samples,
+                pending_input_event: false,
                 output_buf_size,
                 gpu_converter,
                 nv12_buf: Vec::new(),
@@ -755,6 +759,7 @@ impl VideoEncoder {
                         }
                     }
                 }
+                std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(activates, count as usize));
                 CoTaskMemFree(Some(activates as *const _));
             }
 
@@ -779,6 +784,7 @@ impl VideoEncoder {
                         result.push((mft, name, false));
                     }
                 }
+                std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(sw_activates, sw_count as usize));
                 CoTaskMemFree(Some(sw_activates as *const _));
             }
         }
@@ -991,7 +997,12 @@ impl VideoEncoder {
             results.push(f);
         }
 
-        let mut fed_input = false;
+        let mut fed_input = self.pending_input_event;
+        if fed_input {
+            let mft = self.mft.as_ref().ok_or_else(|| anyhow!("MFT missing"))?;
+            unsafe { mft.ProcessInput(0, &sample, 0)?; }
+            self.pending_input_event = false;
+        }
         for _ in 0..12 {
             let event = unsafe { ev_gen.GetEvent(MF_EVENT_FLAG_NONE)? };
             let ev_type = unsafe { event.GetType()? };
@@ -1007,6 +1018,7 @@ impl VideoEncoder {
                         break;
                     }
                 } else {
+                    self.pending_input_event = true;
                     break;
                 }
             } else if ev_type == METransformHaveOutput.0 as u32 {
@@ -1072,6 +1084,10 @@ impl VideoEncoder {
                     let mut ptr: *mut u8 = std::ptr::null_mut();
                     let mut cur_len = 0u32;
                     buf.Lock(&mut ptr, None, Some(&mut cur_len))?;
+                    if cur_len == 0 || ptr.is_null() {
+                        buf.Unlock()?;
+                        return Ok(None);
+                    }
                     let raw = std::slice::from_raw_parts(ptr, cur_len as usize).to_vec();
                     buf.Unlock()?;
 
@@ -1186,7 +1202,8 @@ pub fn aces_tonemap_channel(x: f32) -> f32 {
 /// CPU BGRA -> NV12 converter (BT.709 Full-Range 0..255) fallback if GPU VideoProcessor is unavailable.
 pub fn bgra_to_nv12_cpu(bgra: &[u8], width: usize, height: usize, out_nv12: &mut Vec<u8>) {
     let y_size = width * height;
-    let uv_size = width * (height / 2);
+    let uv_stride = width.div_ceil(2) * 2;
+    let uv_size = uv_stride * height.div_ceil(2);
     out_nv12.resize(y_size + uv_size, 0);
 
     for y in 0..height {
@@ -1203,24 +1220,26 @@ pub fn bgra_to_nv12_cpu(bgra: &[u8], width: usize, height: usize, out_nv12: &mut
     }
 
     for y in (0..height).step_by(2) {
-        let uv_row = &mut out_nv12[y_size + (y / 2) * width..y_size + (y / 2 + 1) * width];
+        let uv_row = &mut out_nv12[y_size + (y / 2) * uv_stride..y_size + (y / 2 + 1) * uv_stride];
         let r0 = &bgra[y * width * 4..(y + 1) * width * 4];
-        let r1 = &bgra[(y + 1) * width * 4..(y + 2) * width * 4];
+        let next_y = (y + 1).min(height - 1);
+        let r1 = &bgra[next_y * width * 4..(next_y + 1) * width * 4];
         for x in (0..width).step_by(2) {
+            let next_x = (x + 1).min(width - 1);
             let b = (r0[x * 4] as i32
-                + r0[(x + 1) * 4] as i32
+                + r0[next_x * 4] as i32
                 + r1[x * 4] as i32
-                + r1[(x + 1) * 4] as i32)
+                + r1[next_x * 4] as i32)
                 >> 2;
             let g = (r0[x * 4 + 1] as i32
-                + r0[(x + 1) * 4 + 1] as i32
+                + r0[next_x * 4 + 1] as i32
                 + r1[x * 4 + 1] as i32
-                + r1[(x + 1) * 4 + 1] as i32)
+                + r1[next_x * 4 + 1] as i32)
                 >> 2;
             let r = (r0[x * 4 + 2] as i32
-                + r0[(x + 1) * 4 + 2] as i32
+                + r0[next_x * 4 + 2] as i32
                 + r1[x * 4 + 2] as i32
-                + r1[(x + 1) * 4 + 2] as i32)
+                + r1[next_x * 4 + 2] as i32)
                 >> 2;
             let u = ((-29 * r - 99 * g + 128 * b + 128) >> 8) + 128;
             let v = ((128 * r - 116 * g - 12 * b + 128) >> 8) + 128;

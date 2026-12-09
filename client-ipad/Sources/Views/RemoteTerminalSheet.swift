@@ -135,8 +135,8 @@ struct RemoteTerminalSheet: View {
     }
 
     private func sendCommand() {
-        guard session.terminalStatus.acceptsInput, !commandText.isEmpty else { return }
-        session.sendTerminalInput(termId: termId, text: commandText + "\r\n")
+        guard session.terminalStatus.acceptsInput else { return }
+        session.sendTerminalInput(termId: termId, text: commandText + "\r")
         commandText = ""
     }
 }

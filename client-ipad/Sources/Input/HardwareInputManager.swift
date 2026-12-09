@@ -46,6 +46,28 @@ final class HardwareInputManager {
     var cmdMapsToWin: Bool = true
     var fnMapsToEsc: Bool = true
     var naturalScrolling = true
+    var pointerSensitivity: Double = 1.65
+    private var mouseRemainder = SIMD2<Double>.zero
+    private var wheelRemainder = SIMD2<Double>.zero
+    private var lastNeutralSent = false
+
+    private static func accumulateMouseDelta(_ x: Double, _ y: Double, remainder: inout SIMD2<Double>) -> (Int16, Int16) {
+        remainder += SIMD2(x, y)
+        let dx = Int16(clamping: Int(remainder.x))
+        let dy = Int16(clamping: Int(remainder.y))
+        remainder -= SIMD2(Double(dx), Double(dy))
+        return (dx, dy)
+    }
+
+    private static func gamepadStick(_ stick: GCControllerDirectionPad) -> (Int16, Int16) {
+        let x = stick.xAxis.value
+        let y = stick.yAxis.value
+        let magnitude = hypotf(x, y)
+        let deadZone: Float = 0.14
+        guard magnitude > deadZone else { return (0, 0) }
+        let scale = (min(1, magnitude) - deadZone) / ((1 - deadZone) * magnitude)
+        return (Int16(clamping: Int(x * scale * 32767)), Int16(clamping: Int(y * scale * 32767)))
+    }
     var capturesGamepad = true {
         didSet {
             guard oldValue && !capturesGamepad else { return }
@@ -149,6 +171,7 @@ final class HardwareInputManager {
     }
 
     private func sendNeutralGamepad() {
+        lastNeutralSent = false
         sendInput([.gamepadState(buttons: 0, lt: 0, rt: 0, lx: 0, ly: 0, rx: 0, ry: 0)])
     }
 
@@ -355,8 +378,10 @@ final class HardwareInputManager {
             guard let mi = mouse.mouseInput else { continue }
             mi.mouseMovedHandler = { [weak self] _, dx, dy in
                 guard let self = self, self.running, self.capturesMouse else { return }
-                let ix = Int16(clamping: Int(dx.rounded()))
-                let iy = Int16(clamping: Int((-dy).rounded()))
+                let (ix, iy) = Self.accumulateMouseDelta(
+                    Double(dx) * self.pointerSensitivity, -Double(dy) * self.pointerSensitivity,
+                    remainder: &self.mouseRemainder
+                )
                 if ix != 0 || iy != 0 {
                     self.sendInput([.mouseMoveRel(dx: ix, dy: iy)])
                 }
@@ -378,8 +403,9 @@ final class HardwareInputManager {
             mi.scroll.valueChangedHandler = { [weak self] _, xVal, yVal in
                 guard let self = self, self.running, self.capturesMouse else { return }
                 let gain: Float = self.naturalScrolling ? 40 : -40
-                let dx = Int16(clamping: Int(xVal * gain))
-                let dy = Int16(clamping: Int(yVal * gain))
+                let (dx, dy) = Self.accumulateMouseDelta(
+                    Double(xVal * gain), Double(yVal * gain), remainder: &self.wheelRemainder
+                )
                 if dx != 0 || dy != 0 {
                     self.sendInput([.mouseWheel(dx: dx, dy: dy)])
                 }
@@ -437,10 +463,11 @@ final class HardwareInputManager {
 
             let lt = UInt8(clamping: Int(gp.leftTrigger.value * 255))
             let rt = UInt8(clamping: Int(gp.rightTrigger.value * 255))
-            let lx = Int16(clamping: Int(gp.leftThumbstick.xAxis.value * 32767))
-            let ly = Int16(clamping: Int(gp.leftThumbstick.yAxis.value * 32767))
-            let rx = Int16(clamping: Int(gp.rightThumbstick.xAxis.value * 32767))
-            let ry = Int16(clamping: Int(gp.rightThumbstick.yAxis.value * 32767))
+            let (lx, ly) = Self.gamepadStick(gp.leftThumbstick)
+            let (rx, ry) = Self.gamepadStick(gp.rightThumbstick)
+            let neutral = buttons == 0 && lt == 0 && rt == 0 && lx == 0 && ly == 0 && rx == 0 && ry == 0
+            guard !neutral || !self.lastNeutralSent else { return }
+            self.lastNeutralSent = neutral
 
             self.sendInput([.gamepadState(buttons: buttons, lt: lt, rt: rt, lx: lx, ly: ly, rx: rx, ry: ry)])
         }

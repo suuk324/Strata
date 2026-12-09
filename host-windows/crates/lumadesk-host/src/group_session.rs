@@ -10,7 +10,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use lumadesk_capture::capture_desktop_thumbnail_jpeg;
 use lumadesk_input::{
-    lock_workstation, set_clipboard_image_png, switch_foreground_ime_english,
+    get_clipboard_image_png, lock_workstation, set_clipboard_image_png, switch_foreground_ime_english,
     MAX_CLIPBOARD_IMAGE_BYTES,
 };
 use lumadesk_net::apps::{enumerate_quick_launch_apps, launch_quick_app_by_id};
@@ -346,8 +346,12 @@ impl HostSession {
                 data_b64,
             } if server.store.state().settings.allow_clipboard => {
                 if let Some(png) = self.image_clip_assembler.push(id, index, total, &data_b64) {
-                    *self.last_remote_img_hash.lock().unwrap() = sha256_bytes(&png);
-                    let _ = set_clipboard_image_png(&png);
+                    let mut remote_hash = self.last_remote_img_hash.lock().unwrap();
+                    if set_clipboard_image_png(&png).is_ok() {
+                        *remote_hash = get_clipboard_image_png(MAX_CLIPBOARD_IMAGE_BYTES)
+                            .map(|canonical| sha256_bytes(&canonical))
+                            .unwrap_or_default();
+                    }
                 }
             }
             Control::Quality {
@@ -1005,6 +1009,15 @@ impl HostSession {
     }
 
     fn cleanup_resources(&mut self, server: &HostServer) -> bool {
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| self.cleanup_resources_blocking(server))
+            }
+            _ => self.cleanup_resources_blocking(server),
+        }
+    }
+
+    fn cleanup_resources_blocking(&mut self, server: &HostServer) -> bool {
         if self.cleaned {
             return true;
         }
@@ -1035,6 +1048,14 @@ impl HostSession {
     }
 
     fn send_control(&mut self, value: Value) -> Result<()> {
+        if value["type"] == "file_chunk_ack" {
+            if let Some(pending) = self.outbound_control.iter_mut().rev().find(|pending| {
+                pending["type"] == "file_chunk_ack" && pending["transfer_id"] == value["transfer_id"]
+            }) {
+                *pending = value;
+                return Ok(());
+            }
+        }
         if self.outbound_control.len() >= 512 {
             anyhow::bail!("控制通道缓冲区已满");
         }

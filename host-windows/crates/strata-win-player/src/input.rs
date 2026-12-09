@@ -379,34 +379,34 @@ pub fn parse_raw_mouse_input(lparam: LPARAM, relative_mouse: bool) -> Vec<InputE
         }
         let btn = mouse.Anonymous.Anonymous.usButtonFlags;
         if (btn & 0x0001) != 0 {
-            out.push(InputEvent::MouseButton { button: 0, down: true });
-        }
-        if (btn & 0x0002) != 0 {
-            out.push(InputEvent::MouseButton { button: 0, down: false });
-        }
-        if (btn & 0x0004) != 0 {
             out.push(InputEvent::MouseButton { button: 1, down: true });
         }
-        if (btn & 0x0008) != 0 {
+        if (btn & 0x0002) != 0 {
             out.push(InputEvent::MouseButton { button: 1, down: false });
         }
-        if (btn & 0x0010) != 0 {
+        if (btn & 0x0004) != 0 {
             out.push(InputEvent::MouseButton { button: 2, down: true });
         }
-        if (btn & 0x0020) != 0 {
+        if (btn & 0x0008) != 0 {
             out.push(InputEvent::MouseButton { button: 2, down: false });
         }
-        if (btn & 0x0040) != 0 {
+        if (btn & 0x0010) != 0 {
             out.push(InputEvent::MouseButton { button: 3, down: true });
         }
-        if (btn & 0x0080) != 0 {
+        if (btn & 0x0020) != 0 {
             out.push(InputEvent::MouseButton { button: 3, down: false });
         }
-        if (btn & 0x0100) != 0 {
+        if (btn & 0x0040) != 0 {
             out.push(InputEvent::MouseButton { button: 4, down: true });
         }
-        if (btn & 0x0200) != 0 {
+        if (btn & 0x0080) != 0 {
             out.push(InputEvent::MouseButton { button: 4, down: false });
+        }
+        if (btn & 0x0100) != 0 {
+            out.push(InputEvent::MouseButton { button: 5, down: true });
+        }
+        if (btn & 0x0200) != 0 {
+            out.push(InputEvent::MouseButton { button: 5, down: false });
         }
         if (btn & 0x0400) != 0 {
             let delta = mouse.Anonymous.Anonymous.usButtonData as i16;

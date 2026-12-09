@@ -25,7 +25,7 @@ use super::{
     nat::{is_punch_control, DirectKind, DirectPath, PunchCoordinator},
     session::{Received, Route, Session},
     signal::Candidates,
-    udp::bind_socket,
+    udp::bind_physical_udp,
 };
 
 pub const DIRECT_PROTECTION: Duration = Duration::from_millis(900);
@@ -165,7 +165,7 @@ impl Wire {
             } else {
                 SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
             };
-            let (socket, _) = bind_socket(local)?;
+            let socket = bind_physical_udp(local, addr)?;
             socket.connect(addr).await?;
             return Ok(Self {
                 rx: WireRx::Datagram(socket.clone()),
@@ -209,10 +209,19 @@ impl Wire {
         key: Option<[u8; 16]>,
         budget: Duration,
     ) -> Result<TurnMessage> {
+        let udp = matches!(&self.tx, WireTx::Datagram(_));
         timeout(budget, async {
             self.tx.send(&packet).await?;
+            let delay = Duration::from_millis(300);
+            let mut retry = interval_at(Instant::now() + delay, delay);
             loop {
-                let frame = self.rx.receive().await?;
+                let frame = tokio::select! {
+                    frame = self.rx.receive() => frame?,
+                    _ = retry.tick(), if udp => {
+                        self.tx.send(&packet).await?;
+                        continue;
+                    }
+                };
                 if frame.get(8..20) != Some(&tx[..]) {
                     continue;
                 }
@@ -239,6 +248,10 @@ fn parse_control(frame: &[u8], key: &[u8; 16]) -> Option<TurnMessage> {
             TurnMessage::ErrorResponse {
                 msg_type: MSG_CHANNEL_BIND_ERR,
                 code: 400 | 403,
+                ..
+            } | TurnMessage::ErrorResponse {
+                code: 438,
+                nonce: Some(_),
                 ..
             }
         )
@@ -380,31 +393,27 @@ impl RelayAllocation {
         timeout(self.budget, self.wire.tx.send(&packet)).await?
     }
 
+    async fn attach_request(&mut self, request: Maintenance, peer: SocketAddr) -> Result<TurnMessage> {
+        for attempt in 0..2 {
+            let id = new_tx_id();
+            let packet = request.request(&id, peer, &self.auth);
+            match self.wire.transact(id, packet, Some(self.auth.key), self.budget).await? {
+                TurnMessage::ErrorResponse { code: 438, nonce: Some(nonce), .. } if attempt == 0 => {
+                    self.auth.nonce = nonce;
+                }
+                response => return Ok(response),
+            }
+        }
+        unreachable!("second TURN maintenance response is returned")
+    }
+
     pub async fn attach(mut self, peer: SocketAddr) -> Result<RelayPath> {
-        let tx = new_tx_id();
-        let response = self
-            .wire
-            .transact(
-                tx,
-                build_create_permission_request(&tx, peer.ip(), &self.auth.context()),
-                Some(self.auth.key),
-                self.budget,
-            )
-            .await?;
+        let response = self.attach_request(Maintenance::Permission, peer).await?;
         ensure!(
             matches!(response, TurnMessage::CreatePermissionSuccess { .. }),
             "TURN permission rejected"
         );
-        let tx = new_tx_id();
-        let bind = self
-            .wire
-            .transact(
-                tx,
-                build_channel_bind_request(&tx, CHANNEL, peer, &self.auth.context()),
-                Some(self.auth.key),
-                self.budget,
-            )
-            .await;
+        let bind = self.attach_request(Maintenance::Bind, peer).await;
         let bound = matches!(bind, Ok(TurnMessage::ChannelBindSuccess { .. }));
         let disabled = matches!(
             bind,
@@ -448,10 +457,14 @@ impl RelayAllocation {
             let mut auth = self.auth;
             let mut maintenance = interval_at(
                 Instant::now()
-                    + Duration::from_secs(u64::from(self.lifetime_secs / 2).clamp(1, 240)),
-                Duration::from_secs(u64::from(self.lifetime_secs / 2).clamp(1, 240)),
+                    + Duration::from_secs(u64::from(self.lifetime_secs / 2).clamp(1, 150)),
+                Duration::from_secs(u64::from(self.lifetime_secs / 2).clamp(1, 150)),
             );
             let mut pending = HashMap::new();
+            let udp = matches!(&tx, WireTx::Datagram(_));
+            let retry_interval = Duration::from_millis(350);
+            let mut retry_packets = HashMap::new();
+            let mut retry_tick = interval_at(Instant::now() + retry_interval, retry_interval);
             let mut channel_active = bound;
             loop {
                 let frames: Vec<Vec<u8>> = tokio::select! {
@@ -479,31 +492,60 @@ impl RelayAllocation {
                                 auth.nonce = nonce;
                                 let retry = new_tx_id();
                                 pending.insert(retry, (request, true));
-                                vec![request.request(&retry, peer, &auth)]
+                                let packet = request.request(&retry, peer, &auth);
+                                if udp {
+                                    retry_packets.insert(retry, (packet.clone(), 3));
+                                }
+                                vec![packet]
                             }
-                            TurnMessage::RefreshSuccess { tx_id, .. }
-                            | TurnMessage::CreatePermissionSuccess { tx_id } => {
+                            TurnMessage::RefreshSuccess { tx_id, lifetime_secs }
+                                if matches!(pending.remove(&tx_id), Some((Maintenance::Refresh, _))) =>
+                            {
+                                let period = Duration::from_secs(u64::from(lifetime_secs / 2).clamp(1, 150));
+                                maintenance = interval_at(Instant::now() + period, period);
+                                continue;
+                            }
+                            TurnMessage::CreatePermissionSuccess { tx_id } => {
                                 pending.remove(&tx_id);
                                 continue;
                             }
                             _ => continue,
                         }
                     }
+                    _ = retry_tick.tick(), if udp => {
+                        let mut frames = Vec::new();
+                        retry_packets.retain(|id, (packet, left): &mut (Vec<u8>, u8)| {
+                            if !pending.contains_key(id) || *left == 0 {
+                                return false;
+                            }
+                            *left -= 1;
+                            frames.push(packet.clone());
+                            true
+                        });
+                        frames
+                    }
                     _ = maintenance.tick() => {
                         pending.clear();
+                        retry_packets.clear();
                         let renew = [Maintenance::Refresh, Maintenance::Permission];
                         let mut frames = Vec::new();
                         for request in renew {
                             let id = new_tx_id();
                             pending.insert(id, (request, false));
-                            frames.push(request.request(&id, peer, &auth));
+                            let packet = request.request(&id, peer, &auth);
+                            if udp {
+                                retry_packets.insert(id, (packet.clone(), 3));
+                            }
+                            frames.push(packet);
                         }
                         if !disabled.load(Ordering::Acquire) {
                             let id = new_tx_id();
                             pending.insert(id, (Maintenance::Bind, false));
-                            frames.push(Maintenance::Bind.request(&id, peer, &auth));
-                            // A renewed ChannelBind must be confirmed before ChannelData is reused.
-                            channel_active = false;
+                            let packet = Maintenance::Bind.request(&id, peer, &auth);
+                            if udp {
+                                retry_packets.insert(id, (packet.clone(), 3));
+                            }
+                            frames.push(packet);
                         }
                         frames
                     }
@@ -863,6 +905,27 @@ impl MigratingRoute {
     }
 
     pub async fn recv(&mut self) -> Result<Vec<u8>> {
+        self.recv_datagram(false).await.map(|(bytes, _)| bytes)
+    }
+
+    pub async fn recv_for_roaming(&mut self) -> Result<(Vec<u8>, Option<SocketAddr>)> {
+        self.recv_datagram(true).await
+    }
+
+    pub fn adopt_authenticated_peer(&mut self, peer: SocketAddr) {
+        if let Some(path) = &mut self.direct {
+            path.remote_addr = peer;
+            path.kind = if is_lan_socket_addr(peer) {
+                DirectKind::Lan
+            } else if peer.is_ipv6() {
+                DirectKind::Ipv6
+            } else {
+                DirectKind::Reflexive
+            };
+        }
+    }
+
+    async fn recv_datagram(&mut self, roaming: bool) -> Result<(Vec<u8>, Option<SocketAddr>)> {
         let mut buffer = [0; 1500];
         loop {
             let relay = async {
@@ -874,9 +937,10 @@ impl MigratingRoute {
             let direct = async {
                 match &self.direct {
                     Some(path) => loop {
-                        let length = path.recv(&mut buffer).await?;
-                        if !is_punch_control(&buffer[..length]) {
-                            return Ok(buffer[..length].to_vec());
+                        let (length, peer) = path.recv_from(&mut buffer).await?;
+                        let changed = peer != path.remote_addr;
+                        if (!changed || roaming) && !is_punch_control(&buffer[..length]) {
+                            return Ok((buffer[..length].to_vec(), changed.then_some(peer)));
                         }
                     },
                     None => std::future::pending().await,
@@ -885,7 +949,7 @@ impl MigratingRoute {
             tokio::select! {
                 result = relay => {
                     if let Some(data) = result {
-                        return Ok(data);
+                        return Ok((data, None));
                     }
                     ensure!(self.direct.is_some(), "relay receive closed");
                     self.relay.take();

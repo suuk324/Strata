@@ -11,7 +11,7 @@ use jni::sys::{jboolean, jint, jlong, jshort, jsize, jstring, JNI_VERSION_1_6};
 use jni::{AttachGuard, JNIEnv, JavaVM};
 use opus_pure::{Application, OpusDecoder, OpusEncoder, MAX_PACKET_BYTES};
 use strata_core_ffi::{
-    strata_diag_run, strata_free_string, strata_group_destroy, strata_group_diagnose_network,
+    spawn_network_diagnostics, strata_free_string, strata_group_destroy, strata_group_diagnose_network,
     strata_group_generate_code, strata_group_inject_lan_peer, strata_group_remove_card,
     strata_group_remove_lan_peer, strata_group_start, strata_group_validate_code,
     strata_rtc_connect_assist, strata_rtc_connect_headless, strata_rtc_connect_manual,
@@ -25,6 +25,7 @@ const AUDIO_SAMPLE_RATE: i32 = 48_000;
 const AUDIO_CHANNELS: usize = 2;
 const OPUS_MAX_FRAME_SAMPLES: usize = 5760;
 const MIC_BITRATE_BPS: i32 = 64_000;
+const MIC_FRAME_SAMPLES: usize = 960;
 
 static JVM: OnceLock<JavaVM> = OnceLock::new();
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -52,7 +53,7 @@ unsafe impl Sync for GroupEntry {}
 struct RtcEntry {
     ptr: Mutex<*mut StrataRtcHandle>,
     ctx_id: u64,
-    mic_encoder: Mutex<Option<(OpusEncoder, Vec<u8>)>>,
+    mic_encoder: Mutex<Option<(OpusEncoder, Vec<u8>, Vec<i16>)>>,
 }
 unsafe impl Send for RtcEntry {}
 unsafe impl Sync for RtcEntry {}
@@ -102,7 +103,11 @@ where
         return;
     };
     if let Ok(mut env) = vm.get_env() {
-        f(&mut env);
+        let _ = env.with_local_frame(16, |env| {
+            f(env);
+            clear_pending_exception(env);
+            Ok::<(), jni::errors::Error>(())
+        });
         clear_pending_exception(&mut env);
         return;
     }
@@ -113,7 +118,11 @@ where
             }
         }
         if let Ok(mut env) = vm.get_env() {
-            f(&mut env);
+            let _ = env.with_local_frame(16, |env| {
+                f(env);
+                clear_pending_exception(env);
+                Ok::<(), jni::errors::Error>(())
+            });
             clear_pending_exception(&mut env);
         }
     });
@@ -256,7 +265,9 @@ extern "C" fn c_audio_cb(ctx_ptr: *mut c_void, data: *const u8, len: usize) {
         let Some((dec, pcm)) = dec_guard.as_mut() else {
             return;
         };
-        let Ok(samples_per_ch) = dec.decode_s16(opus_packet, OPUS_MAX_FRAME_SAMPLES, pcm) else {
+        let Ok(samples_per_ch) = dec.decode_s16(opus_packet, OPUS_MAX_FRAME_SAMPLES, pcm)
+            .or_else(|_| dec.decode_s16(&[], MIC_FRAME_SAMPLES, pcm))
+        else {
             return;
         };
         let total_samples = samples_per_ch * AUDIO_CHANNELS;
@@ -500,16 +511,19 @@ pub extern "system" fn Java_com_strata_remote_StrataNative_nativeDiagRun(
     let Some((ctx_id, _)) = register_ctx(&env, &callback, true) else {
         return 0;
     };
-    let turn_ptr: *const c_char = c_turn.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
-    let ok = strata_diag_run(
-        turn_ptr,
-        event_only_callbacks(),
-        ctx_id as usize as *mut c_void,
-    );
-    if !ok {
-        unregister_ctx(ctx_id);
+    struct DiagnosticContext(u64);
+    impl Drop for DiagnosticContext {
+        fn drop(&mut self) {
+            unregister_ctx(self.0);
+        }
     }
-    u8::from(ok)
+    spawn_network_diagnostics(
+        c_turn.map(|turn| turn.to_string_lossy().into_owned()),
+        event_only_callbacks(),
+        ctx_id as usize,
+        DiagnosticContext(ctx_id),
+    );
+    1
 }
 
 fn spawn_rtc_session(
@@ -756,12 +770,9 @@ pub extern "system" fn Java_com_strata_remote_StrataNative_nativeRtcSendMicPcm(
             return 0;
         };
         enc.bitrate_bps = MIC_BITRATE_BPS;
-        *enc_guard = Some((enc, vec![0u8; MAX_PACKET_BYTES]));
+        *enc_guard = Some((enc, vec![0u8; MAX_PACKET_BYTES], Vec::new()));
     }
-    let Some((enc, packet)) = enc_guard.as_mut() else {
-        return 0;
-    };
-    let Ok(n) = enc.encode_s16(&buf, frame_samples, packet) else {
+    let Some((enc, packet, pending)) = enc_guard.as_mut() else {
         return 0;
     };
     let Ok(ptr) = entry.ptr.lock() else {
@@ -770,7 +781,18 @@ pub extern "system" fn Java_com_strata_remote_StrataNative_nativeRtcSendMicPcm(
     if ptr.is_null() {
         return 0;
     }
-    u8::from(strata_rtc_send_mic_opus(*ptr, packet.as_ptr(), n))
+    pending.extend_from_slice(&buf);
+    let mut frames = pending.chunks_exact(MIC_FRAME_SAMPLES * AUDIO_CHANNELS);
+    let mut sent = true;
+    for samples in &mut frames {
+        match enc.encode_s16(samples, MIC_FRAME_SAMPLES, packet) {
+            Ok(n) => sent &= strata_rtc_send_mic_opus(*ptr, packet.as_ptr(), n),
+            Err(_) => sent = false,
+        }
+    }
+    let consumed = pending.len() - frames.remainder().len();
+    pending.drain(..consumed);
+    u8::from(sent)
 }
 
 #[no_mangle]

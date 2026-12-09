@@ -1,4 +1,5 @@
 import SwiftUI
+import CryptoKit
 import UIKit
 
 /// Strata v3.0 Clean 3-Tab Architecture (Figma M01–M07)
@@ -85,7 +86,7 @@ struct HomeView: View {
         let fp = mobileAssistFingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
         let pin = mobileAssistPin.trimmingCharacters(in: .whitespacesAndNewlines)
         return !addr.isEmpty
-            && fp.range(of: "^[0-9A-Fa-f]{16}$", options: .regularExpression) != nil
+            && fp.range(of: "^([0-9A-Fa-f]{16}|[0-9A-Fa-f]{64})$", options: .regularExpression) != nil
             && !pin.isEmpty
     }
 
@@ -254,7 +255,9 @@ struct HomeView: View {
                         pinnedIdentityPubB64: existing?.pinnedIdentityPubB64,
                         gpuName: d.gpuName,
                         resolutionText: d.resolution,
-                        thumbnailJpegB64: existing?.thumbnailJpegB64
+                        thumbnailJpegB64: existing?.thumbnailJpegB64,
+                        osName: d.os,
+                        ed25519Hex: existing?.ed25519Hex ?? d.ed25519Hex
                     )
                     appState.upsertHost(host)
                     appState.launchHost(host, panel: pendingLaunchPanel)
@@ -358,7 +361,7 @@ struct HomeView: View {
                     .frame(width: 34, height: 34)
                     .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                 VStack(alignment: .leading, spacing: 1) {
-                    let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.0.3"
+                    let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.0.4"
                     Text("Strata 远程")
                         .font(.headline)
                     Text("v\(ver) · 120Hz 原画")
@@ -558,8 +561,8 @@ struct HomeView: View {
                                             }
                                         },
                                         onKickFromGroup: (entry.group != nil && (entry.group?.source != "lan")) ? {
-                                            _ = appState.removeGroupDevice(deviceId: entry.id)
-                                            showToast("已将「\(merged.name)」踢出设备空间")
+                                            let submitted = appState.removeGroupDevice(deviceId: entry.id)
+                                            showToast(submitted ? "已提交移除「\(merged.name)」的请求" : "无法提交设备移除请求")
                                         } : nil
                                     )
                                 }
@@ -629,7 +632,7 @@ struct HomeView: View {
                     Button {
                         StrataHaptics.light()
                         discovery.probeNow()
-                        showToast("已刷新局域网设备")
+                        showToast("正在刷新局域网设备")
                     } label: {
                         Image(systemName: "arrow.clockwise")
                     }
@@ -1021,7 +1024,7 @@ struct HomeView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("协助手机 / 平板（Android / iOS）")
                                     .font(.headline)
-                                Text("输入被协助设备显示的局域网地址、16 位指纹与本次验证码")
+                                Text("输入被协助设备显示的局域网地址、设备指纹或 Ed25519 公钥，以及本次验证码")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -1035,7 +1038,7 @@ struct HomeView: View {
                                 .padding(12)
                                 .background(LumaTheme.surfaceSecondary(scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
-                            TextField("16 位设备指纹", text: $mobileAssistFingerprint)
+                            TextField("16 位指纹或 64 位 Ed25519 公钥", text: $mobileAssistFingerprint)
                                 .font(.system(size: 15, design: .monospaced))
                                 .autocorrectionDisabled()
                                 .textInputAutocapitalization(.characters)
@@ -1094,7 +1097,11 @@ struct HomeView: View {
                                 let port = UInt16(manualPort) ?? LumaConstants.defaultMediaPort
                                 let rawFp = manualFingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
                                 let upperFp = rawFp.uppercased()
-                                let isFullHex = rawFp.count == 64 && rawFp.allSatisfy(\.isHexDigit)
+                                let publicKey = resolveDirectPublicKey(upperFp, host: cleanIp)
+                                guard upperFp.isEmpty || publicKey != nil else {
+                                    showToast("找不到与指纹匹配的公钥，请使用 64 位 Ed25519 公钥")
+                                    return
+                                }
                                 let endpoint: String
                                 if cleanIp.hasPrefix("[") || (cleanIp.contains(":") && cleanIp.filter({ $0 == ":" }).count == 1) {
                                     endpoint = cleanIp
@@ -1122,13 +1129,13 @@ struct HomeView: View {
                                     authToken: matchedSaved?.authToken,
                                     lastPin: manualPin.trimmingCharacters(in: .whitespacesAndNewlines),
                                     pinnedIdentityPubB64: matchedSaved?.pinnedIdentityPubB64 ?? matchedGroup?.identityPublicKey,
-                                    pinnedIdentityFingerprint: upperFp.isEmpty ? matchedSaved?.pinnedIdentityFingerprint : upperFp,
+                                    pinnedIdentityFingerprint: upperFp.count == 16 ? upperFp : matchedSaved?.pinnedIdentityFingerprint,
                                     gpuName: matchedSaved?.gpuName ?? matchedGroup?.gpuName ?? "Windows PC",
                                     resolutionText: matchedSaved?.resolutionText ?? matchedGroup?.resolution,
                                     thumbnailJpegB64: matchedSaved?.thumbnailJpegB64,
                                     groupDeviceId: matchedGroup?.id ?? matchedSaved?.groupDeviceId,
                                     osName: matchedGroup?.os ?? matchedSaved?.osName ?? "Windows",
-                                    ed25519Hex: isFullHex ? rawFp.lowercased() : (matchedSaved?.ed25519Hex ?? matchedGroup?.ed25519Hex),
+                                    ed25519Hex: publicKey ?? matchedSaved?.ed25519Hex ?? matchedGroup?.ed25519Hex,
                                     isManualDirect: true,
                                     manualEndpoint: endpoint
                                 )
@@ -1170,6 +1177,31 @@ struct HomeView: View {
         }
     }
 
+    private static func decodePublicKeyHex(_ hex: String) -> Data? {
+        guard hex.utf8.count == 64 else { return nil }
+        let bytes = Array(hex.utf8)
+        let decoded = stride(from: 0, to: bytes.count, by: 2).compactMap {
+            UInt8(String(decoding: bytes[$0..<$0 + 2], as: UTF8.self), radix: 16)
+        }
+        return decoded.count == 32 ? Data(decoded) : nil
+    }
+
+    private func resolveDirectPublicKey(_ value: String, host: String) -> String? {
+        if value.count == 64 { return value.lowercased() }
+        let candidates = appState.savedHosts.compactMap { saved in
+            saved.ed25519Hex ?? saved.pinnedIdentityPubB64.flatMap { Data(base64Encoded: $0)?.hexString }
+        } + appState.groupDevices.compactMap { group in
+            group.ed25519Hex ?? group.identityPublicKey.flatMap { Data(base64Encoded: $0)?.hexString }
+        } + discovery.discoveredHosts.compactMap(\.ed25519Hex)
+        if !value.isEmpty {
+            return candidates.first { hex in
+                guard let key = Self.decodePublicKeyHex(hex), key.count == 32 else { return false }
+                return Data(SHA256.hash(data: key).prefix(8)).hexString.uppercased() == value
+            }
+        }
+        return discovery.discoveredHosts.first { $0.ip == host || $0.candidateIps.contains(host) }?.ed25519Hex
+    }
+
     private func connectMobileAssist() {
         let raw = mobileAssistAddress.trimmingCharacters(in: .whitespacesAndNewlines)
         let fingerprint = mobileAssistFingerprint.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
@@ -1190,9 +1222,21 @@ struct HomeView: View {
             port = parsed
         }
 
+        guard let publicKey = resolveDirectPublicKey(fingerprint, host: hostIp) else {
+            showToast("找不到与指纹匹配的公钥，请使用 64 位 Ed25519 公钥")
+            return
+        }
+        let discovered = discovery.discoveredHosts.first { $0.ed25519Hex?.lowercased() == publicKey.lowercased() }
+        let saved = appState.savedHosts.first {
+            ($0.ed25519Hex ?? $0.pinnedIdentityPubB64.flatMap { Data(base64Encoded: $0)?.hexString })?.lowercased() == publicKey.lowercased()
+        }
+        let group = appState.groupDevices.first {
+            ($0.ed25519Hex ?? $0.identityPublicKey.flatMap { Data(base64Encoded: $0)?.hexString })?.lowercased() == publicKey.lowercased()
+        }
+        let endpoint = hostIp.contains(":") ? "[\(hostIp)]:\(port)" : "\(hostIp):\(port)"
         let host = SavedHost(
             id: "assist-\(hostIp)-\(port)-\(fingerprint)",
-            deviceCode: nil,
+            deviceCode: discovered?.deviceCode ?? saved?.deviceCode ?? group?.deviceCode,
             name: hostIp,
             hostIp: hostIp,
             candidateIps: [hostIp],
@@ -1201,10 +1245,15 @@ struct HomeView: View {
             authToken: nil,
             lastPin: pin,
             pinnedIdentityPubB64: nil,
-            pinnedIdentityFingerprint: fingerprint,
+            pinnedIdentityFingerprint: fingerprint.count == 16 ? fingerprint : nil,
             gpuName: "",
             resolutionText: nil,
-            thumbnailJpegB64: nil
+            thumbnailJpegB64: nil,
+            osName: discovered?.os ?? saved?.osName ?? group?.os,
+            ed25519Hex: publicKey,
+            pinSaltHex: saved?.pinSaltHex,
+            isManualDirect: true,
+            manualEndpoint: endpoint
         )
         mobileAssistPin = ""
         appState.launchHost(host, panel: .desktop)
@@ -1351,7 +1400,7 @@ struct HomeView: View {
         if !groupError {
             groupCodeInput = ""
             revealGroupCode = false
-            showToast("已加入设备空间")
+            showToast("已保存配置，正在连接设备空间")
         }
     }
 
@@ -1511,7 +1560,7 @@ struct HomeView: View {
                         }
                     }
                 } footer: {
-                    let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.0.3"
+                    let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.0.4"
                     Text("Strata 远程 (Strata Remote) v\(ver) · 端到端加密零月费远程桌面")
                         .padding(.bottom, isCompact ? 80 : 16)
                 }
@@ -1924,9 +1973,9 @@ private struct GroupSpaceManagerSheet: View {
                                     Spacer()
                                     if dev.deviceID != appState.clientId {
                                         Button("踢出", role: .destructive) {
-                                            _ = appState.removeGroupDevice(deviceId: dev.id)
+                                            let submitted = appState.removeGroupDevice(deviceId: dev.id)
                                             StrataHaptics.warning()
-                                            showToast("已将「\(dev.hostName)」踢出设备空间")
+                                            showToast(submitted ? "已提交移除「\(dev.hostName)」的请求" : "无法提交设备移除请求")
                                         }
                                         .font(.caption.weight(.semibold))
                                         .buttonStyle(.bordered)
@@ -2025,7 +2074,7 @@ private struct GroupSpaceManagerSheet: View {
         if ok {
             pasteCode = ""
             StrataHaptics.success()
-            showToast("已加入设备空间")
+            showToast("已保存配置，正在连接设备空间")
         } else if appState.pendingGroupConflict == nil {
             StrataHaptics.warning()
             joinErrorMessage = "加入设备空间失败，请检查同步码、Worker 地址或钥匙串权限后重试。"
@@ -2144,7 +2193,12 @@ docker run -d --name strata-turn --restart unless-stopped --network host \\
                 }
             }
 
-            Section("私有信令 Worker（可选 · 每天免费 10 万次请求）") {
+            Section("私有信令 Worker（可选）") {
+                Text("99% 的用户可以留空，免费使用默认信令服务。")
+                    .font(.subheadline)
+                Link(destination: URL(string: "https://deploy.workers.cloudflare.com/?url=https://github.com/suuk324/StrataRemote/tree/main/workers/signal-worker")!) {
+                    Text("在 Cloudflare 一键部署")
+                }
                 TextField("设备空间同步 Worker 地址", text: $groupWorkerInput)
                     .keyboardType(.URL)
                     .textInputAutocapitalization(.never)
@@ -2153,8 +2207,8 @@ docker run -d --name strata-turn --restart unless-stopped --network host \\
 
                 if let config = appState.groupConfiguration {
                     Button("应用并重连设备空间") {
-                        if appState.joinGroup(code: config.code, worker: groupWorkerInput) {
-                            showToast("已更新设备空间 Worker 地址")
+                        if !appState.joinGroup(code: config.code, worker: groupWorkerInput) {
+                            showToast("无法启动设备空间重连")
                         }
                     }
                 }
@@ -2169,20 +2223,20 @@ docker run -d --name strata-turn --restart unless-stopped --network host \\
                         Text("仅转发端到端加密的握手信令与在线名片，绝不经过桌面视频和文件流量。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        Text("方式一：命令行 3 行部署（推荐，需先安装 Node.js）：")
+                        Text("方式一：命令行 4 行部署（推荐，需先安装 Node.js）：")
                             .font(.caption.weight(.semibold))
-                        Text("git clone https://github.com/suuk324/StrataRemote.git\ncd StrataRemote/workers/signal-worker\nnpm install && npx wrangler deploy")
+                        Text("git clone https://github.com/suuk324/StrataRemote.git\ncd StrataRemote/workers/signal-worker\nnpm install\nnpx wrangler deploy")
                             .font(.system(size: 10.5, design: .monospaced))
                             .textSelection(.enabled)
                         Button("复制 Worker 部署命令") {
-                            UIPasteboard.general.string = "git clone https://github.com/suuk324/StrataRemote.git && cd StrataRemote/workers/signal-worker && npm install && npx wrangler deploy"
+                            UIPasteboard.general.string = "git clone https://github.com/suuk324/StrataRemote.git\ncd StrataRemote/workers/signal-worker\nnpm install\nnpx wrangler deploy"
                             showToast("已复制 Worker 部署命令")
                         }
                         .font(.caption.weight(.semibold))
                         Divider()
                         Text("方式二：零命令行网页一键导入 GitHub：")
                             .font(.caption.weight(.semibold))
-                        Text("1. 打开 dash.cloudflare.com → Workers & Pages → Create → Import a repository。\n2. 关联仓库 suuk324/StrataRemote，Root directory 填 workers/signal-worker，点击 Deploy。\n3. 将获得的 https://xxx.workers.dev 地址填入上方并应用。")
+                        Text("1. 在 GitHub 将 suuk324/StrataRemote Fork 到自己的账号。\n2. 在 Cloudflare Workers & Pages 导入自己的 Fork，Root directory 填 workers/signal-worker，点击 Deploy。\n3. 将获得的 https://xxx.workers.dev 地址填入上方并应用。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }

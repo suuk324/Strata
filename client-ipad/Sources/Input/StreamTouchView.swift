@@ -189,6 +189,7 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
 
     // Native multi-touch ID mapping (1...10)
     private var nativeTouchIdMap: [ObjectIdentifier: UInt32] = [:]
+    private var nativeTouchLastNorm: [UInt32: (UInt16, UInt16)] = [:]
     private var nextNativeTouchId: UInt32 = 1
 
     // Apple Pencil PT_PEN state
@@ -268,6 +269,7 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
     }
 
     private func bindSessionCallbacks(_ session: LumaStreamSession) {
+        session.onVideoRecovery = { [weak self] in self?.renderer?.awaitNextVideoPresentation() }
         renderer?.onFirstPresentedFrame = { [weak session] generation, presentedTime in
             session?.recordFirstPresentation(generation: generation, at: presentedTime)
         }
@@ -462,12 +464,16 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
         onZoomChanged?(1.0)
     }
 
-    func mapPointToDesktop(_ point: CGPoint) -> (UInt16, UInt16)? {
+    func mapPointToDesktop(_ point: CGPoint, clampForDrag: Bool = false) -> (UInt16, UInt16)? {
         guard let renderer = renderer else { return nil }
+        let rect = renderer.renderedRectNormalized
+        guard bounds.width > 0, bounds.height > 0 else { return nil }
+        let normalized = CGPoint(x: point.x / bounds.width, y: point.y / bounds.height)
+        guard clampForDrag || rect.contains(normalized) else { return nil }
         return DesktopCoordinateMapper.mapViewPoint(
             point,
             in: bounds.size,
-            renderedRectNormalized: renderer.renderedRectNormalized
+            renderedRectNormalized: rect
         )
     }
 
@@ -477,6 +483,7 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
         mtkView.isPaused = true
         session?.videoDecoder.onDecodedFrame = nil
         session?.videoDecoder.onSampleBuffer = nil
+        session?.onVideoRecovery = nil
         session?.onCursorShape = nil
         session?.onCursorPos = nil
         session?.onStreamNativeSize = nil
@@ -496,9 +503,11 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
         }
         if !nativeTouchIdMap.isEmpty {
             for (_, tid) in nativeTouchIdMap {
-                releases.append(.touchContact(id: tid, phase: 3, xNorm: 0, yNorm: 0))
+                let (x, y) = nativeTouchLastNorm[tid] ?? (0, 0)
+                releases.append(.touchContact(id: tid, phase: 3, xNorm: x, yNorm: y))
             }
             nativeTouchIdMap.removeAll()
+            nativeTouchLastNorm.removeAll()
         }
         if includePencil && activePencilId != nil {
             activePencilId = nil
@@ -507,6 +516,7 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
             releases.append(.penContact(phase: 3, xNorm: x, yNorm: y, pressure: 0, tiltX: 0, tiltY: 0, buttons: 0))
         }
         if !releases.isEmpty {
+            session?.sendInput(releases)
             session?.sendReliableReleases(releases)
         }
 
@@ -647,17 +657,7 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        handleIndirectPointer(touches, event: event, phase: .cancelled)
-        let pencilTouches = touches.filter { $0.type == .pencil && applePencilPenEnabled }
-        if !pencilTouches.isEmpty {
-            handlePencilTouches(pencilTouches, event: event, phase: 3)
-        }
-        let regularTouches = touches.filter { $0.type != .indirectPointer && !($0.type == .pencil && applePencilPenEnabled) }
-        if controlMode == .tabletTouch && !regularTouches.isEmpty {
-            handleNativeMultiTouch(regularTouches, phase: 3)
-            return
-        }
-        if !regularTouches.isEmpty { releaseAllActiveInputs(includePencil: false) }
+        releaseAllActiveInputs()
     }
 
     // MARK: - Apple Pencil PT_PEN Handler
@@ -722,40 +722,38 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
 
     private func handleNativeMultiTouch(_ touches: Set<UITouch>, phase: UInt8) {
         var batch: [InputEvent] = []
-        batch.reserveCapacity(touches.count)
-        for t in touches {
-            let key = ObjectIdentifier(t)
-            let tid: UInt32
+        var updated = Set<UInt32>()
+        for touch in touches {
+            let key = ObjectIdentifier(touch)
+            let position = mapPointToDesktop(touch.location(in: self), clampForDrag: phase == 1)
+            let id: UInt32
             if let existing = nativeTouchIdMap[key] {
-                tid = existing
-            } else if phase == 0 || phase == 1 {
-                guard nativeTouchIdMap.count < 10 else { continue }
-                tid = allocateNativeTouchId()
-                nativeTouchIdMap[key] = tid
+                id = existing
             } else {
-                continue
+                guard phase == 0, position != nil, nativeTouchIdMap.count < 10 else { continue }
+                id = nextNativeTouchId
+                // Delayed reliable releases must never release a subsequent contact.
+                nextNativeTouchId = id == UInt32.max ? 1 : id + 1
+                nativeTouchIdMap[key] = id
             }
+
+            let (x, y) = position ?? nativeTouchLastNorm[id] ?? (0, 0)
             if phase == 2 || phase == 3 {
                 nativeTouchIdMap.removeValue(forKey: key)
+                nativeTouchLastNorm.removeValue(forKey: id)
+            } else {
+                nativeTouchLastNorm[id] = (x, y)
             }
-            guard let (xNorm, yNorm) = mapPointToDesktop(t.location(in: self)) else { continue }
-            batch.append(.touchContact(id: tid, phase: phase, xNorm: xNorm, yNorm: yNorm))
+            updated.insert(id)
+            batch.append(.touchContact(id: id, phase: phase, xNorm: x, yNorm: y))
         }
-        if !batch.isEmpty {
-            session?.sendInput(batch)
+        guard !batch.isEmpty else { return }
+        let releases = batch.filter { $0.isRelease }
+        for (id, position) in nativeTouchLastNorm where !updated.contains(id) {
+            batch.append(.touchContact(id: id, phase: 1, xNorm: position.0, yNorm: position.1))
         }
-    }
-
-    private func allocateNativeTouchId() -> UInt32 {
-        let used = Set(nativeTouchIdMap.values)
-        for _ in 0..<10 {
-            let candidate = nextNativeTouchId
-            nextNativeTouchId = (nextNativeTouchId % 10) + 1
-            if !used.contains(candidate) {
-                return candidate
-            }
-        }
-        return 1
+        session?.sendInput(batch)
+        session?.sendReliableReleases(releases)
     }
 
     // MARK: - Single-Finger Isolated Handlers (DirectTouch / Trackpad / GameMouse)
@@ -797,7 +795,9 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
             // 420ms stationary long-press -> Windows Right Click with crisp haptic feedback
             let work = DispatchWorkItem { [weak self] in
                 guard let self = self, !self.virtualDragLocked, self.singlePhase == .pendingTap, self.fingerTouches.count == 1,
-                      let t = self.fingerTouches.values.first else { return }
+                      let t = self.fingerTouches.values.first,
+                      let start = self.fingerStartPoints[ObjectIdentifier(t)],
+                      self.mapPointToDesktop(start) != nil else { return }
                 let curPt = t.location(in: self)
                 guard let (xNorm, yNorm) = self.mapPointToDesktop(curPt) else { return }
                 self.singlePhase = .rightClicked
@@ -856,7 +856,7 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
 
         case .directTouch:
             if virtualDragLocked {
-                if let (x, y) = mapPointToDesktop(pt) {
+                if let (x, y) = mapPointToDesktop(pt, clampForDrag: true) {
                     session?.sendInput([.mouseMoveAbs(xNorm: x, yNorm: y)])
                 }
                 return
@@ -866,7 +866,7 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
                 longPressTimer?.cancel()
                 longPressTimer = nil
                 singlePhase = .draggingLeft
-                if let (sx, sy) = mapPointToDesktop(startPt), let (cx, cy) = mapPointToDesktop(pt) {
+                if let (sx, sy) = mapPointToDesktop(startPt), let (cx, cy) = mapPointToDesktop(pt, clampForDrag: true) {
                     leftButtonHeldByTouch = true
                     session?.sendInput([
                         .mouseMoveAbs(xNorm: sx, yNorm: sy),
@@ -874,8 +874,8 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
                         .mouseMoveAbs(xNorm: cx, yNorm: cy)
                     ])
                 }
-            } else if singlePhase == .draggingLeft {
-                if let (cx, cy) = mapPointToDesktop(pt) {
+            } else if singlePhase == .draggingLeft && leftButtonHeldByTouch {
+                if let (cx, cy) = mapPointToDesktop(pt, clampForDrag: true) {
                     session?.sendInput([.mouseMoveAbs(xNorm: cx, yNorm: cy)])
                 }
             }
@@ -914,14 +914,14 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
         case .directTouch:
             if virtualDragLocked {
                 leftButtonHeldByTouch = false
-                if let (x, y) = mapPointToDesktop(pt) {
+                if let (x, y) = mapPointToDesktop(pt, clampForDrag: true) {
                     session?.sendInput([.mouseMoveAbs(xNorm: x, yNorm: y)])
                 }
                 return
             }
             if leftButtonHeldByTouch {
                 leftButtonHeldByTouch = false
-                if let (cx, cy) = mapPointToDesktop(pt) {
+                if let (cx, cy) = mapPointToDesktop(pt, clampForDrag: true) {
                     session?.sendInput([
                         .mouseMoveAbs(xNorm: cx, yNorm: cy),
                         .mouseButton(button: 1, down: false)
@@ -929,7 +929,9 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
                 } else {
                     session?.sendInput([.mouseButton(button: 1, down: false)])
                 }
-            } else if singlePhase == .pendingTap, let renderer = renderer {
+            } else if singlePhase == .pendingTap, let renderer = renderer,
+                      let start = fingerStartPoints[ObjectIdentifier(touch)],
+                      mapPointToDesktop(start) != nil, mapPointToDesktop(pt) != nil {
                 let (nx, ny) = coordMapper.mapTapWithDoubleTapLock(
                     pt,
                     now: now,

@@ -58,7 +58,16 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
     private var latestPixelBuffer: CVPixelBuffer?
     private var videoGeneration: UInt64?
     private var generationReportedAsPresented: UInt64?
-    private var smoothQueue: [(CVPixelBuffer, Bool, Bool, CFTimeInterval)] = []
+    private var pendingSmoothFrame: (CVPixelBuffer, Bool, Bool, CFTimeInterval)?
+    private var resetPresentationOnEnqueue = false
+    private var presentationRevision: UInt64 = 0
+
+    func awaitNextVideoPresentation() {
+        lock.lock()
+        resetPresentationOnEnqueue = true
+        pendingSmoothFrame = nil
+        lock.unlock()
+    }
     private var expectedFrameInterval: CFTimeInterval = 1.0 / 60.0
     private var lastEnqueueTime: CFTimeInterval = 0
     private var lastPresentedTime: CFTimeInterval = 0
@@ -93,7 +102,21 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
     private(set) var renderedKeyboardShiftNdcY: Float = 0
     var keyboardShiftNdcY: Float = 0.0 { didSet { markDirty() } }
     var fillScreen: Bool = false { didSet { markDirty() } }
-    var smoothPacing: Bool = false
+    private var usesSmoothPacing = false
+    var smoothPacing: Bool {
+        set {
+            lock.lock()
+            defer { lock.unlock() }
+            guard usesSmoothPacing != newValue else { return }
+            usesSmoothPacing = newValue
+            if !newValue { promotePendingSmoothFrame() }
+        }
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return usesSmoothPacing
+        }
+    }
     /// UU Mode Rule: `屏幕触控` hides remote Windows cursor (`false`); `鼠标指针` shows it (`true`).
     var showRemoteCursor: Bool = true { didSet { markDirty() } }
     var cursorScale: Float = (UIDevice.current.userInterfaceIdiom == .pad ? 1.25 : 1.65) {
@@ -246,10 +269,18 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
             lock.unlock()
             return
         }
+        if resetPresentationOnEnqueue {
+            resetPresentationOnEnqueue = false
+            presentationRevision &+= 1
+            generationReportedAsPresented = nil
+            pendingSmoothFrame = nil
+            lastEnqueueTime = 0
+            lastPresentedTime = 0
+        }
         if videoGeneration != connectionGeneration {
             videoGeneration = connectionGeneration
             latestPixelBuffer = nil
-            smoothQueue.removeAll(keepingCapacity: true)
+            pendingSmoothFrame = nil
             lastEnqueueTime = 0
             lastPresentedTime = 0
         }
@@ -260,13 +291,10 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
             }
         }
         lastEnqueueTime = now
-        if smoothPacing && latestPixelBuffer != nil {
-            if smoothQueue.count >= 2 {
-                smoothQueue.removeFirst()
-            }
-            smoothQueue.append((pixelBuffer, isFullRange, isHdr10, now))
+        if usesSmoothPacing && latestPixelBuffer != nil && generationReportedAsPresented == connectionGeneration {
+            pendingSmoothFrame = (pixelBuffer, isFullRange, isHdr10, now)
         } else {
-            smoothQueue.removeAll(keepingCapacity: true)
+            pendingSmoothFrame = nil
             latestPixelBuffer = pixelBuffer
             self.isFullRange = isFullRange
             self.isHdr10 = isHdr10
@@ -274,7 +302,7 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         if let buffer = latestPixelBuffer {
             videoSize = CGSize(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer))
         }
-        if smoothQueue.isEmpty { dirty = true }
+        if pendingSmoothFrame == nil { dirty = true }
         idleLinkTicks = 0
         wakeDisplayLinkIfPaused()
         lock.unlock()
@@ -378,20 +406,26 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         }
     }
 
+    // Call with lock held.
+    private func promotePendingSmoothFrame() {
+        guard let (buffer, fullRange, hdr10, _) = pendingSmoothFrame else { return }
+        pendingSmoothFrame = nil
+        latestPixelBuffer = buffer
+        isFullRange = fullRange
+        isHdr10 = hdr10
+        videoSize = CGSize(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer))
+        dirty = true
+    }
+
     @objc fileprivate func onDisplayLinkTick() {
         let now = CACurrentMediaTime()
         lock.lock()
-        if smoothPacing, let first = smoothQueue.first {
+        if usesSmoothPacing, let next = pendingSmoothFrame {
             let frameDue = now - lastPresentedTime >= expectedFrameInterval * 0.65
-                || now - first.3 >= expectedFrameInterval
+                || now - next.3 >= expectedFrameInterval
             if frameDue {
-                let next = smoothQueue.removeFirst()
-                latestPixelBuffer = next.0
-                isFullRange = next.1
-                isHdr10 = next.2
-                videoSize = CGSize(width: CVPixelBufferGetWidth(next.0), height: CVPixelBufferGetHeight(next.0))
+                promotePendingSmoothFrame()
                 lastPresentedTime = now
-                dirty = true
             }
         }
         let shouldDraw = dirty && latestPixelBuffer != nil
@@ -441,7 +475,8 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         let vSize = videoSize
         let fullRange = isFullRange
         let hdr10 = isHdr10
-        let pendingPresentation = videoGeneration == generationReportedAsPresented ? nil : videoGeneration
+        let revision = presentationRevision
+        let pendingPresentation = resetPresentationOnEnqueue || videoGeneration == generationReportedAsPresented ? nil : videoGeneration
         let cVis = cursorVisible && showRemoteCursor
         let cEntry: CursorTextureEntry?
         if cVis {
@@ -612,7 +647,7 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
             drawable.addPresentedHandler { [weak self] presented in
                 guard let self = self, presented.presentedTime > 0 else { return }
                 self.lock.lock()
-                let shouldReport = self.videoGeneration == generation && self.generationReportedAsPresented != generation
+                let shouldReport = self.presentationRevision == revision && !self.resetPresentationOnEnqueue && self.videoGeneration == generation && self.generationReportedAsPresented != generation
                 if shouldReport { self.generationReportedAsPresented = generation }
                 self.lock.unlock()
                 if shouldReport { presentationHandler(generation, presented.presentedTime) }
@@ -622,7 +657,7 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
                 guard let self = self else { return }
                 let now = CACurrentMediaTime()
                 self.lock.lock()
-                let shouldReport = self.videoGeneration == generation && self.generationReportedAsPresented != generation
+                let shouldReport = self.presentationRevision == revision && !self.resetPresentationOnEnqueue && self.videoGeneration == generation && self.generationReportedAsPresented != generation
                 if shouldReport { self.generationReportedAsPresented = generation }
                 self.lock.unlock()
                 if shouldReport { presentationHandler(generation, now) }

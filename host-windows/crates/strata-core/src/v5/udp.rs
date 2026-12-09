@@ -11,7 +11,7 @@ use super::signal::Candidates;
 
 const MIB: usize = 1024 * 1024;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct BufferSizes {
     pub receive_requested: usize,
     pub receive_actual: usize,
@@ -75,7 +75,9 @@ impl NetworkInventory {
                 candidates.mesh_ips.push(addr);
                 continue;
             }
-            if proxy(&name, ip) {
+            if matches!(ip, IpAddr::V4(ip) if matches!(ip.octets(), [192, 0, 0, _]))
+                || proxy(&name, ip)
+            {
                 continue;
             }
             match ip {
@@ -87,7 +89,7 @@ impl NetworkInventory {
                             .any(|word| name.contains(word))
                     {
                         candidates.usb_v4.push(addr);
-                    } else if !matches!(ip.octets(), [192, 0, 0, _]) {
+                    } else {
                         candidates.lan_v4.push(addr);
                     }
                 }
@@ -155,7 +157,12 @@ pub(crate) fn bind_socket(addr: SocketAddr) -> io::Result<(Arc<UdpSocket>, Buffe
     if receive_requested == 0 {
         return Err(io::Error::other("could not configure UDP receive buffer"));
     }
-    socket.set_send_buffer_size(2 * MIB)?;
+    if ![2 * MIB, MIB, 512 * 1024]
+        .into_iter()
+        .any(|requested| socket.set_send_buffer_size(requested).is_ok())
+    {
+        return Err(io::Error::other("could not configure UDP send buffer"));
+    }
     let send_actual = socket.send_buffer_size()?;
     socket.set_nonblocking(true)?;
     let socket: std::net::UdpSocket = socket.into();
@@ -216,9 +223,22 @@ impl Lane {
     }
 }
 
+pub(crate) fn bind_physical_udp(addr: SocketAddr, _peer: SocketAddr) -> io::Result<Arc<UdpSocket>> {
+    let (socket, _) = bind_socket(addr)?;
+    #[cfg(windows)]
+    if !super::relay::is_lan_socket_addr(_peer) && !super::relay::is_mesh_socket_addr(_peer) {
+        let inventory = collect_v5_network_inventory()?;
+        let index = if addr.is_ipv6() { inventory.physical_v6 } else { inventory.physical_v4 };
+        if let Some(index) = index {
+            win::pin(&socket, addr.is_ipv6(), index)?;
+        }
+    }
+    Ok(socket)
+}
+
 pub struct DualUdp {
     v4: Lane,
-    v6: Lane,
+    v6: Option<Lane>,
     inventory: NetworkInventory,
 }
 
@@ -227,10 +247,13 @@ impl DualUdp {
         Self::bind_with_inventory(port, collect_v5_network_inventory()?)
     }
 
-    pub fn bind_with_inventory(port: u16, inventory: NetworkInventory) -> io::Result<Self> {
+    pub fn bind_with_inventory(port: u16, mut inventory: NetworkInventory) -> io::Result<Self> {
         let v4 = Lane::bind((Ipv4Addr::UNSPECIFIED, port).into(), inventory.physical_v4)?;
         let port = v4.socket.local_addr()?.port();
-        let v6 = Lane::bind((Ipv6Addr::UNSPECIFIED, port).into(), inventory.physical_v6)?;
+        let v6 = Lane::bind((Ipv6Addr::UNSPECIFIED, port).into(), inventory.physical_v6).ok();
+        if v6.is_none() {
+            inventory.local.retain(|entry| entry.ip.is_ipv4());
+        }
         Ok(Self { v4, v6, inventory })
     }
 
@@ -239,7 +262,7 @@ impl DualUdp {
     }
 
     pub fn buffers(&self) -> (BufferSizes, BufferSizes) {
-        (self.v4.buffers, self.v6.buffers)
+        (self.v4.buffers, self.v6.as_ref().map_or(BufferSizes::default(), |lane| lane.buffers))
     }
 
     pub fn inventory(&self) -> &NetworkInventory {
@@ -247,7 +270,7 @@ impl DualUdp {
     }
 
     pub fn socket(&self, v6: bool) -> Arc<UdpSocket> {
-        Arc::clone(&self.lane(v6).socket)
+        Arc::clone(&self.lane(v6).unwrap_or(&self.v4).socket)
     }
 
     pub(crate) fn bind_wan_v4(&self) -> io::Result<Arc<UdpSocket>> {
@@ -259,12 +282,8 @@ impl DualUdp {
         Ok(socket)
     }
 
-    fn lane(&self, v6: bool) -> &Lane {
-        if v6 {
-            &self.v6
-        } else {
-            &self.v4
-        }
+    fn lane(&self, v6: bool) -> Option<&Lane> {
+        if v6 { self.v6.as_ref() } else { Some(&self.v4) }
     }
 
     pub async fn send_to(&self, bytes: &[u8], peer: SocketAddr) -> io::Result<usize> {
@@ -290,15 +309,20 @@ impl DualUdp {
         peer: SocketAddr,
         physical: bool,
     ) -> io::Result<usize> {
-        self.lane(peer.is_ipv6()).send(bytes, peer, physical).await
+        self.lane(peer.is_ipv6())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "IPv6 UDP unavailable"))?
+            .send(bytes, peer, physical).await
     }
 
     pub async fn recv_from(&self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        let Some(v6) = &self.v6 else {
+            return self.v4.socket.recv_from(buffer).await;
+        };
         // Wait for readiness first so both branches never borrow the same output buffer.
         loop {
             let lane = tokio::select! {
                 result = self.v4.socket.readable() => { result?; &self.v4 },
-                result = self.v6.socket.readable() => { result?; &self.v6 },
+                result = v6.socket.readable() => { result?; v6 },
             };
             match lane.socket.try_recv_from(buffer) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,

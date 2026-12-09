@@ -830,6 +830,11 @@ impl ScreenCapturer {
                                 mon_w,
                                 mon_h,
                             );
+                            let shape_changed = shape_changed.or_else(|| {
+                                self.pending_cursor_update
+                                    .as_mut()
+                                    .and_then(|pending| pending.shape_changed.take())
+                            });
                             self.pending_cursor_update = Some(CursorStateUpdate {
                                 visible: self.last_cursor_visible,
                                 x_norm,

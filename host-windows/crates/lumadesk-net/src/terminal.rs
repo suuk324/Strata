@@ -33,7 +33,7 @@ use windows::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, InitializeProcThreadAttributeList,
     TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject, EXTENDED_STARTUPINFO_PRESENT,
     LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-    STARTUPINFOEXW, STARTUPINFOW, INFINITE, STARTF_USESTDHANDLES,
+    STARTUPINFOEXW, STARTUPINFOW, STARTF_USESTDHANDLES,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -249,13 +249,7 @@ impl RemoteTerminalSession {
                 .name(format!("strata-conpty-out-{term_id}"))
                 .spawn(move || {
                     let mut f = std::fs::File::from(out_file_owned);
-                    let mut buf = [0u8; 4096];
-                    while let Ok(n) = f.read(&mut buf) {
-                        if n == 0 {
-                            break;
-                        }
-                        cb(term_id, buf[..n].to_vec());
-                    }
+                    read_utf8_output(&mut f, |bytes| cb(term_id, bytes));
                 });
 
             let in_owned = OwnedHandle::from_raw_handle(in_write.0 as _);
@@ -312,13 +306,7 @@ impl RemoteTerminalSession {
             let _ = thread::Builder::new()
                 .name(format!("lumadesk-term-out-{term_id}"))
                 .spawn(move || {
-                    let mut buf = [0u8; 2048];
-                    while let Ok(n) = out.read(&mut buf) {
-                        if n == 0 {
-                            break;
-                        }
-                        cb_c(term_id, buf[..n].to_vec());
-                    }
+                    read_utf8_output(&mut out, |bytes| cb_c(term_id, bytes));
                 });
         }
         if let Some(mut err) = stderr {
@@ -326,13 +314,7 @@ impl RemoteTerminalSession {
             let _ = thread::Builder::new()
                 .name(format!("lumadesk-term-err-{term_id}"))
                 .spawn(move || {
-                    let mut buf = [0u8; 2048];
-                    while let Ok(n) = err.read(&mut buf) {
-                        if n == 0 {
-                            break;
-                        }
-                        cb_c(term_id, buf[..n].to_vec());
-                    }
+                    read_utf8_output(&mut err, |bytes| cb_c(term_id, bytes));
                 });
         }
 
@@ -402,7 +384,6 @@ impl RemoteTerminalSession {
                 let hpcon = std::mem::take(hpcon);
                 unsafe {
                     if hpcon != 0 {
-                        let _ = WaitForSingleObject(HANDLE(self.process.handle.as_raw_handle()), INFINITE);
                         ClosePseudoConsole(HPCON(hpcon));
                     }
                 }
@@ -415,6 +396,32 @@ impl RemoteTerminalSession {
                 }
             }
         }
+    }
+}
+
+fn read_utf8_output(reader: &mut impl Read, mut emit: impl FnMut(Vec<u8>)) {
+    let mut buf = [0u8; 4096];
+    let mut carry = 0;
+    while let Ok(n) = reader.read(&mut buf[carry..]) {
+        if n == 0 {
+            break;
+        }
+        let len = carry + n;
+        let mut checked = 0;
+        while let Err(error) = std::str::from_utf8(&buf[checked..len]) {
+            checked += error.valid_up_to();
+            let Some(invalid_len) = error.error_len() else { break; };
+            checked += invalid_len;
+        }
+        let end = if std::str::from_utf8(&buf[checked..len]).is_ok() { len } else { checked };
+        if end > 0 {
+            emit(buf[..end].to_vec());
+        }
+        buf.copy_within(end..len, 0);
+        carry = len - end;
+    }
+    if carry > 0 {
+        emit(buf[..carry].to_vec());
     }
 }
 
@@ -528,7 +535,7 @@ impl Drop for TerminalWorker {
         let process = self.cancellation.process.lock().unwrap().take();
         if let (Some(process), Some(thread)) = (process, self.thread.take()) {
             // Terminate the spawned job independently of a blocked pipe call.
-            tokio::task::spawn_blocking(move || {
+            let _ = thread::Builder::new().name("strata-terminal-cleanup".into()).spawn(move || {
                 process.terminate();
                 unsafe { let _ = CancelSynchronousIo(HANDLE(thread.as_raw_handle())); }
             });

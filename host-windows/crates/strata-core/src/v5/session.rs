@@ -595,6 +595,8 @@ struct Measurements {
     rtt: Option<Duration>,
     jitter_ms: Option<f64>,
     loss: Option<f64>,
+    missing_shards: usize,
+    total_shards: usize,
     fec_recovered: u64,
     nack_sent: u64,
     rfi_sent: u64,
@@ -610,6 +612,8 @@ impl Measurements {
             rtt: None,
             jitter_ms: None,
             loss: None,
+            missing_shards: 0,
+            total_shards: 0,
             fec_recovered: 0,
             nack_sent: 0,
             rfi_sent: 0,
@@ -617,8 +621,8 @@ impl Measurements {
     }
 
     fn observe_loss(&mut self, missing: usize, total: usize) {
-        let pct = missing as f64 * 100.0 / total as f64;
-        self.loss = Some(ewma(self.loss, pct));
+        self.missing_shards += missing;
+        self.total_shards += total;
     }
 
     fn snapshot(&mut self, route: Route, now: Instant) -> Option<V5Telemetry> {
@@ -628,6 +632,13 @@ impl Measurements {
         }
         self.start = now;
         let seconds = elapsed.as_secs_f64();
+        let missing = std::mem::take(&mut self.missing_shards);
+        let total = std::mem::take(&mut self.total_shards);
+        if total > 0 {
+            self.loss = Some(ewma(self.loss, missing as f64 * 100.0 / total as f64));
+        } else {
+            self.loss = self.loss.map(|previous| previous * 0.75);
+        }
         Some(V5Telemetry {
             route,
             rtt_ms: self.rtt.map(ms),
@@ -1368,8 +1379,11 @@ impl Session {
                     return Ok(Received::Pending);
                 }
             }
-            video.pending.push_back(PartialVideo::new(header, now));
-            video.pending.len() - 1
+            let at = video.pending.iter()
+                .position(|queued| later(queued.header.meta.frame_id, id))
+                .unwrap_or(video.pending.len());
+            video.pending.insert(at, PartialVideo::new(header, now));
+            at
         };
         let frame = &mut video.pending[at];
         ensure!(frame.header == header, "inconsistent video frame header");
@@ -1438,10 +1452,15 @@ impl Session {
             || last_good.is_none_or(|last| id.wrapping_sub(last) != 1);
         if !keyframe && !acknowledged_recovery && requires_recovery {
             self.queue_rfi(last_good, now)?;
-            return Ok(Received::Pending);
+            // Give an initialized decoder the complete frame while recovery is
+            // in flight. Keep advertising only the last confirmed reference.
+            if last_good.is_none() {
+                return Ok(Received::Pending);
+            }
+        } else {
+            video.rfi_at = None;
+            video.last_good = Some(id);
         }
-        video.rfi_at = None;
-        video.last_good = Some(id);
         self.metrics.frames += 1;
         self.metrics.last_video = Some(header.meta);
         Ok(Received::Video(VideoFrame {
@@ -1519,7 +1538,7 @@ impl Session {
     }
 
     fn recovery_timing(&self) -> (Duration, Duration, Duration) {
-        let rtt = self.metrics.rtt.unwrap_or(NACK_DELAY * 2);
+        let rtt = self.metrics.rtt.unwrap_or(NACK_DELAY * 2).max(Duration::from_millis(8));
         (NACK_DELAY.min(rtt / 2), rtt, rtt.saturating_mul(2))
     }
 
@@ -1812,7 +1831,7 @@ impl Session {
                         Some(slot) => slot.next().await,
                         None => std::future::pending().await,
                     }
-                }, if self.video.is_some() => {
+                }, if self.video.is_some() && video_work.as_ref().is_none_or(|work| !work.frame.is_keyframe) => {
                     if prepared.route == self.route {
                         video_work = Some(VideoSealing::new(prepared));
                     }

@@ -14,13 +14,18 @@ final class LumaPictureInPictureManager: NSObject, AVPictureInPictureControllerD
     private let displayLayer = AVSampleBufferDisplayLayer()
     private var pipController: AVPictureInPictureController?
     private weak var hostView: UIView?
-    private var hasEnqueuedFrame = false
+    private var awaitingKeyframe = true
+    private var waitingToStart = false
+    private var startRequest: UUID?
     private var isStartingPiP = false
     // All AVKit and display-layer state stays on the main queue.
     private var streamReady = false
     private var preparingForBackground = false
 
     func setPreparingForBackground(_ preparing: Bool) {
+        if preparing && !preparingForBackground && !isActive && !isStartingPiP {
+            awaitKeyframe()
+        }
         preparingForBackground = preparing
     }
 
@@ -43,6 +48,8 @@ final class LumaPictureInPictureManager: NSObject, AVPictureInPictureControllerD
             return
         }
         hostView = view
+        awaitingKeyframe = true
+        displayLayer.flushAndRemoveImage()
         displayLayer.removeFromSuperlayer()
         displayLayer.videoGravity = .resizeAspect
         displayLayer.isHidden = false
@@ -91,7 +98,7 @@ final class LumaPictureInPictureManager: NSObject, AVPictureInPictureControllerD
             onRequestKeyframe?()
         } else {
             isStartingPiP = false
-            hasEnqueuedFrame = false
+            awaitingKeyframe = true
             displayLayer.flushAndRemoveImage()
             stopPiP()
         }
@@ -104,56 +111,73 @@ final class LumaPictureInPictureManager: NSObject, AVPictureInPictureControllerD
             guard engaged || isIdr else { return }
             if self.displayLayer.status == .failed {
                 self.displayLayer.flush()
-                self.hasEnqueuedFrame = false
+                self.awaitingKeyframe = true
                 if !isIdr { self.onRequestKeyframe?() }
             }
-            guard self.hasEnqueuedFrame || isIdr, self.displayLayer.isReadyForMoreMediaData else { return }
+            guard !self.awaitingKeyframe || isIdr, self.displayLayer.isReadyForMoreMediaData else { return }
             self.displayLayer.enqueue(sampleBuffer)
-            self.hasEnqueuedFrame = true
+            self.awaitingKeyframe = false
+            if self.waitingToStart, let ctrl = self.pipController {
+                self.waitingToStart = false
+                self.startWhenPossible(ctrl)
+            }
         }
     }
 
     func startPiP() {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
-            guard let ctrl = self.pipController else {
+            guard self.pipController != nil else {
                 self.onPiPError?("当前设备暂不支持系统画中画小窗")
                 return
             }
-            if ctrl.isPictureInPictureActive || self.isStartingPiP { return }
+            if self.isActive || self.isStartingPiP { return }
             guard self.streamReady else {
                 self.onPiPError?("请等待桌面画面加载完成后再开启小窗")
                 return
             }
             self.isStartingPiP = true
-            self.onRequestKeyframe?()
-            if !self.hasEnqueuedFrame {
+            self.waitingToStart = true
+            self.awaitKeyframe()
+            let request = UUID()
+            self.startRequest = request
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                guard let self, self.startRequest == request, self.waitingToStart else { return }
+                self.waitingToStart = false
                 self.isStartingPiP = false
-                self.onPiPError?("请等待桌面画面加载完成后再开启小窗")
-                return
+                self.onPiPError?("画中画等待关键帧超时，请重试")
             }
-            // Activate playback audio session so iOS permits PiP even when stream audio is muted
-            let session = AVAudioSession.sharedInstance()
-            if session.category != .playAndRecord {
-                try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-            }
-            try? session.setActive(true)
-            if let v = self.hostView {
-                self.updateLayout(bounds: v.bounds)
-            }
-            if ctrl.isPictureInPicturePossible {
-                ctrl.startPictureInPicture()
-            } else {
-                // Retry once after a short runloop tick when AVKit finishes binding displayLayer
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self, weak ctrl] in
-                    guard let self = self, let ctrl = ctrl, self.pipController === ctrl,
-                          self.streamReady, self.isStartingPiP else { return }
-                    if ctrl.isPictureInPicturePossible {
-                        ctrl.startPictureInPicture()
-                    } else {
-                        self.isStartingPiP = false
-                        self.onPiPError?("画中画尚未就绪，请检查系统设置→通用→画中画是否已开启")
-                    }
+        }
+    }
+
+    private func awaitKeyframe() {
+        awaitingKeyframe = true
+        displayLayer.flush()
+        onRequestKeyframe?()
+    }
+
+    private func startWhenPossible(_ ctrl: AVPictureInPictureController) {
+        // Activate playback audio session so iOS permits PiP even when stream audio is muted
+        let session = AVAudioSession.sharedInstance()
+        if session.category != .playAndRecord {
+            try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        }
+        try? session.setActive(true)
+        if let v = self.hostView {
+            self.updateLayout(bounds: v.bounds)
+        }
+        if ctrl.isPictureInPicturePossible {
+            ctrl.startPictureInPicture()
+        } else {
+            // Retry once after a short runloop tick when AVKit finishes binding displayLayer
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self, weak ctrl] in
+                guard let self = self, let ctrl = ctrl, self.pipController === ctrl,
+                      self.streamReady, self.isStartingPiP else { return }
+                if ctrl.isPictureInPicturePossible {
+                    ctrl.startPictureInPicture()
+                } else {
+                    self.isStartingPiP = false
+                    self.onPiPError?("画中画尚未就绪，请检查系统设置→通用→画中画是否已开启")
                 }
             }
         }
@@ -163,6 +187,8 @@ final class LumaPictureInPictureManager: NSObject, AVPictureInPictureControllerD
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             self.isStartingPiP = false
+            self.waitingToStart = false
+            self.startRequest = nil
             guard let ctrl = self.pipController, ctrl.isPictureInPictureActive else { return }
             ctrl.stopPictureInPicture()
         }
@@ -173,8 +199,10 @@ final class LumaPictureInPictureManager: NSObject, AVPictureInPictureControllerD
     func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         DispatchQueue.main.async { [weak self] in
             guard let self = self, self.pipController === pictureInPictureController, self.streamReady else { return }
+            if !self.isStartingPiP {
+                self.awaitKeyframe()
+            }
             self.isStartingPiP = true
-            self.onRequestKeyframe?()
         }
     }
 

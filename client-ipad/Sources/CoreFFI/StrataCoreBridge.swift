@@ -150,12 +150,15 @@ final class StrataCoreBridge {
         let eventQueue: DispatchQueue
         var receiveEvent: ((Message) -> Void)?
         var receiveMedia: ((Message) -> Void)?
+        let oneShotDiagnostic: Bool
 
         init(
             eventQueue: DispatchQueue,
             receiveEvent: @escaping (Message) -> Void,
-            receiveMedia: ((Message) -> Void)? = nil
+            receiveMedia: ((Message) -> Void)? = nil,
+            oneShotDiagnostic: Bool = false
         ) {
+            self.oneShotDiagnostic = oneShotDiagnostic
             self.eventQueue = eventQueue
             self.receiveEvent = receiveEvent
             self.receiveMedia = receiveMedia
@@ -170,13 +173,11 @@ final class StrataCoreBridge {
         }
 
         func emitEvent(_ msg: Message) {
-            lock.lock()
-            let active = !cancelled
-            let handler = receiveEvent
-            lock.unlock()
-            guard active, let handler else { return }
-            eventQueue.async {
-                handler(msg)
+            eventQueue.async { [self] in
+                lock.lock()
+                let handler = cancelled ? nil : receiveEvent
+                lock.unlock()
+                handler?(msg)
             }
         }
 
@@ -184,17 +185,37 @@ final class StrataCoreBridge {
             lock.lock()
             let active = !cancelled
             let media = receiveMedia
-            let fallback = receiveEvent
             lock.unlock()
             guard active else { return }
             if let media {
                 media(msg)
-            } else if let fallback {
-                eventQueue.async {
-                    fallback(msg)
-                }
+            } else {
+                emitEvent(msg)
             }
         }
+    }
+
+    // Rust can finish an in-flight callback after destroy returns. Contexts are opaque
+    // tokens, so late callbacks can look up a strong reference or safely find no receiver.
+    private static let contextLock = NSLock()
+    private static var nextContext: UInt = 1
+    private static var callbacksByContext: [UInt: Receiver] = [:]
+
+    private static func register(_ receiver: Receiver) -> UnsafeMutableRawPointer {
+        contextLock.lock()
+        defer { contextLock.unlock() }
+        let token = nextContext
+        nextContext += 1
+        callbacksByContext[token] = receiver
+        return UnsafeMutableRawPointer(bitPattern: token)!
+    }
+
+    private static func receiver(for context: UnsafeMutableRawPointer, consume: Bool = false) -> Receiver? {
+        contextLock.lock()
+        defer { contextLock.unlock() }
+        let token = UInt(bitPattern: context)
+        if consume { return callbacksByContext.removeValue(forKey: token) }
+        return callbacksByContext[token]
     }
 
     private let receiver: Receiver
@@ -218,7 +239,7 @@ final class StrataCoreBridge {
             receiveMedia: mediaReceive
         )
         self.receiver = receiver
-        let ctxPtr = Unmanaged.passRetained(receiver).toOpaque()
+        let ctxPtr = Self.register(receiver)
         self.retainedContext = ctxPtr
 
         let hostName = deviceName ?? UIDevice.current.name
@@ -232,7 +253,7 @@ final class StrataCoreBridge {
         ]
         guard let jsonData = try? JSONSerialization.data(withJSONObject: cfgDict),
               let jsonStr = String(data: jsonData, encoding: .utf8) else {
-            Unmanaged<Receiver>.fromOpaque(ctxPtr).release()
+            _ = Self.receiver(for: ctxPtr, consume: true)
             return nil
         }
 
@@ -241,7 +262,7 @@ final class StrataCoreBridge {
             strata_group_start(cStr, callbacks, ctxPtr)
         }
         guard let handle else {
-            Unmanaged<Receiver>.fromOpaque(ctxPtr).release()
+            _ = Self.receiver(for: ctxPtr, consume: true)
             return nil
         }
         self.groupHandle = handle
@@ -257,10 +278,7 @@ final class StrataCoreBridge {
             strata_group_destroy(g)
         }
         receiver.cancel()
-        let ptr = retainedContext
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.3) {
-            Unmanaged<Receiver>.fromOpaque(ptr).release()
-        }
+        _ = Self.receiver(for: retainedContext, consume: true)
     }
 
     static func generateCode() -> String {
@@ -291,7 +309,7 @@ final class StrataCoreBridge {
               let text = String(data: data, encoding: .utf8) else { return false }
         groupLock.lock()
         let g = groupHandle
-        groupLock.unlock()
+        defer { groupLock.unlock() }
         guard let g else { return false }
         return text.withCString { strata_group_inject_lan_peer(g, $0) }
     }
@@ -300,7 +318,7 @@ final class StrataCoreBridge {
     func removeLanPeer(deviceId: String) -> Bool {
         groupLock.lock()
         let g = groupHandle
-        groupLock.unlock()
+        defer { groupLock.unlock() }
         guard let g else { return false }
         return deviceId.withCString { strata_group_remove_lan_peer(g, $0) }
     }
@@ -309,7 +327,7 @@ final class StrataCoreBridge {
     func removeCard(targetDeviceID: String) -> Bool {
         groupLock.lock()
         let g = groupHandle
-        groupLock.unlock()
+        defer { groupLock.unlock() }
         guard let g else { return false }
         return targetDeviceID.withCString { strata_group_remove_card(g, $0) }
     }
@@ -322,7 +340,7 @@ final class StrataCoreBridge {
         }
         groupLock.lock()
         let g = groupHandle
-        groupLock.unlock()
+        defer { groupLock.unlock() }
         guard let g else { return false }
         if let turnStr {
             return turnStr.withCString { strata_group_diagnose_network(g, $0) }
@@ -341,9 +359,10 @@ final class StrataCoreBridge {
                 if case let .diag(report) = msg {
                     completion(report)
                 }
-            }
+            },
+            oneShotDiagnostic: true
         )
-        let ptr = Unmanaged.passRetained(box).toOpaque()
+        let ptr = register(box)
         let callbacks = makeCallbacks()
         let turnStr: String? = turnConfig.flatMap {
             guard let data = try? JSONSerialization.data(withJSONObject: $0) else { return nil }
@@ -357,13 +376,10 @@ final class StrataCoreBridge {
         }
         if !started {
             box.cancel()
-            Unmanaged<Receiver>.fromOpaque(ptr).release()
+            _ = receiver(for: ptr, consume: true)
             return
         }
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 8.0) {
-            box.cancel()
-            Unmanaged<Receiver>.fromOpaque(ptr).release()
-        }
+        // The one-shot diagnostic callback consumes its registration.
     }
 
     func connect(to peer: String, codec: String = "hevc") {
@@ -441,7 +457,7 @@ final class StrataCoreBridge {
     func networkChanged() {
         rtcLock.lock()
         let r = rtcHandle
-        rtcLock.unlock()
+        defer { rtcLock.unlock() }
         guard let r else { return }
         strata_rtc_network_changed(r)
     }
@@ -454,7 +470,7 @@ final class StrataCoreBridge {
         }
         rtcLock.lock()
         let r = rtcHandle
-        rtcLock.unlock()
+        defer { rtcLock.unlock() }
         guard let r else { return false }
         let targetStream = stream != 0 ? stream : (control ? 0 : 2)
         return text.withCString { strata_rtc_send_control_stream(r, targetStream, $0) }
@@ -467,7 +483,7 @@ final class StrataCoreBridge {
         guard !encoded.isEmpty else { return false }
         rtcLock.lock()
         let r = rtcHandle
-        rtcLock.unlock()
+        defer { rtcLock.unlock() }
         guard let r else { return false }
         return encoded.withUnsafeBytes { raw in
             guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return false }
@@ -480,7 +496,7 @@ final class StrataCoreBridge {
         guard !opus.isEmpty else { return false }
         rtcLock.lock()
         let r = rtcHandle
-        rtcLock.unlock()
+        defer { rtcLock.unlock() }
         guard let r else { return false }
         return opus.withUnsafeBytes { raw in
             guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return false }
@@ -492,7 +508,7 @@ final class StrataCoreBridge {
     func requestKeyframe(lastGoodFrameId: UInt32? = nil, forceIDR: Bool = true) -> Bool {
         rtcLock.lock()
         let r = rtcHandle
-        rtcLock.unlock()
+        defer { rtcLock.unlock() }
         guard let r else { return false }
         return strata_rtc_request_keyframe(r, lastGoodFrameId ?? UInt32.max, forceIDR)
     }
@@ -500,14 +516,17 @@ final class StrataCoreBridge {
     private static func makeCallbacks() -> StrataCoreCallbacks {
         StrataCoreCallbacks(
             event: { context, kind, bytes, count in
-                guard let context else { return }
-                let recv = Unmanaged<Receiver>.fromOpaque(context).takeUnretainedValue()
-                let data = (bytes != nil && count > 0) ? Data(bytes: bytes!, count: count) : Data()
+                guard let context, let recv = StrataCoreBridge.receiver(for: context) else { return }
+                let data = bytes.map { count > 0 ? Data(bytes: $0, count: count) : Data() } ?? Data()
 
                 switch kind {
                 case 1:
                     recv.emitEvent(.devices(data))
                 case 2:
+                    guard String(data: data, encoding: .utf8) != nil else {
+                        NSLog("Strata: invalid UTF-8 in session state")
+                        return
+                    }
                     if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                        let state = StrataSessionStateEvent(json: obj) {
                         recv.emitEvent(.state(state))
@@ -538,6 +557,8 @@ final class StrataCoreBridge {
                         recv.emitMedia(.cursorShape(shapeId: shapeId, width: w, height: h, hotspotX: hx, hotspotY: hy, rgba: rgba))
                     }
                 case 6:
+                    if recv.oneShotDiagnostic,
+                       StrataCoreBridge.receiver(for: context, consume: true) == nil { return }
                     if let report = try? JSONDecoder().decode(StrataV5DiagReport.self, from: data) {
                         recv.emitEvent(.diag(report))
                     }
@@ -547,13 +568,13 @@ final class StrataCoreBridge {
             },
             video: { context, bytes, count, flags, codec, ptsUs, width, height in
                 guard let context, let bytes, count > 0 else { return }
-                let recv = Unmanaged<Receiver>.fromOpaque(context).takeUnretainedValue()
+                guard let recv = StrataCoreBridge.receiver(for: context) else { return }
                 let data = Data(bytes: bytes, count: count)
                 recv.emitMedia(.video(data, flags: flags, codec: codec, ptsUs: ptsUs, width: width, height: height))
             },
             audio: { context, bytes, count in
                 guard let context, let bytes, count > 0 else { return }
-                let recv = Unmanaged<Receiver>.fromOpaque(context).takeUnretainedValue()
+                guard let recv = StrataCoreBridge.receiver(for: context) else { return }
                 let data = Data(bytes: bytes, count: count)
                 recv.emitMedia(.audio(data))
             }

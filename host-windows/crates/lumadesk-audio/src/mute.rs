@@ -227,9 +227,12 @@ pub fn enable_host_mute() -> Result<String> {
     let current_id = get_default_render_endpoint_id()?;
     if current_id != virtual_ep.id {
         let mut g = SAVED_ORIGINAL_ID.lock().unwrap();
-        if g.is_none() {
+        let backup = saved_audio_backup_path();
+        if g.is_none() && !backup.exists()
+            && endpoints.iter().any(|ep| ep.id == current_id && !ep.is_virtual_sink)
+        {
+            std::fs::write(backup, &current_id).context("保存原始音频设备失败")?;
             *g = Some(current_id.clone());
-            let _ = std::fs::write(saved_audio_backup_path(), &current_id);
         }
         set_default_render_endpoint(&virtual_ep.id)?;
         info!(
@@ -272,7 +275,15 @@ pub fn restore_original_mic_endpoint() -> bool {
     };
 
     let Some(orig_id) = saved else { return true };
-    match set_default_render_endpoint(&orig_id) {
+    let restore = || {
+        let endpoints = enumerate_active_render_endpoints()?;
+        let endpoint = endpoints.iter()
+            .find(|ep| ep.id == orig_id && !ep.is_virtual_sink)
+            .or_else(|| endpoints.iter().find(|ep| !ep.is_virtual_sink))
+            .context("没有可用的物理音频输出设备")?;
+        set_default_render_endpoint(&endpoint.id)
+    };
+    match restore() {
         Ok(()) => {
             info!("Restored original physical Windows microphone endpoint");
             let _ = std::fs::remove_file(saved_mic_backup_path());

@@ -64,7 +64,7 @@ pub fn convert_dxgi_pointer_shape(
     let (actual_h, rgba) = if info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32 {
         // Monochrome cursors pack AND mask in top half and XOR mask in bottom half.
         let h = (info.Height as usize) / 2;
-        if h == 0 || raw.len() < pitch * h * 2 {
+        if h == 0 || pitch < w.div_ceil(8) || raw.len() < pitch.saturating_mul(h).saturating_mul(2) {
             return None;
         }
         let mut out = vec![0u8; w * h * 4];
@@ -100,7 +100,7 @@ pub fn convert_dxgi_pointer_shape(
         (h, out)
     } else if info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32 {
         let h = info.Height as usize;
-        if raw.len() < pitch * h {
+        if pitch < w.saturating_mul(4) || raw.len() < pitch.saturating_mul(h) {
             return None;
         }
         let mut out = vec![0u8; w * h * 4];
@@ -120,7 +120,7 @@ pub fn convert_dxgi_pointer_shape(
         (h, out)
     } else if info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR.0 as u32 {
         let h = info.Height as usize;
-        if raw.len() < pitch * h {
+        if pitch < w.saturating_mul(4) || raw.len() < pitch.saturating_mul(h) {
             return None;
         }
         let mut out = vec![0u8; w * h * 4];

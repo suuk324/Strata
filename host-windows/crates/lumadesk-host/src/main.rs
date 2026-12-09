@@ -572,7 +572,9 @@ fn handle_custom_protocol(
             let mut st = server.store.state().settings;
             if st.privacy_mode == "off" {
                 st.privacy_mode = "black".to_string();
-                lumadesk_net::privacy::apply_privacy_mode("black");
+                if server.store.telemetry().connected {
+                    lumadesk_net::privacy::apply_privacy_mode("black");
+                }
             } else {
                 st.privacy_mode = "off".to_string();
                 lumadesk_net::privacy::disable_privacy_curtain();
@@ -598,6 +600,7 @@ fn handle_custom_protocol(
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body_str) {
                 if let Some(url) = v.get("url").and_then(|x| x.as_str()) {
                     if url.starts_with("https://dash.cloudflare.com")
+                        || url.starts_with("https://deploy.workers.cloudflare.com/")
                         || url.starts_with("https://github.com/suuk324/StrataRemote")
                         || url.starts_with("https://github.com/suuk324/Strata")
                         || url.starts_with("https://vb-audio.com/Cable")

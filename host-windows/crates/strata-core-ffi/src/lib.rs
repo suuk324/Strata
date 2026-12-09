@@ -458,13 +458,28 @@ pub extern "C" fn strata_diag_run(
     callbacks: Callbacks,
     ctx: *mut c_void,
 ) -> bool {
-    let alive = Arc::new(AtomicBool::new(true));
-    let sink = CallbackSink::new(callbacks.into(), ctx, alive);
-    let turn_owned = cstr_to_str(turn_json).map(str::to_string);
-    runtime().spawn(async move {
-        run_network_diagnostics(turn_owned.as_deref(), sink).await;
-    });
+    spawn_network_diagnostics(
+        cstr_to_str(turn_json).map(str::to_string),
+        callbacks,
+        ctx as usize,
+        (),
+    );
     true
+}
+
+/// Runs diagnostics and keeps the caller's resource guard alive until the task exits.
+pub fn spawn_network_diagnostics<T: Send + 'static>(
+    turn_config: Option<String>,
+    callbacks: Callbacks,
+    context: usize,
+    guard: T,
+) {
+    let alive = Arc::new(AtomicBool::new(true));
+    let sink = CallbackSink::new(callbacks.into(), context as *mut c_void, alive);
+    runtime().spawn(async move {
+        let _guard = guard;
+        run_network_diagnostics(turn_config.as_deref(), sink).await;
+    });
 }
 
 #[no_mangle]

@@ -26,7 +26,7 @@ use windows::Win32::Media::Audio::{
 };
 use windows::Win32::Media::Multimedia::WAVE_FORMAT_IEEE_FLOAT;
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, IAgileObject, IAgileObject_Impl, CLSCTX_ALL,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IAgileObject, IAgileObject_Impl, CLSCTX_ALL,
     COINIT_MULTITHREADED,
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
@@ -57,9 +57,18 @@ impl AudioCapturer {
         let handle = thread::Builder::new()
             .name("lumadesk-wasapi".to_string())
             .spawn(move || {
-                if let Err(e) = run_wasapi_loop(stop_clone, &mut on_chunk) {
-                    warn!("WASAPI audio capture stopped: {e}");
+                if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
+                    return;
                 }
+                while !stop_clone.load(Ordering::Acquire) {
+                    if let Err(e) = run_wasapi_loop(stop_clone.clone(), &mut on_chunk) {
+                        warn!("WASAPI audio capture restarting: {e}");
+                    }
+                    if !stop_clone.load(Ordering::Acquire) {
+                        thread::sleep(std::time::Duration::from_millis(250));
+                    }
+                }
+                unsafe { CoUninitialize() };
             })?;
 
         Ok(Self {
@@ -210,7 +219,6 @@ where
     F: FnMut(&[i16]),
 {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let (audio_client, src_rate, src_channels, bits, is_float) =
             match try_open_self_excluding_loopback() {
                 Ok(v) => v,
@@ -247,15 +255,16 @@ where
 
                     // 40ms buffer duration in 100ns units
                     let hns_duration = 400_000i64;
-                    audio_client.Initialize(
+                    let initialized = audio_client.Initialize(
                         AUDCLNT_SHAREMODE_SHARED,
                         AUDCLNT_STREAMFLAGS_LOOPBACK,
                         hns_duration,
                         0,
                         mix_ptr as *const WAVEFORMATEX,
                         None,
-                    )?;
+                    );
                     CoTaskMemFree(Some(mix_ptr as *const _));
+                    initialized?;
                     (audio_client, src_rate, src_channels, bits, is_float)
                 }
             };
@@ -303,27 +312,14 @@ where
                     for _ in 0..num_frames {
                         temp_stereo.push((0.0, 0.0));
                     }
-                } else if is_float && bits == 32 {
-                    let floats = std::slice::from_raw_parts(
-                        data_ptr as *const f32,
-                        num_frames as usize * src_channels,
-                    );
-                    for f in 0..num_frames as usize {
-                        let base = f * src_channels;
-                        let l = floats[base];
-                        let r = if src_channels > 1 { floats[base + 1] } else { l };
-                        temp_stereo.push((l, r));
-                    }
-                } else if bits == 16 {
-                    let ints = std::slice::from_raw_parts(
-                        data_ptr as *const i16,
-                        num_frames as usize * src_channels,
-                    );
-                    for f in 0..num_frames as usize {
-                        let base = f * src_channels;
-                        let l = ints[base] as f32 / 32768.0;
+                } else if matches!(bits, 16 | 24 | 32) && src_channels > 0 {
+                    let bytes_per_sample = usize::from(bits / 8);
+                    let pcm = std::slice::from_raw_parts(data_ptr,
+                        num_frames as usize * src_channels * bytes_per_sample);
+                    for frame in pcm.chunks_exact(src_channels * bytes_per_sample) {
+                        let l = pcm_sample(&frame[..bytes_per_sample], is_float);
                         let r = if src_channels > 1 {
-                            ints[base + 1] as f32 / 32768.0
+                            pcm_sample(&frame[bytes_per_sample..bytes_per_sample * 2], is_float)
                         } else {
                             l
                         };
@@ -367,5 +363,16 @@ where
 
         let _ = audio_client.Stop();
         Ok(())
+    }
+}
+
+/// Converts one little-endian WASAPI PCM sample to normalized floating point.
+pub fn pcm_sample(bytes: &[u8], float: bool) -> f32 {
+    match bytes {
+        &[a, b] => f32::from(i16::from_le_bytes([a, b])) / 32768.0,
+        &[a, b, c] => i32::from_le_bytes([0, a, b, c]) as f32 / 2147483648.0,
+        &[a, b, c, d] if float => f32::from_le_bytes([a, b, c, d]),
+        &[a, b, c, d] => i32::from_le_bytes([a, b, c, d]) as f32 / 2147483648.0,
+        _ => 0.0,
     }
 }

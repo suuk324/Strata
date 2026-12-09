@@ -15,7 +15,7 @@ pub const DEFAULT_STUN_SERVERS: [&str; 5] = [
     "stun.l.google.com:19302",
 ];
 
-pub const T0_WINDOW: Duration = Duration::from_millis(150);
+pub const T0_WINDOW: Duration = Duration::from_millis(450);
 pub const T1_WINDOW: Duration = Duration::from_millis(800);
 pub const CONE_WAVE_2: Duration = Duration::from_millis(240);
 pub const SYMMETRIC_WAVES: [Duration; 2] = [Duration::from_millis(30), Duration::from_millis(280)];
@@ -276,6 +276,19 @@ pub struct DirectPath {
 }
 
 impl DirectPath {
+    pub fn rebound(udp: Arc<DualUdp>, remote_addr: SocketAddr, kind: DirectKind) -> Self {
+        Self {
+            socket: PunchSocket::Persistent(udp),
+            remote_addr,
+            kind,
+            setup_time: Duration::ZERO,
+        }
+    }
+
+    pub async fn recv_from(&self, bytes: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        self.socket.recv(bytes).await
+    }
+
     pub fn winning_socket(&self) -> Arc<UdpSocket> {
         match &self.socket {
             PunchSocket::Persistent(udp) => udp.socket(self.remote_addr.is_ipv6()),
@@ -344,24 +357,27 @@ impl PunchAttempt<'_> {
                 .iter()
                 .copied()
                 .partition(|&(_, kind)| matches!(kind, DirectKind::Usb | DirectKind::Lan));
-            if !local_candidates.is_empty() {
-                futures_util::future::join_all(
-                    local_candidates
-                        .iter()
-                        .map(|&(peer, kind)| self.socket.send(&syn, peer, kind)),
-                )
-                .await;
-                if !wan_candidates.is_empty() {
-                    tokio::time::sleep(Duration::from_millis(25)).await;
+            for offset in [0, 70, 180] {
+                sleep_until(start + Duration::from_millis(offset)).await;
+                if !local_candidates.is_empty() {
+                    futures_util::future::join_all(
+                        local_candidates
+                            .iter()
+                            .map(|&(peer, kind)| self.socket.send(&syn, peer, kind)),
+                    )
+                    .await;
+                    if !wan_candidates.is_empty() {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
                 }
-            }
-            if !wan_candidates.is_empty() {
-                futures_util::future::join_all(
-                    wan_candidates
-                        .iter()
-                        .map(|&(peer, kind)| self.socket.send(&syn, peer, kind)),
-                )
-                .await;
+                if !wan_candidates.is_empty() {
+                    futures_util::future::join_all(
+                        wan_candidates
+                            .iter()
+                            .map(|&(peer, kind)| self.socket.send(&syn, peer, kind)),
+                    )
+                    .await;
+                }
             }
         };
         let waves = async {
@@ -486,9 +502,8 @@ impl PunchCoordinator {
         remote_role[0] ^= 1;
         let mut samples = [Duration::ZERO; 3];
         let mut sample_count = 0;
-        let mut challenge = random_bytes();
+        let mut challenges = std::collections::VecDeque::new();
         let ready_nonce = random_bytes();
-        let mut sent_at = Clock::now();
         let mut ready = false;
         let mut peer_ready = None;
         let mut ready_ack = false;
@@ -501,8 +516,12 @@ impl PunchCoordinator {
                         if ready {
                             path.send(&self.auth.encode(READY, EPOCH, ready_nonce, role)).await.ok()?;
                         } else {
-                            sent_at = Clock::now();
-                            path.send(&self.auth.encode(PING, EPOCH, challenge, role)).await.ok()?;
+                            let nonce = random_bytes();
+                            if challenges.len() >= 32 {
+                                challenges.pop_front();
+                            }
+                            challenges.push_back((nonce, Clock::now()));
+                            path.send(&self.auth.encode(PING, EPOCH, nonce, role)).await.ok()?;
                         }
                     }
                     result = path.recv(&mut buffer) => {
@@ -517,8 +536,12 @@ impl PunchCoordinator {
                             PING => {
                                 path.send(&self.auth.encode(PONG, EPOCH, nonce, role)).await.ok()?;
                             }
-                            PONG if !ready && nonce == challenge => {
+                            PONG if !ready => {
+                                let Some((_, sent_at)) = challenges.iter().find(|(challenge, _)| *challenge == nonce) else {
+                                    continue;
+                                };
                                 samples[sample_count] = sent_at.elapsed();
+                                challenges.clear();
                                 sample_count += 1;
                                 if sample_count == samples.len() {
                                     let low = samples.iter().min()?;
@@ -527,8 +550,6 @@ impl PunchCoordinator {
                                         return None;
                                     }
                                     ready = true;
-                                } else {
-                                    challenge = random_bytes();
                                 }
                                 retry.reset_immediately();
                             }

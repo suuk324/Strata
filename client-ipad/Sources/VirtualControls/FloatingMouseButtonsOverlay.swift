@@ -9,12 +9,11 @@ import UIKit
 struct FloatingMouseButtonsOverlay: View {
     @ObservedObject var session: LumaStreamSession
     let canvasSize: CGSize
-    let onLeftHoldChanged: (Bool) -> Void
+    @Binding var leftDown: Bool
 
     @AppStorage("strata.floatingMouseBtns.normX") private var savedNormX: Double = 0.16
     @AppStorage("strata.floatingMouseBtns.normY") private var savedNormY: Double = 0.72
 
-    @State private var leftDown = false
     @State private var rightDown = false
     @State private var isMovingGroup = false
     @State private var dragStartCenter: CGPoint = .zero
@@ -36,7 +35,6 @@ struct FloatingMouseButtonsOverlay: View {
                             .onChanged { _ in
                                 if !leftDown {
                                     leftDown = true
-                                    onLeftHoldChanged(true)
                                     session.sendInput([.mouseButton(button: 1, down: true)])
                                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 }
@@ -44,7 +42,6 @@ struct FloatingMouseButtonsOverlay: View {
                             .onEnded { _ in
                                 if leftDown {
                                     leftDown = false
-                                    onLeftHoldChanged(false)
                                     session.sendInput([.mouseButton(button: 1, down: false)])
                                 }
                             }
@@ -112,7 +109,6 @@ struct FloatingMouseButtonsOverlay: View {
             var releases: [InputEvent] = []
             if leftDown {
                 leftDown = false
-                onLeftHoldChanged(false)
                 releases.append(.mouseButton(button: 1, down: false))
             }
             if rightDown {

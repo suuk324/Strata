@@ -319,6 +319,10 @@ pub fn handle_player_api(
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "download.bin".into());
+            let safe_name = match lumadesk_net::file_transfer::sanitize_filename(&safe_name) {
+                Ok(name) => name,
+                Err(error) => return json_resp(400, json!({"ok": false, "error": error.to_string()})),
+            };
             let save_dir = PathBuf::from(shared.server.store.state().settings.file_save_dir);
             let _ = std::fs::create_dir_all(&save_dir);
             let save_path = save_dir.join(safe_name);

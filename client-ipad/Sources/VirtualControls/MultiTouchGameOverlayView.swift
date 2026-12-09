@@ -75,6 +75,8 @@ final class MultiTouchGameOverlayUIView: UIView {
     }
     var sensitivity: CGFloat = 1.65
 
+    private var macroTasks: [ObjectIdentifier: [DispatchWorkItem]] = [:]
+    private var macroHeldReleases: [ObjectIdentifier: InputEvent] = [:]
     private var items: [VirtualControlItem] = []
     private var overlayOpacity: CGFloat = 0.68
 
@@ -228,7 +230,7 @@ final class MultiTouchGameOverlayUIView: UIView {
                 sendInput(evs)
             case .macroSequence:
                 haptic.impactOccurred()
-                executeMacro(steps: item.macroSteps)
+                executeMacro(steps: item.macroSteps, for: tid)
             case .mouseWheel:
                 haptic.impactOccurred()
                 sendInput([.mouseWheel(dx: 0, dy: item.wheelDelta)])
@@ -327,6 +329,8 @@ final class MultiTouchGameOverlayUIView: UIView {
     private func finishTouch(_ tid: ObjectIdentifier, cancelled: Bool) {
         guard let st = activeTouches.removeValue(forKey: tid) else { return }
         st.turboTimer?.cancel()
+        macroTasks.removeValue(forKey: tid)?.forEach { $0.cancel() }
+        if let release = macroHeldReleases.removeValue(forKey: tid) { sendInput([release]) }
 
         guard let item = items.first(where: { $0.id == st.itemId }) else { return }
 
@@ -453,26 +457,27 @@ final class MultiTouchGameOverlayUIView: UIView {
         }
     }
 
-    private func executeMacro(steps: [MacroStep]) {
+    private func executeMacro(steps: [MacroStep], for touch: ObjectIdentifier) {
         var offsetMs = 0
+        let start = DispatchTime.now()
         for step in steps {
-            let startDelay = Double(offsetMs) / 1000.0
-            let releaseDelay = Double(offsetMs + max(20, step.holdMs)) / 1000.0
-            DispatchQueue.main.asyncAfter(deadline: .now() + startDelay) { [weak self] in
-                if step.mouseButton > 0 {
-                    self?.sendInput([.mouseButton(button: step.mouseButton, down: true)])
-                } else {
-                    self?.sendInput([.keyEvent(vk: 0, scancode: step.scancode, down: true, extended: step.extended)])
-                }
+            let down: InputEvent = step.mouseButton > 0
+                ? .mouseButton(button: step.mouseButton, down: true)
+                : .keyEvent(vk: 0, scancode: step.scancode, down: true, extended: step.extended)
+            guard let up = down.trackedRelease else { continue }
+            let press = DispatchWorkItem { [weak self] in
+                self?.macroHeldReleases[touch] = up
+                self?.sendInput([down])
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + releaseDelay) { [weak self] in
-                if step.mouseButton > 0 {
-                    self?.sendInput([.mouseButton(button: step.mouseButton, down: false)])
-                } else {
-                    self?.sendInput([.keyEvent(vk: 0, scancode: step.scancode, down: false, extended: step.extended)])
-                }
+            let release = DispatchWorkItem { [weak self] in
+                self?.macroHeldReleases.removeValue(forKey: touch)
+                self?.sendInput([up])
             }
-            offsetMs += max(20, step.holdMs) + max(10, step.delayAfterMs)
+            macroTasks[touch, default: []].append(contentsOf: [press, release])
+            let hold = max(20, step.holdMs)
+            DispatchQueue.main.asyncAfter(deadline: start + .milliseconds(offsetMs), execute: press)
+            DispatchQueue.main.asyncAfter(deadline: start + .milliseconds(offsetMs + hold), execute: release)
+            offsetMs += hold + max(10, step.delayAfterMs)
         }
     }
 

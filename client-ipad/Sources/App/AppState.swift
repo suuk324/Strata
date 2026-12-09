@@ -425,10 +425,10 @@ final class AppState: ObservableObject {
 
     @discardableResult
     func removeGroupDevice(deviceId: String) -> Bool {
-        let ok = groupBridge?.removeCard(targetDeviceID: deviceId) ?? false
+        guard groupBridge?.removeCard(targetDeviceID: deviceId) == true else { return false }
         groupDevices.removeAll { $0.id == deviceId }
         removeHost(id: deviceId)
-        return ok
+        return true
     }
 
     func runOneClickNetworkDiagnostics() {

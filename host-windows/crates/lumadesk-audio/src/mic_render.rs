@@ -23,7 +23,7 @@ use windows::Win32::Media::Audio::{
     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX, WAVE_FORMAT_PCM,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
 
 use crate::mute::{
@@ -150,6 +150,11 @@ pub fn probe_virtual_mic_status(preferred_render_id: Option<&str>) -> VirtualMic
 
 /// Decodes an incoming `AudioPacket` into interleaved 48kHz stereo `i16` samples.
 pub fn decode_mic_packet_to_stereo_48k(pkt: &AudioPacket) -> Vec<i16> {
+    if pkt.codec == AudioCodecId::PcmS16Le
+        && (pkt.channels == 0 || pkt.data.len() % (2 * usize::from(pkt.channels)) != 0)
+    {
+        return Vec::new();
+    }
     let raw_samples: Vec<i16> = match pkt.codec {
         AudioCodecId::PcmS16Le => {
             let mut out = Vec::with_capacity(pkt.data.len() / 2);
@@ -236,11 +241,23 @@ impl MicRenderer {
         let handle = thread::Builder::new()
             .name("lumadesk-mic-render".to_string())
             .spawn(move || {
-                if let Err(e) = run_mic_wasapi_render(
-                    &dev_id_clone, &dev_name_clone, ring_clone, stop_clone, &ready_clone, comm_mic.as_deref(),
-                ) {
-                    warn!("Virtual mic WASAPI render thread exited: {e:#}");
+                if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
+                    return;
                 }
+                while !stop_clone.load(Ordering::Acquire) {
+                    if let Err(e) = run_mic_wasapi_render(
+                        &dev_id_clone, &dev_name_clone, ring_clone.clone(), stop_clone.clone(),
+                        &ready_clone, comm_mic.as_deref(),
+                    ) {
+                        warn!("Virtual mic WASAPI render restarting: {e:#}");
+                    }
+                    ready_clone.store(false, Ordering::Release);
+                    if !stop_clone.load(Ordering::Acquire) {
+                        ring_clone.lock().unwrap().clear();
+                        thread::sleep(Duration::from_millis(250));
+                    }
+                }
+                unsafe { CoUninitialize() };
             })?;
 
         Ok(Self {
@@ -336,7 +353,6 @@ fn run_mic_wasapi_render(
     comm_mic: Option<&str>,
 ) -> Result<()> {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                 .context("Create MMDeviceEnumerator failed")?;

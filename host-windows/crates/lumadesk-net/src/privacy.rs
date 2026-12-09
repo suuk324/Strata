@@ -39,6 +39,7 @@ static ACTIVE_CURTAIN: Mutex<Option<CurtainHandle>> = Mutex::new(None);
 
 struct CurtainHandle {
     hwnds: Arc<Mutex<Vec<isize>>>,
+    stopping: Arc<AtomicBool>,
     thread_handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -63,6 +64,7 @@ pub fn apply_privacy_mode(mode: &str) {
 pub fn disable_privacy_curtain() {
     let handle_opt = ACTIVE_CURTAIN.lock().unwrap().take();
     if let Some(mut handle) = handle_opt {
+        handle.stopping.store(true, Ordering::Release);
         let hwnds: Vec<isize> = handle.hwnds.lock().unwrap().clone();
         for raw in hwnds {
             unsafe {
@@ -92,21 +94,24 @@ fn ensure_curtain_active() {
     let rects: Vec<RECT> = displays.into_iter().map(|d| d.rect).collect();
     let hwnds = Arc::new(Mutex::new(Vec::<isize>::new()));
     let hwnds_bg = hwnds.clone();
+    let stopping = Arc::new(AtomicBool::new(false));
+    let stopping_bg = stopping.clone();
 
     let th = thread::Builder::new()
         .name("lumadesk-privacy".to_string())
         .spawn(move || {
-            run_curtain_loop(rects, hwnds_bg);
+            run_curtain_loop(rects, hwnds_bg, stopping_bg);
         })
         .ok();
 
     *ACTIVE_CURTAIN.lock().unwrap() = Some(CurtainHandle {
         hwnds,
+        stopping,
         thread_handle: th,
     });
 }
 
-fn run_curtain_loop(rects: Vec<RECT>, hwnds_store: Arc<Mutex<Vec<isize>>>) {
+fn run_curtain_loop(rects: Vec<RECT>, hwnds_store: Arc<Mutex<Vec<isize>>>, stopping: Arc<AtomicBool>) {
     unsafe {
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         let class_name = w!("LumaDeskPrivacyCurtainV5");
@@ -176,7 +181,9 @@ fn run_curtain_loop(rects: Vec<RECT>, hwnds_store: Arc<Mutex<Vec<isize>>>) {
         );
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+        while !stopping.load(Ordering::Acquire)
+            && GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0
+        {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

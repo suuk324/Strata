@@ -120,9 +120,6 @@ struct StreamView: View {
             setForegroundInputEnabled(inputEnabled)
             if phase == .active {
                 session.handleForegroundResume()
-                if inputEnabled && appState.preferences.autoClipboardSync {
-                    session.sendClipboardFromiPad(automatic: true)
-                }
             } else {
                 selectKeyboard(.hidden)
                 releaseAllControlState()
@@ -131,15 +128,16 @@ struct StreamView: View {
         .onChange(of: session.state) { newState in
             let inputEnabled = newState == .streaming && !viewOnly && scenePhase == .active && session.hostState?.allowInputControl != false
             setForegroundInputEnabled(inputEnabled)
-            pipManager.setStreamReady(newState == .streaming)
+            if case .reconnecting = newState {
+                // Keep the existing picture and PiP layer during route migration.
+            } else {
+                pipManager.setStreamReady(newState == .streaming)
+            }
             if newState == .streaming {
                 if sessionStartDate == nil {
                     sessionStartDate = Date()
                 }
                 StrataHaptics.success()
-                if inputEnabled && appState.preferences.autoClipboardSync {
-                    session.sendClipboardFromiPad(automatic: true)
-                }
                 session.requestQuickLaunchApps()
                 triggerInitialPanelIfNeeded()
             } else {
@@ -209,6 +207,7 @@ struct StreamView: View {
         .onChange(of: appState.preferences.gyroSensitivity) { hardwareInput?.gyroSensitivity = $0 }
         .onChange(of: appState.preferences.fnMapsToEsc) { hardwareInput?.fnMapsToEsc = $0 }
         .onChange(of: appState.preferences.cmdMapsToWin) { hardwareInput?.cmdMapsToWin = $0 }
+        .onChange(of: appState.preferences.pointerSensitivity) { hardwareInput?.pointerSensitivity = $0 }
         .onChange(of: appState.preferences.naturalScrolling) { hardwareInput?.naturalScrolling = $0 }
         .onChange(of: appState.preferences.autoClipboardSync) { session.configureClipboardSync($0) }
         .onChange(of: session.hostState?.allowInputControl) { _ in
@@ -760,6 +759,7 @@ struct StreamView: View {
         }
         hw.fnMapsToEsc = appState.preferences.fnMapsToEsc
         hw.cmdMapsToWin = appState.preferences.cmdMapsToWin
+        hw.pointerSensitivity = appState.preferences.pointerSensitivity
         hw.naturalScrolling = appState.preferences.naturalScrolling
         hw.gyroAimEnabled = appState.preferences.gyroAimEnabled
         hw.gyroSensitivity = appState.preferences.gyroSensitivity
@@ -859,7 +859,7 @@ struct StreamView: View {
         // Invisible Zero-Delay Native iOS IME Bridge (Mode A)
         NativeKeyboardBridgeView(
             mode: keyboardSelection,
-            sendInput: session.sendInput,
+            sendInput: session.sendKeyboardInput,
             onSendClipboard: {
                 guard canControl else { return }
                 session.sendClipboardFromiPad()
@@ -958,9 +958,7 @@ struct StreamView: View {
             FloatingMouseButtonsOverlay(
                 session: session,
                 canvasSize: size,
-                onLeftHoldChanged: { held in
-                    virtualDragLocked = held
-                }
+                leftDown: $virtualDragLocked
             )
             .zIndex(10)
         }
@@ -1119,8 +1117,8 @@ struct StreamView: View {
     }
 
     private func restorePerHostPreferences() {
-        selectedBitrateMbps = min(100, max(2, Double(appState.preferences.bitrateKbps) / 1000.0))
-        selectedFps = appState.preferences.fps
+        selectedBitrateMbps = min(50, max(2, Double(appState.preferences.bitrateKbps) / 1000.0))
+        selectedFps = min(120, appState.preferences.fps)
         if let savedDefault = TouchControlMode.fromSavedRaw(appState.preferences.defaultControlModeRaw) {
             controlMode = savedDefault
         }

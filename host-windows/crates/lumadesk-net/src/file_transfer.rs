@@ -7,10 +7,10 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::windows::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use base64::Engine as _;
 use lumadesk_proto::control::{
     encode_control_payload, ControlMsgType, FileChunkMsg, FileCompleteMsg, FileDownloadReq,
@@ -50,6 +50,7 @@ pub fn list_directory(path: &str) -> FileListResp {
     match std::fs::read_dir(dir) {
         Ok(rd) => {
             let mut entries = Vec::new();
+            let mut response_bytes = path.len().saturating_mul(6) + 1024;
             for item in rd.flatten() {
                 let meta = match item.metadata() {
                     Ok(m) => m,
@@ -63,13 +64,22 @@ pub fn list_directory(path: &str) -> FileListResp {
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
-                entries.push(FileEntryInfo {
+                let entry = FileEntryInfo {
                     name,
                     path: full_path,
                     is_dir: meta.is_dir(),
                     size: if meta.is_dir() { 0 } else { meta.len() },
                     modified_unix,
-                });
+                };
+                response_bytes += serde_json::to_vec(&entry).map_or(256 * 1024, |json| json.len() + 1);
+                if response_bytes > 256 * 1024 {
+                    return FileListResp {
+                        path: path.to_string(),
+                        entries: Vec::new(),
+                        error: Some("目录内容超过传输上限，请选择较小的子目录".into()),
+                    };
+                }
+                entries.push(entry);
             }
             entries.sort_by(|a, b| {
                 b.is_dir
@@ -239,7 +249,19 @@ impl FileTransferManager {
 
     pub fn init_upload(&mut self, init: &FileUploadInit, default_dir: &str) -> Result<()> {
         let safe_name = sanitize_filename(&init.file_name)?;
-        let dir = PathBuf::from(init.target_dir.as_deref().unwrap_or(default_dir));
+        ensure!(!default_dir.is_empty(), "未配置上传目录");
+        std::fs::create_dir_all(default_dir)?;
+        let root = std::fs::canonicalize(default_dir)?;
+        let dir = if let Some(target) = init.target_dir.as_deref() {
+            let path = Path::new(target);
+            ensure!(path.is_absolute() && !path.components().any(|part| matches!(part, Component::ParentDir)),
+                "上传目录必须是文件保存目录下的绝对路径");
+            let dir = path.canonicalize()?;
+            ensure!(dir.starts_with(&root) && dir.is_dir(), "上传目录不在配置的文件保存目录下");
+            dir
+        } else {
+            root
+        };
         let final_path = dir.join(&safe_name);
         if let Some(current) = self.uploads.get(&init.transfer_id) {
             if current.final_path == final_path
@@ -256,7 +278,6 @@ impl FileTransferManager {
         if !self.uploads.is_empty() {
             return Err(anyhow!("已有上传任务进行中"));
         }
-        std::fs::create_dir_all(&dir)?;
         if final_path.try_exists()? {
             return Err(anyhow!("目标已有同名文件"));
         }
@@ -422,7 +443,7 @@ mod tests {
             offset: 0,
             data_b64: base64::engine::general_purpose::STANDARD.encode(b"a"),
         };
-        manager.init_upload(&init, "").unwrap();
+        manager.init_upload(&init, &directory.to_string_lossy()).unwrap();
         manager.write_upload_chunk(&chunk).unwrap();
         let mut done = FileCompleteMsg {
             transfer_id: init.transfer_id.clone(),
@@ -434,10 +455,10 @@ mod tests {
         assert!(!manager.finalize_upload(&done).ok);
         assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
 
-        manager.init_upload(&init, "").unwrap();
+        manager.init_upload(&init, &directory.to_string_lossy()).unwrap();
         manager.write_upload_chunk(&chunk).unwrap();
         init.offset = 1;
-        manager.init_upload(&init, "").unwrap();
+        manager.init_upload(&init, &directory.to_string_lossy()).unwrap();
         chunk.offset = 1;
         assert!(manager.write_upload_chunk(&chunk).is_err());
         done.sha256_hex = hex::encode(Sha256::digest(b"a"));

@@ -1,3 +1,4 @@
+import GameController
 import SwiftUI
 import UIKit
 
@@ -53,7 +54,7 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
     private var stickyWin = false
     private var stickyButtons: [String: UIButton] = [:]
     private var isFlushing = false
-    private var suppressHideUntil: CFTimeInterval = 0
+    private var flushScheduled = false
     private var wantsNativeKeyboard = false
     private var focusRevision = 0
 
@@ -73,6 +74,10 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
         textView.keyboardAppearance = .dark
         textView.returnKeyType = .default
         textView.delegate = self
+        textView.onPhysicalKey = { [weak self] scancode, extended in
+            self?.sendHardwareKey(scancode: scancode, extended: extended)
+            self?.releaseStickyAfterComboIfNeeded()
+        }
         textView.onUnmarkedBackspace = { [weak self] in
             guard let self = self, self.wantsNativeKeyboard else { return }
             self.sendHardwareKey(scancode: 0x0E, extended: false)
@@ -103,13 +108,11 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
                 DispatchQueue.main.async { [weak self] in
                     guard let self = self, self.focusRevision == revision,
                           !self.textView.isFirstResponder else { return }
-                    self.suppressHideUntil = 0
                     self.textView.becomeFirstResponder()
                 }
             }
         } else {
             if textView.isFirstResponder {
-                suppressHideUntil = CACurrentMediaTime() + 0.65
                 releaseAllStickyModifiers()
                 DispatchQueue.main.async { [weak self] in
                     guard let self = self, self.focusRevision == revision else { return }
@@ -125,12 +128,12 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
     @objc private func handleKeyboardFrameChange(_ note: Notification) {
         guard let info = note.userInfo,
               let endFrame = info[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
-        let screenH = window?.screen.bounds.height ?? UIScreen.main.bounds.height
-        let screenW = window?.screen.bounds.width ?? UIScreen.main.bounds.width
-        // iPadOS floating keyboard does not dock across the full width -> avoid shifting desktop unnecessarily
-        let isFloatingPad = UIDevice.current.userInterfaceIdiom == .pad && endFrame.width < screenW * 0.72
-        let isDockedVisible = !isFloatingPad && endFrame.origin.y < screenH - 12 && endFrame.height > 40
-        let visibleH = isDockedVisible ? max(0, screenH - endFrame.origin.y) : 0
+        guard let window else { return }
+        let keyboard = window.convert(endFrame, from: window.screen.coordinateSpace)
+        let overlap = window.bounds.intersection(keyboard)
+        let visibleH = !overlap.isNull && overlap.height > 1
+            && keyboard.maxY >= window.bounds.maxY - 2
+            && keyboard.width >= window.bounds.width * 0.72 ? overlap.height : 0
         let revision = focusRevision
         DispatchQueue.main.async { [weak self] in
             guard let self = self, self.focusRevision == revision, self.wantsNativeKeyboard else { return }
@@ -139,33 +142,31 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
     }
 
     @objc private func handleKeyboardHide(_ note: Notification) {
-        let suppressed = CACurrentMediaTime() <= suppressHideUntil
-        suppressHideUntil = 0
         releaseAllStickyModifiers()
         let revision = focusRevision
         DispatchQueue.main.async { [weak self] in
             guard let self = self, self.focusRevision == revision else { return }
             self.onKeyboardHeightChanged?(0)
-            if !suppressed && self.wantsNativeKeyboard {
-                self.onDismissKeyboard?()
-            }
         }
     }
 
     // MARK: - UITextViewDelegate (Zero-Delay Commit + Chinese Pinyin Safe)
 
     func textViewDidChange(_ textView: UITextView) {
-        guard wantsNativeKeyboard, !isFlushing else { return }
-        // While user is composing Chinese Pinyin/Japanese candidates, do not transmit yet!
-        guard textView.markedTextRange == nil else { return }
-        let committed = textView.text ?? ""
-        guard !committed.isEmpty else { return }
-
-        isFlushing = true
-        textView.text = ""
-        isFlushing = false
-
-        dispatchCommittedText(committed)
+        guard wantsNativeKeyboard, !isFlushing, !flushScheduled,
+              textView.markedTextRange == nil else { return }
+        flushScheduled = true
+        let revision = focusRevision
+        DispatchQueue.main.async { [weak self, weak textView] in
+            guard let self else { return }
+            self.flushScheduled = false
+            guard let textView, self.wantsNativeKeyboard, self.focusRevision == revision,
+                  textView.markedTextRange == nil, let committed = textView.text, !committed.isEmpty else { return }
+            self.isFlushing = true
+            textView.text = ""
+            self.isFlushing = false
+            self.dispatchCommittedText(committed)
+        }
     }
 
     private func dispatchCommittedText(_ text: String) {
@@ -190,23 +191,13 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
             return
         }
 
-        // Split around newlines so pasted/dictated multi-line text presses real Enter between lines.
-        let composed = stickyShift ? text.uppercased() : text
-        if composed.contains("\n") {
-            let parts = composed.components(separatedBy: "\n")
-            var events: [InputEvent] = []
-            for (i, part) in parts.enumerated() {
-                if !part.isEmpty {
-                    events.append(.unicodeText(text: part))
-                }
-                if i < parts.count - 1 {
-                    events.append(.keyEvent(vk: 0, scancode: 0x1C, down: true, extended: false))
-                    events.append(.keyEvent(vk: 0, scancode: 0x1C, down: false, extended: false))
-                }
+        releaseAllStickyModifiers()
+        let parts = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        for (index, part) in parts.enumerated() {
+            if index > 0 { sendHardwareKey(scancode: 0x1C, extended: false) }
+            for chunk in inputTextChunks(part) {
+                sendInput?([.unicodeText(text: chunk)])
             }
-            if !events.isEmpty { sendInput?(events) }
-        } else {
-            sendInput?([.unicodeText(text: composed)])
         }
         releaseStickyAfterComboIfNeeded()
     }
@@ -444,6 +435,26 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
 
 private final class ZeroLatencyImeTextView: UITextView {
     var onUnmarkedBackspace: (() -> Void)?
+    var onPhysicalKey: ((UInt16, Bool) -> Void)?
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        guard markedTextRange == nil else {
+            super.pressesBegan(presses, with: event)
+            return
+        }
+        var unhandled = presses
+        for press in presses {
+            guard let key = press.key else { continue }
+            let usage = key.keyCode.rawValue
+            // Leave printable keys and editing shortcuts to UIKit and the active IME.
+            guard usage == 0x29 || (0x3A...0x45).contains(usage) || (0x49...0x52).contains(usage),
+                  let code = GCKeyCode(rawValue: Int(usage)),
+                  let mapping = HardwareInputManager.hidToWindowsScancode(code) else { continue }
+            onPhysicalKey?(mapping.scancode, mapping.extended)
+            unhandled.remove(press)
+        }
+        if !unhandled.isEmpty { super.pressesBegan(unhandled, with: event) }
+    }
 
     override func deleteBackward() {
         if markedTextRange != nil || !(text ?? "").isEmpty {

@@ -23,8 +23,8 @@ enum QualityPreset: String, Codable, CaseIterable, Identifiable {
     case original = "原画"
     var id: String { rawValue }
 
-    static let frameRates: [UInt32] = [30, 60, 90, 120, 144]
-    static let bitrateRange: ClosedRange<Double> = 2...100
+    static let frameRates: [UInt32] = [30, 60, 90, 120]
+    static let bitrateRange: ClosedRange<Double> = 2...50
 
     var resolutionLimit: (width: UInt32, height: UInt32) {
         switch self {

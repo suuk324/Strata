@@ -1943,7 +1943,12 @@ impl DeviceGroup {
                         return;
                     };
                     if let Some((peer_addr, tx)) = active_lan.as_ref() {
-                        if *peer_addr == remote && (1..=Route::Lan.mtu()).contains(&raw.len()) {
+                        let roaming_ping = strata_core::v5::relay::is_lan_socket_addr(remote)
+                            && lumadesk_proto::media::UdpEnvelopeHeader::from_bytes(&raw)
+                                .is_ok_and(|header| header.channel == lumadesk_proto::media::UdpChannel::UdpPing);
+                        if (*peer_addr == remote || self.server.v5_lan_peer() == Some(remote) || roaming_ping)
+                            && (1..=Route::Lan.mtu()).contains(&raw.len())
+                        {
                             let _ = tx.try_send((remote, raw));
                             continue;
                         }

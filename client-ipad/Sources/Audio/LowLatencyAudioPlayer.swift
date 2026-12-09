@@ -118,7 +118,11 @@ final class LowLatencyAudioPlayer {
               let reason = AVAudioSession.RouteChangeReason(rawValue: raw),
               reason == .newDeviceAvailable || reason == .oldDeviceUnavailable
                   || reason == .routeConfigurationChange || reason == .override else { return }
-        queue.async { [weak self] in self?.restartOnQueue() }
+        queue.async { [weak self] in
+            guard let self else { return }
+            if self.micUplinkEnabled { self.onMicCaptureEvent?(.interrupted) }
+            self.restartOnQueue()
+        }
     }
 
     @objc private func handleMediaServicesReset() {
@@ -128,6 +132,7 @@ final class LowLatencyAudioPlayer {
             self.resetPlaybackQueue()
             self.engine.stop()
             self.engine = AVAudioEngine()
+            self.voiceProcessingEnabled = false
             self.playerNode = AVAudioPlayerNode()
             self.connectPlaybackNode()
             self.isStarted = false
@@ -195,16 +200,12 @@ final class LowLatencyAudioPlayer {
         }
     }
 
-    func start(allowMicPassthrough: Bool = false) {
+    func start() {
         queue.async { [weak self] in
-            guard let self = self else { return }
-            let needsRestart = self.lastAllowMic != allowMicPassthrough || !self.isStarted || !self.engine.isRunning
+            guard let self else { return }
             self.shouldBePlaying = true
-            self.lastAllowMic = allowMicPassthrough
-            if needsRestart {
+            if !self.isStarted || !self.engine.isRunning {
                 self.restartOnQueue()
-            } else if allowMicPassthrough && self.micUplinkEnabled {
-                self.installMicTapOnQueue()
             }
         }
     }
@@ -245,6 +246,8 @@ final class LowLatencyAudioPlayer {
         }
     }
 
+    private var voiceProcessingEnabled = false
+
     private func startInternalOnQueue(allowMicPassthrough: Bool) {
         let session = AVAudioSession.sharedInstance()
         do {
@@ -255,7 +258,10 @@ final class LowLatencyAudioPlayer {
                     options: [.mixWithOthers, .defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
                 )
             } else {
-                try? engine.inputNode.setVoiceProcessingEnabled(false)
+                if voiceProcessingEnabled {
+                    try engine.inputNode.setVoiceProcessingEnabled(false)
+                    voiceProcessingEnabled = false
+                }
                 try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
             }
             try? session.setPreferredSampleRate(48_000)
@@ -263,10 +269,14 @@ final class LowLatencyAudioPlayer {
             try session.setActive(true)
             if allowMicPassthrough {
                 guard session.isInputAvailable, !session.currentRoute.inputs.isEmpty else {
-                    onMicCaptureEvent?(.failed("当前音频路由没有可用的麦克风输入"))
+                    startInternalOnQueue(allowMicPassthrough: false)
+                    onMicCaptureEvent?(.interrupted)
                     return
                 }
-                try? engine.inputNode.setVoiceProcessingEnabled(true)
+                if !voiceProcessingEnabled {
+                    try engine.inputNode.setVoiceProcessingEnabled(true)
+                    voiceProcessingEnabled = true
+                }
             }
             try self.engine.start()
             self.playerNode.play()
@@ -277,6 +287,7 @@ final class LowLatencyAudioPlayer {
         } catch {
             self.isStarted = false
             if allowMicPassthrough {
+                startInternalOnQueue(allowMicPassthrough: false)
                 onMicCaptureEvent?(.failed("无法启动本机麦克风：\(error.localizedDescription)"))
             }
         }

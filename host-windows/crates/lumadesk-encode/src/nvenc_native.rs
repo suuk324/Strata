@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoContext,
+    D3D11CreateDevice, ID3D11Multithread, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoContext,
     ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
     ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
     D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
@@ -418,6 +418,9 @@ impl NativeNvencEncoder {
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
     ) -> Result<Self> {
+        if let Ok(multithread) = device.cast::<ID3D11Multithread>() {
+            unsafe { let _ = multithread.SetMultithreadProtected(true); }
+        }
         let caps = probe_native_nvenc_capabilities();
         if !caps.is_available() {
             return Err(anyhow!("Native NVENC DLL unavailable on this GPU"));
@@ -563,6 +566,9 @@ impl NativeNvencEncoder {
             )
         };
         if rc != 0 {
+            if force_idr != 0 {
+                self.force_next_idr.store(true, Ordering::Relaxed);
+            }
             return Err(anyhow!("nvenc_shim_encode_d3d11 failed (NVENCSTATUS={rc})"));
         }
 

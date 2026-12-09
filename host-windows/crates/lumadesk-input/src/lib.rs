@@ -3,6 +3,8 @@
 //! Game Mode auto-EN IME switch, clipboard, and lock screen).
 //! Tracks held keys & buttons so disconnecting never leaves a key stuck down.
 
+use std::time::{Duration, Instant};
+
 pub mod gamepad;
 
 use std::collections::{HashMap, HashSet};
@@ -127,8 +129,10 @@ pub struct InputInjector {
     held_keys: HashSet<(u16, u16, bool)>,
     held_buttons: HashSet<u8>,
     touch_backend: TouchBackend,
+    #[cfg(test)]
+    touch_frames: Option<std::cell::RefCell<Vec<Vec<POINTER_TOUCH_INFO>>>>,
     pen_backend: PenBackend,
-    active_touches: HashMap<u32, (i32, i32)>,
+    active_touches: HashMap<u32, (i32, i32, Instant)>,
     pen_active: bool,
     last_pen_pos: (i32, i32),
     uipi_blocked_flag: bool,
@@ -141,6 +145,8 @@ impl InputInjector {
             held_keys: HashSet::new(),
             held_buttons: HashSet::new(),
             touch_backend: TouchBackend::Uninitialized,
+            #[cfg(test)]
+            touch_frames: None,
             pen_backend: PenBackend::Uninitialized,
             active_touches: HashMap::new(),
             pen_active: false,
@@ -270,7 +276,7 @@ impl InputInjector {
             let drained: Vec<_> = self.active_touches.drain().collect();
             let touches: Vec<POINTER_TOUCH_INFO> = drained
                 .into_iter()
-                .map(|(id, (px, py))| {
+                .map(|(id, (px, py, _))| {
                     self.make_touch_info(id, px, py, POINTER_FLAG_UP | POINTER_FLAG_CANCELED)
                 })
                 .collect();
@@ -285,6 +291,10 @@ impl InputInjector {
     }
 
     fn ensure_touch_backend(&mut self) -> bool {
+        #[cfg(test)]
+        if self.touch_frames.is_some() {
+            return true;
+        }
         match self.touch_backend {
             TouchBackend::Synthetic(_) | TouchBackend::Legacy => return true,
             TouchBackend::Failed => return false,
@@ -344,6 +354,11 @@ impl InputInjector {
     }
 
     fn submit_touch_slice(&self, touches: &[POINTER_TOUCH_INFO]) -> windows::core::Result<()> {
+        #[cfg(test)]
+        if let Some(frames) = &self.touch_frames {
+            frames.borrow_mut().push(touches.to_vec());
+            return Ok(());
+        }
         if touches.is_empty() {
             return Ok(());
         }
@@ -444,6 +459,34 @@ impl InputInjector {
         if updates.is_empty() || !self.ensure_touch_backend() {
             return;
         }
+        let now = Instant::now();
+        let repeated_downs: HashSet<_> = updates.iter()
+            .filter_map(|&(id, phase, _, _)| (phase == 0).then_some(id))
+            .collect();
+        let mut released = Vec::new();
+        let mut release_frame = Vec::new();
+        for (&id, &(x, y, last_seen)) in &self.active_touches {
+            let flags = if repeated_downs.contains(&id) {
+                released.push(id);
+                POINTER_FLAG_UP
+            } else if now.duration_since(last_seen) >= Duration::from_millis(500) {
+                released.push(id);
+                POINTER_FLAG_UP | POINTER_FLAG_CANCELED
+            } else {
+                POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
+            };
+            release_frame.push(self.make_touch_info(id, x, y, flags));
+        }
+        if !released.is_empty() {
+            if let Err(err) = self.submit_touch_slice(&release_frame) {
+                tracing::warn!("Failed to release stale or reused touch contacts: {err}");
+                return;
+            }
+            for id in released {
+                self.active_touches.remove(&id);
+            }
+        }
+
         let mut next_active = self.active_touches.clone();
         let mut updated_ids: HashSet<u32> = HashSet::with_capacity(updates.len());
         let mut frame: Vec<POINTER_TOUCH_INFO> = Vec::with_capacity(self.active_touches.len() + updates.len());
@@ -461,7 +504,7 @@ impl InputInjector {
                     } else {
                         POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
                     };
-                    next_active.insert(id, (px, py));
+                    next_active.insert(id, (px, py, now));
                     updated_ids.insert(id);
                     frame.push(self.make_touch_info(id, px, py, flags));
                 }
@@ -474,7 +517,7 @@ impl InputInjector {
                     } else {
                         POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
                     };
-                    next_active.insert(id, (px, py));
+                    next_active.insert(id, (px, py, now));
                     updated_ids.insert(id);
                     frame.push(self.make_touch_info(id, px, py, flags));
                 }
@@ -500,7 +543,7 @@ impl InputInjector {
         }
 
         // Include all other still-active fingers as UPDATE in the same atomic Win32 frame.
-        for (&other_id, &(ox, oy)) in &self.active_touches {
+        for (&other_id, &(ox, oy, _)) in &self.active_touches {
             if !updated_ids.contains(&other_id) {
                 frame.push(self.make_touch_info(
                     other_id,
@@ -528,7 +571,7 @@ impl InputInjector {
                 if !drained.is_empty() {
                     let cancel_frame: Vec<POINTER_TOUCH_INFO> = drained
                         .into_iter()
-                        .map(|(cid, (cx, cy))| {
+                        .map(|(cid, (cx, cy, _))| {
                             self.make_touch_info(cid, cx, cy, POINTER_FLAG_UP | POINTER_FLAG_CANCELED)
                         })
                         .collect();
@@ -1109,5 +1152,38 @@ mod clipboard_tests {
         assert_eq!(pen.tiltX, -90);
         assert_eq!(pen.tiltY, 90);
         assert_eq!(pen.penFlags, PEN_FLAG_BARREL | PEN_FLAG_ERASER);
+    }
+}
+
+#[cfg(test)]
+mod touch_recovery_tests {
+    use super::*;
+
+    fn contact(id: u32, phase: u8) -> InputEvent {
+        InputEvent::TouchContact { id, phase, x_norm: 1000, y_norm: 2000 }
+    }
+
+    #[test]
+    fn stale_contact_is_cancelled_before_new_contact_moves() {
+        let mut injector = InputInjector::new(RECT { left: 0, top: 0, right: 1920, bottom: 1080 });
+        injector.touch_frames = Some(Default::default());
+        injector.apply_events(&[contact(1, 0)]);
+        injector.active_touches.get_mut(&1).unwrap().2 -= Duration::from_millis(600);
+        injector.apply_events(&[contact(2, 0), contact(2, 1)]);
+        let frames = injector.touch_frames.as_ref().unwrap().borrow();
+        assert_eq!(frames[1][0].pointerInfo.pointerId, 1);
+        assert_eq!(frames[1][0].pointerInfo.pointerFlags, POINTER_FLAG_UP | POINTER_FLAG_CANCELED);
+        assert!(frames[2..].iter().all(|frame| frame.len() == 1 && frame[0].pointerInfo.pointerId == 2));
+    }
+
+    #[test]
+    fn simultaneous_contacts_are_submitted_in_one_frame() {
+        let mut injector = InputInjector::new(RECT { left: 0, top: 0, right: 1920, bottom: 1080 });
+        injector.touch_frames = Some(Default::default());
+        injector.apply_events(&[contact(1, 0), contact(2, 0)]);
+        let frames = injector.touch_frames.as_ref().unwrap().borrow();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].len(), 2);
+        assert!(frames[0].iter().all(|touch| (touch.pointerInfo.pointerFlags & POINTER_FLAG_DOWN).0 != 0));
     }
 }
