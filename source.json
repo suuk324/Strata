@@ -15,6 +15,15 @@
       "tintColor": "#007AFF",
       "versions": [
         {
+          "version": "5.1.0",
+          "buildVersion": "31",
+          "date": "2026-12-09T14:04:12Z",
+          "localizedDescription": "Strata Remote v5.1.0 (Build 31) — 三端自建信令 Worker 全链路可观测与一键测速（实时展示内置加密信令/自建 Worker 在线/重连/错误状态、RTT 与 *.workers.dev 自定义域名提示，修复断线不清除在线状态与吞错假提示）、iOS 悬浮鼠标键 @GestureState 防卡键及手机互助入口诚实收口，并同步配套 Windows 宿主 P0/P1 稳态修复与 Android 1:1 Compose 全新重构；IPA 4.63 MB，保持单 Target、零第三方 Swift 依赖、iOS 16.0+（SideStore 免费签名兼容）。",
+          "downloadURL": "https://github.com/suuk324/StrataRemote/releases/download/v5.1.0/Strata.ipa",
+          "size": 4633168,
+          "minOSVersion": "16.0"
+        },
+        {
           "version": "5.0.5",
           "buildVersion": "30",
           "date": "2026-12-09T06:21:04Z",
