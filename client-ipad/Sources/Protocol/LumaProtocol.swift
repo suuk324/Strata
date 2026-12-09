@@ -473,8 +473,14 @@ struct PairingQrPayload: Codable {
     let identityPubB64: String?
     let macAddr: String?
     let turnRelay: String?
+    let assistOnly: Bool?
     let groupCode: String?
     let groupWorker: String?
+
+    var isTemporaryAssistOnly: Bool {
+        if assistOnly == true { return true }
+        return groupCode?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
+    }
 
     enum CodingKeys: String, CodingKey {
         case v, name, ips, port, pin
@@ -483,6 +489,7 @@ struct PairingQrPayload: Codable {
         case identityPubB64 = "identity_pub_b64"
         case macAddr = "mac_addr"
         case turnRelay = "turn_relay"
+        case assistOnly = "assist_only"
         case groupCode = "group_code"
         case groupWorker = "group_worker"
     }

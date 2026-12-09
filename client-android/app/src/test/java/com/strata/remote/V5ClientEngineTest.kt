@@ -317,4 +317,44 @@ class V5ClientEngineTest {
         assertEquals(3478, turnNode.getInt("udp_port"))
         assertEquals("strata", turnNode.getString("username"))
     }
+
+    @Test
+    fun assistOnlyQrIsolationRouteLabelsAndControllerOnlyGating() {
+        // 1. Temporary PairingQrPayload with assist_only: true must NEVER join GroupSpace even if group_code present
+        val token = "AbCdEf0123_-AbCdEf0123_-AbCdEf0123_-AbCdEf0"
+        val tempQrJson = """
+            {"v":1,"host_id":"h-pc","device_code":"123456789","name":"My-PC",
+             "ips":["192.168.1.9"],"port":55000,"pin":"778899",
+             "identity_pub_b64":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+             "assist_only":true,"group_code":"STRATA-GRP-$token"}
+        """.trimIndent()
+        val parsedTemp = RecoveryQrParser.parse(tempQrJson) as? QrJoinPayload.TemporaryHostAssist
+        assertNotNull("Expected TemporaryHostAssist for assist_only QR", parsedTemp)
+        assertEquals("123456789", parsedTemp!!.deviceCode)
+        assertEquals("778899", parsedTemp.pin)
+        assertEquals(listOf("192.168.1.9"), parsedTemp.ips)
+
+        // 2. Route labels never say "5G 对撞直连"
+        assertEquals("P2P 直连", routeDisplayLabel("p2p"))
+        assertEquals("P2P 直连", routeDisplayLabel("ipv4_direct"))
+        assertEquals("P2P 直连", routeDisplayLabel("5g_punch"))
+        assertEquals("P2P 直连", routeDisplayLabel("5G 对撞直连"))
+        assertEquals("LAN 直连", routeDisplayLabel("lan"))
+        assertEquals("USB 直连", routeDisplayLabel("usb"))
+        assertEquals("IPv6 直连", routeDisplayLabel("ipv6_direct"))
+        assertEquals("虚拟网直连", routeDisplayLabel("mesh"))
+        assertEquals("TURN 中继", routeDisplayLabel("turn_udp"))
+
+        // 3. Controller-only mobile peer cannot be remote controlled
+        val mobileList = MergedDeviceView.parseList(
+            """
+            [{"device_id":"ios-1","host_name":"iPhone","os":"iOS","online":true,
+              "allow_direct":false,"lan_reachable":false,"usb_reachable":false,"wol_capable":false}]
+            """.trimIndent(),
+        )
+        assertEquals(1, mobileList.size)
+        assertTrue(mobileList[0].canConnect)
+        assertFalse(mobileList[0].allowDirect)
+        assertFalse(mobileList[0].canRemoteControl)
+    }
 }

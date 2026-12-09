@@ -22,6 +22,7 @@ use strata_core::v5::lan::{connect_offline, resolve_manual, ControllerAuth, Offl
 use strata_core::v5::nat::{probe_default_nat, DirectKind, DirectPath, PunchCoordinator};
 use strata_core::v5::pacer::MAX_BURST_BYTES;
 use strata_core::v5::relay::{
+    classify_direct_path_kind, is_lan_socket_addr, is_mesh_socket_addr, is_usb_socket_addr,
     ConnectionPath, HotUpgradeController, MigratingRoute, TransportEvent, TurnNode, TurnProtocol,
     TurnTransportRace,
 };
@@ -372,10 +373,8 @@ impl ActiveTransport {
             "usb" => "USB 直连",
             "lan" => "LAN 直连",
             "ipv6_direct" => "IPv6 直连",
-            "ipv4_direct" | "p2p" => "P2P 直连",
-            "5g_punch" => "5G 对撞直连",
+            "ipv4_direct" | "p2p" | "upnp" | "5g_punch" => "P2P 直连",
             "mesh" => "虚拟网直连",
-            "upnp" => "UPnP 直连",
             "turn_udp" => "TURN UDP 中继",
             "turn_tcp" => "TURN TCP 中继",
             "turn_tls" => "TURN TLS 中继",
@@ -384,15 +383,14 @@ impl ActiveTransport {
     }
 }
 
+#[allow(dead_code)]
 pub fn direct_kind_label(kind: DirectKind) -> &'static str {
     match kind {
         DirectKind::Lan => "lan",
         DirectKind::Usb => "usb",
         DirectKind::Mesh => "mesh",
         DirectKind::Ipv6 => "ipv6_direct",
-        DirectKind::Upnp => "upnp",
-        DirectKind::Reflexive => "p2p",
-        DirectKind::Birthday => "5g_punch",
+        DirectKind::Upnp | DirectKind::Reflexive | DirectKind::Birthday => "p2p",
     }
 }
 
@@ -874,10 +872,11 @@ fn switch_to_direct(
     upgrading: &mut bool,
     sink: &CallbackSink,
 ) {
-    let detail = direct_kind_label(direct.kind);
+    let detail = classify_direct_path_kind(direct.kind, direct.remote_addr);
     if let ActiveTransport::Migrating { route, route_detail } = &mut est.transport {
         route.switch(direct);
         let _ = route.release_drained_relay();
+        est.session.set_route(route.current_route());
         *route_detail = detail;
     }
     *upgrading = false;
@@ -939,6 +938,7 @@ async fn establish_session(
     };
 
     let mode = opts.mode.trim().to_ascii_lowercase();
+    let offline_target = build_offline_endpoints(opts, group_ctx);
     if mode == "assist"
         || (mode.is_empty()
             && !opts.device_code.trim().is_empty()
@@ -946,6 +946,44 @@ async fn establish_session(
             && opts.manual_endpoint.trim().is_empty()
             && opts.peer_id.trim().is_empty())
     {
+        // Temporary pairing QR may include local LAN candidates alongside 9-digit assist code:
+        // try local LAN/USB first (short 1s budget) so same-LAN connects instantaneously without
+        // touching the user's Device Space, then seamlessly fall back to 9-digit WAN assist.
+        if let Some(ep) = &offline_target {
+            if let Some(pinned) = ep.pinned_peer {
+                let local_addrs: Vec<SocketAddr> = ep
+                    .addrs
+                    .iter()
+                    .copied()
+                    .filter(|a| is_lan_socket_addr(*a) || is_usb_socket_addr(*a) || is_mesh_socket_addr(*a))
+                    .take(3)
+                    .collect();
+                if !local_addrs.is_empty() && !opts.pin.trim().is_empty() {
+                    let auth_cfg = OfflineAuthConfig {
+                        secret: None,
+                        pin: &opts.pin,
+                        pin_salt_hex: &opts.pin_salt_hex,
+                        device_code: &ep.device_code,
+                        is_usb: ep.is_usb,
+                    };
+                    if let Ok(est) = connect_offline_candidates(
+                        &local_addrs,
+                        &local_id,
+                        &ep.device_id,
+                        pinned,
+                        &identity,
+                        profile,
+                        auth_cfg,
+                        sink,
+                        Some(Duration::from_millis(900)),
+                    )
+                    .await
+                    {
+                        return Ok(est);
+                    }
+                }
+            }
+        }
         return connect_mode_assist(opts, &local_id, &identity, profile, sink).await;
     }
 
@@ -954,7 +992,6 @@ async fn establish_session(
     }
 
     let try_offline_first = matches!(mode.as_str(), "lan" | "usb" | "auto" | "");
-    let offline_target = build_offline_endpoints(opts, group_ctx);
     let group_code = non_empty(&opts.group_code, &group_ctx.group_code);
     let secret = if !group_code.is_empty() {
         Some(GroupSecret::from_code(&group_code)?)
@@ -982,6 +1019,7 @@ async fn establish_session(
                     profile,
                     auth_cfg,
                     sink,
+                    None,
                 )
                 .await;
                 match res {
@@ -1014,7 +1052,7 @@ async fn connect_mode_assist(
     let pin = opts.pin.trim().to_string();
     sink.emit_json(
         EVENT_STATE,
-        &json!({ "state": "punching_5g", "route": "5g_punch", "detail": "正在连接远程协助房间并探测 5G/NAT" }),
+        &json!({ "state": "punching_5g", "route": "p2p", "detail": "正在连接远程协助房间并建立 P2P 直连" }),
     );
     let signaling = select_assist_signaling(opts);
     let sanitized_id: String = local_id
@@ -1047,11 +1085,11 @@ async fn connect_mode_assist(
     Ok(EstablishedSession {
         session: conn.session,
         transport: ActiveTransport::Migrating {
-            route_detail: match conn.route.current_route() {
-                Route::Lan => "lan",
-                Route::Wan => "p2p",
-                Route::Relay => "turn_udp",
-            },
+            route_detail: conn
+                .route
+                .direct_path()
+                .map(|dp| classify_direct_path_kind(dp.kind, dp.remote_addr))
+                .unwrap_or("turn_udp"),
             route: conn.route,
         },
         session_id: [0u8; 16],
@@ -1110,6 +1148,7 @@ async fn connect_mode_manual(
         profile,
         auth_cfg,
         sink,
+        None,
     )
     .await
 }
@@ -1131,6 +1170,7 @@ async fn connect_offline_candidates(
     profile: &StreamProfile,
     cfg: OfflineAuthConfig<'_>,
     sink: &CallbackSink,
+    timeout_override: Option<Duration>,
 ) -> Result<EstablishedSession> {
     let is_usb = cfg.is_usb;
     sink.emit_json(
@@ -1191,15 +1231,14 @@ async fn connect_offline_candidates(
             peer_id,
             pinned_peer,
         };
-        let handshake_timeout = match &auth {
+        let handshake_timeout = timeout_override.unwrap_or_else(|| match &auth {
             ControllerAuth::Pin { .. } => Duration::from_secs(8),
             ControllerAuth::Group(_) => Duration::from_millis(1500),
-        };
+        });
         let deadline = tokio::time::Instant::now() + handshake_timeout;
         match connect_offline(&sock, remote, &peer, pending, auth, deadline).await {
             Ok(est) => {
-                let remote_usb = is_usb
-                    || matches!(est.remote_addr, SocketAddr::V4(v4) if v4.ip().octets()[..2] == [169, 254]);
+                let remote_usb = is_usb || is_usb_socket_addr(est.remote_addr);
                 return Ok(EstablishedSession {
                     session: est.session,
                     transport: ActiveTransport::Offline {
@@ -1308,21 +1347,41 @@ async fn connect_mode_group_wan(
     let offer_signal = V5Signal::SessionOffer(pending.offer().clone());
     send_group_signal(&cmd_tx, secret, local_id, &peer_id, &s_label, &offer_signal).await?;
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    let started_wait = tokio::time::Instant::now();
+    let resend_at = [
+        started_wait + Duration::from_millis(2500),
+        started_wait + Duration::from_millis(5500),
+    ];
+    let deadline = started_wait + Duration::from_secs(12);
+    let mut next_resend = 0usize;
     let answer = loop {
-        let ev = match &mut signal_source {
-            SignalSource::Shared(rx) => match tokio::time::timeout_at(deadline, rx.recv()).await {
-                Ok(Ok(ev)) => ev,
+        let step_deadline = if next_resend < resend_at.len() {
+            resend_at[next_resend].min(deadline)
+        } else {
+            deadline
+        };
+        let ev_opt = match &mut signal_source {
+            SignalSource::Shared(rx) => match tokio::time::timeout_at(step_deadline, rx.recv()).await {
+                Ok(Ok(ev)) => Some(ev),
                 Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
                 Ok(Err(broadcast::error::RecvError::Closed)) => {
                     anyhow::bail!("设备空间信令连接已断开");
                 }
-                Err(_) => anyhow::bail!("等待设备响应超时"),
+                Err(_) => None,
             },
-            SignalSource::Owned(rx) => tokio::time::timeout_at(deadline, rx.recv())
-                .await
-                .context("等待设备响应超时")?
-                .ok_or_else(|| anyhow!("设备空间信令连接已断开"))?,
+            SignalSource::Owned(rx) => match tokio::time::timeout_at(step_deadline, rx.recv()).await {
+                Ok(Some(ev)) => Some(ev),
+                Ok(None) => anyhow::bail!("设备空间信令连接已断开"),
+                Err(_) => None,
+            },
+        };
+        let Some(ev) = ev_opt else {
+            if next_resend < resend_at.len() && tokio::time::Instant::now() < deadline {
+                next_resend += 1;
+                let _ = send_group_signal(&cmd_tx, secret, local_id, &peer_id, &s_label, &offer_signal).await;
+                continue;
+            }
+            anyhow::bail!("等待设备响应超时");
         };
         if let HubEvent::RtcSignal {
             device_id,
@@ -1382,8 +1441,8 @@ async fn connect_mode_group_wan(
         EVENT_STATE,
         &json!({
             "state": if punching_5g { "punching_5g" } else { "connecting_p2p" },
-            "route": if punching_5g { "5g_punch" } else { "p2p" },
-            "detail": if punching_5g { "正在进行 5G 端口对撞穿透" } else { "正在建立 P2P 直连" },
+            "route": "p2p",
+            "detail": if punching_5g { "正在尝试打洞建立 P2P 直连" } else { "正在建立 P2P 直连" },
         }),
     );
 
@@ -1415,9 +1474,11 @@ async fn connect_mode_group_wan(
     let mut upgrade_job = None;
     let transport = match path {
         ConnectionPath::Direct(direct) => {
-            let detail = direct_kind_label(direct.kind);
+            let detail = classify_direct_path_kind(direct.kind, direct.remote_addr);
+            let route = MigratingRoute::direct(direct);
+            session.set_route(route.current_route());
             ActiveTransport::Migrating {
-                route: MigratingRoute::direct(direct),
+                route,
                 route_detail: detail,
             }
         }

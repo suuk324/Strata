@@ -1612,3 +1612,28 @@ async fn media_runtime_automatically_emits_measured_telemetry() -> Result<()> {
     recv.await??;
     Ok(())
 }
+
+#[test]
+fn route_classification_never_emits_5g_punch_and_maps_usb_lan_to_route_lan() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    use strata_core::v5::nat::DirectKind;
+    use strata_core::v5::relay::{classify_direct_path_kind, is_lan_socket_addr, is_mesh_socket_addr, is_usb_socket_addr};
+
+    let usb_ip = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 20, 10, 2)), 47990);
+    let lan_ip = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 25)), 47990);
+    let mesh_ip = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 5)), 47990);
+    let v6_ip = SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0x2408, 0x8207, 0, 0, 0, 0, 0, 1)), 47990);
+    let wan_ip = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 8)), 51820);
+
+    assert!(is_usb_socket_addr(usb_ip));
+    assert!(is_lan_socket_addr(lan_ip));
+    assert!(is_mesh_socket_addr(mesh_ip));
+    assert_eq!(classify_direct_path_kind(DirectKind::Usb, usb_ip), "usb");
+    assert_eq!(classify_direct_path_kind(DirectKind::Reflexive, usb_ip), "usb");
+    assert_eq!(classify_direct_path_kind(DirectKind::Reflexive, lan_ip), "lan");
+    assert_eq!(classify_direct_path_kind(DirectKind::Reflexive, mesh_ip), "mesh");
+    assert_eq!(classify_direct_path_kind(DirectKind::Reflexive, v6_ip), "ipv6_direct");
+    assert_eq!(classify_direct_path_kind(DirectKind::Birthday, wan_ip), "p2p");
+    assert_eq!(classify_direct_path_kind(DirectKind::Upnp, wan_ip), "p2p");
+    assert_eq!(classify_direct_path_kind(DirectKind::Reflexive, wan_ip), "p2p");
+}

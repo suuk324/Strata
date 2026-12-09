@@ -136,6 +136,15 @@ object WolMagicPacket {
 sealed class QrJoinPayload {
     data class GroupSpace(val code: String, val workerUrl: String?, val mqttUrl: String?) : QrJoinPayload()
     data class AssistCode(val code: String, val pin: String) : QrJoinPayload()
+    data class TemporaryHostAssist(
+        val hostId: String,
+        val deviceCode: String,
+        val name: String,
+        val ips: List<String>,
+        val port: Int,
+        val pin: String,
+        val identityPubB64: String,
+    ) : QrJoinPayload()
     data class LegacyAndroidAssist(val host: String, val port: Int, val fp: String, val pin: String) : QrJoinPayload()
 }
 
@@ -153,11 +162,12 @@ object RecoveryQrParser {
         }
 
         // JSON payload: exported recovery {"code":"STRATA-GRP-...","worker":"..."} or
-        // home PairingQrPayload {"group_code":...,"group_worker":...} or LegacyAndroidAssist
+        // one-time TemporaryHostAssist PairingQrPayload or LegacyAndroidAssist
         if (raw.startsWith("{")) {
             val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+            val assistOnly = obj.optBoolean("assist_only", false)
             val groupCode = obj.optString("code", obj.optString("group_code", "")).trim()
-            if (groupCodeRegex.matches(groupCode)) {
+            if (!assistOnly && groupCodeRegex.matches(groupCode)) {
                 val hasWorkerKey = obj.has("worker") || obj.has("group_worker")
                 val rawWorker = if (obj.has("worker")) {
                     obj.optString("worker", "")
@@ -168,10 +178,35 @@ object RecoveryQrParser {
                 val cleanMqtt = obj.optString("mqtt", "").trim().ifEmpty { null }
                 return QrJoinPayload.GroupSpace(groupCode, cleanWorker, cleanMqtt)
             }
+            val cleanCode = obj.optString("device_code", "").filter { it.isDigit() }
+            val pin = obj.optString("pin", "").trim()
+            val ipsArr = obj.optJSONArray("ips")
+            val ips = mutableListOf<String>()
+            if (ipsArr != null) {
+                for (i in 0 until ipsArr.length()) {
+                    val v = ipsArr.optString(i, "").trim()
+                    if (v.isNotEmpty()) ips.add(v)
+                }
+            }
+            val identityPubB64 = obj.optString("identity_pub_b64", "").trim()
+            if (pin.isNotEmpty() && (assistOnly || assist9Regex.matches(cleanCode) || (ips.isNotEmpty() && identityPubB64.isNotEmpty()))) {
+                val hostId = obj.optString("host_id", "").trim()
+                val name = obj.optString("name", obj.optString("host_name", "")).trim()
+                val rawPort = obj.optInt("port", 55000)
+                val port = if (rawPort in 1..65535) rawPort else 55000
+                return QrJoinPayload.TemporaryHostAssist(
+                    hostId = hostId,
+                    deviceCode = cleanCode,
+                    name = name,
+                    ips = ips,
+                    port = port,
+                    pin = pin,
+                    identityPubB64 = identityPubB64,
+                )
+            }
             val host = obj.optString("host", obj.optString("address", ""))
             val port = obj.optInt("port", 0)
             val fp = obj.optString("fp", obj.optString("fingerprint", ""))
-            val pin = obj.optString("pin", "")
             if (host.isNotEmpty() && fp.length >= 8 && pin.isNotEmpty()) {
                 val targetHost = if (port > 0 && !host.contains(":")) host else host.substringBefore(":")
                 val targetPort = if (port > 0) port else host.substringAfter(":", "0").toIntOrNull() ?: 55000

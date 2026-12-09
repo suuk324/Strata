@@ -163,10 +163,10 @@ struct SavedHost: Identifiable, Codable, Equatable {
 
 struct ClientPreferences: Codable {
     var themeMode: LumaThemeMode = .system
-    var qualityPreset: QualityPreset = .original
+    var qualityPreset: QualityPreset = .uhd
     var codec: String = "hevc" // "hevc" | "h264"
-    var fps: UInt32 = 120
-    var bitrateKbps: UInt32 = QualityPreset.original.defaultBitrateKbps
+    var fps: UInt32 = 60
+    var bitrateKbps: UInt32 = 15_000
     var fullRangeSdr: Bool = true
     var hardwareCursor: Bool = true
     var trueColor444: Bool = false
@@ -237,10 +237,10 @@ struct ClientPreferences: Codable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         themeMode = (try? c.decode(LumaThemeMode.self, forKey: .themeMode)) ?? .system
-        qualityPreset = (try? c.decode(QualityPreset.self, forKey: .qualityPreset)) ?? .original
+        qualityPreset = (try? c.decode(QualityPreset.self, forKey: .qualityPreset)) ?? .uhd
         codec = (try? c.decode(String.self, forKey: .codec)) ?? "hevc"
-        fps = (try? c.decode(UInt32.self, forKey: .fps)) ?? 120
-        bitrateKbps = (try? c.decode(UInt32.self, forKey: .bitrateKbps)) ?? qualityPreset.defaultBitrateKbps
+        fps = (try? c.decode(UInt32.self, forKey: .fps)) ?? 60
+        bitrateKbps = (try? c.decode(UInt32.self, forKey: .bitrateKbps)) ?? 15_000
         fullRangeSdr = (try? c.decode(Bool.self, forKey: .fullRangeSdr)) ?? true
         hardwareCursor = (try? c.decode(Bool.self, forKey: .hardwareCursor)) ?? true
         trueColor444 = (try? c.decode(Bool.self, forKey: .trueColor444)) ?? false

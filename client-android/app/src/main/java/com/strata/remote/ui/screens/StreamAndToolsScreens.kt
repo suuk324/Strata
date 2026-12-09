@@ -898,7 +898,30 @@ private fun ControlCenterDrawer(
             ) {
                 when (section) {
                     ControlCenterSection.QUALITY -> {
-                        Text("场景预设（一键优化编码参数）", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                        Text("场景预设（再次点击已选场景可关闭恢复标准）", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                        val isBalancedDefault = snap.activePresetId == null
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (isBalancedDefault) p.brand.copy(alpha = 0.22f) else Color(0x18FFFFFF),
+                            border = BorderStroke(1.dp, if (isBalancedDefault) p.brand else Color(0x22FFFFFF)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { manager.applyScenePreset(null) },
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column {
+                                    Text("标准（默认） / 关闭场景", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                                    Text("1080p · 60fps · HEVC 4:2:0 · 15Mbps", color = Color(0xFF94A3B8), fontSize = 11.sp)
+                                }
+                                if (isBalancedDefault) {
+                                    Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = p.cyan, modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        }
                         ScenePreset.entries.forEach { preset ->
                             val selected = snap.activePresetId == preset.id
                             val enabled = !preset.hdr10 || snap.supportsHdr10
@@ -908,7 +931,7 @@ private fun ControlCenterDrawer(
                                 border = BorderStroke(1.dp, if (selected) p.brand else Color(0x22FFFFFF)),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable(enabled = enabled) { manager.applyScenePreset(preset) },
+                                    .clickable(enabled = enabled) { manager.applyScenePreset(preset, allowToggle = true) },
                             ) {
                                 Row(
                                     modifier = Modifier.padding(12.dp),
@@ -916,7 +939,12 @@ private fun ControlCenterDrawer(
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Column {
-                                        Text(preset.title, color = if (enabled) Color.White else Color.Gray, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                                        Text(
+                                            if (selected) "${preset.title}（再点关闭）" else preset.title,
+                                            color = if (enabled) Color.White else Color.Gray,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontSize = 14.sp,
+                                        )
                                         Text(
                                             if (enabled) preset.subtitle else "当前设备硬解不支持 10-bit HDR10",
                                             color = Color(0xFF94A3B8),

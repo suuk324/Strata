@@ -703,6 +703,57 @@ impl RelayPath {
     }
 }
 
+pub fn is_usb_socket_addr(addr: SocketAddr) -> bool {
+    match addr {
+        SocketAddr::V4(v4) => {
+            let o = v4.ip().octets();
+            (o[0] == 169 && o[1] == 254)
+                || (o[0] == 172 && o[1] == 20 && o[2] == 10)
+                || (o[0] == 192 && o[1] == 168 && o[2] == 42)
+        }
+        SocketAddr::V6(_) => false,
+    }
+}
+
+pub fn is_lan_socket_addr(addr: SocketAddr) -> bool {
+    match addr {
+        SocketAddr::V4(v4) => {
+            let ip = v4.ip();
+            ip.is_private() || ip.is_link_local() || ip.is_loopback()
+        }
+        SocketAddr::V6(v6) => {
+            let ip = v6.ip();
+            (ip.segments()[0] & 0xfe00) == 0xfc00
+                || ip.is_unicast_link_local()
+                || ip.is_loopback()
+        }
+    }
+}
+
+pub fn is_mesh_socket_addr(addr: SocketAddr) -> bool {
+    match addr {
+        SocketAddr::V4(v4) => {
+            let o = v4.ip().octets();
+            o[0] == 100 && (o[1] & 0xc0) == 64
+        }
+        SocketAddr::V6(_) => false,
+    }
+}
+
+pub fn classify_direct_path_kind(kind: DirectKind, remote_addr: SocketAddr) -> &'static str {
+    if kind == DirectKind::Usb || is_usb_socket_addr(remote_addr) {
+        "usb"
+    } else if kind == DirectKind::Mesh || is_mesh_socket_addr(remote_addr) {
+        "mesh"
+    } else if kind == DirectKind::Lan || is_lan_socket_addr(remote_addr) {
+        "lan"
+    } else if remote_addr.is_ipv6() || kind == DirectKind::Ipv6 {
+        "ipv6_direct"
+    } else {
+        "p2p"
+    }
+}
+
 /// Owns the active transport and keeps the old receive path alive until a
 /// peer-coordinated drain is complete. Session keys and ARQ state stay above it.
 pub struct MigratingRoute {
@@ -734,9 +785,20 @@ impl MigratingRoute {
         }
     }
 
+    pub fn direct_path(&self) -> Option<&DirectPath> {
+        self.direct.as_ref()
+    }
+
     pub fn current_route(&self) -> Route {
-        match self.direct.as_ref().map(|path| path.kind) {
-            Some(DirectKind::Lan | DirectKind::Usb) => Route::Lan,
+        match self.direct.as_ref() {
+            Some(path)
+                if matches!(
+                    classify_direct_path_kind(path.kind, path.remote_addr),
+                    "usb" | "lan"
+                ) =>
+            {
+                Route::Lan
+            }
             Some(_) => Route::Wan,
             None => Route::Relay,
         }

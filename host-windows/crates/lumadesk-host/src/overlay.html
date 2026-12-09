@@ -238,7 +238,7 @@
       <button class="chip" id="scOffice" onclick="setScene('office_444')">办公 4:4:4 原彩</button>
       <button class="chip" id="scGame" onclick="setScene('game_120hz')">游戏 120Hz 高帧</button>
       <button class="chip" id="scSaver" onclick="setScene('5g_saver')">5G 省流 (720p30)</button>
-      <button class="chip" id="scBalanced" onclick="setScene('balanced')">均衡默认</button>
+      <button class="chip" id="scBalanced" onclick="setScene('balanced')">标准（默认）</button>
     </div>
     <div class="grid-2">
       <div>
@@ -479,7 +479,10 @@ async function sendCtrl(payload) {
 }
 
 function sendQuality(patch) { sendCtrl(Object.assign({ type: 'quality' }, patch)); }
-function setScene(preset) { apiPost('/api/player/scene', { preset }); }
+function setScene(preset) {
+  const next = (liveState && liveState.scene_preset === preset && preset !== 'balanced') ? 'balanced' : preset;
+  apiPost('/api/player/scene', { preset: next });
+}
 function toggle444() { if (liveState) sendQuality({ yuv444: !liveState.yuv444 }); }
 function toggleHdr10() { if (liveState) sendQuality({ hdr10: !liveState.hdr10 }); }
 function toggleHostMute() { if (liveState) sendCtrl({ type: 'host_mute', mute: !liveState.host_muted }); }
@@ -589,7 +592,7 @@ function renderState() {
   document.getElementById('scOffice').classList.toggle('on', liveState.scene_preset === 'office_444');
   document.getElementById('scGame').classList.toggle('on', liveState.scene_preset === 'game_120hz');
   document.getElementById('scSaver').classList.toggle('on', liveState.scene_preset === '5g_saver');
-  document.getElementById('scBalanced').classList.toggle('on', liveState.scene_preset === 'balanced');
+  document.getElementById('scBalanced').classList.toggle('on', !liveState.scene_preset || liveState.scene_preset === 'balanced');
 
   document.getElementById('pvOff').classList.toggle('on', liveState.privacy_mode === 'off');
   document.getElementById('pvBlack').classList.toggle('on', liveState.privacy_mode === 'black');

@@ -40,10 +40,24 @@ impl HostSession {
         let (terminal_events_tx, terminal_events_rx) = mpsc::channel(128);
         let (async_control_tx, async_control_rx) = mpsc::channel(64);
         let (clip_tx, clip_rx) = mpsc::channel(16);
+        let initial_route = wire.route();
+        let bitrate_limit = profile.bitrate_kbps.clamp(500, 50_000);
+        let effective_bitrate = if initial_route == Route::Lan {
+            bitrate_limit
+        } else {
+            bitrate_limit.min(10_000)
+        };
+        let mut initial_profile = profile.clone();
+        initial_profile.bitrate_kbps = effective_bitrate;
         let capture = if profile.mode == StreamMode::Stream {
-            Some(CaptureWorker::start(server.clone(), profile.clone())?)
+            Some(CaptureWorker::start(server.clone(), initial_profile)?)
         } else {
             None
+        };
+        let initial_codec = if profile.codec.eq_ignore_ascii_case("hevc") {
+            Codec::H265
+        } else {
+            Codec::H264
         };
         let mut host = Self {
             remote,
@@ -54,7 +68,19 @@ impl HostSession {
             capture,
             disconnect_requested_at: None,
             cleaned: false,
-            bitrate_limit: profile.bitrate_kbps,
+            bitrate_limit,
+            effective_bitrate,
+            pacer_tx: None,
+            current_route: initial_route,
+            current_full_range: profile.full_range_sdr,
+            current_hdr10: profile.hdr,
+            current_yuv444: profile.true_color_444 && !profile.hdr,
+            current_width: u32::from(profile.width),
+            current_height: u32::from(profile.height),
+            current_fps: u32::from(profile.fps),
+            current_codec: initial_codec,
+            last_rfi_sent: 0,
+            last_aimd_adjust: Instant::now(),
             outbound_control: VecDeque::new(),
             mic_sequence: 0,
             mic_generation: 0,
@@ -103,14 +129,14 @@ impl HostSession {
         let (fast_tx, mut fast_rx) = mpsc::channel::<Vec<u8>>(128);
         let (control_tx, mut control_rx) = mpsc::channel::<Vec<u8>>(128);
         let (shaped_tx, mut shaped_rx) = mpsc::channel::<Vec<u8>>(128);
-        let rate = self.bitrate_limit.clamp(500, 50_000);
+        let rate = self.effective_bitrate.clamp(500, 50_000);
         let pacer = Pacer::spawn(
             route.current_route().mtu(),
             rate,
             if self.mode == StreamMode::Headless {
                 rate
             } else {
-                rate / 4
+                (rate / 4).max(250)
             },
             move |packet| {
                 let tx = match packet.class {
@@ -123,7 +149,9 @@ impl HostSession {
             },
         )?;
         let tx = pacer.sender();
-        self.wire.set_route(route.current_route());
+        self.current_route = route.current_route();
+        self.pacer_tx = Some(tx.clone());
+        self.wire.set_route(self.current_route);
         let mut tick = tokio::time::interval(Duration::from_millis(2));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_received = Instant::now();
@@ -152,7 +180,8 @@ impl HostSession {
                             self.route_drained = false;
                             self.send_control(json!({"type":"route_drain", "session_id":self.id}))?;
                             self.wire.set_route(route.current_route());
-                            tx.set_mtu(route.current_route().mtu());
+                            self.current_route = route.current_route();
+                            self.update_bitrate();
                             let mtu = route.current_route().mtu();
                             control_waiting.retain(|packet: &PacedPacket| packet.bytes.len() <= mtu);
                             bulk_waiting.retain(|packet: &PacedPacket| packet.bytes.len() <= mtu);
@@ -184,6 +213,7 @@ impl HostSession {
                         if bulk_waiting.is_empty() { MAX_BURST_BYTES } else { 0 },
                     )?;
                     if let Some(report) = output.telemetry.take() {
+                        self.maybe_adapt_bitrate(&report, now);
                         self.send_control(telemetry_json(&report))?;
                         status.send_replace(Some(report));
                     }

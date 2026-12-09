@@ -86,6 +86,7 @@ data class MergedDeviceView(
 ) {
     val id: String get() = deviceId
     val canConnect: Boolean get() = online || lanReachable || usbReachable
+    val canRemoteControl: Boolean get() = canConnect && allowDirect
     val isUsbDirect: Boolean get() = usbReachable
     val preferredAddressLabel: String?
         get() = lanIps.firstOrNull() ?: ipv6Addrs.firstOrNull() ?: meshIps.firstOrNull()
@@ -181,7 +182,7 @@ enum class ConnectionPhase {
             IDLE -> "等待发起连接"
             CONNECTING_LAN -> "正在尝试局域网直连…"
             CONNECTING_P2P -> "正在尝试点对点直连…"
-            PUNCHING_5G -> "正在尝试 5G / 移动网络穿透…"
+            PUNCHING_5G -> "正在尝试 P2P 直连穿透…"
             RELAY -> "正在启用中转通道并持续尝试直连提升…"
             CONNECTED -> "已连接"
             RECONNECTING -> "网络波动，正在恢复连接…"
@@ -555,11 +556,39 @@ enum class ScenePreset(
     val codec: String,
     val yuv444: Boolean,
     val hdr10: Boolean,
+    val width: Int? = null,
+    val height: Int? = null,
 ) {
     OFFICE_444("office_444", "办公 4:4:4", "无损色彩文字清晰 · 60fps", 60, 20_000, "hevc", true, false),
     GAME_120("game_120", "游戏 120Hz", "极速低延迟 · 40Mbps", 120, 40_000, "hevc", false, false),
-    CELLULAR_5G("cellular_5g", "5G 省流", "稳定流畅 · 4Mbps 720p", 30, 4_000, "hevc", false, false),
+    CELLULAR_5G("cellular_5g", "5G 省流", "稳定流畅 · 4Mbps 720p", 30, 4_000, "hevc", false, false, 1280, 720),
     HDR_CINEMA("hdr_cinema", "HDR 观影", "10-bit BT.2020 · 25Mbps", 60, 25_000, "hevc", false, true);
+}
+
+fun routeDisplayLabel(raw: String): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return ""
+    val lower = trimmed.lowercase()
+    return when {
+        lower == "usb" || lower.contains("usb") -> "USB 直连"
+        lower == "lan" || lower == "offline_lan" || lower == "lan_direct" || lower.contains("局域网") -> "LAN 直连"
+        lower == "mesh" || lower.contains("虚拟网") || lower == "tailscale" -> "虚拟网直连"
+        lower == "ipv6_direct" || lower == "ipv6" -> "IPv6 直连"
+        lower == "p2p" ||
+            lower == "ipv4_direct" ||
+            lower == "5g_punch" ||
+            lower == "punch_5g" ||
+            lower == "birthday" ||
+            lower == "reflexive" ||
+            lower == "upnp" ||
+            lower == "wan" ||
+            lower == "direct" ||
+            lower.contains("5g 对撞") ||
+            lower.contains("对撞") ||
+            lower.contains("p2p") -> "P2P 直连"
+        lower.startsWith("turn") || lower == "relay" || lower.contains("中继") || lower.contains("relay") -> "TURN 中继"
+        else -> trimmed
+    }
 }
 
 enum class TouchControlMode(val id: String, val label: String) {
@@ -593,6 +622,16 @@ sealed class ActiveConnectionTarget {
         val code: String,
         val pin: String,
         val highQuality: Boolean = true,
+    ) : ActiveConnectionTarget()
+
+    data class TempAssistQr(
+        val hostId: String,
+        val deviceCode: String,
+        val hostName: String,
+        val ips: List<String>,
+        val port: Int,
+        val pin: String,
+        val identityPubB64: String,
     ) : ActiveConnectionTarget()
 
     data class ManualHost(

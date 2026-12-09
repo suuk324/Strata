@@ -98,7 +98,7 @@ enum WolSender {
             let error = lastError ?? "网络未就绪或缺少本地网络权限"
             DispatchQueue.main.async {
                 if ok {
-                    completion(true, "已向 \(macString.uppercased()) 发送局域网唤醒包（WOL），请等待电脑开机")
+                    completion(true, "已向 \(macString.uppercased()) 发送局域网唤醒包（需电脑插网线通电且已在 BIOS 与网卡启用 Wake-on-LAN）")
                 } else {
                     completion(false, "发送唤醒包失败（\(error)）")
                 }

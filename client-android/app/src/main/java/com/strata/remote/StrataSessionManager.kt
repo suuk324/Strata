@@ -75,11 +75,11 @@ data class SessionUiSnapshot(
     val privacyMode: String = "off",
     val hostMuted: Boolean = false,
     val gameImeEnglish: Boolean = false,
-    val activePresetId: String = ScenePreset.OFFICE_444.id,
+    val activePresetId: String? = null,
     val fps: Int = 60,
-    val bitrateKbps: Int = 20_000,
+    val bitrateKbps: Int = 15_000,
     val codec: String = "hevc",
-    val yuv444: Boolean = true,
+    val yuv444: Boolean = false,
     val fullRange: Boolean = true,
     val hdr10: Boolean = false,
     val micState: MicUplinkState = MicUplinkState.OFF,
@@ -433,8 +433,16 @@ class StrataSessionManager(context: Context) {
     }
 
     fun sendWol(device: MergedDeviceView) {
-        if (!device.wolCapable || device.macAddr.isBlank()) {
-            showToast("该设备不满足远程开机条件")
+        if (!device.allowDirect || !device.isDesktopHost) {
+            showToast("移动设备或仅控制端不支持远程唤醒开机")
+            return
+        }
+        if (device.canConnect) {
+            showToast("设备当前在线，无需发送唤醒包")
+            return
+        }
+        if (!device.wolCapable || device.macAddr.isBlank() || device.lanIps.isEmpty()) {
+            showToast("仅支持有线网卡且曾同局域网记录 MAC 的离线桌面主机")
             return
         }
         scope.launch {
@@ -460,6 +468,10 @@ class StrataSessionManager(context: Context) {
     }
 
     fun connectGroupDevice(device: MergedDeviceView, headless: Boolean = false) {
+        if (!device.allowDirect) {
+            showToast("该设备为仅控制端，不支持被远程控制")
+            return
+        }
         if (!device.canConnect) {
             showToast("设备当前离线且未在局域网在线")
             return
@@ -467,6 +479,7 @@ class StrataSessionManager(context: Context) {
         disconnectSession(silent = true)
         val curSettings = _settings.value
         val mode = when {
+            curSettings.groupCode.isNotEmpty() -> "auto"
             device.usbReachable -> "usb"
             device.lanReachable -> "lan"
             else -> "auto"
@@ -477,12 +490,30 @@ class StrataSessionManager(context: Context) {
             put("mode", mode)
             put("stream_mode", if (headless) "headless" else "stream")
             put("peer_id", device.deviceId)
+            if (device.deviceCode.isNotEmpty()) put("device_code", device.deviceCode)
+            if (device.ed25519Hex.isNotEmpty()) put("ed25519_hex", device.ed25519Hex)
             put("group_code", curSettings.groupCode)
             put("worker_url", cleanWorker)
             put("mqtt_url", curSettings.mqttUrl)
             put("local_device_id", curSettings.localDeviceId)
             put("ed25519_seed_b64", curSettings.ed25519SeedB64)
             put("codec", preferredCodec)
+            if (device.lanIps.isNotEmpty() || device.ipv6Addrs.isNotEmpty() || device.meshIps.isNotEmpty()) {
+                put(
+                    "lan_peer",
+                    JSONObject().apply {
+                        put("device_id", device.deviceId)
+                        if (device.deviceCode.isNotEmpty()) put("device_code", device.deviceCode)
+                        put("host_name", device.hostName)
+                        put("lan_ips", JSONArray(device.lanIps))
+                        put("ipv6_addrs", JSONArray(device.ipv6Addrs))
+                        put("mesh_ips", JSONArray(device.meshIps))
+                        put("media_port", device.mediaPort)
+                        if (device.ed25519Hex.isNotEmpty()) put("ed25519_hex", device.ed25519Hex)
+                        put("is_usb", device.usbReachable)
+                    },
+                )
+            }
             curSettings.customTurn.toTurnNodeJson()?.let { put("custom_turn", it) }
         }.toString()
         pendingAutoMuteOnConnect = !headless && curSettings.autoMuteHost
@@ -534,6 +565,74 @@ class StrataSessionManager(context: Context) {
         )
         val h = StrataNative.nativeRtcConnectAssist(opts, rtcCallback)
         handleConnectResult(h)
+    }
+
+    fun connectTemporaryAssistQr(qr: QrJoinPayload.TemporaryHostAssist) {
+        val cleanCode = qr.deviceCode.filter { it.isDigit() }
+        val cleanPin = qr.pin.trim()
+        if (cleanPin.isEmpty() || (cleanCode.length != 9 && qr.ips.isEmpty())) {
+            showToast("临时协助二维码缺少连接凭证")
+            return
+        }
+        disconnectSession(silent = true)
+        val curSettings = _settings.value
+        val cleanWorker = StrataProtocolConstants.sanitizeWorkerUrl(curSettings.workerUrl)
+        val edHex = decodePubKeyB64ToHex(qr.identityPubB64)
+        val opts = JSONObject().apply {
+            put("mode", "assist")
+            put("stream_mode", "stream")
+            put("scene_preset", "balanced")
+            if (cleanCode.length == 9) put("device_code", cleanCode)
+            put("pin", cleanPin)
+            if (qr.hostId.isNotEmpty()) put("peer_id", qr.hostId)
+            if (!edHex.isNullOrEmpty()) put("ed25519_hex", edHex)
+            put("worker_url", cleanWorker)
+            put("assist_worker_url", cleanWorker)
+            put("mqtt_url", curSettings.mqttUrl)
+            put("assist_mqtt_url", curSettings.mqttUrl)
+            put("local_device_id", curSettings.localDeviceId)
+            put("ed25519_seed_b64", curSettings.ed25519SeedB64)
+            put("codec", if (_session.value.supportsHevc) "hevc" else "h264")
+            if (qr.ips.isNotEmpty() && !edHex.isNullOrEmpty()) {
+                put(
+                    "lan_peer",
+                    JSONObject().apply {
+                        put("device_id", qr.hostId.ifEmpty { "assist-${cleanCode.ifEmpty { "lan" }}" })
+                        if (cleanCode.length == 9) put("device_code", cleanCode)
+                        put("host_name", qr.name.ifEmpty { "临时协助主机" })
+                        put("lan_ips", JSONArray(qr.ips))
+                        put("media_port", qr.port)
+                        put("ed25519_hex", edHex)
+                    },
+                )
+            }
+            curSettings.customTurn.toTurnNodeJson()?.let { put("custom_turn", it) }
+        }.toString()
+        pendingAutoMuteOnConnect = curSettings.autoMuteHost
+
+        prepareNewSessionUi(
+            target = ActiveConnectionTarget.TempAssistQr(
+                hostId = qr.hostId,
+                deviceCode = cleanCode,
+                hostName = qr.name,
+                ips = qr.ips,
+                port = qr.port,
+                pin = cleanPin,
+                identityPubB64 = qr.identityPubB64,
+            ),
+            peerName = qr.name.ifEmpty { "临时协助 ${cleanCode.ifEmpty { qr.ips.firstOrNull().orEmpty() }}" },
+            initialPhase = if (qr.ips.isNotEmpty()) ConnectionPhase.CONNECTING_LAN else ConnectionPhase.PUNCHING_5G,
+        )
+        // Intentionally use stateless nativeRtcConnectAssist — NEVER mutate Device Space groupHandle!
+        val h = StrataNative.nativeRtcConnectAssist(opts, rtcCallback)
+        handleConnectResult(h)
+    }
+
+    private fun decodePubKeyB64ToHex(b64: String): String? {
+        if (b64.isBlank()) return null
+        val bytes = runCatching { Base64.decode(b64.trim(), Base64.DEFAULT) }.getOrNull() ?: return null
+        if (bytes.size != 32) return null
+        return bytes.joinToString("") { "%02x".format(it) }
     }
 
     fun connectManualHost(
@@ -770,6 +869,17 @@ class StrataSessionManager(context: Context) {
         when (val t = _session.value.target) {
             is ActiveConnectionTarget.GroupDevice -> connectGroupDevice(t.device, t.headless)
             is ActiveConnectionTarget.PinAssist -> connectPinAssist(t.code, t.pin, t.highQuality)
+            is ActiveConnectionTarget.TempAssistQr -> connectTemporaryAssistQr(
+                QrJoinPayload.TemporaryHostAssist(
+                    hostId = t.hostId,
+                    deviceCode = t.deviceCode,
+                    name = t.hostName,
+                    ips = t.ips,
+                    port = t.port,
+                    pin = t.pin,
+                    identityPubB64 = t.identityPubB64,
+                ),
+            )
             is ActiveConnectionTarget.ManualHost -> connectManualHost(t.host, t.port, t.pin, t.token, t.headless, false)
             is ActiveConnectionTarget.LegacyAndroidAssist ->
                 connectLegacyAndroidAssist(t.host, t.port, t.fingerprint, t.pin)
@@ -837,20 +947,50 @@ class StrataSessionManager(context: Context) {
     }
 
     // Control Center Actions
-    fun applyScenePreset(preset: ScenePreset) {
-        val actualCodec = if (preset.codec == "hevc" && !_session.value.supportsHevc) "h264" else preset.codec
-        val actualHdr = preset.hdr10 && _session.value.supportsHdr10
+    fun applyScenePreset(preset: ScenePreset?, allowToggle: Boolean = true) {
+        val current = _session.value
+        val shouldTurnOff = preset == null || (allowToggle && current.activePresetId == preset.id)
+        if (shouldTurnOff) {
+            val defaultCodec = if (current.supportsHevc) "hevc" else "h264"
+            val restore1080 = current.activePresetId == ScenePreset.CELLULAR_5G.id ||
+                (current.videoWidth in 1..1280)
+            _session.update {
+                it.copy(
+                    activePresetId = null,
+                    fps = 60,
+                    bitrateKbps = 15_000,
+                    codec = defaultCodec,
+                    yuv444 = false,
+                    fullRange = true,
+                    hdr10 = false,
+                )
+            }
+            sendQualityUpdate(
+                widthOverride = if (restore1080) 1920 else null,
+                heightOverride = if (restore1080) 1080 else null,
+            )
+            return
+        }
+        val targetPreset = preset!!
+        val actualCodec = if (targetPreset.codec == "hevc" && !current.supportsHevc) "h264" else targetPreset.codec
+        val actualHdr = targetPreset.hdr10 && current.supportsHdr10
+        val restore1080 = targetPreset.width == null &&
+            (current.activePresetId == ScenePreset.CELLULAR_5G.id || current.videoWidth in 1..1280)
         _session.update {
             it.copy(
-                activePresetId = preset.id,
-                fps = preset.fps,
-                bitrateKbps = preset.bitrateKbps,
+                activePresetId = targetPreset.id,
+                fps = targetPreset.fps,
+                bitrateKbps = targetPreset.bitrateKbps,
                 codec = actualCodec,
-                yuv444 = preset.yuv444,
+                yuv444 = targetPreset.yuv444,
+                fullRange = true,
                 hdr10 = actualHdr,
             )
         }
-        sendQualityUpdate()
+        sendQualityUpdate(
+            widthOverride = targetPreset.width ?: if (restore1080) 1920 else null,
+            heightOverride = targetPreset.height ?: if (restore1080) 1080 else null,
+        )
     }
 
     fun updateVideoQuality(
@@ -865,7 +1005,7 @@ class StrataSessionManager(context: Context) {
         val validHdr = hdr10 && _session.value.supportsHdr10 && validCodec == "hevc"
         _session.update {
             it.copy(
-                activePresetId = "custom",
+                activePresetId = null,
                 fps = fps,
                 bitrateKbps = bitrateKbps,
                 codec = validCodec,
@@ -877,11 +1017,13 @@ class StrataSessionManager(context: Context) {
         sendQualityUpdate()
     }
 
-    private fun sendQualityUpdate() {
+    private fun sendQualityUpdate(widthOverride: Int? = null, heightOverride: Int? = null) {
         val s = _session.value
         sendControl(
             JSONObject().apply {
                 put("type", "quality")
+                if (widthOverride != null && widthOverride > 0) put("width", widthOverride)
+                if (heightOverride != null && heightOverride > 0) put("height", heightOverride)
                 put("fps", s.fps)
                 put("bitrate_kbps", s.bitrateKbps)
                 put("codec", s.codec)
@@ -920,7 +1062,7 @@ class StrataSessionManager(context: Context) {
         val vdd = _session.value.displays.firstOrNull { it.isVirtual }
         if (vdd != null) {
             switchDisplay(vdd.index)
-            applyScenePreset(ScenePreset.GAME_120)
+            applyScenePreset(ScenePreset.GAME_120, allowToggle = false)
             showToast("已切换至 120Hz 虚拟扩展副屏")
         } else {
             showToast("宿主机未检测到虚拟副屏驱动，请先切换显示器列表")
@@ -1285,13 +1427,14 @@ class StrataSessionManager(context: Context) {
             }
             StrataProtocolConstants.EVENT_STATE -> {
                 val st = SessionStateEvent.parse(String(data, Charsets.UTF_8)) ?: return
+                val nextRoute = routeDisplayLabel(st.route)
                 _session.update { snap ->
                     val nextPhase = st.phase
                     val err = if (nextPhase == ConnectionPhase.ERROR) st.detail.ifEmpty { "连接中断" } else null
                     snap.copy(
                         phase = nextPhase,
                         phaseDetail = st.detail,
-                        routeLabel = st.route.ifEmpty { snap.routeLabel },
+                        routeLabel = nextRoute.ifEmpty { snap.routeLabel },
                         errorDetail = err,
                         videoWidth = if (st.width > 0) st.width else snap.videoWidth,
                         videoHeight = if (st.height > 0) st.height else snap.videoHeight,
@@ -1309,10 +1452,19 @@ class StrataSessionManager(context: Context) {
             }
             StrataProtocolConstants.EVENT_TELEMETRY -> {
                 val tel = HostTelemetry.parse(String(data, Charsets.UTF_8)) ?: return
-                _session.update {
-                    it.copy(
+                val telRouteRaw = tel.routeKind.ifEmpty { tel.route }
+                val telRoute = routeDisplayLabel(telRouteRaw)
+                _session.update { snap ->
+                    val nextRoute = if (telRoute.isNotEmpty() &&
+                        (snap.routeLabel.isEmpty() || !telRouteRaw.equals("wan", ignoreCase = true))
+                    ) {
+                        telRoute
+                    } else {
+                        snap.routeLabel
+                    }
+                    snap.copy(
                         telemetry = tel,
-                        routeLabel = tel.route.ifEmpty { it.routeLabel },
+                        routeLabel = nextRoute,
                     )
                 }
             }
@@ -1334,6 +1486,28 @@ class StrataSessionManager(context: Context) {
     private fun handleControlJson(raw: String) {
         val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return
         when (obj.optString("type")) {
+            "stream_started", "format" -> {
+                val w = obj.optInt("width", 0)
+                val h = obj.optInt("height", 0)
+                val fps = obj.optInt("fps", 0)
+                val kbps = obj.optInt("bitrate_kbps", 0)
+                val codec = obj.optString("codec", "").lowercase()
+                _session.update { snap ->
+                    val nextCodec = if (codec == "hevc" || codec == "h264") codec else snap.codec
+                    snap.copy(
+                        videoWidth = if (w > 0) w else snap.videoWidth,
+                        videoHeight = if (h > 0) h else snap.videoHeight,
+                        fps = if (fps > 0) fps else snap.fps,
+                        bitrateKbps = if (kbps > 0) kbps else snap.bitrateKbps,
+                        codec = nextCodec,
+                        videoIsHevc = nextCodec == "hevc",
+                        yuv444 = if (obj.has("yuv444")) obj.optBoolean("yuv444", snap.yuv444) else snap.yuv444,
+                        fullRange = if (obj.has("full_range")) obj.optBoolean("full_range", snap.fullRange) else snap.fullRange,
+                        hdr10 = if (obj.has("hdr10")) obj.optBoolean("hdr10", snap.hdr10) else snap.hdr10,
+                        videoHdr10 = if (obj.has("hdr10")) obj.optBoolean("hdr10", snap.videoHdr10) else snap.videoHdr10,
+                    )
+                }
+            }
             "capabilities" -> {
                 val caps = HostCapabilities.parse(obj)
                 _session.update { it.copy(capabilities = caps) }

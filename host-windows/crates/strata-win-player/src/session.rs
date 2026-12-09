@@ -30,8 +30,8 @@ use strata_core::v5::assist::{connect_assist, AssistConnectConfig, AssistSignali
 use strata_core::v5::lan::{connect_offline, resolve_manual, ControllerAuth, OfflinePeer};
 use strata_core::v5::nat::{probe_default_nat, DirectPath, PunchCoordinator};
 use strata_core::v5::relay::{
-    ConnectionPath, HotUpgradeController, MigratingRoute, TransportEvent, TurnNode,
-    TurnTransportRace,
+    classify_direct_path_kind, is_usb_socket_addr, ConnectionPath, HotUpgradeController,
+    MigratingRoute, TransportEvent, TurnNode, TurnTransportRace,
 };
 use strata_core::v5::session::{
     CursorShape, Received, ReliableStream, Role as SessionRole, Route, Session, VideoFrame,
@@ -425,18 +425,51 @@ impl PlayerSessionHandle {
     }
 
     pub fn send_control(&self, msg: Value) {
+        if msg.get("type").and_then(|v| v.as_str()) == Some("quality") {
+            let mut st = self.state.lock().unwrap();
+            st.scene_preset = "balanced".to_string();
+            if let Some(y) = msg.get("yuv444").and_then(|v| v.as_bool()) {
+                st.yuv444 = y;
+                if y {
+                    st.hdr10 = false;
+                }
+            }
+            if let Some(h) = msg.get("hdr10").and_then(|v| v.as_bool()) {
+                st.hdr10 = h;
+                if h {
+                    st.yuv444 = false;
+                }
+            }
+            if let Some(kbps) = msg.get("bitrate_kbps").and_then(|v| v.as_u64()) {
+                st.bitrate_kbps = kbps;
+            }
+            if let Some(fps) = msg.get("fps").and_then(|v| v.as_f64()) {
+                st.fps = fps;
+            }
+            if let Some(codec) = msg.get("codec").and_then(|v| v.as_str()) {
+                st.codec = codec.to_ascii_uppercase();
+            }
+        }
         let _ = self.cmd_tx.send(TransportCommand::SendControl(msg));
     }
 
     pub fn apply_scene_preset(&self, preset: &str) {
-        let payload = match preset {
+        let next = {
+            let current = &self.state.lock().unwrap().scene_preset;
+            if preset != "balanced" && current == preset {
+                "balanced"
+            } else {
+                preset
+            }
+        };
+        let payload = match next {
             "office_444" => json!({
                 "type": "quality", "codec": "hevc", "fps": 60,
                 "bitrate_kbps": 18000, "yuv444": true, "hdr10": false, "full_range": true
             }),
             "game_120hz" => json!({
                 "type": "quality", "codec": "hevc", "fps": 120,
-                "bitrate_kbps": 35000, "yuv444": false
+                "bitrate_kbps": 35000, "yuv444": false, "hdr10": false, "full_range": true
             }),
             "5g_saver" => json!({
                 "type": "quality", "codec": "h264", "fps": 30,
@@ -444,14 +477,19 @@ impl PlayerSessionHandle {
             }),
             _ => json!({
                 "type": "quality", "codec": "hevc", "fps": 60,
-                "bitrate_kbps": 15000, "yuv444": false
+                "bitrate_kbps": 15000, "width": 1920, "height": 1080, "yuv444": false, "hdr10": false, "full_range": true
             }),
         };
-        if preset == "game_120hz" {
+        if next == "game_120hz" {
             self.send_control(json!({"type": "game_ime_english"}));
         }
-        self.state.lock().unwrap().scene_preset = preset.to_string();
-        self.send_control(payload);
+        {
+            let mut st = self.state.lock().unwrap();
+            st.scene_preset = next.to_string();
+            st.yuv444 = next == "office_444";
+            st.hdr10 = false;
+        }
+        let _ = self.cmd_tx.send(TransportCommand::SendControl(payload));
     }
 
     pub fn set_relative_mouse(&self, rel: bool) {
@@ -1026,6 +1064,42 @@ fn handle_host_json_message(
 ) -> Option<String> {
     let kind = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
     match kind {
+        "format" | "stream_started" => {
+            let mut st = handle.state.lock().unwrap();
+            if let Some(w) = msg.get("width").and_then(|v| v.as_u64()) {
+                if w > 0 {
+                    st.width = w as u32;
+                }
+            }
+            if let Some(h) = msg.get("height").and_then(|v| v.as_u64()) {
+                if h > 0 {
+                    st.height = h as u32;
+                }
+            }
+            if let Some(fps) = msg.get("fps").and_then(|v| v.as_f64()) {
+                if fps > 0.0 {
+                    st.fps = fps;
+                }
+            }
+            if let Some(codec) = msg.get("codec").and_then(|v| v.as_str()) {
+                if !codec.is_empty() {
+                    st.codec = codec.to_ascii_uppercase();
+                }
+            }
+            if let Some(kbps) = msg.get("bitrate_kbps").and_then(|v| v.as_u64()) {
+                if kbps > 0 {
+                    st.bitrate_kbps = kbps;
+                }
+            }
+            if let Some(y) = msg.get("yuv444").and_then(|v| v.as_bool()) {
+                st.yuv444 = y;
+            }
+            if let Some(h) = msg.get("hdr10").and_then(|v| v.as_bool()) {
+                st.hdr10 = h;
+            }
+            drop(st);
+            on_notify(PlayerUiNotification::StateChanged);
+        }
         "capabilities" => {
             handle.state.lock().unwrap().capabilities = Some(msg.clone());
             on_notify(PlayerUiNotification::StateChanged);
@@ -1060,8 +1134,15 @@ fn handle_host_json_message(
         }
         "telemetry" => {
             let mut st = handle.state.lock().unwrap();
-            if let Some(r) = msg.get("route").and_then(|v| v.as_str()) {
-                st.route = r.to_string();
+            if st.route.is_empty() {
+                if let Some(r) = msg.get("route").and_then(|v| v.as_str()) {
+                    st.route = match r {
+                        "Lan" => "LAN 直连",
+                        "Relay" => "TURN 中继",
+                        _ => "P2P 直连",
+                    }
+                    .to_string();
+                }
             }
             if let Some(v) = msg.get("rtt_ms").and_then(|v| v.as_f64()) {
                 st.rtt_ms = v;
@@ -1377,6 +1458,7 @@ enum ActiveRoute {
 }
 
 impl ActiveRoute {
+    #[allow(dead_code)]
     fn current_route(&self) -> Route {
         match self {
             Self::Migrating(m) => m.current_route(),
@@ -1715,8 +1797,9 @@ async fn establish_v5_session(target: &ConnectTarget) -> Result<EstablishedContr
                 local_mapping: local_nat.mapping,
                 peer_mapping: answer.nat_profile.mapping,
             });
+            let has_turn = race.custom.is_some() || race.cloudflare.is_some();
             let started = tokio::time::Instant::now();
-            let choice = if *allow_relay {
+            let choice = if *allow_relay && has_turn {
                 let direct = coordinator.run(&answer.candidates);
                 let relay = race.activate(started);
                 tokio::pin!(direct, relay);
@@ -1747,7 +1830,11 @@ async fn establish_v5_session(target: &ConnectTarget) -> Result<EstablishedContr
             let mut upgrade_job = None;
 
             let route = match choice {
-                ConnectionPath::Direct(path) => MigratingRoute::direct(path),
+                ConnectionPath::Direct(path) => {
+                    let route = MigratingRoute::direct(path);
+                    session.set_route(route.current_route());
+                    route
+                }
                 ConnectionPath::Relay(allocation) => {
                     let SocketAddr::V4(relayed) = allocation.relayed_addr else {
                         anyhow::bail!("TURN 中继需要 IPv4 地址");
@@ -1822,7 +1909,29 @@ fn select_assist_signaling(
 }
 
 fn route_label(route: &ActiveRoute) -> String {
-    format!("{:?}", route.current_route())
+    match route {
+        ActiveRoute::Lan { remote, .. } => {
+            if is_usb_socket_addr(*remote) {
+                "USB 直连".to_string()
+            } else {
+                "LAN 直连".to_string()
+            }
+        }
+        ActiveRoute::Migrating(m) => {
+            if let Some(dp) = m.direct_path() {
+                match classify_direct_path_kind(dp.kind, dp.remote_addr) {
+                    "usb" => "USB 直连",
+                    "lan" => "LAN 直连",
+                    "mesh" => "虚拟网直连",
+                    "ipv6_direct" => "IPv6 直连",
+                    _ => "P2P 直连",
+                }
+                .to_string()
+            } else {
+                "TURN 中继".to_string()
+            }
+        }
+    }
 }
 
 #[cfg(test)]

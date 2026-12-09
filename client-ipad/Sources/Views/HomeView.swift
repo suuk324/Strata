@@ -187,7 +187,7 @@ struct HomeView: View {
             }
         }) {
             QRScannerSheet(
-                onScanned: { payload in handleScannedPairingQr(payload) },
+                onScanned: nil,
                 onGroupPayload: { code, worker in joinGroup(code, scannedWorker: worker) }
             )
         }
@@ -358,7 +358,7 @@ struct HomeView: View {
                     .frame(width: 34, height: 34)
                     .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                 VStack(alignment: .leading, spacing: 1) {
-                    let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.0.1"
+                    let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.0.2"
                     Text("Strata 远程")
                         .font(.headline)
                     Text("v\(ver) · 120Hz 原画")
@@ -503,23 +503,36 @@ struct HomeView: View {
                                     let lanOnline = entry.liveLan != nil || entry.group?.isLanReachable == true
                                     let usbOnline = entry.liveLan?.isUsb == true || entry.group?.isUsbReachable == true
                                     let groupOnline = entry.group?.online == true
-                                    let wolEligible = merged.isWindowsHost
+                                    let isOnline = lanOnline || usbOnline || groupOnline
+                                    let allowDirect = entry.group?.allowDirect ?? merged.isWindowsHost
+                                    let wolEligible = !isOnline
+                                        && allowDirect
+                                        && merged.isWindowsHost
                                         && merged.hasWiredMac
-                                        && (entry.group?.isWolCapable == true || lanOnline || !merged.allCandidateEndpoints.isEmpty)
+                                        && (entry.group?.isWolCapable == true || lanOnline || !(entry.group?.lanIps ?? []).isEmpty || !merged.allCandidateEndpoints.filter { !$0.contains(":") }.isEmpty)
                                     DeviceCardView(
                                         title: merged.name,
-                                        subtitle: subtitle,
+                                        subtitle: !allowDirect ? "\(subtitle) · 仅控制端" : subtitle,
                                         deviceCode: merged.deviceCode,
                                         isLanOnline: lanOnline,
                                         isUsbOnline: usbOnline,
                                         isGroupOnline: groupOnline,
+                                        allowDirect: allowDirect,
                                         hasMac: merged.hasWiredMac,
                                         thumbnailB64: merged.thumbnailJpegB64,
                                         onConnect: {
-                                            launchResolvedEntry(entry, panel: .desktop)
+                                            if allowDirect {
+                                                launchResolvedEntry(entry, panel: .desktop)
+                                            } else {
+                                                showToast("该设备仅支持作为控制端，暂不支持被远程控制")
+                                            }
                                         },
                                         onOpenDetail: {
-                                            deviceNavPath.append(entry.id)
+                                            if allowDirect {
+                                                deviceNavPath.append(entry.id)
+                                            } else {
+                                                showToast("该设备仅支持作为控制端，暂不支持被远程控制")
+                                            }
                                         },
                                         onFiles: {
                                             launchResolvedEntry(entry, panel: .files)
@@ -632,14 +645,19 @@ struct HomeView: View {
                 if let entry = resolvedDeviceEntry(for: hostId) {
                     let lanOnline = entry.liveLan != nil || entry.group?.isLanReachable == true
                     let usbOnline = entry.liveLan?.isUsb == true || entry.group?.isUsbReachable == true
-                    let wolEligible = entry.effective.isWindowsHost
+                    let isOnline = lanOnline || usbOnline || (entry.group?.online == true)
+                    let allowDirect = entry.group?.allowDirect ?? entry.effective.isWindowsHost
+                    let wolEligible = !isOnline
+                        && allowDirect
+                        && entry.effective.isWindowsHost
                         && entry.effective.hasWiredMac
-                        && (entry.group?.isWolCapable == true || lanOnline || !entry.effective.allCandidateEndpoints.isEmpty)
+                        && (entry.group?.isWolCapable == true || lanOnline || !(entry.group?.lanIps ?? []).isEmpty || !entry.effective.allCandidateEndpoints.filter { !$0.contains(":") }.isEmpty)
                     DeviceDetailView(
                         host: entry.effective,
                         isLanOnline: lanOnline,
                         isUsbOnline: usbOnline,
                         isGroupOnline: entry.group?.online == true,
+                        allowDirect: allowDirect,
                         onEnterDesktop: {
                             launchResolvedEntry(entry, panel: .desktop)
                         },
@@ -1284,7 +1302,8 @@ struct HomeView: View {
             resolutionText: nil,
             thumbnailJpegB64: nil
         )
-        if let groupCode = payload.groupCode,
+        if !payload.isTemporaryAssistOnly,
+           let groupCode = payload.groupCode,
            let validCode = StrataCoreBridge.validatedCode(groupCode) {
             let cleanWorker = StrataGroupQrParser.sanitizeWorkerUrl(payload.groupWorker)
             if !cleanWorker.isEmpty || payload.groupWorker != nil {
@@ -1302,8 +1321,13 @@ struct HomeView: View {
             if joined {
                 host.groupDeviceId = payload.hostId
             }
+            appState.upsertHost(host)
+            scannedHost = host
+            return
         }
-        appState.upsertHost(host)
+        // Temporary assist pairing QR: connect one-time only, NEVER join Device Space or persist permanently.
+        host.groupDeviceId = nil
+        showToast("已识别一次性远程协助二维码，仅本次生效，不会加入设备空间")
         scannedHost = host
     }
 
@@ -1487,7 +1511,7 @@ struct HomeView: View {
                         }
                     }
                 } footer: {
-                    let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.0.1"
+                    let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.0.2"
                     Text("Strata 远程 (Strata Remote) v\(ver) · 端到端加密零月费远程桌面")
                         .padding(.bottom, isCompact ? 80 : 16)
                 }
@@ -1607,6 +1631,7 @@ private struct DeviceDetailView: View {
     let isLanOnline: Bool
     var isUsbOnline: Bool = false
     let isGroupOnline: Bool
+    var allowDirect: Bool = true
     let onEnterDesktop: () -> Void
     let onViewOnly: () -> Void
     let onFiles: () -> Void
@@ -1679,12 +1704,13 @@ private struct DeviceDetailView: View {
                             )
                         }
                         .buttonStyle(.plain)
-                        .disabled(!isOnline)
+                        .disabled(!isOnline || !allowDirect)
+                        .opacity((isOnline && allowDirect) ? 1.0 : 0.48)
 
                         Spacer()
 
                         HStack {
-                            Text("\(host.gpuName) · \(host.resolutionText ?? "高清桌面")")
+                            Text(!allowDirect ? "仅控制端（暂不支持被远程控制）" : "\(host.gpuName) · \(host.resolutionText ?? "高清桌面")")
                                 .font(.caption)
                                 .foregroundStyle(.white.opacity(0.9))
                                 .lineLimit(1)
@@ -1700,18 +1726,18 @@ private struct DeviceDetailView: View {
                 // Primary Action Strip: 文件传输 / 仅观看 / 远程终端 / 更多
                 HStack(spacing: 10) {
                     detailActionTile(icon: "folder.fill", title: "文件传输", tint: LumaTheme.brandBlue, action: onFiles)
-                        .disabled(!isOnline)
-                        .opacity(isOnline ? 1.0 : 0.48)
+                        .disabled(!isOnline || !allowDirect)
+                        .opacity((isOnline && allowDirect) ? 1.0 : 0.48)
                     detailActionTile(icon: "eye.fill", title: "仅观看", tint: .teal, action: onViewOnly)
-                        .disabled(!isOnline)
-                        .opacity(isOnline ? 1.0 : 0.48)
+                        .disabled(!isOnline || !allowDirect)
+                        .opacity((isOnline && allowDirect) ? 1.0 : 0.48)
                     detailActionTile(icon: "terminal.fill", title: "远程终端", tint: .indigo, action: onTerminal)
-                        .disabled(!isOnline)
-                        .opacity(isOnline ? 1.0 : 0.48)
+                        .disabled(!isOnline || !allowDirect)
+                        .opacity((isOnline && allowDirect) ? 1.0 : 0.48)
 
                     Menu {
-                        if let onWakeOnLan = onWakeOnLan {
-                            Button("远程开机 (WOL)", systemImage: "power.circle", action: onWakeOnLan)
+                        if let onWakeOnLan = onWakeOnLan, !isOnline, allowDirect {
+                            Button("远程开机 (WOL · 需插网线并启用主板唤醒)", systemImage: "power.circle", action: onWakeOnLan)
                         }
                         if let onRename = onRename {
                             Button("修改备注名称", systemImage: "pencil", action: onRename)
@@ -2119,7 +2145,7 @@ docker run -d --name strata-turn --restart unless-stopped --network host \\
                 }
             }
 
-            Section("私有信令 Worker（可选）") {
+            Section("私有信令 Worker（可选 · 每天免费 10 万次请求）") {
                 TextField("设备空间同步 Worker 地址", text: $groupWorkerInput)
                     .keyboardType(.URL)
                     .textInputAutocapitalization(.never)
@@ -2138,21 +2164,50 @@ docker run -d --name strata-turn --restart unless-stopped --network host \\
                     .keyboardType(.URL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+
+                DisclosureGroup("3 分钟免费自建私人信令中心（两种零门槛方式）", isExpanded: $showWorkerGuide) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("仅转发端到端加密的握手信令与在线名片，绝不经过桌面视频和文件流量。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text("方式一：命令行 3 行部署（推荐，需先安装 Node.js）：")
+                            .font(.caption.weight(.semibold))
+                        Text("git clone https://github.com/suuk324/StrataRemote.git\ncd StrataRemote/workers/signal-worker\nnpm install && npx wrangler deploy")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .textSelection(.enabled)
+                        Button("复制 Worker 部署命令") {
+                            UIPasteboard.general.string = "git clone https://github.com/suuk324/StrataRemote.git && cd StrataRemote/workers/signal-worker && npm install && npx wrangler deploy"
+                            showToast("已复制 Worker 部署命令")
+                        }
+                        .font(.caption.weight(.semibold))
+                        Divider()
+                        Text("方式二：零命令行网页一键导入 GitHub：")
+                            .font(.caption.weight(.semibold))
+                        Text("1. 打开 dash.cloudflare.com → Workers & Pages → Create → Import a repository。\n2. 关联仓库 suuk324/StrataRemote，Root directory 填 workers/signal-worker，点击 Deploy。\n3. 将获得的 https://xxx.workers.dev 地址填入上方并应用。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 4)
+                }
             }
 
-            Section("Cloudflare TURN 免费中继（可选）") {
-                TextField("Cloudflare TURN 域名（如 turn.cloudflare.com）", text: $appState.preferences.cloudflareTurnHost)
+            Section("Cloudflare TURN 免费中继（可选 · 每月免费 1TB）") {
+                TextField("Cloudflare TURN 域名（默认 turn.cloudflare.com）", text: $appState.preferences.cloudflareTurnHost)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                 TextField("TURN 用户名", text: $appState.preferences.cloudflareTurnUsername)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                SecureField("TURN 密钥 / Credential", text: $appState.preferences.cloudflareTurnCredential)
+                SecureField("TURN Credential（密钥）", text: $appState.preferences.cloudflareTurnCredential)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+
+                Text("大白话申请步骤：登录 dash.cloudflare.com → 左侧 Calls（或 Realtime）→ TURN Keys 创建密钥，把用户名和 Credential 填入上方；平时 P2P 直连不走它，仅双对称 NAT / 公司严格内网保底。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
-            Section("自建 coturn 中继服务器（可选）") {
+            Section("自建 coturn 中继服务器（可选 · 自有 VPS 专用）") {
                 TextField("域名或公网 IP（如 turn.example.com）", text: $appState.preferences.customTurnHost)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -2169,23 +2224,10 @@ docker run -d --name strata-turn --restart unless-stopped --network host \\
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
                 }
-            }
 
-            Section("3 分钟零成本部署指引") {
-                DisclosureGroup("Cloudflare Worker + Calls TURN 免费部署", isExpanded: $showWorkerGuide) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("1. 注册 Cloudflare 账号并进入 Workers & Pages，部署仓库 workers/signal-worker 零数据库脚本（Durable Objects）。")
-                        Text("2. 打开 Cloudflare Calls -> TURN Keys 创建免费凭据（每月免费 1TB 边缘中继，对称 NAT / 公司内网稳连）。")
-                        Text("3. 将 Worker 地址与 TURN 用户名/密钥填入上方，立即生效并每 15 秒尝试热升回 P2P。")
-                    }
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(.vertical, 4)
-                }
-
-                DisclosureGroup("自有 VPS 1 分钟启动 Docker coturn", isExpanded: $showCoturnGuide) {
+                DisclosureGroup("自有 VPS 1 行 Docker 启动 coturn 命令", isExpanded: $showCoturnGuide) {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("在公网 VPS 放行 UDP/TCP 3478 与 TCP 443 后执行：")
+                        Text("在公网云服务器安全组放行 UDP/TCP 3478 与 TCP 443 后执行：")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Text(dockerCoturnSample)

@@ -255,10 +255,11 @@ fun MainAppScaffold(
             onOpenScanner = {
                 showSpaceSheet = false
                 qrAssistCallback = { parsed ->
-                    if (parsed is QrJoinPayload.GroupSpace) {
-                        handleGroupJoinRequest(parsed)
-                    } else {
-                        manager.showToast("该二维码不是设备空间同步码")
+                    when (parsed) {
+                        is QrJoinPayload.GroupSpace -> handleGroupJoinRequest(parsed)
+                        is QrJoinPayload.TemporaryHostAssist ->
+                            manager.showToast("此为一次性远程协助码，不会加入设备空间；请在首页或「远程协助」扫码使用")
+                        else -> manager.showToast("该二维码不是设备空间同步码")
                     }
                 }
                 showQrScanner = true
@@ -281,8 +282,14 @@ fun MainAppScaffold(
                     manager.showToast("未识别到有效 Strata 码")
                 } else if (cb != null) {
                     cb(parsed)
-                } else if (parsed is QrJoinPayload.GroupSpace) {
-                    handleGroupJoinRequest(parsed)
+                } else {
+                    when (parsed) {
+                        is QrJoinPayload.GroupSpace -> handleGroupJoinRequest(parsed)
+                        is QrJoinPayload.TemporaryHostAssist -> manager.connectTemporaryAssistQr(parsed)
+                        is QrJoinPayload.AssistCode -> manager.connectPinAssist(parsed.code, parsed.pin)
+                        is QrJoinPayload.LegacyAndroidAssist ->
+                            manager.connectLegacyAndroidAssist(parsed.host, parsed.port, parsed.fp, parsed.pin)
+                    }
                 }
             },
         )
@@ -550,6 +557,8 @@ private fun DeviceCardItem(
 ) {
     val p = LocalStrataPalette.current
     val connectable = device.canConnect
+    val controllable = device.canRemoteControl
+    val isControllerOnly = !device.allowDirect
     val cardAlpha = if (connectable) 1f else 0.72f
 
     Surface(
@@ -631,12 +640,18 @@ private fun DeviceCardItem(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 val badgeColor = when {
+                    isControllerOnly && connectable -> p.brand
+                    isControllerOnly -> p.offlineBadge
                     device.usbReachable -> p.online
                     device.lanReachable -> p.brand
                     device.online -> p.cyan
                     else -> p.offlineBadge
                 }
-                val badgeText = device.routeBadgeLabel ?: "离线"
+                val badgeText = if (isControllerOnly) {
+                    if (connectable) "在线 · 仅控制端" else "离线 · 仅控制端"
+                } else {
+                    device.routeBadgeLabel ?: "离线"
+                }
                 Surface(
                     shape = RoundedCornerShape(8.dp),
                     color = badgeColor.copy(alpha = 0.15f),
@@ -674,7 +689,7 @@ private fun DeviceCardItem(
             ) {
                 Button(
                     onClick = onConnect,
-                    enabled = connectable,
+                    enabled = controllable,
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.weight(1f),
                     colors = ButtonDefaults.buttonColors(
@@ -683,14 +698,22 @@ private fun DeviceCardItem(
                         disabledContentColor = p.textSecondary,
                     ),
                 ) {
-                    if (connectable) {
+                    if (controllable) {
                         Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(4.dp))
                     }
-                    Text(if (connectable) "连接屏幕" else "离线", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                    Text(
+                        when {
+                            isControllerOnly -> "仅控制端 · 不可被控"
+                            connectable -> "连接屏幕"
+                            else -> "离线"
+                        },
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp,
+                    )
                 }
 
-                if (connectable && device.isDesktopHost) {
+                if (controllable && device.isDesktopHost) {
                     OutlinedButton(
                         onClick = onOpenTools,
                         shape = RoundedCornerShape(12.dp),
@@ -702,8 +725,8 @@ private fun DeviceCardItem(
                     }
                 }
 
-                // Strictly conditional WOL — only Windows + wired MAC + reachable!
-                if (device.wolCapable) {
+                // Strictly conditional WOL — only offline Windows/Desktop + wired MAC + reachable LAN IP!
+                if (!connectable && device.allowDirect && device.isDesktopHost && device.wolCapable && device.macAddr.isNotBlank()) {
                     OutlinedButton(
                         onClick = onWol,
                         shape = RoundedCornerShape(12.dp),
@@ -959,6 +982,7 @@ private fun DeviceDetailDialog(
                     }
                 }
                 DetailLine("系统平台", device.os)
+                if (!device.allowDirect) DetailLine("设备角色", "仅控制端（不支持被桌面端远控）")
                 if (device.gpuName.isNotBlank()) DetailLine("显卡架构", device.gpuName)
                 if (device.resolution.isNotBlank()) DetailLine("屏幕分辨率", device.resolution)
                 if (device.lanIps.isNotEmpty()) DetailLine("局域网地址", device.lanIps.joinToString(", "))
@@ -968,13 +992,19 @@ private fun DeviceDetailDialog(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
                         onClick = onConnect,
-                        enabled = device.canConnect,
+                        enabled = device.canRemoteControl,
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(12.dp),
                     ) {
-                        Text(if (device.canConnect) "连接桌面" else "设备离线")
+                        Text(
+                            when {
+                                !device.allowDirect -> "仅控制端 · 不可被控"
+                                device.canConnect -> "连接桌面"
+                                else -> "设备离线"
+                            },
+                        )
                     }
-                    if (device.canConnect && device.isDesktopHost) {
+                    if (device.canRemoteControl && device.isDesktopHost) {
                         OutlinedButton(
                             onClick = onHeadless,
                             shape = RoundedCornerShape(12.dp),
@@ -983,7 +1013,7 @@ private fun DeviceDetailDialog(
                         }
                     }
                 }
-                if (device.wolCapable) {
+                if (!device.canConnect && device.allowDirect && device.isDesktopHost && device.wolCapable && device.macAddr.isNotBlank()) {
                     OutlinedButton(
                         onClick = onWol,
                         modifier = Modifier.fillMaxWidth(),
@@ -1103,9 +1133,15 @@ private fun RemoteAssistTab(
                             onClick = {
                                 onScanAssist { parsed ->
                                     when (parsed) {
+                                        is QrJoinPayload.TemporaryHostAssist -> {
+                                            if (parsed.deviceCode.isNotEmpty()) assistCode9 = parsed.deviceCode
+                                            assistPin = parsed.pin
+                                            manager.connectTemporaryAssistQr(parsed)
+                                        }
                                         is QrJoinPayload.AssistCode -> {
                                             assistCode9 = parsed.code
                                             assistPin = parsed.pin
+                                            manager.connectPinAssist(parsed.code, parsed.pin)
                                         }
                                         is QrJoinPayload.LegacyAndroidAssist -> {
                                             mobileAssistHost = "${parsed.host}:${parsed.port}"
@@ -1113,7 +1149,8 @@ private fun RemoteAssistTab(
                                             mobileAssistPin = parsed.pin
                                             manager.connectLegacyAndroidAssist(parsed.host, parsed.port, parsed.fp, parsed.pin)
                                         }
-                                        else -> manager.showToast("未识别到协助配对码")
+                                        is QrJoinPayload.GroupSpace ->
+                                            manager.showToast("此为设备空间同步码，请从首页右上角或「管理设备空间」扫码加入")
                                     }
                                 }
                             },
@@ -1779,6 +1816,22 @@ private fun SettingsTab(
                                     shape = RoundedCornerShape(12.dp),
                                 )
                             }
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = p.surface2,
+                                border = BorderStroke(1.dp, p.border),
+                            ) {
+                                Text(
+                                    "获取免费或自建 TURN 指引（仅严格对称 NAT 兜底使用）：\n" +
+                                        "1. Cloudflare Calls 免费 TURN：登录 Cloudflare Dashboard -> Calls (TURN) 创建 TURN Key，将返回的 TURN 地址（含 3478/443）与用户名/凭证填入上方即可。\n" +
+                                        "2. 自有 VPS 一键 Docker coturn（需在安全组放行 UDP/TCP 3478 与 TCP 443）：\n" +
+                                        "docker run -d --name strata-turn --restart unless-stopped --network host coturn/coturn -n --log-file=stdout --lt-cred-mech --user=strata:your-strong-secret --realm=turn.example.com --listening-port=3478 --tls-listening-port=443",
+                                    fontSize = 11.sp,
+                                    lineHeight = 16.sp,
+                                    color = p.textSecondary,
+                                    modifier = Modifier.padding(12.dp),
+                                )
+                            }
                         }
                     }
 
@@ -1874,9 +1927,17 @@ private fun SettingsTab(
             title = { Text("3 分钟免费自建引导", fontWeight = FontWeight.Bold) },
             text = {
                 Text(
-                    "1. 免费信令中枢：在 Cloudflare Dashboard 创建一个 Workers & Pages 项目，部署仓库 workers/signal-worker 零数据库脚本（Durable Objects）即可获得专属 HTTPS/WSS 地址（每天 10 万次免费请求，不经过任何媒体流量）。\n\n" +
-                        "2. 免费 TURN 中继（仅严苛 NAT4 保底）：在 Cloudflare Realtime 开启 TURN Service 获取短期/固定 TURN Token，或在自有 VPS 1 行 Docker 启动 coturn（放行 UDP/TCP 3478 与 TCP 443）：\ndocker run -d --name strata-turn --restart unless-stopped --network host coturn/coturn -n --log-file=stdout --lt-cred-mech --user=strata:your-strong-secret --realm=turn.example.com --listening-port=3478 --tls-listening-port=443\n\n" +
-                        "3. 将地址与凭证填入「高级网络」即可全平台共享。",
+                    "免费个人自建信令中枢（Worker）两种方式，不经过任何音视频媒体流量：\n\n" +
+                        "方式一 · 一键命令行部署（推荐）：\n" +
+                        "进入仓库 workers/signal-worker 目录运行：\n" +
+                        "npx wrangler deploy\n" +
+                        "按提示登录 Cloudflare 免费账号，自动创建 Worker 与 Durable Objects 并输出专属 HTTPS 地址。\n\n" +
+                        "方式二 · 控制台手动部署：\n" +
+                        "1. Cloudflare Dashboard -> Workers & Pages -> 创建 Worker；\n" +
+                        "2. 粘贴 workers/signal-worker/src/index.js 并绑定 Durable Objects 类名 SIGNAL_HUB；\n" +
+                        "3. 若国内网络访问 *.workers.dev 受限，可在 Worker Settings -> Domains & Routes 绑定自己的域名。\n\n" +
+                        "可选 · 免费/自建 TURN 中继：\n" +
+                        "仅直连失败时需要，打开本页「自定义 TURN 中继」开关即可查看 Cloudflare Calls TURN 与 VPS Docker coturn 部署指引。",
                     fontSize = 13.sp,
                     color = p.textSecondary,
                     lineHeight = 19.sp,

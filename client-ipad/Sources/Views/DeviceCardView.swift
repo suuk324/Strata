@@ -12,6 +12,7 @@ struct DeviceCardView: View {
     let isLanOnline: Bool
     var isUsbOnline: Bool = false
     var isGroupOnline: Bool = false
+    var allowDirect: Bool = true
     let hasMac: Bool
     let thumbnailB64: String?
     let onConnect: () -> Void
@@ -27,7 +28,9 @@ struct DeviceCardView: View {
     @Environment(\.colorScheme) private var scheme
 
     private var isOnline: Bool { isLanOnline || isUsbOnline || isGroupOnline }
+    private var canRemoteControl: Bool { isOnline && allowDirect }
     private var statusText: String {
+        if isOnline && !allowDirect { return "在线 · 仅控制端" }
         if isUsbOnline { return "USB 直连" }
         if isLanOnline { return "局域网直连" }
         return isGroupOnline ? "在线" : "离线"
@@ -98,21 +101,24 @@ struct DeviceCardView: View {
                     StrataHaptics.light()
                     onConnect()
                 } label: {
-                    Label(isOnline ? "连接桌面" : "离线", systemImage: isOnline ? "play.fill" : "moon.zzz")
+                    Label(
+                        !allowDirect ? "仅控制端 · 不可被控" : (isOnline ? "连接桌面" : "离线"),
+                        systemImage: canRemoteControl ? "play.fill" : (allowDirect ? "moon.zzz" : "iphone.gen3")
+                    )
                         .font(.system(size: 13.5, weight: .semibold))
                         .frame(maxWidth: .infinity)
                         .frame(height: 37)
                         .background(
-                            isOnline ? LumaTheme.brandBlue : LumaTheme.surfaceSecondary(scheme),
+                            canRemoteControl ? LumaTheme.brandBlue : LumaTheme.surfaceSecondary(scheme),
                             in: RoundedRectangle(cornerRadius: 11, style: .continuous)
                         )
-                        .foregroundStyle(isOnline ? Color.white : Color.secondary)
+                        .foregroundStyle(canRemoteControl ? Color.white : Color.secondary)
                 }
                 .buttonStyle(.plain)
-                .disabled(!isOnline)
+                .disabled(!canRemoteControl)
 
                 if !isOnline {
-                    if let onWake = onWakeOnLan {
+                    if let onWake = onWakeOnLan, allowDirect {
                         Button {
                             StrataHaptics.medium()
                             onWake()
@@ -126,7 +132,7 @@ struct DeviceCardView: View {
                         }
                         .buttonStyle(.plain)
                     }
-                } else {
+                } else if allowDirect {
                     Button {
                         StrataHaptics.light()
                         onFiles()
@@ -155,15 +161,17 @@ struct DeviceCardView: View {
                 }
 
                 Menu {
-                    Button("设备详情与快速启动", systemImage: "info.circle", action: onOpenDetail ?? onConnect)
-                    Button("文件传输", systemImage: "folder", action: onFiles)
-                        .disabled(!isOnline)
-                    Button("远程终端", systemImage: "terminal", action: onTerminal)
-                        .disabled(!isOnline)
-                    if let onWake = onWakeOnLan {
-                        Button("远程开机 (WOL)", systemImage: "power.circle", action: onWake)
+                    if allowDirect {
+                        Button("设备详情与快速启动", systemImage: "info.circle", action: onOpenDetail ?? onConnect)
+                        Button("文件传输", systemImage: "folder", action: onFiles)
+                            .disabled(!canRemoteControl)
+                        Button("远程终端", systemImage: "terminal", action: onTerminal)
+                            .disabled(!canRemoteControl)
+                        if let onWake = onWakeOnLan, !isOnline {
+                            Button("远程开机 (WOL · 需插网线并开启主板唤醒)", systemImage: "power.circle", action: onWake)
+                        }
+                        Divider()
                     }
-                    Divider()
                     if let onRename = onRename {
                         Button("修改备注名称", systemImage: "pencil", action: onRename)
                     }

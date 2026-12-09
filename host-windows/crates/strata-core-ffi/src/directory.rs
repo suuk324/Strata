@@ -221,7 +221,11 @@ impl DeviceDirectory {
             };
             let mac_addr = non_empty_opt(g.card.mac.clone())
                 .or_else(|| lan.and_then(|l| non_empty_opt(l.mac_addr.clone())));
-            let wol_capable = is_wol_capable(&os, mac_addr.as_deref(), lan_reachable, !lan_ips.is_empty());
+            let allow_direct = g.card.allow_direct || lan.and_then(|l| l.allow_direct).unwrap_or(false);
+            let wol_capable = !g.online
+                && allow_direct
+                && !usb_reachable
+                && is_wol_capable(&os, mac_addr.as_deref(), lan_reachable, !lan_ips.is_empty());
             let ed25519_hex = group_hex.or_else(|| lan.and_then(|l| normalize_hex_pubkey(l.ed25519_hex.as_deref())));
             let identity_pub_b64 = g.card.identity_pub_b64.clone().or_else(|| {
                 ed25519_hex
@@ -249,7 +253,7 @@ impl DeviceDirectory {
                 identity_pub_b64,
                 ed25519_hex,
                 online: g.online || lan_reachable || usb_reachable,
-                allow_direct: g.card.allow_direct || lan.and_then(|l| l.allow_direct).unwrap_or(false),
+                allow_direct,
                 lan_reachable,
                 usb_reachable,
                 wol_capable,
@@ -275,7 +279,10 @@ impl DeviceDirectory {
             let usb_reachable = lan_is_usb(l);
             let lan_reachable = !l.lan_ips.is_empty() || !l.ipv6_addrs.is_empty() || !l.mesh_ips.is_empty();
             let mac_addr = non_empty_opt(l.mac_addr.clone());
-            let wol_capable = is_wol_capable(&os, mac_addr.as_deref(), lan_reachable, !l.lan_ips.is_empty());
+            let allow_direct = l.allow_direct.unwrap_or(true);
+            let wol_capable = allow_direct
+                && !usb_reachable
+                && is_wol_capable(&os, mac_addr.as_deref(), lan_reachable, !l.lan_ips.is_empty());
 
             list.push(MergedDeviceView {
                 device_id: l.device_id.clone(),
@@ -288,7 +295,7 @@ impl DeviceDirectory {
                 identity_pub_b64,
                 ed25519_hex: ed_hex,
                 online: lan_reachable || usb_reachable,
-                allow_direct: l.allow_direct.unwrap_or(true),
+                allow_direct,
                 lan_reachable,
                 usb_reachable,
                 wol_capable,

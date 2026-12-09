@@ -246,6 +246,9 @@ enum StrataGroupQrParser {
 
         if trimmed.hasPrefix("{"), let data = trimmed.data(using: .utf8),
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if (obj["assist_only"] as? Bool) == true {
+                return nil
+            }
             let rawCode = (obj["code"] as? String) ?? (obj["group_code"] as? String)
             if let code = rawCode?.trimmingCharacters(in: .whitespacesAndNewlines),
                isValidGroupCodeFormat(code) {

@@ -88,6 +88,7 @@ struct Viewer {
 struct Runtime {
     connected: bool,
     host_active: bool,
+    active_peer: Option<String>,
     commands: Option<mpsc::Sender<HubCommand>>,
     devices: HashMap<String, Device>,
     viewers: HashMap<String, Viewer>,
@@ -179,6 +180,11 @@ impl DeviceGroup {
             .devices
             .get(device_id)
             .context("未在当前设备空间找到目标设备")?;
+        anyhow::ensure!(
+            dev.card.allow_direct,
+            "该设备（{}）当前仅支持作为控制端，暂不支持被桌面远程接管",
+            dev.card.os
+        );
         let key_b64 = dev
             .card
             .identity_pub_b64
@@ -214,6 +220,7 @@ impl DeviceGroup {
                     .values()
                     .map(|d| {
                         let wol_eligible = !d.online
+                            && d.card.allow_direct
                             && d.card.os.eq_ignore_ascii_case("Windows")
                             && d.card
                                 .mac
@@ -223,6 +230,7 @@ impl DeviceGroup {
                         json!({
                             "device_id": d.device_id,
                             "online": d.online,
+                            "allow_direct": d.card.allow_direct,
                             "wol_eligible": wol_eligible,
                             "card": {
                                 "name": d.card.name,
@@ -485,6 +493,7 @@ impl DeviceGroup {
             .devices
             .get(&req.device_id)
             .context("目标设备不在设备空间内")?;
+        ensure!(!dev.online, "设备当前已在线，无需唤醒");
         ensure!(
             dev.card.os.eq_ignore_ascii_case("Windows"),
             "仅支持向 Windows 有线设备发送远程唤醒"
@@ -502,7 +511,7 @@ impl DeviceGroup {
         lumadesk_net::wol::send_wol_packet(&mac_owned)?;
         Ok(json!({
             "ok": true,
-            "message": format!("已向 {name} ({mac_owned}) 发送局域网唤醒指令")
+            "message": format!("已向 {name} ({mac_owned}) 发送局域网唤醒包（需电脑插网线通电且已在 BIOS 与网卡启用 Wake-on-LAN）")
         }))
     }
 
@@ -689,18 +698,101 @@ impl DeviceGroup {
                                 continue;
                             };
                             match signal {
-                                V5Signal::SessionOffer(offer) if active.is_none() && !self.state.lock().unwrap().host_active => {
+                                V5Signal::SessionOffer(offer) => {
                                     if offer.client_device_id != device_id || v5::session_label(&offer.session_id) != session_id {
                                         continue;
                                     }
-                                    let key = self.lookup_peer_identity_key(&device_id);
-                                    let Some(key) = key else { continue; };
+                                    let Some(key) = self.lookup_peer_identity_key(&device_id) else {
+                                        continue;
+                                    };
+                                    if offer.client_ed25519_pub != key || strata_core::v5::signal::verify_offer_signature(&offer).is_err() {
+                                        continue;
+                                    }
+                                    let (active_peer_id, active_sid) = active
+                                        .as_ref()
+                                        .map(|h| (h.peer.as_str(), h.session_id))
+                                        .unzip();
+                                    let (recorded_peer, host_active_flag) = {
+                                        let st = self.state.lock().unwrap();
+                                        (st.active_peer.clone(), st.host_active)
+                                    };
+                                    let decision = decide_offer_arbitration(
+                                        active_peer_id,
+                                        active_sid,
+                                        recorded_peer.as_deref(),
+                                        host_active_flag,
+                                        self.server.store.telemetry().connected,
+                                        &device_id,
+                                        offer.session_id,
+                                    );
+                                    if decision == OfferArbitration::ResendCached {
+                                        if let Some(cached) = active.as_ref() {
+                                            if let Some(ans) = cached.answer_cache.lock().unwrap().clone() {
+                                                if let Ok(reply) = encrypted_signal(&secret, &local, &device_id, &session_id, &V5Signal::SessionAnswer(ans)) {
+                                                    let _ = commands.try_send(reply);
+                                                }
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    // Same device reconnecting with a newer SessionOffer (incl. Wi-Fi <-> 5G switch): preempt stale session!
+                                    if decision == OfferArbitration::PreemptSameDevice {
+                                        tracing::info!(peer = %device_id, new_session = %session_id, "Preempting stale session from same device");
+                                        tasks.abort_all();
+                                        self.disconnect.notify_waiters();
+                                        let _ = tokio::time::timeout(Duration::from_millis(650), async {
+                                            loop {
+                                                let drained = tasks.join_next().await.is_none();
+                                                let released = !self.state.lock().unwrap().host_active && !self.server.store.telemetry().connected;
+                                                if drained && released {
+                                                    break;
+                                                }
+                                                if drained {
+                                                    tokio::time::sleep(Duration::from_millis(15)).await;
+                                                }
+                                            }
+                                        }).await;
+                                        active = None;
+                                        self.telemetry.send_replace(None);
+                                        let mut state = self.state.lock().unwrap();
+                                        state.host_active = false;
+                                        state.active_peer = None;
+                                    }
+                                    if decision == OfferArbitration::RejectBusyOther {
+                                        if let Ok(ans) = strata_core::v5::signal::reject_offer(
+                                            &offer,
+                                            &self.server.store.identity(),
+                                            "电脑正被其他设备远程控制中",
+                                            strata_core::v5::signal::NatProfile {
+                                                mapping: strata_core::v5::signal::Mapping::Cone,
+                                                port_stride: None,
+                                            },
+                                            offer.initial_stream_profile.clone(),
+                                        ) {
+                                            if let Ok(reply) = encrypted_signal(&secret, &local, &device_id, &session_id, &V5Signal::SessionAnswer(ans)) {
+                                                let _ = commands.try_send(reply);
+                                            }
+                                        }
+                                        continue;
+                                    }
                                     let (updates, rx) = mpsc::channel(16);
-                                    active = Some(v5::Active { peer: device_id.clone(), id: session_id.clone(), session_id: offer.session_id, updates });
-                                    self.state.lock().unwrap().host_active = true;
+                                    let answer_cache = Arc::new(Mutex::new(None));
+                                    active = Some(v5::Active {
+                                        peer: device_id.clone(),
+                                        id: session_id.clone(),
+                                        session_id: offer.session_id,
+                                        updates,
+                                        answer_cache: answer_cache.clone(),
+                                    });
+                                    {
+                                        let mut state = self.state.lock().unwrap();
+                                        state.host_active = true;
+                                        state.active_peer = Some(device_id.clone());
+                                    }
                                     tasks.spawn(v5::serve_offer(
                                         self.server.clone(), local.clone(), device_id, session_id,
                                         secret.code(), commands.clone(), rx, self.telemetry.clone(), self.topology.clone(), offer, key,
+                                        answer_cache,
                                     ));
                                 }
                                 V5Signal::PunchUpdate(update) => {
@@ -728,14 +820,18 @@ impl DeviceGroup {
                     }
                     active = None;
                     self.telemetry.send_replace(None);
-                    self.state.lock().unwrap().host_active = false;
+                    let mut state = self.state.lock().unwrap();
+                    state.host_active = false;
+                    state.active_peer = None;
                 }
             }
         }
         if active.is_some() {
             tasks.shutdown().await;
             self.telemetry.send_replace(None);
-            self.state.lock().unwrap().host_active = false;
+            let mut state = self.state.lock().unwrap();
+            state.host_active = false;
+            state.active_peer = None;
         }
         hub_task.abort();
         Ok(())
@@ -1131,6 +1227,127 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(directory).unwrap();
     }
+
+    #[test]
+    fn v5_0_2_offer_arbitration_assist_only_isolation_and_allow_direct_wol_gating() {
+        let sid1 = [1u8; 16];
+        let sid2 = [2u8; 16];
+        assert_eq!(
+            decide_offer_arbitration(Some("phone-a"), Some(sid1), Some("phone-a"), true, true, "phone-a", sid1),
+            OfferArbitration::ResendCached
+        );
+        assert_eq!(
+            decide_offer_arbitration(Some("phone-a"), Some(sid1), Some("phone-a"), true, true, "phone-a", sid2),
+            OfferArbitration::PreemptSameDevice
+        );
+        assert_eq!(
+            decide_offer_arbitration(None, None, Some("phone-a"), true, false, "phone-a", sid2),
+            OfferArbitration::PreemptSameDevice
+        );
+        assert_eq!(
+            decide_offer_arbitration(Some("phone-a"), Some(sid1), Some("phone-a"), true, true, "phone-b", sid2),
+            OfferArbitration::RejectBusyOther
+        );
+        assert_eq!(
+            decide_offer_arbitration(None, None, None, false, false, "phone-b", sid2),
+            OfferArbitration::AcceptFresh
+        );
+
+        let directory = std::env::temp_dir().join(format!("strata-v502-dg-{}", Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("host_config.json");
+        let server = Arc::new(HostServer::new(HostStateStore::load_or_create(&path)));
+        let group = DeviceGroup::new(server.clone());
+        group.ensure_default_group().unwrap();
+        let valid_code = group.api("code", b"").unwrap()["code"].as_str().unwrap().to_owned();
+
+        // Temporary assist QR JSON with assist_only: true must NEVER join the Device Space even if group_code present
+        let temp_qr = json!({
+            "v": 1,
+            "host_id": "pc-1",
+            "device_code": "123456789",
+            "pin": "654321",
+            "assist_only": true,
+            "group_code": valid_code,
+        })
+        .to_string();
+        assert!(
+            group
+                .api(
+                    "join",
+                    serde_json::to_vec(&json!({ "code": temp_qr, "allow_direct": true }))
+                        .unwrap()
+                        .as_slice()
+                )
+                .is_err(),
+            "assist_only QR payload must never join Device Space"
+        );
+
+        // allow_direct: false Windows card cannot be WoL-eligible even when offline with MAC
+        {
+            let mut st = group.state.lock().unwrap();
+            st.devices.insert(
+                "ctrl-only-win".into(),
+                Device {
+                    device_id: "ctrl-only-win".into(),
+                    online: false,
+                    card: DeviceCard {
+                        name: "CtrlOnly".into(),
+                        os: "Windows".into(),
+                        gpu: "".into(),
+                        resolution: "".into(),
+                        fingerprint: "fp".into(),
+                        device_code: None,
+                        identity_pub_b64: None,
+                        mac: Some("AA:BB:CC:DD:EE:FF".into()),
+                        allow_direct: false,
+                    },
+                },
+            );
+        }
+        let status = group.api("status", b"").unwrap();
+        let dev = status["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["device_id"] == "ctrl-only-win")
+            .unwrap();
+        assert_eq!(dev["allow_direct"], false);
+        assert_eq!(dev["card"]["allow_direct"], false);
+        assert_eq!(dev["wol_eligible"], false);
+
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OfferArbitration {
+    ResendCached,
+    PreemptSameDevice,
+    RejectBusyOther,
+    AcceptFresh,
+}
+
+fn decide_offer_arbitration(
+    active_peer: Option<&str>,
+    active_session: Option<[u8; 16]>,
+    recorded_peer: Option<&str>,
+    host_active: bool,
+    telemetry_connected: bool,
+    incoming_peer: &str,
+    incoming_session: [u8; 16],
+) -> OfferArbitration {
+    if active_peer == Some(incoming_peer) && active_session == Some(incoming_session) {
+        return OfferArbitration::ResendCached;
+    }
+    if active_peer == Some(incoming_peer) || recorded_peer == Some(incoming_peer) {
+        return OfferArbitration::PreemptSameDevice;
+    }
+    if active_peer.is_some() || host_active || telemetry_connected {
+        return OfferArbitration::RejectBusyOther;
+    }
+    OfferArbitration::AcceptFresh
 }
 
 impl DeviceGroup {
@@ -1193,6 +1410,9 @@ fn parse_join_input(raw_code: &str, explicit_worker: &str) -> (String, Option<St
 
     if trimmed.starts_with('{') {
         if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            if val.get("assist_only").and_then(Value::as_bool).unwrap_or(false) {
+                return (String::new(), None);
+            }
             let code = val
                 .get("code")
                 .or_else(|| val.get("group_code"))

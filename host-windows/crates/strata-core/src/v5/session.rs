@@ -146,6 +146,10 @@ impl Session {
         }
     }
 
+    pub fn route(&self) -> Route {
+        self.route
+    }
+
     pub fn set_route(&mut self, route: Route) {
         self.set_route_at(route, Instant::now());
     }

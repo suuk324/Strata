@@ -11,7 +11,7 @@ use strata_core::v5::{
     session::{Role as SessionRole, Route, Session},
     signal::{
         accept_offer, accept_offer_with_turn, reject_offer, verify_offer_signature, Candidates,
-        Mapping, NatProfile, PunchUpdate, SessionOffer, StreamMode, StreamProfile,
+        Mapping, NatProfile, PunchUpdate, SessionAnswer, SessionOffer, StreamMode, StreamProfile,
     },
     udp::{collect_v5_network_inventory, DualUdp, NetworkInventory},
 };
@@ -29,6 +29,7 @@ pub(super) struct Active {
     pub id: String,
     pub session_id: [u8; 16],
     pub updates: mpsc::Sender<Candidates>,
+    pub answer_cache: Arc<Mutex<Option<SessionAnswer>>>,
 }
 
 pub(super) fn session_label(id: &[u8; 16]) -> String {
@@ -182,6 +183,7 @@ pub(super) async fn serve_offer(
     topology: Arc<Mutex<Option<Value>>>,
     offer: SessionOffer,
     pinned_peer: [u8; 32],
+    answer_cache: Arc<Mutex<Option<SessionAnswer>>>,
 ) -> Result<()> {
     let settings = server.store.settings();
     ensure!(
@@ -211,6 +213,7 @@ pub(super) async fn serve_offer(
         false,
         false,
         false,
+        Some(answer_cache),
     )
     .await
 }
@@ -256,6 +259,7 @@ async fn serve_assist_offer(
         locally_approved,
         skip_stun,
         empty_inventory,
+        None,
     )
     .await
 }
@@ -274,6 +278,7 @@ async fn serve_wan_offer(
     locally_approved: bool,
     skip_stun: bool,
     empty_inventory: bool,
+    answer_cache: Option<Arc<Mutex<Option<SessionAnswer>>>>,
 ) -> Result<()> {
     let settings = server.store.settings();
     ensure!(
@@ -322,7 +327,7 @@ async fn serve_wan_offer(
                 profile: None,
             }
         } else {
-            probe_default_nat(&udp, Duration::from_millis(150)).await
+            probe_default_nat(&udp, Duration::from_millis(500)).await
         }
     };
     let (measurement, lease, race) = tokio::join!(nat_probe, mapping, turn_race(&server, true));
@@ -366,6 +371,9 @@ async fn serve_wan_offer(
         advertised_turns,
         negotiated.clone(),
     )?;
+    if let Some(cache) = &answer_cache {
+        *cache.lock().unwrap() = Some(answer.clone());
+    }
     sink.send(&V5Signal::SessionAnswer(answer)).await?;
     let coordinator = Arc::new(PunchCoordinator {
         udp,
@@ -374,8 +382,9 @@ async fn serve_wan_offer(
         local_mapping: local_nat.mapping,
         peer_mapping: offer.nat_profile.mapping,
     });
+    let has_turn = race.custom.is_some() || race.cloudflare.is_some();
     let started = tokio::time::Instant::now();
-    let choice = {
+    let choice = if has_turn {
         let direct = coordinator.run(&offer.candidates);
         let relay = race.activate(started);
         tokio::pin!(direct, relay);
@@ -384,6 +393,15 @@ async fn serve_wan_offer(
             Some(path) = &mut direct => ConnectionPath::Direct(path),
             relay = &mut relay => ConnectionPath::Relay(relay?),
         }
+    } else {
+        let direct = tokio::time::timeout(
+            Duration::from_secs(8),
+            coordinator.run(&offer.candidates),
+        )
+        .await
+        .map_err(|_| anyhow!("直连穿透超时（8s）且未配置 TURN 中继"))?
+        .ok_or_else(|| anyhow!("未能建立 P2P 直连且无可用 TURN 中继"))?;
+        ConnectionPath::Direct(direct)
     };
     let (upgrade_tx, upgrade_rx) = watch::channel(None);
     let mut upgrade_job = None;
@@ -395,7 +413,11 @@ async fn serve_wan_offer(
         keys,
     );
     let route = match choice {
-        ConnectionPath::Direct(path) => MigratingRoute::direct(path),
+        ConnectionPath::Direct(path) => {
+            let route = MigratingRoute::direct(path);
+            wire.set_route(route.current_route());
+            route
+        }
         ConnectionPath::Relay(allocation) => {
             let SocketAddr::V4(endpoint) = allocation.relayed_addr else {
                 anyhow::bail!("TURN 中继需要 IPv4 候选");
@@ -1482,6 +1504,57 @@ mod tests {
         signal_task.abort();
         Ok(())
     }
+
+    #[tokio::test]
+    async fn mode5_assist_without_turn_does_not_abort_at_900ms() -> Result<()> {
+        let dir = TempDir(std::env::temp_dir().join(format!("strata-m5-noturn-{}", Uuid::new_v4())));
+        std::fs::create_dir(&dir.0)?;
+        let (worker_url, signal_task) = spawn_mock_signal_room().await?;
+        let (server, group) = setup_assist_host(&dir.0, &worker_url, None)?;
+        group.test_hooks.lock().unwrap().empty_inventory = true;
+        let initial = server.store.state();
+
+        let host_task = tokio::spawn(group.clone().run_v5_assist());
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let started = tokio::time::Instant::now();
+        let err = match strata_core::v5::assist::connect_assist(
+            strata_core::v5::assist::AssistConnectConfig {
+                device_code: initial.device_code.clone(),
+                pin: Zeroizing::new(initial.pin.clone()),
+                controller_id: "assist-ctrl-noturn".into(),
+                identity: lumadesk_proto::crypto::HostIdentity::generate(),
+                signaling: AssistSignaling::Worker(worker_url),
+                stream_profile: test_assist_profile(StreamMode::Headless),
+                local_turn: None,
+                cloudflare_turn: None,
+                stun_servers: Some(Vec::new()),
+                stun_timeout: Duration::from_millis(50),
+                offer_timeout: Duration::from_millis(1250),
+                upnp_candidates: Vec::new(),
+                network_inventory: Some(NetworkInventory::default()),
+            },
+        )
+        .await
+        {
+            Ok(_) => anyhow::bail!("expected direct-only unreachable timeout when both inventories are empty"),
+            Err(e) => e,
+        };
+        let elapsed = started.elapsed();
+        let msg = format!("{err:#}");
+        assert!(
+            !msg.contains("no usable TURN transport"),
+            "without TURN must NOT abort early at 900ms with 'no usable TURN transport': {msg}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(1150),
+            "must wait past 900ms direct window without killing punch early: {elapsed:?}"
+        );
+
+        host_task.abort();
+        signal_task.abort();
+        Ok(())
+    }
 }
 
 impl DeviceGroup {
@@ -1634,6 +1707,7 @@ impl DeviceGroup {
                         continue;
                     }
                     state.host_active = true;
+                    state.active_peer = Some(offer.client_device_id.clone());
                 }
                 let _claim = LanClaim(self.clone());
                 self.server.set_v5_lan_peer(Some(remote));
@@ -1759,7 +1833,9 @@ impl Drop for LanClaim {
     fn drop(&mut self) {
         self.0.server.set_v5_lan_peer(None);
         self.0.telemetry.send_replace(None);
-        self.0.state.lock().unwrap().host_active = false;
+        let mut state = self.0.state.lock().unwrap();
+        state.host_active = false;
+        state.active_peer = None;
     }
 }
 
@@ -1933,7 +2009,11 @@ async fn run_v5_assist_loop(group: Arc<DeviceGroup>) {
                     if let Some(host) = active.take() {
                         assist_tasks.abort_all();
                         group.telemetry.send_replace(None);
-                        group.state.lock().unwrap().host_active = false;
+                        {
+                            let mut state = group.state.lock().unwrap();
+                            state.host_active = false;
+                            state.active_peer = None;
+                        }
                         let close = V5Signal::SessionClose(strata_core::v5::signal::SessionClose {
                             session_id: host.session_id,
                             reason: "host_disconnect".into(),
@@ -1959,7 +2039,11 @@ async fn run_v5_assist_loop(group: Arc<DeviceGroup>) {
                     }
                     active = None;
                     group.telemetry.send_replace(None);
-                    group.state.lock().unwrap().host_active = false;
+                    {
+                        let mut state = group.state.lock().unwrap();
+                        state.host_active = false;
+                        state.active_peer = None;
+                    }
                 }
                 _ = ping_tick.tick() => {
                     if room.send_keepalive().await.is_err() {
@@ -2089,6 +2173,7 @@ async fn run_v5_assist_loop(group: Arc<DeviceGroup>) {
                             false
                         } else {
                             state.host_active = true;
+                            state.active_peer = Some(offer.client_device_id.clone());
                             true
                         }
                     };
@@ -2123,7 +2208,9 @@ async fn run_v5_assist_loop(group: Arc<DeviceGroup>) {
         if active.is_some() {
             assist_tasks.shutdown().await;
             group.telemetry.send_replace(None);
-            group.state.lock().unwrap().host_active = false;
+            let mut state = group.state.lock().unwrap();
+            state.host_active = false;
+            state.active_peer = None;
         }
     }
 }

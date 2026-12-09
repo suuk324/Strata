@@ -115,23 +115,25 @@ impl UiShared {
             self.server.live_turn_relay_addr()
         };
         // A cached discovery snapshot can outlive a TURN, PIN, hostname, or port change.
-        let (group_code, group_worker) = qr_group_credentials(&self.device_group);
+        // Temporary assist pairing QR must NEVER include group_code/group_worker so scanning it stays one-time only.
         if let Ok(mut payload) = serde_json::from_str::<PairingQrPayload>(&snap.qr_payload_json) {
             let qr_dirty = payload.turn_relay != relay_addr
                 || payload.pin != snap.pin
                 || payload.name != snap.host_name
                 || payload.port != snap.settings.media_port
                 || payload.device_code != snap.device_code
-                || payload.group_code != group_code
-                || payload.group_worker != group_worker;
+                || !payload.assist_only
+                || payload.group_code.is_some()
+                || payload.group_worker.is_some();
             if qr_dirty {
                 payload.turn_relay = relay_addr.clone();
                 payload.pin = snap.pin.clone();
                 payload.name = snap.host_name.clone();
                 payload.port = snap.settings.media_port;
                 payload.device_code = snap.device_code.clone();
-                payload.group_code = group_code;
-                payload.group_worker = group_worker;
+                payload.assist_only = true;
+                payload.group_code = None;
+                payload.group_worker = None;
                 (snap.qr_payload_json, snap.qr_svg) = render_pairing_qr(&payload);
             }
         } else if snap.network_health.turn_relay_addr != relay_addr {
@@ -181,13 +183,6 @@ fn config_file_path() -> PathBuf {
     target
 }
 
-fn qr_group_credentials(group: &device_group::DeviceGroup) -> (Option<String>, Option<String>) {
-    match group.qr_credentials() {
-        Some((code, worker)) => (Some(code), worker),
-        None => (None, None),
-    }
-}
-
 fn render_pairing_qr(payload: &PairingQrPayload) -> (String, String) {
     let json = serde_json::to_string(payload).unwrap_or_default();
     let image = QrCode::new(json.as_bytes())
@@ -226,7 +221,7 @@ fn build_snapshot(shared: &UiShared) -> HostRuntimeSnapshot {
         base64::engine::general_purpose::STANDARD.encode(server.store.identity().public_bytes());
 
     let turn_relay_addr = server.live_turn_relay_addr();
-    let (group_code, group_worker) = qr_group_credentials(&shared.device_group);
+    // Temporary assist pairing QR is strictly one-time assist only and never leaks device space credentials.
     let qr_payload = PairingQrPayload {
         v: PROTOCOL_VERSION,
         host_id: st.host_id.clone(),
@@ -238,8 +233,9 @@ fn build_snapshot(shared: &UiShared) -> HostRuntimeSnapshot {
         identity_pub_b64,
         mac_addr: inv.primary_mac.clone(),
         turn_relay: turn_relay_addr.clone(),
-        group_code,
-        group_worker,
+        assist_only: true,
+        group_code: None,
+        group_worker: None,
     };
     let (qr_payload_json, qr_svg) = render_pairing_qr(&qr_payload);
 
@@ -309,6 +305,10 @@ fn respond_custom_protocol(
                     | "/api/export-diagnostics"
                     | "/api/toggle-privacy"
                     | "/api/toggle-input-pause"
+                    | "/api/firewall"
+                    | "/api/network-init"
+                    | "/api/one-click-network-init"
+                    | "/api/enable-ipv6"
                     | "/api/v5/diagnose"
                     | "/api/v5/group/remove-device"
                     | "/api/v5/wol"
@@ -494,7 +494,13 @@ fn handle_custom_protocol(
                     });
                 }
                 let s_bg = shared.clone();
-                std::thread::spawn(move || s_bg.refresh_snapshot_now());
+                let port_changed = prev.media_port != settings.media_port;
+                std::thread::spawn(move || {
+                    if port_changed {
+                        s_bg.refresh_system_net_checks();
+                    }
+                    s_bg.refresh_snapshot_now();
+                });
                 server.notify_host_state_changed();
                 if prev.theme != settings.theme {
                     if let Some(proxy) = shared.ui_proxy.lock().unwrap().as_ref() {
@@ -652,47 +658,49 @@ fn handle_custom_protocol(
             build_resp(200, "application/json; charset=utf-8", body.into_bytes())
         }
         ("POST", "/api/firewall") => {
-            let srv_fw = server.clone();
-            let s_bg = shared.clone();
-            std::thread::spawn(move || {
-                let msg = configure_windows_firewall(&srv_fw);
-                info!("Firewall action completed: {msg}");
-                s_bg.refresh_system_net_checks();
-                s_bg.refresh_snapshot_now();
-            });
+            let msg = configure_windows_firewall(server);
+            info!("Firewall action completed: {msg}");
+            shared.refresh_system_net_checks();
+            shared.refresh_snapshot_now();
+            let fw_ok = shared.firewall_rule_ok.load(Ordering::Relaxed);
             let body = serde_json::json!({
-                "message": "请确认管理员权限，放行当前 Strata 程序及 UDP 媒体端口。"
+                "ok": fw_ok,
+                "firewall_rule_ok": fw_ok,
+                "message": msg,
             })
             .to_string();
             build_resp(200, "application/json; charset=utf-8", body.into_bytes())
         }
-        ("POST", "/api/network-init") => {
-            let srv_init = server.clone();
-            let s_bg = shared.clone();
-            std::thread::spawn(move || {
-                let msg = run_one_click_network_init(&srv_init);
-                info!("One-click network init completed: {msg}");
-                std::thread::sleep(Duration::from_millis(1600));
-                s_bg.refresh_system_net_checks();
-                s_bg.refresh_snapshot_now();
-            });
+        ("POST", "/api/network-init" | "/api/one-click-network-init") => {
+            let msg = run_one_click_network_init(server);
+            info!("One-click network init completed: {msg}");
+            shared.refresh_system_net_checks();
+            shared.refresh_snapshot_now();
+            let fw_ok = shared.firewall_rule_ok.load(Ordering::Relaxed);
+            let v6_disabled = shared.ipv6_binding_disabled.load(Ordering::Relaxed);
             let body = serde_json::json!({
-                "ok": true,
-                "message": "已弹出管理员确认窗口，同意后将一次性永久开启 IPv6 并放行防火墙（重启电脑后同样永久生效）！"
+                "ok": fw_ok && !v6_disabled,
+                "firewall_rule_ok": fw_ok,
+                "ipv6_binding_disabled": v6_disabled,
+                "message": msg,
             })
             .to_string();
             build_resp(200, "application/json; charset=utf-8", body.into_bytes())
         }
         ("POST", "/api/enable-ipv6") => {
-            let s_bg = shared.clone();
-            std::thread::spawn(move || {
-                enable_windows_ipv6_binding();
-                std::thread::sleep(Duration::from_secs(2));
-                s_bg.refresh_system_net_checks();
-                s_bg.refresh_snapshot_now();
-            });
+            enable_windows_ipv6_binding();
+            std::thread::sleep(Duration::from_millis(800));
+            shared.refresh_system_net_checks();
+            shared.refresh_snapshot_now();
+            let v6_disabled = shared.ipv6_binding_disabled.load(Ordering::Relaxed);
             let body = serde_json::json!({
-                "message": "已弹出管理员授权窗口，确认后将开启物理网卡 IPv6 并自动刷新状态！"
+                "ok": !v6_disabled,
+                "ipv6_binding_disabled": v6_disabled,
+                "message": if !v6_disabled {
+                    "已开启物理网卡 IPv6 并完成状态刷新"
+                } else {
+                    "物理网卡 IPv6 启用未生效或管理员授权被取消"
+                }
             })
             .to_string();
             build_resp(200, "application/json; charset=utf-8", body.into_bytes())
@@ -901,29 +909,62 @@ fn firewall_program_literal() -> Option<String> {
     Some(std::env::current_exe().ok()?.to_str()?.replace('\'', "''"))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+fn evaluate_firewall_profile_coverage(
+    active_mask: u32,
+    program_in: u32,
+    program_out: u32,
+    media_in: u32,
+) -> bool {
+    let required = if (active_mask & 7) == 0 { 6 } else { active_mask & 7 };
+    (program_in & program_out & media_in & required) == required
+}
+
 fn probe_firewall_rule_ok(port: u16) -> bool {
     use std::os::windows::process::CommandExt;
     let Some(program) = firewall_program_literal() else { return false; };
     let script = format!(r#"
 $ErrorActionPreference = 'Stop'
 $policy = New-Object -ComObject HNetCfg.FwPolicy2
+$active = ($policy.CurrentProfileTypes -band 7)
+if ($active -eq 0) {{ $active = 6 }}
+$normProg = [System.IO.Path]::GetFullPath('{program}')
 $programIn = 0
 $programOut = 0
-$media = 0
-foreach ($rule in $policy.Rules) {{
-    if (-not $rule.Enabled -or $rule.Action -ne 1) {{ continue }}
-    $path = [Environment]::ExpandEnvironmentVariables([string]$rule.ApplicationName)
-    if ($path -eq '{program}' -and $rule.Protocol -eq 256) {{
-        if ($rule.Direction -eq 1) {{ $programIn = $programIn -bor $rule.Profiles }}
-        if ($rule.Direction -eq 2) {{ $programOut = $programOut -bor $rule.Profiles }}
-    }}
-    if (!$path -and !$rule.ServiceName -and $rule.Direction -eq 1 -and $rule.Protocol -eq 17 -and
-        ($rule.LocalPorts -split ',\s*') -contains '{port}') {{
-        $media = $media -bor $rule.Profiles
+$mediaIn = 0
+foreach ($bit in 1,2,4) {{
+    if (($active -band $bit) -ne 0 -and $policy.DefaultOutboundAction($bit) -eq 1) {{
+        $programOut = $programOut -bor $bit
     }}
 }}
-# NET_FW_PROFILE2_DOMAIN | NET_FW_PROFILE2_PRIVATE | NET_FW_PROFILE2_PUBLIC.
-if (($programIn -band $programOut -band $media -band 7) -ne 7) {{ exit 1 }}
+foreach ($rule in $policy.Rules) {{
+    if (-not $rule.Enabled -or $rule.Action -ne 1) {{ continue }}
+    $rawPath = [string]$rule.ApplicationName
+    $normPath = ''
+    if (-not [string]::IsNullOrWhiteSpace($rawPath)) {{
+        try {{
+            $normPath = [System.IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($rawPath))
+        }} catch {{
+            $normPath = [Environment]::ExpandEnvironmentVariables($rawPath)
+        }}
+    }}
+    $protoOk = ($rule.Protocol -eq 256 -or $rule.Protocol -eq 17)
+    if ($protoOk -and $normPath -and $normPath.Equals($normProg, [System.StringComparison]::OrdinalIgnoreCase)) {{
+        if ($rule.Direction -eq 1) {{ $programIn = $programIn -bor $rule.Profiles }}
+        if ($rule.Direction -eq 2) {{ $programOut = $programOut -bor $rule.Profiles }}
+        $portsRaw = [string]$rule.LocalPorts
+        if ($rule.Direction -eq 1 -and ([string]::IsNullOrWhiteSpace($portsRaw) -or $portsRaw -eq '*' -or (($portsRaw -split ',\s*') -contains '{port}'))) {{
+            $mediaIn = $mediaIn -bor $rule.Profiles
+        }}
+    }}
+    if (-not $normPath -and -not $rule.ServiceName -and $rule.Direction -eq 1 -and $protoOk) {{
+        $ports = ([string]$rule.LocalPorts) -split ',\s*'
+        if (($ports -contains '*') -or ($ports -contains '{port}')) {{
+            $mediaIn = $mediaIn -bor $rule.Profiles
+        }}
+    }}
+}}
+if ((($programIn -band $programOut -band $mediaIn) -band $active) -ne $active) {{ exit 1 }}
 "#);
     std::process::Command::new("powershell.exe")
         .creation_flags(0x0800_0000)
@@ -936,13 +977,14 @@ fn firewall_setup_script(port: u16) -> Option<String> {
     let program = firewall_program_literal()?;
     Some(format!(r#"
 $ErrorActionPreference = 'Stop'
+$normProg = [System.IO.Path]::GetFullPath('{program}')
 foreach ($direction in 'Inbound','Outbound') {{
     $name = "Strata-Program-$direction"
     $rule = Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue
     if ($rule) {{
-        $rule | Set-NetFirewallRule -Enabled True -Profile Any -Action Allow -Direction $direction -Program '{program}'
+        $rule | Set-NetFirewallRule -Enabled True -Profile Any -Action Allow -Direction $direction -Program $normProg
     }} else {{
-        New-NetFirewallRule -Name $name -DisplayName "Strata program ($direction)" -Profile Any -Direction $direction -Action Allow -Program '{program}' | Out-Null
+        New-NetFirewallRule -Name $name -DisplayName "Strata program ($direction)" -Profile Any -Direction $direction -Action Allow -Program $normProg | Out-Null
     }}
 }}
 $ports = @('5353','47988','{port}' | Select-Object -Unique)
@@ -1240,7 +1282,7 @@ fn run_app(headless: bool) -> Result<()> {
         server: server.clone(),
         thumb_bytes: Mutex::new(Vec::new()),
         snapshot: Mutex::new(None),
-        firewall_rule_ok: AtomicBool::new(false),
+        firewall_rule_ok: AtomicBool::new(true),
         ipv6_binding_disabled: AtomicBool::new(false),
         window_visible: AtomicBool::new(!headless),
     });
@@ -1258,7 +1300,6 @@ fn run_app(headless: bool) -> Result<()> {
             .name("lumadesk-ui-cache".into())
             .spawn(move || {
                 shared_bg.refresh_thumbnail_now();
-                shared_bg.refresh_snapshot_now();
                 shared_bg.refresh_system_net_checks();
                 shared_bg.refresh_snapshot_now();
                 let mut tick: u64 = 0;
@@ -2169,6 +2210,57 @@ mod m3_ui_tests {
                 .as_u16(),
             400
         );
+
+        let _ = std::fs::remove_file(cfg);
+        let _ = std::fs::remove_dir(dir);
+    }
+
+    #[test]
+    fn v5_0_2_firewall_coverage_temp_assist_qr_and_clean_labels() {
+        // 1. Windows Defender Firewall popup (Public profile mask 4, UDP/TCP Inbound + DefaultOutboundAction=Allow) passes
+        assert!(evaluate_firewall_profile_coverage(4, 4, 4, 4));
+        // Wrong profile (Domain=1 only when Public=4 active) must fail
+        assert!(!evaluate_firewall_profile_coverage(4, 1, 4, 4));
+        // Mixed Private+Public requires both bits covered
+        assert!(!evaluate_firewall_profile_coverage(6, 4, 6, 6));
+        assert!(evaluate_firewall_profile_coverage(6, 6, 6, 6));
+
+        // 2. UI homepage places temp assist QR inside #page-assist (not #page-settings) and drops "5G 对撞"
+        let assist_start = UI_HTML.find("id=\"page-assist\"").unwrap();
+        let settings_start = UI_HTML.find("id=\"page-settings\"").unwrap();
+        let qr_pos = UI_HTML.find("id=\"assistQrBox\"").expect("assistQrBox missing");
+        assert!(qr_pos > assist_start && qr_pos < settings_start);
+        assert!(!UI_HTML.contains("5G 对撞"));
+        assert!(!OVERLAY_HTML.contains("5G 对撞"));
+
+        // 3. Even when joined to a Device Space, temp PairingQrPayload sets assist_only: true & group_code: None
+        let dir = std::env::temp_dir().join(format!("strata-v502-snap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let cfg = dir.join("host.json");
+        let store = HostStateStore::load_or_create(&cfg);
+        let server = Arc::new(HostServer::new(store));
+        let group = device_group::DeviceGroup::new(server.clone());
+        group.ensure_default_group().unwrap();
+        let shared = UiShared {
+            lan_watcher: strata_win_player::discovery::LanDiscoveryWatcher::start(
+                server.store.state().host_id,
+                server.store.state().device_code,
+            ),
+            device_group: group,
+            server,
+            player: Mutex::new(None),
+            ui_proxy: Mutex::new(None),
+            thumb_bytes: Mutex::new(Vec::new()),
+            snapshot: Mutex::new(None),
+            firewall_rule_ok: AtomicBool::new(true),
+            ipv6_binding_disabled: AtomicBool::new(false),
+            window_visible: AtomicBool::new(true),
+        };
+        let snap = build_snapshot(&shared);
+        let payload: PairingQrPayload = serde_json::from_str(&snap.qr_payload_json).unwrap();
+        assert!(payload.assist_only);
+        assert!(payload.group_code.is_none());
+        assert!(payload.group_worker.is_none());
 
         let _ = std::fs::remove_file(cfg);
         let _ = std::fs::remove_dir(dir);

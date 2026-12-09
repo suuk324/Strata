@@ -1691,7 +1691,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lumadesk-audio"
-version = "5.0.1"
+version = "5.0.2"
 dependencies = [
  "anyhow",
  "lumadesk-proto",
@@ -1704,7 +1704,7 @@ dependencies = [
 
 [[package]]
 name = "lumadesk-capture"
-version = "5.0.1"
+version = "5.0.2"
 dependencies = [
  "anyhow",
  "image",
@@ -1715,7 +1715,7 @@ dependencies = [
 
 [[package]]
 name = "lumadesk-encode"
-version = "5.0.1"
+version = "5.0.2"
 dependencies = [
  "anyhow",
  "cc",
@@ -1726,7 +1726,7 @@ dependencies = [
 
 [[package]]
 name = "lumadesk-host"
-version = "5.0.1"
+version = "5.0.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1754,7 +1754,7 @@ dependencies = [
 
 [[package]]
 name = "lumadesk-input"
-version = "5.0.1"
+version = "5.0.2"
 dependencies = [
  "anyhow",
  "image",
@@ -1766,7 +1766,7 @@ dependencies = [
 
 [[package]]
 name = "lumadesk-net"
-version = "5.0.1"
+version = "5.0.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1800,7 +1800,7 @@ dependencies = [
 
 [[package]]
 name = "lumadesk-proto"
-version = "5.0.1"
+version = "5.0.2"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1824,7 +1824,7 @@ dependencies = [
 
 [[package]]
 name = "lumadesk-svc"
-version = "5.0.1"
+version = "5.0.2"
 dependencies = [
  "anyhow",
  "tracing",
@@ -3331,7 +3331,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "strata-core"
-version = "5.0.1"
+version = "5.0.2"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -3357,7 +3357,7 @@ dependencies = [
 
 [[package]]
 name = "strata-core-ffi"
-version = "5.0.1"
+version = "5.0.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3382,7 +3382,7 @@ dependencies = [
 
 [[package]]
 name = "strata-win-player"
-version = "5.0.1"
+version = "5.0.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

@@ -665,58 +665,117 @@ struct ControlCenterOverlay: View {
 
     private var qualitySubpage: some View {
         VStack(spacing: 12) {
-            subCard("一键场景模式") {
-                HStack(spacing: 6) {
-                    scenePresetButton(
-                        title: "办公 4:4:4",
-                        icon: "doc.text.magnifyingglass",
-                        selected: session.actualYuv444 && !session.actualHdr10 && appState.preferences.fps <= 60
-                    ) {
-                        session.applyScenePreset("office_444")
-                        selectedFps = 60
-                        selectedBitrateMbps = 18
-                        appState.preferences.codec = "hevc"
-                        appState.preferences.fps = 60
-                        appState.preferences.bitrateKbps = 18_000
-                        appState.preferences.trueColor444 = true
-                        appState.preferences.hdrEnabled = false
-                        appState.preferences.fullRangeSdr = true
-                        appState.savePreferences()
-                        onNotice("已切换至 办公 4:4:4 模式")
-                    }
-                    scenePresetButton(
-                        title: "游戏 120Hz",
-                        icon: "gamecontroller",
-                        selected: !session.actualYuv444 && appState.preferences.fps >= 120 && (session.actualCodec ?? appState.preferences.codec) == "hevc"
-                    ) {
-                        session.applyScenePreset("game_120hz")
-                        selectedFps = 120
-                        selectedBitrateMbps = 35
-                        appState.preferences.codec = "hevc"
-                        appState.preferences.fps = 120
-                        appState.preferences.bitrateKbps = 35_000
-                        appState.preferences.trueColor444 = false
-                        appState.preferences.hdrEnabled = false
-                        appState.preferences.fullRangeSdr = true
-                        appState.savePreferences()
-                        onNotice("已切换至 游戏 120Hz 低延迟模式")
-                    }
-                    scenePresetButton(
-                        title: "5G 省流",
-                        icon: "antenna.radiowaves.left.and.right",
-                        selected: (session.actualCodec ?? appState.preferences.codec) == "h264" && appState.preferences.fps <= 30
-                    ) {
-                        session.applyScenePreset("5g_saver")
-                        selectedFps = 30
-                        selectedBitrateMbps = 4.5
-                        appState.preferences.codec = "h264"
-                        appState.preferences.fps = 30
-                        appState.preferences.bitrateKbps = 4_500
-                        appState.preferences.trueColor444 = false
-                        appState.preferences.hdrEnabled = false
-                        appState.preferences.fullRangeSdr = false
-                        appState.savePreferences()
-                        onNotice("已切换至 5G 省流模式")
+            subCard("一键场景模式（再点可关闭）") {
+                VStack(spacing: 8) {
+                    HStack(spacing: 6) {
+                        scenePresetButton(
+                            title: "办公 4:4:4",
+                            icon: "doc.text.magnifyingglass",
+                            selected: session.activeScenePreset == "office_444"
+                        ) {
+                            session.toggleScenePreset("office_444") { active in
+                                if active == "office_444" {
+                                    selectedFps = 60
+                                    selectedBitrateMbps = 18
+                                    appState.preferences.codec = "hevc"
+                                    appState.preferences.fps = 60
+                                    appState.preferences.bitrateKbps = 18_000
+                                    appState.preferences.trueColor444 = true
+                                    appState.preferences.hdrEnabled = false
+                                    appState.preferences.fullRangeSdr = true
+                                    onNotice("已开启 办公 4:4:4 模式")
+                                } else {
+                                    selectedFps = 60
+                                    selectedBitrateMbps = 15
+                                    appState.preferences.codec = "hevc"
+                                    appState.preferences.fps = 60
+                                    appState.preferences.bitrateKbps = 15_000
+                                    appState.preferences.trueColor444 = false
+                                    appState.preferences.hdrEnabled = false
+                                    appState.preferences.fullRangeSdr = true
+                                    onNotice("已关闭场景，恢复标准均衡画质")
+                                }
+                                appState.savePreferences()
+                            }
+                        }
+                        scenePresetButton(
+                            title: "游戏 120Hz",
+                            icon: "gamecontroller",
+                            selected: session.activeScenePreset == "game_120hz"
+                        ) {
+                            session.toggleScenePreset("game_120hz") { active in
+                                if active == "game_120hz" {
+                                    selectedFps = 120
+                                    selectedBitrateMbps = 35
+                                    appState.preferences.codec = "hevc"
+                                    appState.preferences.fps = 120
+                                    appState.preferences.bitrateKbps = 35_000
+                                    appState.preferences.trueColor444 = false
+                                    appState.preferences.hdrEnabled = false
+                                    appState.preferences.fullRangeSdr = true
+                                    onNotice("已开启 游戏 120Hz 低延迟模式")
+                                } else {
+                                    selectedFps = 60
+                                    selectedBitrateMbps = 15
+                                    appState.preferences.codec = "hevc"
+                                    appState.preferences.fps = 60
+                                    appState.preferences.bitrateKbps = 15_000
+                                    appState.preferences.trueColor444 = false
+                                    appState.preferences.hdrEnabled = false
+                                    appState.preferences.fullRangeSdr = true
+                                    onNotice("已关闭场景，恢复标准均衡画质")
+                                }
+                                appState.savePreferences()
+                            }
+                        }
+                        scenePresetButton(
+                            title: "5G 省流",
+                            icon: "antenna.radiowaves.left.and.right",
+                            selected: session.activeScenePreset == "5g_saver"
+                        ) {
+                            session.toggleScenePreset("5g_saver") { active in
+                                if active == "5g_saver" {
+                                    selectedFps = 30
+                                    selectedBitrateMbps = 4.5
+                                    appState.preferences.codec = "h264"
+                                    appState.preferences.fps = 30
+                                    appState.preferences.bitrateKbps = 4_500
+                                    appState.preferences.trueColor444 = false
+                                    appState.preferences.hdrEnabled = false
+                                    appState.preferences.fullRangeSdr = false
+                                    onNotice("已开启 5G 省流模式")
+                                } else {
+                                    selectedFps = 60
+                                    selectedBitrateMbps = 15
+                                    appState.preferences.codec = "hevc"
+                                    appState.preferences.fps = 60
+                                    appState.preferences.bitrateKbps = 15_000
+                                    appState.preferences.trueColor444 = false
+                                    appState.preferences.hdrEnabled = false
+                                    appState.preferences.fullRangeSdr = true
+                                    onNotice("已关闭场景，恢复标准均衡画质")
+                                }
+                                appState.savePreferences()
+                            }
+                        }
+                        scenePresetButton(
+                            title: "标准(默认)",
+                            icon: "arrow.uturn.backward.circle",
+                            selected: session.activeScenePreset == nil
+                        ) {
+                            session.toggleScenePreset("balanced") { _ in
+                                selectedFps = 60
+                                selectedBitrateMbps = 15
+                                appState.preferences.codec = "hevc"
+                                appState.preferences.fps = 60
+                                appState.preferences.bitrateKbps = 15_000
+                                appState.preferences.trueColor444 = false
+                                appState.preferences.hdrEnabled = false
+                                appState.preferences.fullRangeSdr = true
+                                appState.savePreferences()
+                                onNotice("已恢复标准均衡（1080p / 60fps / HEVC 4:2:0）")
+                            }
+                        }
                     }
                 }
             }

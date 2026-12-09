@@ -187,17 +187,27 @@ struct QRScannerSheet: View {
                 onScanned(payload)
                 return
             }
-            if let onGroupPayload,
-               let groupCode = payload.groupCode,
-               let validCode = StrataCoreBridge.validatedCode(groupCode) {
-                scanCompleted = true
-                StrataHaptics.success()
-                dismiss()
-                onGroupPayload(
-                    validCode,
-                    payload.groupWorker.map { StrataGroupQrParser.sanitizeWorkerUrl($0) }
-                )
-                return
+            if let onGroupPayload {
+                if !payload.isTemporaryAssistOnly,
+                   let groupCode = payload.groupCode,
+                   let validCode = StrataCoreBridge.validatedCode(groupCode) {
+                    scanCompleted = true
+                    StrataHaptics.success()
+                    dismiss()
+                    onGroupPayload(
+                        validCode,
+                        payload.groupWorker.map { StrataGroupQrParser.sanitizeWorkerUrl($0) }
+                    )
+                    return
+                }
+                if payload.isTemporaryAssistOnly {
+                    StrataHaptics.warning()
+                    showTransientError("此为临时远程协助二维码，仅限首页「远程协助」扫描，不能加入设备空间")
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                        scannerResetToken = UUID()
+                    }
+                    return
+                }
             }
         }
         if let onGroupPayload, let payload = StrataCoreBridge.extractGroupPayload(raw) {

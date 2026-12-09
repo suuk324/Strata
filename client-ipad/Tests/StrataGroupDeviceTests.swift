@@ -151,4 +151,28 @@ final class StrataGroupDeviceTests: XCTestCase {
         XCTAssertNil(StrataGroupQrParser.extractGroupPayload("not-a-valid-code"))
         XCTAssertNil(StrataGroupQrParser.extractGroupPayload("STRATA-GRP-tooshort"))
     }
+
+    func testAssistOnlyQrIsolationAndControllerOnlyDeviceBoundary() throws {
+        // One-time PairingQrPayload with assist_only must NOT be accepted by Group Space scanner
+        let tempAssistJson = """
+        {"v":1,"host_id":"host-1","device_code":"987654321","name":"WinPC","ips":["192.168.1.50"],
+         "port":55000,"pin":"654321","assist_only":true,"group_code":null}
+        """
+        XCTAssertNil(StrataGroupQrParser.extractGroupPayload(tempAssistJson))
+
+        let decodedTemp = try JSONDecoder().decode(PairingQrPayload.self, from: Data(tempAssistJson.utf8))
+        XCTAssertTrue(decodedTemp.isTemporaryAssistOnly)
+        XCTAssertEqual(decodedTemp.deviceCode, "987654321")
+        XCTAssertEqual(decodedTemp.pin, "654321")
+
+        // Controller-only mobile peer (allow_direct = false) stays honest
+        let phoneJson = Data("""
+        [{"device_id":"ios-1","device_code":"111222333","host_name":"iPhone","os":"iOS",
+          "gpu_name":"","resolution":"","online":true,"mac_addr":null,"identity_pub_b64":null,
+          "updated_at":1,"allow_direct":false,"lan_reachable":false,"usb_reachable":false,"wol_capable":false}]
+        """.utf8)
+        let phones = try JSONDecoder().decode([StrataGroupDevice].self, from: phoneJson)
+        XCTAssertEqual(phones.first?.allowDirect, false)
+        XCTAssertEqual(phones.first?.isWolCapable, false)
+    }
 }

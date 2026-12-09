@@ -15,7 +15,7 @@ members = [
 ]
 
 [workspace.package]
-version = "5.0.1"
+version = "5.0.2"
 edition = "2021"
 authors = ["Strata Remote"]
 

@@ -666,8 +666,9 @@ pub async fn connect_assist(config: AssistConnectConfig) -> Result<AssistConnect
         peer_mapping,
     });
     let race = build_assist_turn_race(&advertised_turns, config.local_turn, config.cloudflare_turn);
+    let has_turn = race.custom.is_some() || race.cloudflare.is_some();
     let started = tokio::time::Instant::now();
-    let choice = {
+    let choice = if has_turn {
         let direct = coordinator.run(&peer_candidates);
         let relay = race.activate(started);
         tokio::pin!(direct, relay);
@@ -676,6 +677,15 @@ pub async fn connect_assist(config: AssistConnectConfig) -> Result<AssistConnect
             Some(path) = &mut direct => ConnectionPath::Direct(path),
             relay = &mut relay => ConnectionPath::Relay(relay?),
         }
+    } else {
+        let direct = tokio::time::timeout(
+            Duration::from_secs(8),
+            coordinator.run(&peer_candidates),
+        )
+        .await
+        .map_err(|_| anyhow!("直连穿透超时（8s）且未配置 TURN 中继"))?
+        .ok_or_else(|| anyhow!("未能建立 P2P 直连且无可用 TURN 中继"))?;
+        ConnectionPath::Direct(direct)
     };
 
     let (upgrade_tx, upgrade_rx) = watch::channel(None);
@@ -689,7 +699,11 @@ pub async fn connect_assist(config: AssistConnectConfig) -> Result<AssistConnect
     );
 
     let route = match choice {
-        ConnectionPath::Direct(path) => MigratingRoute::direct(path),
+        ConnectionPath::Direct(path) => {
+            let route = MigratingRoute::direct(path);
+            session.set_route(route.current_route());
+            route
+        }
         ConnectionPath::Relay(allocation) => {
             let SocketAddr::V4(endpoint) = allocation.relayed_addr else {
                 anyhow::bail!("assist TURN relay requires IPv4 allocation");

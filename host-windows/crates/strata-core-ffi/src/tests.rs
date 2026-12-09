@@ -977,3 +977,63 @@ fn ffi_group_wan_reuses_existing_hub_signaling_channel_without_second_socket() {
     strata_rtc_destroy(rtc);
     strata_group_destroy(grp);
 }
+
+#[test]
+fn v5_0_2_route_labels_and_allow_direct_wol_gating() {
+    use crate::session_runner::direct_kind_label;
+    use strata_core::v5::nat::DirectKind;
+
+    assert_eq!(direct_kind_label(DirectKind::Usb), "usb");
+    assert_eq!(direct_kind_label(DirectKind::Lan), "lan");
+    assert_eq!(direct_kind_label(DirectKind::Mesh), "mesh");
+    assert_eq!(direct_kind_label(DirectKind::Ipv6), "ipv6_direct");
+    assert_eq!(direct_kind_label(DirectKind::Upnp), "p2p");
+    assert_eq!(direct_kind_label(DirectKind::Reflexive), "p2p");
+    assert_eq!(direct_kind_label(DirectKind::Birthday), "p2p");
+
+    let secret = GroupSecret::generate();
+    let code = secret.code().to_string();
+    let host_id = HostIdentity::generate();
+    let mut dir = DeviceDirectory::new("viewer-pc".into(), GroupSecret::from_code(&code).ok());
+
+    let mk_card = |device: &str, name: &str, os: &str, allow_direct: bool| {
+        let card = GroupCardPayload {
+            name: name.into(),
+            os: os.into(),
+            gpu: String::new(),
+            resolution: String::new(),
+            fingerprint: "fp".into(),
+            device_code: None,
+            identity_pub_b64: Some(base64::engine::general_purpose::STANDARD.encode(host_id.public_bytes())),
+            mac: Some("AA:BB:CC:DD:EE:FF".into()),
+            allow_direct,
+        };
+        let ctx = EnvelopeContext::Card { device };
+        secret.seal(&ctx, &card).unwrap()
+    };
+
+    dir.replace_group_cards(vec![
+        CardRecord {
+            device_id: "ios-ctrl".into(),
+            ciphertext: mk_card("ios-ctrl", "iPhone", "iOS", false),
+            online: true,
+            updated_at: 200,
+        },
+        CardRecord {
+            device_id: "win-host".into(),
+            ciphertext: mk_card("win-host", "Studio", "Windows", true),
+            online: true,
+            updated_at: 200,
+        },
+    ]);
+
+    let snap = dir.snapshot();
+    let ios = snap.iter().find(|d| d.device_id == "ios-ctrl").unwrap();
+    assert!(!ios.allow_direct);
+    assert!(!ios.wol_capable);
+
+    // Online Windows peer must NOT expose WoL while online!
+    let win = snap.iter().find(|d| d.device_id == "win-host").unwrap();
+    assert!(win.allow_direct);
+    assert!(!win.wol_capable);
+}

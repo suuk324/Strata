@@ -315,11 +315,39 @@ impl CapturePath {
         })
     }
 
-    fn format(&self) -> CaptureFrame {
-        CaptureFrame::Control(json!({
-            "type": "format", "width": self.width, "height": self.height, "full_range": self.full_range,
-            "hdr10": self.encoder.is_hdr10, "yuv444": self.encoder.is_yuv444,
-        }))
+    fn format_frames(&self, fps: u32, bitrate_kbps: u32) -> [CaptureFrame; 2] {
+        let codec_name = if self.codec == Codec::H265 {
+            "hevc"
+        } else {
+            "h264"
+        };
+        [
+            CaptureFrame::Control(json!({
+                "type": "format",
+                "width": self.width,
+                "height": self.height,
+                "fps": fps,
+                "codec": codec_name,
+                "bitrate_kbps": bitrate_kbps,
+                "full_range": self.full_range,
+                "hdr10": self.encoder.is_hdr10,
+                "yuv444": self.encoder.is_yuv444,
+            })),
+            CaptureFrame::Control(json!({
+                "type": "stream_started",
+                "width": self.width,
+                "height": self.height,
+                "fps": fps,
+                "codec": codec_name,
+                "bitrate_kbps": bitrate_kbps,
+                "audio_codec": "opus",
+                "sample_rate": 48000,
+                "channels": 2,
+                "full_range": self.full_range,
+                "hdr10": self.encoder.is_hdr10,
+                "yuv444": self.encoder.is_yuv444,
+            })),
+        ]
     }
 }
 
@@ -794,9 +822,11 @@ fn capture(
             cursor_sampler.target.lock().unwrap().take();
         }
         if format_changed {
-            if tx.try_send(path.as_ref().unwrap().format()).is_err() {
+            let [f0, f1] = path.as_ref().unwrap().format_frames(fps, bitrate);
+            if tx.try_send(f0).is_err() {
                 continue;
             }
+            let _ = tx.try_send(f1);
             format_changed = false;
         }
         if let Some(texture) = texture {

@@ -123,6 +123,7 @@ final class LumaStreamSession: ObservableObject {
     @Published private(set) var hdrFallbackNoticeGeneration: UInt64 = 0
     @Published private(set) var hdrFallbackNotice: String = ""
     @Published private(set) var actualYuv444 = false
+    @Published private(set) var activeScenePreset: String? = nil
     @Published private(set) var activePrivacyMode: String = "off"
     @Published private(set) var activeHostMute: Bool = false
 
@@ -247,6 +248,13 @@ final class LumaStreamSession: ObservableObject {
 
             let prefs = appState.preferences
             let scenePreset = Self.scenePresetName(for: streamConfig)
+            DispatchQueue.main.async {
+                self.activeScenePreset = (scenePreset == "balanced") ? nil : scenePreset
+                self.actualCodec = streamConfig.codec
+                self.actualHdr10 = streamConfig.hdr10
+                self.actualYuv444 = streamConfig.yuv444
+                self.actualFullRange = streamConfig.fullRangeSdr
+            }
             var options: [String: Any] = [
                 "stream_mode": headless ? "headless" : "stream",
                 "scene_preset": scenePreset,
@@ -306,8 +314,7 @@ final class LumaStreamSession: ObservableObject {
                 options["mode"] = "manual_ip"
                 options["manual_endpoint"] = endpoint
                 bridge.connectManual(options: options)
-            } else if host.groupDeviceId == nil, let code = host.deviceCode, code.count == 9, let pin = host.lastPin, !pin.isEmpty,
-                      discoveredLan == nil && host.allCandidateEndpoints.isEmpty {
+            } else if host.groupDeviceId == nil, let code = host.deviceCode, code.count == 9, let pin = host.lastPin, !pin.isEmpty {
                 options["mode"] = "assist"
                 bridge.connectAssist(options: options)
             } else {
@@ -585,7 +592,7 @@ final class LumaStreamSession: ObservableObject {
         case "punching_5g":
             DispatchQueue.main.async {
                 self.connectStage = .handshake
-                self.wanDiagnosticHint = "正在进行 5G 端口对撞穿透，如长时间无响应可配置 TURN 中继"
+                self.wanDiagnosticHint = "正在尝试建立 P2P 直连，如长时间无响应可配置 TURN 中继"
             }
         case "connected_lan", "connected_p2p", "connected_relay":
             connected = true
@@ -674,6 +681,23 @@ final class LumaStreamSession: ObservableObject {
             if let started = try? JSONDecoder().decode(StreamStartedResponse.self, from: data) {
                 let parsedDisplays = (value["displays"].flatMap { try? JSONSerialization.data(withJSONObject: $0) })
                     .flatMap { try? JSONDecoder().decode([DisplayInfo].self, from: $0) }
+                let nextBitrate = (value["bitrate_kbps"] as? NSNumber)?.uint32Value
+                if let prev = self.targetStreamReq {
+                    self.targetStreamReq = StartStreamRequest(
+                        displayIndex: prev.displayIndex,
+                        codec: started.codec,
+                        width: started.width,
+                        height: started.height,
+                        fps: started.fps > 0 ? started.fps : prev.fps,
+                        bitrateKbps: nextBitrate ?? prev.bitrateKbps,
+                        audioCodec: prev.audioCodec,
+                        fecEnabled: prev.fecEnabled,
+                        fullRangeSdr: started.fullRange ?? prev.fullRangeSdr,
+                        hdr10: started.hdr10 ?? prev.hdr10,
+                        yuv444: started.yuv444 ?? prev.yuv444,
+                        hardwareCursor: prev.hardwareCursor
+                    )
+                }
                 DispatchQueue.main.async {
                     if let parsedDisplays, !parsedDisplays.isEmpty {
                         self.displays = parsedDisplays
@@ -683,6 +707,9 @@ final class LumaStreamSession: ObservableObject {
                     }
                     self.stats.resolutionText = "\(started.width)x\(started.height)"
                     self.actualCodec = started.codec
+                    if let fullRange = started.fullRange { self.actualFullRange = fullRange }
+                    if let hdr10 = started.hdr10 { self.actualHdr10 = hdr10 }
+                    if let yuv444 = started.yuv444 { self.actualYuv444 = yuv444 }
                     self.state = .streaming
                 }
             }
@@ -718,12 +745,32 @@ final class LumaStreamSession: ObservableObject {
             let yuv444 = value["yuv444"] as? Bool ?? actualYuv444
             let width = value["width"] as? Int
             let height = value["height"] as? Int
+            let fps = (value["fps"] as? NSNumber)?.uint32Value
+            let bitrate = (value["bitrate_kbps"] as? NSNumber)?.uint32Value
+            let codec = value["codec"] as? String
             let wasHdrRequested = (targetStreamReq?.hdr10 == true) || actualHdr10
+            if let prev = self.targetStreamReq {
+                self.targetStreamReq = StartStreamRequest(
+                    displayIndex: prev.displayIndex,
+                    codec: codec ?? prev.codec,
+                    width: width.map(UInt32.init) ?? prev.width,
+                    height: height.map(UInt32.init) ?? prev.height,
+                    fps: fps ?? prev.fps,
+                    bitrateKbps: bitrate ?? prev.bitrateKbps,
+                    audioCodec: prev.audioCodec,
+                    fecEnabled: prev.fecEnabled,
+                    fullRangeSdr: fullRange,
+                    hdr10: hdr10,
+                    yuv444: yuv444,
+                    hardwareCursor: prev.hardwareCursor
+                )
+            }
             DispatchQueue.main.async {
                 if wasHdrRequested && !hdr10 {
                     self.hdrFallbackNotice = (value["reason"] as? String) ?? "目标显示器不支持 HDR10，已自动切回 SDR"
                     self.hdrFallbackNoticeGeneration &+= 1
                 }
+                if let codec, !codec.isEmpty { self.actualCodec = codec }
                 self.actualFullRange = fullRange
                 self.actualHdr10 = hdr10
                 self.actualYuv444 = yuv444
@@ -894,38 +941,50 @@ final class LumaStreamSession: ObservableObject {
 
     // MARK: - Stream Controls (Quality / Scene / Display / Window / Privacy / Apps)
 
+    func toggleScenePreset(_ preset: String, completion: ((String?) -> Void)? = nil) {
+        netQueue.async { [weak self] in
+            guard let self, self.connected else { return }
+            let next = (self.activeScenePreset == preset && preset != "balanced") ? "balanced" : preset
+            self.applyScenePresetLocked(next)
+            let resolved: String? = (next == "balanced") ? nil : next
+            if let completion {
+                DispatchQueue.main.async { completion(resolved) }
+            }
+        }
+    }
+
     func applyScenePreset(_ preset: String) {
         netQueue.async { [weak self] in
             guard let self, self.connected else { return }
-            let cur = self.targetStreamReq
-            let updated: (codec: String, fps: UInt32, bps: UInt32, yuv444: Bool, hdr10: Bool, fullRange: Bool, w: UInt32?, h: UInt32?)
-            switch preset {
-            case "office_444":
-                updated = ("hevc", 60, 18_000, true, false, true, cur?.width, cur?.height)
-            case "game_120hz":
-                updated = ("hevc", 120, 35_000, false, false, true, cur?.width, cur?.height)
-            case "5g_saver":
-                updated = ("h264", 30, 4_500, false, false, false, 1280, 720)
-            default:
-                updated = ("hevc", 60, 16_000, false, false, true, cur?.width, cur?.height)
-            }
-            self.sendQualityPayload(
-                bitrateKbps: updated.bps,
-                fullRange: updated.fullRange,
-                hdr10: updated.hdr10,
-                yuv444: updated.yuv444,
-                width: updated.w,
-                height: updated.h,
-                fps: updated.fps,
-                codec: updated.codec
-            )
-            DispatchQueue.main.async {
-                self.actualCodec = updated.codec
-                self.actualYuv444 = updated.yuv444
-                self.actualHdr10 = updated.hdr10
-                self.actualFullRange = updated.fullRange
-                self.latestHostNotice = Self.sceneNotice(preset)
-            }
+            self.applyScenePresetLocked(preset)
+        }
+    }
+
+    private func applyScenePresetLocked(_ preset: String) {
+        let updated: (codec: String, fps: UInt32, bps: UInt32, yuv444: Bool, hdr10: Bool, fullRange: Bool, w: UInt32, h: UInt32)
+        switch preset {
+        case "office_444":
+            updated = ("hevc", 60, 18_000, true, false, true, self.targetStreamReq?.width ?? 1920, self.targetStreamReq?.height ?? 1080)
+        case "game_120hz":
+            updated = ("hevc", 120, 35_000, false, false, true, self.targetStreamReq?.width ?? 1920, self.targetStreamReq?.height ?? 1080)
+        case "5g_saver":
+            updated = ("h264", 30, 4_500, false, false, false, 1280, 720)
+        default:
+            updated = ("hevc", 60, 15_000, false, false, true, 1920, 1080)
+        }
+        self.sendQualityPayload(
+            bitrateKbps: updated.bps,
+            fullRange: updated.fullRange,
+            hdr10: updated.hdr10,
+            yuv444: updated.yuv444,
+            width: updated.w,
+            height: updated.h,
+            fps: updated.fps,
+            codec: updated.codec,
+            scenePreset: (preset == "balanced") ? nil : preset
+        )
+        DispatchQueue.main.async {
+            self.latestHostNotice = Self.sceneNotice(preset)
         }
     }
 
@@ -939,7 +998,7 @@ final class LumaStreamSession: ObservableObject {
         netQueue.async { [weak self] in
             guard let self, self.connected else { return }
             let cur = self.targetStreamReq
-            let nextBps = bitrateKbps ?? cur?.bitrateKbps ?? 16_000
+            let nextBps = bitrateKbps ?? cur?.bitrateKbps ?? 15_000
             let nextFps = fps ?? cur?.fps ?? 60
             let nextCodec = codec ?? self.actualCodec ?? cur?.codec ?? "hevc"
             let nextW = width ?? cur?.width
@@ -952,7 +1011,8 @@ final class LumaStreamSession: ObservableObject {
                 width: nextW,
                 height: nextH,
                 fps: nextFps,
-                codec: nextCodec
+                codec: nextCodec,
+                scenePreset: nil
             )
         }
     }
@@ -960,16 +1020,19 @@ final class LumaStreamSession: ObservableObject {
     func updateColorMode(hdr10: Bool, yuv444: Bool) {
         netQueue.async { [weak self] in
             guard let self, self.connected else { return }
-            let fullRange = hdr10 ? true : self.actualFullRange
+            let nextHdr = hdr10
+            let nextYuv = nextHdr ? false : yuv444
+            let fullRange = nextHdr ? true : self.actualFullRange
             self.sendQualityPayload(
-                bitrateKbps: self.targetStreamReq?.bitrateKbps ?? 18_000,
+                bitrateKbps: self.targetStreamReq?.bitrateKbps ?? 15_000,
                 fullRange: fullRange,
-                hdr10: hdr10,
-                yuv444: yuv444,
+                hdr10: nextHdr,
+                yuv444: nextYuv,
                 width: self.targetStreamReq?.width,
                 height: self.targetStreamReq?.height,
                 fps: self.targetStreamReq?.fps,
-                codec: "hevc"
+                codec: "hevc",
+                scenePreset: nil
             )
         }
     }
@@ -978,14 +1041,15 @@ final class LumaStreamSession: ObservableObject {
         netQueue.async { [weak self] in
             guard let self, self.connected else { return }
             self.sendQualityPayload(
-                bitrateKbps: self.targetStreamReq?.bitrateKbps ?? 16_000,
+                bitrateKbps: self.targetStreamReq?.bitrateKbps ?? 15_000,
                 fullRange: fullRange,
                 hdr10: false,
                 yuv444: self.actualYuv444,
                 width: self.targetStreamReq?.width,
                 height: self.targetStreamReq?.height,
                 fps: self.targetStreamReq?.fps,
-                codec: self.actualCodec ?? self.targetStreamReq?.codec
+                codec: self.actualCodec ?? self.targetStreamReq?.codec,
+                scenePreset: nil
             )
         }
     }
@@ -998,20 +1062,51 @@ final class LumaStreamSession: ObservableObject {
         width: UInt32?,
         height: UInt32?,
         fps: UInt32?,
-        codec: String?
+        codec: String?,
+        scenePreset: String?
     ) {
+        let prev = self.targetStreamReq
+        let resolvedW = width ?? prev?.width ?? 1920
+        let resolvedH = height ?? prev?.height ?? 1080
+        let resolvedFps = fps ?? prev?.fps ?? 60
+        let resolvedCodec = (codec?.isEmpty == false ? codec! : (prev?.codec ?? "hevc"))
+        let resolvedYuv = hdr10 ? false : yuv444
+
+        self.targetStreamReq = StartStreamRequest(
+            displayIndex: prev?.displayIndex ?? self.activeDisplayIndex,
+            codec: resolvedCodec,
+            width: resolvedW,
+            height: resolvedH,
+            fps: resolvedFps,
+            bitrateKbps: bitrateKbps,
+            audioCodec: prev?.audioCodec ?? "opus",
+            fecEnabled: prev?.fecEnabled ?? true,
+            fullRangeSdr: fullRange,
+            hdr10: hdr10,
+            yuv444: resolvedYuv,
+            hardwareCursor: prev?.hardwareCursor ?? true
+        )
+
         var payload: [String: Any] = [
             "type": "quality",
             "bitrate_kbps": Int(bitrateKbps),
             "full_range": fullRange,
             "hdr10": hdr10,
-            "yuv444": yuv444,
+            "yuv444": resolvedYuv,
+            "width": Int(resolvedW),
+            "height": Int(resolvedH),
+            "fps": Int(resolvedFps),
+            "codec": resolvedCodec,
         ]
-        if let width, width > 0 { payload["width"] = Int(width) }
-        if let height, height > 0 { payload["height"] = Int(height) }
-        if let fps, fps > 0 { payload["fps"] = Int(fps) }
-        if let codec, !codec.isEmpty { payload["codec"] = codec }
         bridge?.send(payload, stream: 1, control: true)
+
+        DispatchQueue.main.async {
+            self.activeScenePreset = scenePreset
+            self.actualCodec = resolvedCodec
+            self.actualYuv444 = resolvedYuv
+            self.actualHdr10 = hdr10
+            self.actualFullRange = fullRange
+        }
     }
 
     func setLocalAudioMuted(_ muted: Bool) {
@@ -1678,7 +1773,7 @@ final class LumaStreamSession: ObservableObject {
         case "office_444": return "已切换：办公 4:4:4 原色模式"
         case "game_120hz": return "已切换：游戏 120Hz 高刷模式"
         case "5g_saver": return "已切换：5G 流畅省流模式"
-        default: return "已切换：均衡清晰模式"
+        default: return "已关闭场景，恢复标准均衡（1080p / 60fps / 15Mbps）"
         }
     }
 
