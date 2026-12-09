@@ -1,11 +1,15 @@
 package com.strata.remote
 
 import android.Manifest
+import android.app.PictureInPictureParams
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
+import android.util.Rational
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -29,16 +33,19 @@ import com.strata.remote.ui.theme.StrataTheme
 
 class MainActivity : ComponentActivity() {
     private lateinit var sessionManager: StrataSessionManager
+    private var launchingSystemPrompt: Boolean = false
 
     private val notifPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { _ ->
+        launchingSystemPrompt = false
         launchMediaProjectionPrompt()
     }
 
     private val projectionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
+        launchingSystemPrompt = false
         val data = result.data
         if (result.resultCode == RESULT_OK && data != null) {
             val intent = Intent(this, AssistCaptureService::class.java).apply {
@@ -60,6 +67,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             val settings by sessionManager.settings.collectAsState()
             val sessionSnap by sessionManager.session.collectAsState()
+            val orientationState by sessionManager.orientationState.collectAsState()
             val toastMsg by sessionManager.toastMessage.collectAsState()
             val snackbarHostState = remember { SnackbarHostState() }
 
@@ -71,12 +79,34 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            LaunchedEffect(
+                sessionSnap.active,
+                sessionSnap.inPipMode,
+                sessionSnap.videoWidth,
+                sessionSnap.videoHeight,
+                settings.autoEnterPip,
+            ) {
+                updateAutoPipParams()
+            }
+
+            LaunchedEffect(
+                sessionSnap.active,
+                sessionSnap.inPipMode,
+                orientationState.mode,
+                orientationState.isLocked,
+                orientationState.isLandscape,
+                orientationState.landscapeFlipped180,
+            ) {
+                applyRequestedOrientation(sessionSnap.active, sessionSnap.inPipMode, orientationState)
+            }
+
             StrataTheme(preference = settings.themePreference) {
                 Box(modifier = Modifier.fillMaxSize()) {
                     if (sessionSnap.active) {
                         StreamWorkspaceScreen(
                             manager = sessionManager,
                             onExitToHome = { sessionManager.disconnectSession() },
+                            onEnterPip = { enterStreamPiP() },
                         )
                     } else {
                         MainAppScaffold(
@@ -103,7 +133,9 @@ class MainActivity : ComponentActivity() {
                 Manifest.permission.POST_NOTIFICATIONS,
             ) == PackageManager.PERMISSION_GRANTED
             if (!granted) {
-                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                launchingSystemPrompt = true
+                runCatching { notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
+                    .onFailure { launchingSystemPrompt = false }
                 return
             }
         }
@@ -111,15 +143,171 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun launchMediaProjectionPrompt() {
-        val mgr = getSystemService(MediaProjectionManager::class.java)
-        projectionLauncher.launch(mgr.createScreenCaptureIntent())
+        launchingSystemPrompt = true
+        runCatching {
+            val mgr = getSystemService(MediaProjectionManager::class.java)
+            projectionLauncher.launch(mgr.createScreenCaptureIntent())
+        }.onFailure {
+            launchingSystemPrompt = false
+        }
+    }
+
+    fun enterStreamPiP(): Boolean {
+        if (!::sessionManager.isInitialized) return false
+        val snap = sessionManager.session.value
+        if (!snap.active || isInPictureInPictureMode) return false
+        sessionManager.releaseAllInputs()
+        return runCatching {
+            enterPictureInPictureMode(buildPipParams(snap.videoWidth, snap.videoHeight))
+        }.getOrDefault(false)
+    }
+
+    private fun updateAutoPipParams() {
+        if (!::sessionManager.isInitialized) return
+        val snap = sessionManager.session.value
+        val params = buildPipParams(snap.videoWidth, snap.videoHeight)
+        runCatching { setPictureInPictureParams(params) }
+    }
+
+    private fun buildPipParams(videoWidth: Int, videoHeight: Int): PictureInPictureParams {
+        val ratio = computeClampedPipAspectRatio(videoWidth, videoHeight)
+        val builder = PictureInPictureParams.Builder().setAspectRatio(ratio)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val autoEnter = ::sessionManager.isInitialized &&
+                sessionManager.session.value.active &&
+                sessionManager.settings.value.autoEnterPip &&
+                !launchingSystemPrompt
+            builder.setAutoEnterEnabled(autoEnter)
+            builder.setSeamlessResizeEnabled(true)
+        }
+        return builder.build()
+    }
+
+    private fun computeClampedPipAspectRatio(videoWidth: Int, videoHeight: Int): Rational {
+        if (videoWidth <= 0 || videoHeight <= 0) return Rational(16, 9)
+        val raw = videoWidth.toFloat() / videoHeight.toFloat()
+        return when {
+            !raw.isFinite() -> Rational(16, 9)
+            raw < 0.42f -> Rational(42, 100)
+            raw > 2.39f -> Rational(239, 100)
+            else -> Rational(videoWidth, videoHeight)
+        }
+    }
+
+    private fun applyRequestedOrientation(
+        active: Boolean,
+        inPip: Boolean,
+        orient: StreamOrientationState,
+    ) {
+        if (inPip) return
+        val desired = if (!active) {
+            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        } else if (!orient.isLocked && orient.mode == StreamOrientationMode.FOLLOW_GRAVITY) {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR
+        } else if (orient.isLandscape) {
+            if (orient.isLocked) {
+                if (orient.landscapeFlipped180) {
+                    ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+                } else {
+                    ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                }
+            } else {
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            }
+        } else {
+            if (orient.isLocked) {
+                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            } else {
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+            }
+        }
+        if (requestedOrientation != desired) {
+            requestedOrientation = desired
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (::sessionManager.isInitialized) {
+            sessionManager.videoDecoder.setDecodeSuspended(false)
+        }
     }
 
     override fun onResume() {
         super.onResume()
-        if (::sessionManager.isInitialized && sessionManager.session.value.active) {
-            sessionManager.videoDecoder.resetForRecovery()
-            sessionManager.requestKeyframe(forceIdr = true)
+        launchingSystemPrompt = false
+        if (::sessionManager.isInitialized) {
+            val inPip = isInPictureInPictureMode
+            sessionManager.setInPipMode(inPip)
+            sessionManager.setForegroundActive(!inPip)
+            sessionManager.videoDecoder.setDecodeSuspended(false)
+            updateAutoPipParams()
+            if (sessionManager.session.value.active) {
+                sessionManager.videoDecoder.resetForRecovery()
+                sessionManager.requestKeyframe(forceIdr = true)
+            }
+        }
+    }
+
+    override fun onPause() {
+        if (::sessionManager.isInitialized) {
+            sessionManager.releaseAllInputs()
+            sessionManager.setForegroundActive(false)
+            if (isInPictureInPictureMode) {
+                sessionManager.videoDecoder.setDecodeSuspended(false)
+            }
+        }
+        super.onPause()
+    }
+
+    override fun onStop() {
+        if (::sessionManager.isInitialized) {
+            sessionManager.releaseAllInputs()
+            if (!isInPictureInPictureMode && !isChangingConfigurations) {
+                sessionManager.videoDecoder.setDecodeSuspended(true)
+            }
+        }
+        super.onStop()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus && ::sessionManager.isInitialized) {
+            sessionManager.releaseAllInputs()
+        }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (!::sessionManager.isInitialized) return
+        sessionManager.releaseAllInputs()
+        if (launchingSystemPrompt) return
+        val snap = sessionManager.session.value
+        val autoPip = sessionManager.settings.value.autoEnterPip
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S && snap.active && autoPip && !isInPictureInPictureMode) {
+            enterStreamPiP()
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration,
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        if (!::sessionManager.isInitialized) return
+        sessionManager.releaseAllInputs()
+        sessionManager.setInPipMode(isInPictureInPictureMode)
+        if (isInPictureInPictureMode) {
+            sessionManager.setForegroundActive(false)
+            sessionManager.videoDecoder.setDecodeSuspended(false)
+        } else {
+            val resumed = lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)
+            sessionManager.setForegroundActive(resumed)
+            sessionManager.videoDecoder.setDecodeSuspended(false)
+            if (resumed && sessionManager.session.value.active) {
+                sessionManager.videoDecoder.resetForRecovery()
+                sessionManager.requestKeyframe(forceIdr = true)
+            }
         }
     }
 

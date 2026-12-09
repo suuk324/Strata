@@ -123,11 +123,7 @@ fn enumerate_active_endpoints(flow: EDataFlow) -> Result<Vec<AudioEndpointInfo>>
                 .unwrap_or_else(|| "Audio Device".to_string());
 
             let lower = friendly_name.to_lowercase();
-            let is_virtual_sink = lower.contains("steam streaming speakers")
-                || lower.contains("virtual desktop audio")
-                || lower.contains("vb-audio virtual cable")
-                || lower.contains("cable input")
-                || lower.contains("voicemeeter input");
+            let is_virtual_sink = is_virtual_endpoint_name(flow, &lower);
 
             out.push(AudioEndpointInfo {
                 id,
@@ -136,6 +132,25 @@ fn enumerate_active_endpoints(flow: EDataFlow) -> Result<Vec<AudioEndpointInfo>>
             });
         }
         Ok(out)
+    }
+}
+
+fn is_virtual_endpoint_name(flow: EDataFlow, lower_name: &str) -> bool {
+    let common = lower_name.contains("steam streaming speakers")
+        || lower_name.contains("virtual desktop audio")
+        || lower_name.contains("vb-audio virtual cable");
+    if flow == eCapture {
+        common
+            || lower_name.contains("cable output")
+            || lower_name.contains("voicemeeter output")
+            || lower_name.contains("voicemeeter aux output")
+            || lower_name.contains("steam streaming microphone")
+            || lower_name.contains("strata virtual mic")
+    } else {
+        common
+            || lower_name.contains("cable input")
+            || lower_name.contains("voicemeeter input")
+            || lower_name.contains("voicemeeter aux input")
     }
 }
 
@@ -168,6 +183,14 @@ pub fn get_default_render_endpoint_id() -> Result<String> {
 }
 
 pub fn set_default_render_endpoint(device_id: &str) -> Result<()> {
+    set_default_endpoint(device_id)
+}
+
+pub fn set_default_capture_endpoint(device_id: &str) -> Result<()> {
+    set_default_endpoint(device_id)
+}
+
+fn set_default_endpoint(device_id: &str) -> Result<()> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let mut raw_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
@@ -257,9 +280,19 @@ pub fn enable_virtual_mic_default(capture_device_id: &str) -> Result<()> {
             let _ = std::fs::write(saved_mic_backup_path(), &orig);
         }
     }
-    set_default_render_endpoint(capture_device_id)?;
+    set_default_capture_endpoint(capture_device_id)?;
     info!("Switched default Windows communications microphone to virtual cable output");
     Ok(())
+}
+
+fn select_capture_restore_target<'a>(
+    endpoints: &'a [AudioEndpointInfo],
+    orig_id: &str,
+) -> Option<&'a AudioEndpointInfo> {
+    endpoints
+        .iter()
+        .find(|ep| ep.id == orig_id && !ep.is_virtual_sink)
+        .or_else(|| endpoints.iter().find(|ep| !ep.is_virtual_sink))
 }
 
 /// Restores the user's original physical microphone (safe on mic-off, disconnect, or crash recovery).
@@ -276,12 +309,10 @@ pub fn restore_original_mic_endpoint() -> bool {
 
     let Some(orig_id) = saved else { return true };
     let restore = || {
-        let endpoints = enumerate_active_render_endpoints()?;
-        let endpoint = endpoints.iter()
-            .find(|ep| ep.id == orig_id && !ep.is_virtual_sink)
-            .or_else(|| endpoints.iter().find(|ep| !ep.is_virtual_sink))
-            .context("没有可用的物理音频输出设备")?;
-        set_default_render_endpoint(&endpoint.id)
+        let endpoints = enumerate_active_capture_endpoints()?;
+        let endpoint = select_capture_restore_target(&endpoints, &orig_id)
+            .context("没有可用的物理麦克风采集设备")?;
+        set_default_capture_endpoint(&endpoint.id)
     };
     match restore() {
         Ok(()) => {
@@ -337,5 +368,51 @@ mod tests {
             println!("  - {} (virtual={})", ep.friendly_name, ep.is_virtual_sink);
         }
         assert!(!eps.is_empty(), "expected at least one active audio output");
+    }
+
+    #[test]
+    fn capture_restore_prefers_saved_physical_mic_and_skips_virtual_cables() {
+        assert!(is_virtual_endpoint_name(
+            eCapture,
+            "cable output (vb-audio virtual cable)"
+        ));
+        assert!(is_virtual_endpoint_name(
+            eCapture,
+            "voicemeeter output (vb-audio voicemeeter vaio)"
+        ));
+        assert!(!is_virtual_endpoint_name(
+            eCapture,
+            "microphone (realtek(r) audio)"
+        ));
+
+        let captures = vec![
+            AudioEndpointInfo {
+                id: "cap-virtual".into(),
+                friendly_name: "CABLE Output (VB-Audio Virtual Cable)".into(),
+                is_virtual_sink: true,
+            },
+            AudioEndpointInfo {
+                id: "cap-phys-1".into(),
+                friendly_name: "Microphone (USB Condenser)".into(),
+                is_virtual_sink: false,
+            },
+            AudioEndpointInfo {
+                id: "cap-phys-2".into(),
+                friendly_name: "Microphone Array (Realtek Audio)".into(),
+                is_virtual_sink: false,
+            },
+        ];
+
+        // Prefers exact original physical mic
+        let exact = select_capture_restore_target(&captures, "cap-phys-2").unwrap();
+        assert_eq!(exact.id, "cap-phys-2");
+
+        // Falls back to first non-virtual physical mic if original disappeared
+        let fallback = select_capture_restore_target(&captures, "cap-missing").unwrap();
+        assert_eq!(fallback.id, "cap-phys-1");
+
+        // Never falls back to virtual cable if no physical mic exists
+        let only_virtual = vec![captures[0].clone()];
+        assert!(select_capture_restore_target(&only_virtual, "cap-missing").is_none());
     }
 }

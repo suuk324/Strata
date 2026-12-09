@@ -804,19 +804,20 @@ fn capture(
                     let windows: Vec<_> = enumerate_capture_windows()
                         .unwrap_or_default()
                         .into_iter()
-                        .map(|item| json!({"hwnd":item.hwnd.to_string(),"title":item.title}))
+                        .map(|item| serialize_capture_window_json(&item))
                         .collect();
                     let _ = tx.try_send(CaptureFrame::Control(
                         json!({"type":"sources","displays":displays,"windows":windows}),
                     ));
                 }
                 CaptureCommand::Input(events) if settings.allow_input_control => {
-                    if let Some(hwnd) = window {
-                        let Some(rect) = path.as_ref().unwrap().source.current_window_rect(hwnd)
-                        else {
-                            continue;
-                        };
+                    let window_rect = window.map(|hwnd| path.as_ref().unwrap().source.current_window_rect(hwnd));
+                    let (events, resolved_rect) = filter_input_for_window(events, window_rect);
+                    if let Some(rect) = resolved_rect {
                         injector.set_display_rect(rect);
+                    }
+                    if events.is_empty() {
+                        continue;
                     }
                     let mut input_start = 0;
                     for (index, event) in events.iter().enumerate() {
@@ -1098,6 +1099,27 @@ impl Drop for CursorSampler {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+fn serialize_capture_window_json(item: &lumadesk_proto::control::CaptureWindowInfo) -> Value {
+    json!({
+        "hwnd": item.hwnd.to_string(),
+        "title": item.title,
+        "process_name": item.process_name,
+        "width": item.width,
+        "height": item.height,
+    })
+}
+
+fn filter_input_for_window(
+    events: Vec<InputEvent>,
+    window_rect: Option<Option<windows::Win32::Foundation::RECT>>,
+) -> (Vec<InputEvent>, Option<windows::Win32::Foundation::RECT>) {
+    match window_rect {
+        None => (events, None),
+        Some(Some(rect)) => (events, Some(rect)),
+        Some(None) => (events.into_iter().filter(|e| e.is_release()).collect(), None),
     }
 }
 
@@ -1470,5 +1492,53 @@ mod tests {
             60,
             Codec::H265,
         ));
+    }
+
+    #[test]
+    fn v5_1_0_window_sources_metadata_and_minimized_release_filter() {
+        let info = lumadesk_proto::control::CaptureWindowInfo {
+            hwnd: 0x12345,
+            title: "Notepad".into(),
+            process_name: "notepad.exe".into(),
+            width: 1280,
+            height: 720,
+        };
+        let v = serialize_capture_window_json(&info);
+        assert_eq!(v["hwnd"], "74565");
+        assert_eq!(v["title"], "Notepad");
+        assert_eq!(v["process_name"], "notepad.exe");
+        assert_eq!(v["width"], 1280);
+        assert_eq!(v["height"], 720);
+
+        let fallback_info = lumadesk_proto::control::CaptureWindowInfo {
+            hwnd: 99,
+            title: "Untitled".into(),
+            process_name: String::new(),
+            width: 0,
+            height: 0,
+        };
+        let v_fb = serialize_capture_window_json(&fallback_info);
+        assert_eq!(v_fb["process_name"], "");
+        assert_eq!(v_fb["width"], 0);
+        assert_eq!(v_fb["height"], 0);
+
+        // Minimized window (Some(None)) drops press/move events but keeps release events
+        let batch = vec![
+            InputEvent::MouseMoveAbs { x_norm: 100, y_norm: 200 },
+            InputEvent::MouseButton { button: 1, down: true },
+            InputEvent::MouseButton { button: 1, down: false },
+            InputEvent::KeyEvent { vk: 65, scancode: 30, down: true, extended: false },
+            InputEvent::KeyEvent { vk: 65, scancode: 30, down: false, extended: false },
+        ];
+        let (filtered, rect) = filter_input_for_window(batch.clone(), Some(None));
+        assert!(rect.is_none());
+        assert_eq!(filtered.len(), 2);
+        assert!(filtered.iter().all(|e| e.is_release()));
+
+        // Active window (Some(Some(rect))) preserves all events and returns rect
+        let r = windows::Win32::Foundation::RECT { left: 10, top: 20, right: 810, bottom: 620 };
+        let (full, ret_rect) = filter_input_for_window(batch, Some(Some(r)));
+        assert_eq!(full.len(), 5);
+        assert_eq!(ret_rect.unwrap().right, 810);
     }
 }

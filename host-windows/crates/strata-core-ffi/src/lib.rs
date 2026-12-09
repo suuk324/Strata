@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use session_runner::{
     decode_identity_from_b64, parse_input_json, run_network_diagnostics, run_v5_session,
     CallbackSink, ConnectOptions, FfiCallbacks, GroupContextSnapshot, SessionCommand,
-    EVENT_DEVICES, EVENT_STATE,
+    EVENT_DEVICES, EVENT_HUB_STATUS, EVENT_STATE, EVENT_WORKER_TEST,
 };
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -142,6 +142,27 @@ fn emit_directory_snapshot(dir: &Mutex<DeviceDirectory>, sink: &CallbackSink) {
     }
 }
 
+fn normalize_worker_display(worker: &str) -> String {
+    worker.trim().trim_end_matches('/').to_string()
+}
+
+fn emit_hub_status(sink: &CallbackSink, state: &str, worker: &str, detail: Option<&str>) {
+    let mode = if worker.is_empty() {
+        "emqx_default"
+    } else {
+        "custom_worker"
+    };
+    sink.emit_json(
+        EVENT_HUB_STATUS,
+        &json!({
+            "state": state,
+            "mode": mode,
+            "worker": worker,
+            "detail": detail,
+        }),
+    );
+}
+
 fn build_group_context(
     group: *mut StrataGroupHandle,
     opts: &ConnectOptions,
@@ -265,6 +286,7 @@ pub extern "C" fn strata_group_start(
     )));
 
     let sanitized_worker = sanitize_worker_url(&cfg.worker);
+    let normalized_worker = normalize_worker_display(&sanitized_worker);
     let mut cmd_tx_opt = None;
     let mut signal_tx_opt = None;
     let mut task_opt = None;
@@ -275,72 +297,107 @@ pub extern "C" fn strata_group_start(
     {
         // Pass "" (free built-in EMQX CN E2EE broker) when no custom Worker URL is configured.
         // Never pass a `/mqtt` URL to `GroupHubClient::new` (it rejects non-`/` paths).
-        if let Ok(hub) = GroupHubClient::new(
+        match GroupHubClient::new(
             &sanitized_worker,
             &secret.room_id(),
             &local_device_id,
             HubRole::Client,
         ) {
-            let (cmd_tx, cmd_rx) = mpsc::channel(64);
-            let (ev_tx, mut ev_rx) = mpsc::channel(128);
-            let (signal_tx, _) = broadcast::channel(64);
-            if let Ok(ciphertext) = build_client_card_ciphertext(
-                &secret,
-                &local_device_id,
-                &device_name,
-                &os_name,
-                &identity,
-            ) {
-                let _ = cmd_tx.try_send(HubCommand::UpsertCard { ciphertext });
-            }
-            let dir_ev = directory.clone();
-            let sink_ev = sink.clone();
-            let cmd_tx_clone = cmd_tx.clone();
-            let signal_tx_ev = signal_tx.clone();
-            let join = runtime().spawn(async move {
-                let hub_driver = tokio::spawn(async move {
-                    let _ = hub.run(cmd_rx, ev_tx).await;
-                });
-                let _guard = cmd_tx_clone;
-                while let Some(ev) = ev_rx.recv().await {
-                    match ev {
-                        HubEvent::Cards { cards } => {
-                            if let Ok(mut guard) = dir_ev.lock() {
-                                guard.replace_group_cards(cards);
+            Ok(hub) => {
+                emit_hub_status(&sink, "connecting", &normalized_worker, None);
+                let (cmd_tx, cmd_rx) = mpsc::channel(64);
+                let (ev_tx, mut ev_rx) = mpsc::channel(128);
+                let (signal_tx, _) = broadcast::channel(64);
+                if let Ok(ciphertext) = build_client_card_ciphertext(
+                    &secret,
+                    &local_device_id,
+                    &device_name,
+                    &os_name,
+                    &identity,
+                ) {
+                    let _ = cmd_tx.try_send(HubCommand::UpsertCard { ciphertext });
+                }
+                let dir_ev = directory.clone();
+                let sink_ev = sink.clone();
+                let worker_ev = normalized_worker.clone();
+                let cmd_tx_clone = cmd_tx.clone();
+                let signal_tx_ev = signal_tx.clone();
+                let join = runtime().spawn(async move {
+                    let hub_driver = tokio::spawn(async move {
+                        let _ = hub.run(cmd_rx, ev_tx).await;
+                    });
+                    let _guard = cmd_tx_clone;
+                    while let Some(ev) = ev_rx.recv().await {
+                        match ev {
+                            HubEvent::Connected => {
+                                emit_hub_status(&sink_ev, "connected", &worker_ev, None);
                             }
-                            emit_directory_snapshot(&dir_ev, &sink_ev);
-                        }
-                        HubEvent::CardUpdated(card) => {
-                            if let Ok(mut guard) = dir_ev.lock() {
-                                guard.upsert_group_card(card);
+                            HubEvent::ConnectError { detail } => {
+                                emit_hub_status(&sink_ev, "error", &worker_ev, Some(&detail));
                             }
-                            emit_directory_snapshot(&dir_ev, &sink_ev);
-                        }
-                        HubEvent::CardRemoved { device_id } => {
-                            if let Ok(mut guard) = dir_ev.lock() {
-                                guard.remove_group_card(&device_id);
+                            HubEvent::Cards { cards } => {
+                                if let Ok(mut guard) = dir_ev.lock() {
+                                    guard.replace_group_cards(cards);
+                                }
+                                emit_directory_snapshot(&dir_ev, &sink_ev);
+                                emit_hub_status(&sink_ev, "connected", &worker_ev, None);
                             }
-                            emit_directory_snapshot(&dir_ev, &sink_ev);
-                        }
-                        HubEvent::Presence { device_id, online } => {
-                            let changed = dir_ev
-                                .lock()
-                                .ok()
-                                .is_some_and(|mut guard| guard.set_group_presence(&device_id, online));
-                            if changed {
+                            HubEvent::CardUpdated(card) => {
+                                if let Ok(mut guard) = dir_ev.lock() {
+                                    guard.upsert_group_card(card);
+                                }
                                 emit_directory_snapshot(&dir_ev, &sink_ev);
                             }
-                        }
-                        ev @ (HubEvent::RtcSignal { .. } | HubEvent::Disconnected) => {
-                            let _ = signal_tx_ev.send(ev);
+                            HubEvent::CardRemoved { device_id } => {
+                                if let Ok(mut guard) = dir_ev.lock() {
+                                    guard.remove_group_card(&device_id);
+                                }
+                                emit_directory_snapshot(&dir_ev, &sink_ev);
+                            }
+                            HubEvent::Presence { device_id, online } => {
+                                let changed = dir_ev
+                                    .lock()
+                                    .ok()
+                                    .is_some_and(|mut guard| guard.set_group_presence(&device_id, online));
+                                if changed {
+                                    emit_directory_snapshot(&dir_ev, &sink_ev);
+                                }
+                            }
+                            HubEvent::Disconnected => {
+                                let changed = dir_ev
+                                    .lock()
+                                    .ok()
+                                    .is_some_and(|mut guard| guard.mark_all_group_offline());
+                                if changed {
+                                    emit_directory_snapshot(&dir_ev, &sink_ev);
+                                }
+                                emit_hub_status(
+                                    &sink_ev,
+                                    "disconnected",
+                                    &worker_ev,
+                                    Some("信令连接已断开，正在重连"),
+                                );
+                                let _ = signal_tx_ev.send(HubEvent::Disconnected);
+                            }
+                            ev @ HubEvent::RtcSignal { .. } => {
+                                let _ = signal_tx_ev.send(ev);
+                            }
                         }
                     }
-                }
-                hub_driver.abort();
-            });
-            cmd_tx_opt = Some(cmd_tx);
-            signal_tx_opt = Some(signal_tx);
-            task_opt = Some(join);
+                    hub_driver.abort();
+                });
+                cmd_tx_opt = Some(cmd_tx);
+                signal_tx_opt = Some(signal_tx);
+                task_opt = Some(join);
+            }
+            Err(err) => {
+                emit_hub_status(
+                    &sink,
+                    "error",
+                    &normalized_worker,
+                    Some(&format!("Worker 地址格式无效：{err}")),
+                );
+            }
         }
     }
 
@@ -464,6 +521,31 @@ pub extern "C" fn strata_diag_run(
         ctx as usize,
         (),
     );
+    true
+}
+
+#[no_mangle]
+pub extern "C" fn strata_test_worker(
+    worker_url: *const c_char,
+    callbacks: Callbacks,
+    ctx: *mut c_void,
+) -> bool {
+    let raw = if worker_url.is_null() {
+        String::new()
+    } else {
+        let Some(s) = cstr_to_str(worker_url) else {
+            return false;
+        };
+        s.to_string()
+    };
+    let alive = Arc::new(AtomicBool::new(true));
+    let sink = CallbackSink::new(callbacks.into(), ctx, alive);
+    runtime().spawn(async move {
+        let result = strata_core::hub::probe_worker_connectivity(&raw).await;
+        if let Ok(val) = serde_json::to_value(&result) {
+            sink.emit_json(EVENT_WORKER_TEST, &val);
+        }
+    });
     true
 }
 

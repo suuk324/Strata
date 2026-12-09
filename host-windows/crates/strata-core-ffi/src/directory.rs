@@ -170,6 +170,17 @@ impl DeviceDirectory {
         false
     }
 
+    pub fn mark_all_group_offline(&mut self) -> bool {
+        let mut changed = false;
+        for peer in self.group_peers.values_mut() {
+            if peer.online {
+                peer.online = false;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn inject_lan_peer(&mut self, mut peer: LanPeerInput) -> bool {
         if peer.device_id.trim().is_empty() && peer.lan_ips.is_empty() && peer.ipv6_addrs.is_empty() {
             return false;

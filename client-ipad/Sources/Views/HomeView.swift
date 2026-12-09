@@ -63,9 +63,6 @@ struct HomeView: View {
     // Remote Assist / Connect page (M07)
     @State private var assistCode = ""
     @State private var assistPin = ""
-    @State private var mobileAssistAddress = ""
-    @State private var mobileAssistFingerprint = ""
-    @State private var mobileAssistPin = ""
     #if STRATA_ASSIST_SHARING
     @State private var showSupportShare = false
     #endif
@@ -79,15 +76,6 @@ struct HomeView: View {
     private var validManualFingerprint: Bool {
         let value = manualFingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
         return value.isEmpty || value.range(of: "^([0-9A-Fa-f]{16}|[0-9A-Fa-f]{64})$", options: .regularExpression) != nil
-    }
-
-    private var validMobileAssistInput: Bool {
-        let addr = mobileAssistAddress.trimmingCharacters(in: .whitespacesAndNewlines)
-        let fp = mobileAssistFingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
-        let pin = mobileAssistPin.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !addr.isEmpty
-            && fp.range(of: "^([0-9A-Fa-f]{16}|[0-9A-Fa-f]{64})$", options: .regularExpression) != nil
-            && !pin.isEmpty
     }
 
     // Settings collapsible advanced section
@@ -361,7 +349,7 @@ struct HomeView: View {
                     .frame(width: 34, height: 34)
                     .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                 VStack(alignment: .leading, spacing: 1) {
-                    let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.0.5"
+                    let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.1.0"
                     Text("Strata 远程")
                         .font(.headline)
                     Text("v\(ver) · 120Hz 原画")
@@ -452,6 +440,35 @@ struct HomeView: View {
                         }
                         .padding(12)
                         .background(LumaTheme.warnAmber.opacity(0.14), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                    }
+
+                    if appState.groupConfiguration != nil,
+                       let hub = appState.hubStatus,
+                       hub.isError,
+                       hub.isCustomWorker || !(appState.groupConfiguration?.worker.isEmpty ?? true) {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(LumaTheme.dangerRed)
+                                .padding(.top, 2)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("自建信令 Worker 连接异常（\(hub.stateLabel)）")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(.primary)
+                                Text(hub.detail?.isEmpty == false ? hub.detail! : "请检查 Worker 地址、域名解析或 TLS 握手是否正常。")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer()
+                            Button("去检查") {
+                                StrataHaptics.light()
+                                selectedTab = .settings
+                            }
+                            .font(.caption.bold())
+                        }
+                        .padding(12)
+                        .background(LumaTheme.dangerRed.opacity(0.12), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).stroke(LumaTheme.dangerRed.opacity(0.30)))
                     }
 
                     let unified = unifiedDeviceEntries.filter { entry in
@@ -1011,64 +1028,40 @@ struct HomeView: View {
                     .background(LumaTheme.card(scheme), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(LumaTheme.border(scheme)))
 
-                    VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 10) {
                         HStack(spacing: 10) {
                             ZStack {
                                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(LumaTheme.brandBlue.opacity(0.14))
+                                    .fill(LumaTheme.warnAmber.opacity(0.14))
                                     .frame(width: 36, height: 36)
                                 Image(systemName: "iphone.and.arrow.forward")
                                     .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(LumaTheme.brandBlue)
+                                    .foregroundStyle(LumaTheme.warnAmber)
                             }
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("协助手机 / 平板（Android / iOS）")
-                                    .font(.headline)
-                                Text("输入被协助设备显示的局域网地址、设备指纹或 Ed25519 公钥，以及本次验证码")
+                                HStack(spacing: 6) {
+                                    Text("协助手机 / 平板（Android / iOS）")
+                                        .font(.headline)
+                                    Text("v5.2.0 开放")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(LumaTheme.warnAmber.opacity(0.16), in: Capsule())
+                                        .foregroundStyle(LumaTheme.warnAmber)
+                                }
+                                Text("跨端移动互助正在升级至 v5 统一握手协议")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
                         }
 
-                        VStack(spacing: 10) {
-                            TextField("设备地址（如 192.168.1.25 或 192.168.1.25:47990）", text: $mobileAssistAddress)
-                                .font(.system(size: 15, design: .monospaced))
-                                .autocorrectionDisabled()
-                                .textInputAutocapitalization(.never)
-                                .padding(12)
-                                .background(LumaTheme.surfaceSecondary(scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-
-                            TextField("16 位指纹或 64 位 Ed25519 公钥", text: $mobileAssistFingerprint)
-                                .font(.system(size: 15, design: .monospaced))
-                                .autocorrectionDisabled()
-                                .textInputAutocapitalization(.characters)
-                                .padding(12)
-                                .background(LumaTheme.surfaceSecondary(scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-
-                            TextField("本次验证码", text: $mobileAssistPin)
-                                .font(.system(size: 15, design: .monospaced))
-                                .autocorrectionDisabled()
-                                .textInputAutocapitalization(.never)
-                                .padding(12)
-                                .background(LumaTheme.surfaceSecondary(scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        }
-
-                        Button {
-                            connectMobileAssist()
-                        } label: {
-                            Text("连接协助")
-                                .font(.headline)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 12)
-                                .background(
-                                    validMobileAssistInput ? LumaTheme.brandBlue : Color.gray.opacity(0.35),
-                                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                )
-                                .foregroundStyle(.white)
-                        }
-                        .disabled(!validMobileAssistInput)
+                        Text("手机控手机跨端协议将在 v5.2.0 统一至 v5 后开放，当前可直接使用本页 9 位码或设备空间连接电脑端。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(18)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .background(LumaTheme.card(scheme), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(LumaTheme.border(scheme)))
 
@@ -1200,63 +1193,6 @@ struct HomeView: View {
             }
         }
         return discovery.discoveredHosts.first { $0.ip == host || $0.candidateIps.contains(host) }?.ed25519Hex
-    }
-
-    private func connectMobileAssist() {
-        let raw = mobileAssistAddress.trimmingCharacters(in: .whitespacesAndNewlines)
-        let fingerprint = mobileAssistFingerprint.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        let pin = mobileAssistPin.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty, !fingerprint.isEmpty, !pin.isEmpty else { return }
-
-        var hostIp = raw
-        var port = LumaConstants.defaultMediaPort
-        if raw.hasPrefix("["), let closeBracket = raw.firstIndex(of: "]") {
-            hostIp = String(raw[raw.index(after: raw.startIndex)..<closeBracket])
-            let suffix = raw[raw.index(after: closeBracket)...]
-            if suffix.hasPrefix(":"), let parsed = UInt16(suffix.dropFirst()) {
-                port = parsed
-            }
-        } else if let colon = raw.lastIndex(of: ":"), raw.firstIndex(of: ":") == colon,
-                  let parsed = UInt16(raw[raw.index(after: colon)...]) {
-            hostIp = String(raw[..<colon])
-            port = parsed
-        }
-
-        guard let publicKey = resolveDirectPublicKey(fingerprint, host: hostIp) else {
-            showToast("找不到与指纹匹配的公钥，请使用 64 位 Ed25519 公钥")
-            return
-        }
-        let discovered = discovery.discoveredHosts.first { $0.ed25519Hex?.lowercased() == publicKey.lowercased() }
-        let saved = appState.savedHosts.first {
-            ($0.ed25519Hex ?? $0.pinnedIdentityPubB64.flatMap { Data(base64Encoded: $0)?.hexString })?.lowercased() == publicKey.lowercased()
-        }
-        let group = appState.groupDevices.first {
-            ($0.ed25519Hex ?? $0.identityPublicKey.flatMap { Data(base64Encoded: $0)?.hexString })?.lowercased() == publicKey.lowercased()
-        }
-        let endpoint = hostIp.contains(":") ? "[\(hostIp)]:\(port)" : "\(hostIp):\(port)"
-        let host = SavedHost(
-            id: "assist-\(hostIp)-\(port)-\(fingerprint)",
-            deviceCode: discovered?.deviceCode ?? saved?.deviceCode ?? group?.deviceCode,
-            name: hostIp,
-            hostIp: hostIp,
-            candidateIps: [hostIp],
-            macAddress: nil,
-            mediaPort: port,
-            authToken: nil,
-            lastPin: pin,
-            pinnedIdentityPubB64: nil,
-            pinnedIdentityFingerprint: fingerprint.count == 16 ? fingerprint : nil,
-            gpuName: "",
-            resolutionText: nil,
-            thumbnailJpegB64: nil,
-            osName: discovered?.os ?? saved?.osName ?? group?.os,
-            ed25519Hex: publicKey,
-            pinSaltHex: saved?.pinSaltHex,
-            isManualDirect: true,
-            manualEndpoint: endpoint
-        )
-        mobileAssistPin = ""
-        appState.launchHost(host, panel: .desktop)
     }
 
     private func cleanDigits(_ s: String) -> String {
@@ -1560,7 +1496,7 @@ struct HomeView: View {
                         }
                     }
                 } footer: {
-                    let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.0.5"
+                    let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.1.0"
                     Text("Strata 远程 (Strata Remote) v\(ver) · 端到端加密零月费远程桌面")
                         .padding(.bottom, isCompact ? 80 : 16)
                 }
@@ -2194,6 +2130,35 @@ docker run -d --name strata-turn --restart unless-stopped --network host \\
             }
 
             Section("私有信令 Worker（可选）") {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(hubStatusColor(appState.hubStatus))
+                            .frame(width: 9, height: 9)
+                        if let hub = appState.hubStatus {
+                            Text(hub.displayTitle)
+                                .font(.subheadline.weight(.semibold))
+                        } else {
+                            Text(appState.groupConfiguration == nil ? "未加入设备空间（默认内置加密信令）" : "信令连接状态等待中")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+                    if let worker = appState.hubStatus?.worker, !worker.isEmpty {
+                        Text(worker)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                    if let detail = appState.hubStatus?.detail, !detail.isEmpty {
+                        Text(detail)
+                            .font(.caption)
+                            .foregroundStyle(LumaTheme.dangerRed)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(.vertical, 2)
+
                 Text("99% 的用户可以留空，免费使用默认信令服务。")
                     .font(.subheadline)
                 Link(destination: URL(string: "https://deploy.workers.cloudflare.com/?url=https://github.com/suuk324/StrataRemote/tree/main/workers/signal-worker")!) {
@@ -2211,6 +2176,52 @@ docker run -d --name strata-turn --restart unless-stopped --network host \\
                             showToast("无法启动设备空间重连")
                         }
                     }
+                }
+
+                Button {
+                    StrataHaptics.light()
+                    appState.testWorkerConnectivity(url: groupWorkerInput)
+                } label: {
+                    HStack {
+                        if appState.isTestingWorker {
+                            ProgressView()
+                                .padding(.trailing, 4)
+                            Text("正在测试 Worker 连通性…")
+                        } else {
+                            Image(systemName: "bolt.horizontal.circle")
+                                .foregroundStyle(LumaTheme.brandBlue)
+                            Text("一键测试 Worker 连通性")
+                        }
+                    }
+                }
+                .disabled(appState.isTestingWorker)
+
+                if let result = appState.workerTestResult {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Image(systemName: result.ok ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                .foregroundStyle(result.ok ? LumaTheme.onlineGreen : LumaTheme.dangerRed)
+                            Text(result.ok ? "连通正常" : "连通失败")
+                                .font(.caption.bold())
+                                .foregroundStyle(result.ok ? LumaTheme.onlineGreen : LumaTheme.dangerRed)
+                            Spacer()
+                            if let rtt = result.rttMs {
+                                Text("\(Int(rtt.rounded())) ms")
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Text(result.message)
+                            .font(.caption)
+                            .foregroundStyle(result.ok ? Color.primary : LumaTheme.dangerRed)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        (result.ok ? LumaTheme.onlineGreen : LumaTheme.dangerRed).opacity(0.10),
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    )
                 }
 
                 TextField("远程协助 9 位码信令地址（留空用默认）", text: $appState.preferences.assistWorkerUrl)
@@ -2305,6 +2316,13 @@ docker run -d --name strata-turn --restart unless-stopped --network host \\
         .onChange(of: appState.preferences.customTurnHost) { _ in appState.savePreferences() }
         .onChange(of: appState.preferences.customTurnUsername) { _ in appState.savePreferences() }
         .onChange(of: appState.preferences.customTurnCredential) { _ in appState.savePreferences() }
+    }
+
+    private func hubStatusColor(_ status: StrataHubStatus?) -> Color {
+        guard let status else { return Color.gray.opacity(0.45) }
+        if status.isConnected { return LumaTheme.onlineGreen }
+        if status.isError { return LumaTheme.dangerRed }
+        return LumaTheme.warnAmber
     }
 
     private func diagMetricRow(_ label: String, value: String) -> some View {

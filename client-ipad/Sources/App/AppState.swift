@@ -298,9 +298,14 @@ final class AppState: ObservableObject {
     @Published var pendingGroupConflict: GroupScanConflict?
     @Published private(set) var diagReport: StrataV5DiagReport?
     @Published private(set) var isRunningDiagnostics = false
+    @Published var hubStatus: StrataHubStatus? = nil
+    @Published var isTestingWorker: Bool = false
+    @Published var workerTestResult: StrataWorkerTestResult? = nil
     private var groupBridge: StrataCoreBridge?
     private var groupGeneration = UUID()
     private var groupEmptyClearWork: DispatchWorkItem?
+    private var workerTestGeneration = UUID()
+    private var workerTestTimeoutWork: DispatchWorkItem?
     private var injectedLanPeers: [String: [String: Any]] = [:]
 
     let clientId: String
@@ -446,6 +451,38 @@ final class AppState: ObservableObject {
         }
     }
 
+    func testWorkerConnectivity(url: String) {
+        workerTestTimeoutWork?.cancel()
+        workerTestTimeoutWork = nil
+        let gen = UUID()
+        workerTestGeneration = gen
+        let cleanUrl = StrataGroupQrParser.sanitizeWorkerUrl(url)
+        isTestingWorker = true
+        workerTestResult = nil
+
+        let timeoutWork = DispatchWorkItem { [weak self] in
+            guard let self, self.workerTestGeneration == gen, self.isTestingWorker else { return }
+            self.isTestingWorker = false
+            self.workerTestResult = StrataWorkerTestResult(
+                ok: false,
+                mode: cleanUrl.isEmpty ? "emqx_default" : "custom_worker",
+                worker: cleanUrl,
+                rttMs: nil,
+                message: "Worker 连通性测试超时（8 秒未响应），请检查网络或地址是否正确"
+            )
+        }
+        workerTestTimeoutWork = timeoutWork
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8.0, execute: timeoutWork)
+
+        StrataCoreBridge.testWorker(url: cleanUrl, queue: .main) { [weak self] result in
+            guard let self, self.workerTestGeneration == gen else { return }
+            self.workerTestTimeoutWork?.cancel()
+            self.workerTestTimeoutWork = nil
+            self.workerTestResult = result
+            self.isTestingWorker = false
+        }
+    }
+
     private func openGroup(_ configuration: StrataGroupConfiguration?, persist: Bool) -> Bool {
         let generation = UUID()
         let switchingGroup = (configuration != nil && groupConfiguration != nil && groupConfiguration != configuration)
@@ -480,6 +517,8 @@ final class AppState: ObservableObject {
                 case .diag(let report):
                     self.diagReport = report
                     self.isRunningDiagnostics = false
+                case .hubStatus(let st):
+                    self.hubStatus = st
                 default:
                     break
                 }
@@ -492,6 +531,17 @@ final class AppState: ObservableObject {
         groupGeneration = generation
         groupBridge = bridge
         groupConfiguration = configuration
+        if let configuration {
+            let cleanWorker = StrataGroupQrParser.sanitizeWorkerUrl(configuration.worker)
+            hubStatus = StrataHubStatus(
+                state: "connecting",
+                mode: cleanWorker.isEmpty ? "emqx_default" : "custom_worker",
+                worker: cleanWorker,
+                detail: nil
+            )
+        } else {
+            hubStatus = nil
+        }
         for (_, peer) in injectedLanPeers {
             bridge.injectLanPeer(peer)
         }
@@ -508,6 +558,7 @@ final class AppState: ObservableObject {
         groupEmptyClearWork = nil
         groupConfiguration = nil
         groupDevices = []
+        hubStatus = nil
         UserDefaults.standard.removeObject(forKey: cachedGroupDevicesKey)
         _ = openGroup(nil, persist: false)
         return true

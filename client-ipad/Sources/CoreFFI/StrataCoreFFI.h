@@ -31,6 +31,7 @@ bool strata_group_diagnose_network(StrataGroupHandle *handle, const char *turn_j
 void strata_group_destroy(StrataGroupHandle *handle);
 
 bool strata_diag_run(const char *turn_json, StrataCoreCallbacks callbacks, void *ctx);
+bool strata_test_worker(const char *worker_url, StrataCoreCallbacks callbacks, void *ctx);
 
 StrataRtcHandle *strata_rtc_connect(StrataGroupHandle *group, const char *peer_id, StrataCoreCallbacks callbacks, void *ctx);
 StrataRtcHandle *strata_rtc_connect_with_codec(StrataGroupHandle *group, const char *peer_id, const char *codec, StrataCoreCallbacks callbacks, void *ctx);

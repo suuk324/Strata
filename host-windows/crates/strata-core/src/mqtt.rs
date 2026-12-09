@@ -37,6 +37,7 @@ pub(super) async fn connected<S: AsyncRead + AsyncWrite + Unpin>(
     pending_commands: &mut VecDeque<HubCommand>,
     events: &mpsc::Sender<HubEvent>,
     card: &mut Option<String>,
+    handshaked: &mut bool,
 ) -> Result<bool> {
     let client_id = format!("strata-{:016x}", rand::random::<u64>());
     socket
@@ -47,6 +48,8 @@ pub(super) async fn connected<S: AsyncRead + AsyncWrite + Unpin>(
         matches!(ack, Some(Ok(Message::Binary(bytes))) if bytes == [0x20, 2, 0, 0]),
         "MQTT CONNACK failed"
     );
+    *handshaked = true;
+    events.send(HubEvent::Connected).await?;
     for (index, topic) in [
         topics.topic("card", "+"),
         topics.topic("rtc", &topics.device),
@@ -419,6 +422,7 @@ mod tests {
             let (stream1, _) = listener.accept().await.unwrap();
             let mut socket1 = accept_mqtt_ws(stream1).await;
             serve_mqtt_handshake(&mut socket1).await;
+            assert!(matches!(events.recv().await.unwrap(), HubEvent::Connected));
             assert!(matches!(events.recv().await.unwrap(), HubEvent::Cards { .. }));
 
             commands
@@ -452,6 +456,7 @@ mod tests {
             );
             let mut socket2 = accept_mqtt_ws(stream2).await;
             serve_mqtt_handshake(&mut socket2).await;
+            assert!(matches!(events.recv().await.unwrap(), HubEvent::Connected));
             assert!(matches!(events.recv().await.unwrap(), HubEvent::Cards { .. }));
             expect_card_publish(&mut socket2, &card_topic, "mqtt-card-v1").await;
 

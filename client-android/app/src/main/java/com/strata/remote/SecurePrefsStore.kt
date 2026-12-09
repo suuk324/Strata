@@ -17,6 +17,7 @@ import javax.crypto.spec.GCMParameterSpec
 data class PersistedSettings(
     val groupCode: String = "",
     val workerUrl: String = StrataProtocolConstants.DEFAULT_WORKER_URL,
+    val assistWorkerUrl: String = StrataProtocolConstants.DEFAULT_WORKER_URL,
     val mqttUrl: String = "",
     val localDeviceId: String = "",
     val ed25519SeedB64: String = "",
@@ -25,6 +26,15 @@ data class PersistedSettings(
     val aspectMode: AspectScaleMode = AspectScaleMode.FIT,
     val autoMuteHost: Boolean = true,
     val pinchZoomEnabled: Boolean = true,
+    val trueColor444: Boolean = false,
+    val framePacingMode: FramePacingMode = FramePacingMode.ULTRA_LOW_LATENCY,
+    val streamOrientationMode: StreamOrientationMode = StreamOrientationMode.AUTO_LANDSCAPE,
+    val autoEnterPip: Boolean = true,
+    val cmdMapsToWin: Boolean = true,
+    val fnMapsToEsc: Boolean = true,
+    val naturalScrolling: Boolean = true,
+    val trackpadSensitivity: Float = 1.25f,
+    val gameMouseSensitivity: Float = 1.1f,
     val customTurn: CustomTurnConfig = CustomTurnConfig(),
     val onboardingSeen: Boolean = false,
     val manualHistory: List<ManualHostPreset> = emptyList(),
@@ -35,7 +45,7 @@ data class ManualHostPreset(
     val label: String,
     val host: String,
     val port: Int,
-    val token: String = "",
+    val ed25519Hex: String = "",
 )
 
 class SecurePrefsStore(context: Context) {
@@ -88,13 +98,17 @@ class SecurePrefsStore(context: Context) {
         pubObj.optJSONArray("manual_history")?.let { arr ->
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
+                val presetId = o.optString("id", "")
+                val storedHex = o.optString("ed25519_hex", "")
+                    .ifEmpty { secObj.optString("manual_ed_$presetId", "") }
+                    .ifEmpty { secObj.optString("manual_tok_$presetId", "") }
                 historyList.add(
                     ManualHostPreset(
-                        id = o.optString("id", UUID.randomUUID().toString()),
+                        id = presetId.ifEmpty { UUID.randomUUID().toString() },
                         label = o.optString("label", o.optString("host", "")),
                         host = o.optString("host", ""),
                         port = o.optInt("port", 55000),
-                        token = secObj.optString("manual_tok_${o.optString("id", "")}", ""),
+                        ed25519Hex = storedHex,
                     ),
                 )
             }
@@ -102,13 +116,16 @@ class SecurePrefsStore(context: Context) {
 
         val rawWorkerUrl = pubObj.optString("worker_url", "")
         val cleanWorkerUrl = StrataProtocolConstants.sanitizeWorkerUrl(rawWorkerUrl)
-        if (cleanWorkerUrl != rawWorkerUrl) {
+        val rawAssistWorkerUrl = pubObj.optString("assist_worker_url", "")
+        val cleanAssistWorkerUrl = StrataProtocolConstants.sanitizeWorkerUrl(rawAssistWorkerUrl)
+        if (cleanWorkerUrl != rawWorkerUrl || cleanAssistWorkerUrl != rawAssistWorkerUrl) {
             needsSave = true
         }
 
         val result = PersistedSettings(
             groupCode = secObj.optString("group_code", ""),
             workerUrl = cleanWorkerUrl,
+            assistWorkerUrl = cleanAssistWorkerUrl,
             mqttUrl = pubObj.optString("mqtt_url", ""),
             localDeviceId = devId,
             ed25519SeedB64 = seed,
@@ -123,6 +140,19 @@ class SecurePrefsStore(context: Context) {
             } ?: AspectScaleMode.FIT,
             autoMuteHost = pubObj.optBoolean("auto_mute_host", true),
             pinchZoomEnabled = pubObj.optBoolean("pinch_zoom", true),
+            trueColor444 = pubObj.optBoolean("true_color_444", false),
+            framePacingMode = FramePacingMode.entries.firstOrNull {
+                it.id == pubObj.optString("frame_pacing_mode", FramePacingMode.ULTRA_LOW_LATENCY.id)
+            } ?: FramePacingMode.ULTRA_LOW_LATENCY,
+            streamOrientationMode = StreamOrientationMode.entries.firstOrNull {
+                it.id == pubObj.optString("stream_orientation_mode", StreamOrientationMode.AUTO_LANDSCAPE.id)
+            } ?: StreamOrientationMode.AUTO_LANDSCAPE,
+            autoEnterPip = pubObj.optBoolean("auto_enter_pip", true),
+            cmdMapsToWin = pubObj.optBoolean("cmd_maps_to_win", true),
+            fnMapsToEsc = pubObj.optBoolean("fn_maps_to_esc", true),
+            naturalScrolling = pubObj.optBoolean("natural_scrolling", true),
+            trackpadSensitivity = pubObj.optDouble("trackpad_sensitivity", 1.25).toFloat().coerceIn(0.3f, 4.0f),
+            gameMouseSensitivity = pubObj.optDouble("game_mouse_sensitivity", 1.1).toFloat().coerceIn(0.3f, 4.0f),
             customTurn = turn,
             onboardingSeen = pubObj.optBoolean("onboarding_seen", false),
             manualHistory = historyList,
@@ -137,13 +167,14 @@ class SecurePrefsStore(context: Context) {
             put("ed25519_seed_b64", settings.ed25519SeedB64)
             put("turn_credential", settings.customTurn.credential)
             settings.manualHistory.forEach { preset ->
-                if (preset.token.isNotEmpty()) {
-                    put("manual_tok_${preset.id}", preset.token)
+                if (preset.ed25519Hex.isNotEmpty()) {
+                    put("manual_ed_${preset.id}", preset.ed25519Hex)
                 }
             }
         }
         val pubObj = JSONObject().apply {
             put("worker_url", StrataProtocolConstants.sanitizeWorkerUrl(settings.workerUrl))
+            put("assist_worker_url", StrataProtocolConstants.sanitizeWorkerUrl(settings.assistWorkerUrl))
             put("mqtt_url", settings.mqttUrl)
             put("local_device_id", settings.localDeviceId)
             put("theme", settings.themePreference.id)
@@ -151,6 +182,15 @@ class SecurePrefsStore(context: Context) {
             put("aspect_mode", settings.aspectMode.id)
             put("auto_mute_host", settings.autoMuteHost)
             put("pinch_zoom", settings.pinchZoomEnabled)
+            put("true_color_444", settings.trueColor444)
+            put("frame_pacing_mode", settings.framePacingMode.id)
+            put("stream_orientation_mode", settings.streamOrientationMode.id)
+            put("auto_enter_pip", settings.autoEnterPip)
+            put("cmd_maps_to_win", settings.cmdMapsToWin)
+            put("fn_maps_to_esc", settings.fnMapsToEsc)
+            put("natural_scrolling", settings.naturalScrolling)
+            put("trackpad_sensitivity", settings.trackpadSensitivity.toDouble())
+            put("game_mouse_sensitivity", settings.gameMouseSensitivity.toDouble())
             put("onboarding_seen", settings.onboardingSeen)
             put(
                 "custom_turn",

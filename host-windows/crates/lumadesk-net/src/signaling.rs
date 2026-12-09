@@ -27,8 +27,27 @@ use crate::turn::TurnRelayManager;
 pub use lumadesk_proto::signaling::*;
 
 fn cloudflare_room_url(base: &str, hidden_topic: &str) -> Result<String> {
-    let mut url = reqwest::Url::parse(base)?;
-    anyhow::ensure!(matches!(url.scheme(), "ws" | "wss"), "signaling URL must use WebSocket");
+    let mut url = reqwest::Url::parse(base.trim())?;
+    let is_local = matches!(
+        url.host_str(),
+        Some("localhost" | "127.0.0.1" | "[::1]" | "::1")
+    );
+    match url.scheme() {
+        "https" => {
+            url.set_scheme("wss")
+                .map_err(|_| anyhow!("invalid signaling URL scheme"))?;
+        }
+        "http" => {
+            anyhow::ensure!(
+                is_local,
+                "signaling URL must use TLS (https:// or wss://)"
+            );
+            url.set_scheme("ws")
+                .map_err(|_| anyhow!("invalid signaling URL scheme"))?;
+        }
+        "ws" | "wss" => {}
+        _ => anyhow::bail!("signaling URL must use WebSocket or HTTPS"),
+    }
     let room = hidden_topic.rsplit('/').next().expect("hidden topic suffix");
     url.path_segments_mut()
         .map_err(|_| anyhow!("invalid signaling room path"))?
@@ -308,7 +327,27 @@ mod tests {
             cloudflare_room_url("wss://relay.example/signal/?network=test", hidden).unwrap(),
             "wss://relay.example/signal/e19a055364c2c620a1792ab1?network=test"
         );
-        assert!(cloudflare_room_url("https://relay.example", hidden).is_err());
+        assert_eq!(
+            cloudflare_room_url("https://relay.example", hidden).unwrap(),
+            "wss://relay.example/e19a055364c2c620a1792ab1"
+        );
+        assert_eq!(
+            cloudflare_room_url("https://relay.example/custom/", hidden).unwrap(),
+            "wss://relay.example/custom/e19a055364c2c620a1792ab1"
+        );
+        assert_eq!(
+            cloudflare_room_url("http://127.0.0.1:8787", hidden).unwrap(),
+            "ws://127.0.0.1:8787/e19a055364c2c620a1792ab1"
+        );
+        assert_eq!(
+            cloudflare_room_url("http://localhost:8787/", hidden).unwrap(),
+            "ws://localhost:8787/e19a055364c2c620a1792ab1"
+        );
+        assert_eq!(
+            cloudflare_room_url("http://[::1]:8787", hidden).unwrap(),
+            "ws://[::1]:8787/e19a055364c2c620a1792ab1"
+        );
+        assert!(cloudflare_room_url("http://relay.example", hidden).is_err());
     }
 
     #[test]

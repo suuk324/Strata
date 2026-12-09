@@ -131,6 +131,60 @@ struct StrataSessionStateEvent {
     }
 }
 
+struct StrataHubStatus: Decodable, Equatable {
+    let state: String
+    let mode: String
+    let worker: String
+    let detail: String?
+
+    var isCustomWorker: Bool {
+        mode == "custom_worker" || !worker.isEmpty
+    }
+
+    var isConnected: Bool {
+        state == "connected"
+    }
+
+    var isConnecting: Bool {
+        state == "connecting"
+    }
+
+    var isError: Bool {
+        state == "error"
+    }
+
+    var modeLabel: String {
+        isCustomWorker ? "自建 Worker" : "内置加密信令"
+    }
+
+    var stateLabel: String {
+        switch state {
+        case "connected": return "已连接"
+        case "connecting": return "连接中"
+        case "disconnected": return "重连中"
+        case "error": return "连接失败"
+        default: return state
+        }
+    }
+
+    var displayTitle: String {
+        "\(modeLabel) · \(stateLabel)"
+    }
+}
+
+struct StrataWorkerTestResult: Decodable, Equatable {
+    let ok: Bool
+    let mode: String
+    let worker: String
+    let rttMs: Double?
+    let message: String
+
+    enum CodingKeys: String, CodingKey {
+        case ok, mode, worker, message
+        case rttMs = "rtt_ms"
+    }
+}
+
 final class StrataCoreBridge {
     enum Message {
         case devices(Data)
@@ -140,6 +194,8 @@ final class StrataCoreBridge {
         case cursorPos(visible: Bool, shapeId: UInt32, xNorm: UInt16, yNorm: UInt16, seq: UInt32)
         case cursorShape(shapeId: UInt32, width: Int, height: Int, hotspotX: Int, hotspotY: Int, rgba: Data)
         case diag(StrataV5DiagReport)
+        case hubStatus(StrataHubStatus)
+        case workerTest(StrataWorkerTestResult)
         case video(Data, flags: UInt32, codec: UInt8, ptsUs: UInt64, width: UInt32, height: UInt32)
         case audio(Data)
     }
@@ -151,14 +207,17 @@ final class StrataCoreBridge {
         var receiveEvent: ((Message) -> Void)?
         var receiveMedia: ((Message) -> Void)?
         let oneShotDiagnostic: Bool
+        let oneShotWorkerTest: Bool
 
         init(
             eventQueue: DispatchQueue,
             receiveEvent: @escaping (Message) -> Void,
             receiveMedia: ((Message) -> Void)? = nil,
-            oneShotDiagnostic: Bool = false
+            oneShotDiagnostic: Bool = false,
+            oneShotWorkerTest: Bool = false
         ) {
             self.oneShotDiagnostic = oneShotDiagnostic
+            self.oneShotWorkerTest = oneShotWorkerTest
             self.eventQueue = eventQueue
             self.receiveEvent = receiveEvent
             self.receiveMedia = receiveMedia
@@ -382,6 +441,42 @@ final class StrataCoreBridge {
         // The one-shot diagnostic callback consumes its registration.
     }
 
+    static func testWorker(
+        url: String,
+        queue: DispatchQueue = .main,
+        completion: @escaping (StrataWorkerTestResult) -> Void
+    ) {
+        let trimmed = StrataGroupQrParser.sanitizeWorkerUrl(url)
+        let box = Receiver(
+            eventQueue: queue,
+            receiveEvent: { msg in
+                if case let .workerTest(result) = msg {
+                    completion(result)
+                }
+            },
+            oneShotWorkerTest: true
+        )
+        let ptr = register(box)
+        let callbacks = makeCallbacks()
+        let started = trimmed.withCString { cStr in
+            strata_test_worker(cStr, callbacks, ptr)
+        }
+        if !started {
+            box.cancel()
+            _ = receiver(for: ptr, consume: true)
+            let failResult = StrataWorkerTestResult(
+                ok: false,
+                mode: trimmed.isEmpty ? "emqx_default" : "custom_worker",
+                worker: trimmed,
+                rttMs: nil,
+                message: "无法启动信令连通性测试任务"
+            )
+            queue.async {
+                completion(failResult)
+            }
+        }
+    }
+
     func connect(to peer: String, codec: String = "hevc") {
         connectV5(options: [
             "mode": "auto",
@@ -561,6 +656,16 @@ final class StrataCoreBridge {
                        StrataCoreBridge.receiver(for: context, consume: true) == nil { return }
                     if let report = try? JSONDecoder().decode(StrataV5DiagReport.self, from: data) {
                         recv.emitEvent(.diag(report))
+                    }
+                case 7:
+                    if let status = try? JSONDecoder().decode(StrataHubStatus.self, from: data) {
+                        recv.emitEvent(.hubStatus(status))
+                    }
+                case 8:
+                    if recv.oneShotWorkerTest,
+                       StrataCoreBridge.receiver(for: context, consume: true) == nil { return }
+                    if let result = try? JSONDecoder().decode(StrataWorkerTestResult.self, from: data) {
+                        recv.emitEvent(.workerTest(result))
                     }
                 default:
                     break

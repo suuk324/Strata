@@ -16,11 +16,13 @@ import android.hardware.camera2.CaptureRequest
 import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.view.Surface
 import android.view.TextureView
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -163,6 +165,7 @@ fun QrScannerDialog(
                 .padding(vertical = 16.dp),
             shape = RoundedCornerShape(24.dp),
             color = p.card,
+            border = BorderStroke(1.dp, p.border),
         ) {
             Column(
                 modifier = Modifier.padding(20.dp),
@@ -367,7 +370,9 @@ private class Camera2QrController(
                 }.getOrNull()
                 if (result != null && !delivered) {
                     delivered = true
-                    onDecoded(result.text)
+                    Handler(Looper.getMainLooper()).post {
+                        onDecoded(result.text)
+                    }
                 }
             } finally {
                 img.close()

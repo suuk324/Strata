@@ -46,6 +46,8 @@ pub const EVENT_CONTROL: u32 = 3;
 pub const EVENT_TELEMETRY: u32 = 4;
 pub const EVENT_CURSOR: u32 = 5;
 pub const EVENT_DIAG: u32 = 6;
+pub const EVENT_HUB_STATUS: u32 = 7;
+pub const EVENT_WORKER_TEST: u32 = 8;
 
 const DEFAULT_EMQX_URL: &str = DEFAULT_EMQX_WSS_URL;
 const MAX_CURSOR_RGBA_BYTES: usize = 256 * 256 * 4;

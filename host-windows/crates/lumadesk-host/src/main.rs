@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,14 +20,21 @@ use lumadesk_proto::PROTOCOL_VERSION;
 use qrcode::render::svg;
 use qrcode::QrCode;
 use tracing::{error, info, warn};
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND};
+use windows::core::{w, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{
+    CreateMutexW, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, MessageBoxW, SetForegroundWindow, ShowWindow, MB_ICONERROR, MB_OK, SW_RESTORE,
+    CallWindowProcW, DefWindowProcW, FindWindowW, GetWindowThreadProcessId, MessageBoxW,
+    PostMessageW, RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
+    GWLP_WNDPROC, MB_ICONERROR, MB_OK, SW_RESTORE, WNDPROC,
 };
 
 const UI_HTML: &str = include_str!("ui.html");
@@ -35,31 +42,144 @@ const OVERLAY_HTML: &str = include_str!("overlay.html");
 const BRAND_ICON_64_PNG: &[u8] = include_bytes!("../assets/strata_64.png");
 const TRAY_ICON_32_RGBA: &[u8] = include_bytes!("../assets/tray_icon_32x32.rgba");
 
+const GRACEFUL_UPGRADE_MSG: PCWSTR = w!("Strata_GracefulShutdownForUpgrade");
+static UPGRADE_MSG_ID: AtomicU32 = AtomicU32::new(0);
+static PREV_MAIN_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+static UPGRADE_PROXY: Mutex<Option<tao::event_loop::EventLoopProxy<AppEvent>>> = Mutex::new(None);
+
+unsafe extern "system" fn main_upgrade_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let upgrade_id = UPGRADE_MSG_ID.load(Ordering::Acquire);
+    if upgrade_id != 0 && msg == upgrade_id {
+        if let Some(proxy) = UPGRADE_PROXY.lock().ok().and_then(|g| g.clone()) {
+            let _ = proxy.send_event(AppEvent::TrayQuit);
+        }
+        return LRESULT(0);
+    }
+    let prev = PREV_MAIN_WNDPROC.load(Ordering::Acquire);
+    if prev != 0 {
+        let prev_proc: WNDPROC = std::mem::transmute(prev);
+        return CallWindowProcW(prev_proc, hwnd, msg, wparam, lparam);
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+fn install_upgrade_shutdown_hook(hwnd: HWND, proxy: tao::event_loop::EventLoopProxy<AppEvent>) {
+    unsafe {
+        let msg_id = RegisterWindowMessageW(GRACEFUL_UPGRADE_MSG);
+        if msg_id == 0 || hwnd.0.is_null() {
+            return;
+        }
+        *UPGRADE_PROXY.lock().unwrap() = Some(proxy);
+        UPGRADE_MSG_ID.store(msg_id, Ordering::Release);
+        let prev = SetWindowLongPtrW(
+            hwnd,
+            GWLP_WNDPROC,
+            main_upgrade_wnd_proc as *const () as isize,
+        );
+        if prev != 0 {
+            PREV_MAIN_WNDPROC.store(prev, Ordering::Release);
+        }
+    }
+}
+
+fn query_process_exe_path(pid: u32) -> Option<PathBuf> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut size = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut size,
+        )
+        .is_ok();
+        let _ = CloseHandle(process);
+        ok.then(|| PathBuf::from(String::from_utf16_lossy(&buf[..size as usize])))
+    }
+}
+
+fn normalize_exe_path(path: &std::path::Path) -> String {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = canonical.to_string_lossy();
+    s.strip_prefix(r"\\?\")
+        .unwrap_or(&s)
+        .to_ascii_lowercase()
+}
+
+fn exe_paths_match(a: &std::path::Path, b: &std::path::Path) -> bool {
+    normalize_exe_path(a) == normalize_exe_path(b)
+}
+
 struct SingleInstanceGuard {
     _handle: HANDLE,
 }
 
 impl SingleInstanceGuard {
     /// Ensures only one Strata Host GUI process runs per user session.
-    /// If already running, brings the existing window to the foreground and returns `None`.
+    /// - Same exe path: brings existing window to foreground and returns `None`.
+    /// - Different exe path (upgrade): sends `Strata_GracefulShutdownForUpgrade` to old instance and waits up to 5s for the mutex.
     fn acquire() -> Option<Self> {
-        Self::acquire_named(w!("Global\\Strata_SingleInstance_V2"), w!("Strata Remote")).ok().flatten()
+        Self::acquire_named(w!("Global\\Strata_SingleInstance_V2"), w!("Strata Remote"))
+            .ok()
+            .flatten()
     }
 
     fn acquire_named(mutex: PCWSTR, window_title: PCWSTR) -> windows::core::Result<Option<Self>> {
         unsafe {
             let handle = CreateMutexW(None, false, mutex)?;
-            if GetLastError() == ERROR_ALREADY_EXISTS {
-                let _ = CloseHandle(handle);
-                if let Ok(hwnd) = FindWindowW(None, window_title) {
-                    if !hwnd.0.is_null() {
-                        let _ = ShowWindow(hwnd, SW_RESTORE);
-                        let _ = SetForegroundWindow(hwnd);
-                    }
-                }
-                return Ok(None);
+            if GetLastError() != ERROR_ALREADY_EXISTS {
+                return Ok(Some(Self { _handle: handle }));
             }
-            Ok(Some(Self { _handle: handle }))
+            let _ = CloseHandle(handle);
+
+            let existing_hwnd = FindWindowW(None, window_title)
+                .ok()
+                .filter(|h| !h.0.is_null());
+            if let Some(hwnd) = existing_hwnd {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                let old_exe = query_process_exe_path(pid);
+                let cur_exe = std::env::current_exe().ok();
+                let different_binary = matches!(
+                    (&old_exe, &cur_exe),
+                    (Some(old), Some(cur)) if !exe_paths_match(old, cur)
+                );
+
+                if different_binary {
+                    info!(
+                        "Existing Strata Host ({:?}) differs from current binary ({:?}); requesting graceful upgrade shutdown",
+                        old_exe, cur_exe
+                    );
+                    let upgrade_msg = RegisterWindowMessageW(GRACEFUL_UPGRADE_MSG);
+                    if upgrade_msg != 0 {
+                        let _ = PostMessageW(hwnd, upgrade_msg, WPARAM(0), LPARAM(0));
+                    }
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    while std::time::Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(100));
+                        if let Ok(next_handle) = CreateMutexW(None, false, mutex) {
+                            if GetLastError() != ERROR_ALREADY_EXISTS {
+                                return Ok(Some(Self { _handle: next_handle }));
+                            }
+                            let _ = CloseHandle(next_handle);
+                        }
+                    }
+                    warn!("Timed out waiting 5s for previous Strata Host instance to exit; restoring existing window");
+                }
+
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+            }
+            Ok(None)
         }
     }
 }
@@ -299,6 +419,7 @@ fn respond_custom_protocol(
                 "/api/disconnect"
                     | "/api/net-self-test"
                     | "/api/turn-test"
+                    | "/api/worker-test"
                     | "/api/revoke"
                     | "/api/autostart"
                     | "/api/create-shortcut"
@@ -880,6 +1001,49 @@ fn handle_custom_protocol(
             let body = serde_json::to_vec(&res).unwrap_or_else(|_| b"{\"ok\":false}".to_vec());
             build_resp(200, "application/json; charset=utf-8", body)
         }
+        ("POST", "/api/worker-test") => {
+            let raw_worker = serde_json::from_str::<serde_json::Value>(&body_str)
+                .ok()
+                .and_then(|v| {
+                    v.get("worker")
+                        .and_then(|x| x.as_str())
+                        .map(|s| s.to_string())
+                })
+                .unwrap_or_default();
+            let res = std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build();
+                match rt {
+                    Ok(r) => r.block_on(strata_core::hub::probe_worker_connectivity(&raw_worker)),
+                    Err(e) => strata_core::hub::WorkerProbeResult {
+                        ok: false,
+                        mode: if lumadesk_proto::signaling::sanitize_worker_url(&raw_worker)
+                            .is_empty()
+                        {
+                            "emqx_default".into()
+                        } else {
+                            "custom_worker".into()
+                        },
+                        worker: lumadesk_proto::signaling::sanitize_worker_url(&raw_worker)
+                            .trim_end_matches('/')
+                            .to_string(),
+                        rtt_ms: None,
+                        message: format!("创建异步运行时失败: {e}"),
+                    },
+                }
+            })
+            .join()
+            .unwrap_or_else(|_| strata_core::hub::WorkerProbeResult {
+                ok: false,
+                mode: "error".into(),
+                worker: String::new(),
+                rtt_ms: None,
+                message: "Worker 连通性测试线程异常退出".into(),
+            });
+            let body = serde_json::to_vec(&res).unwrap_or_else(|_| b"{\"ok\":false}".to_vec());
+            build_resp(200, "application/json; charset=utf-8", body)
+        }
         ("POST", "/api/net-self-test") => {
             // This endpoint already runs off the UI thread in respond_custom_protocol.
             let (status, snapshot) = match tokio::runtime::Builder::new_current_thread()
@@ -1437,6 +1601,7 @@ fn run_app(headless: bool) -> Result<()> {
         .context("创建主窗口失败")?;
 
     let main_hwnd = HWND(main_window.hwnd() as *mut core::ffi::c_void);
+    install_upgrade_shutdown_hook(main_hwnd, proxy.clone());
     unsafe {
         let pref = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(
@@ -1520,9 +1685,10 @@ fn run_app(headless: bool) -> Result<()> {
     let mut embed_state = strata_win_player::window::WindowEmbedState::default();
     let mut overlay_expanded = false;
     let overlay_timer_active = Arc::new(AtomicBool::new(false));
+    let mut instance_guard = _instance_guard;
 
     event_loop.run(move |event, _event_target, control_flow| {
-        let _ = (&tray_icon, &main_webview, &overlay_webview, &_instance_guard);
+        let _ = (&tray_icon, &main_webview, &overlay_webview, &instance_guard);
         *control_flow = ControlFlow::Wait;
         let set_host_visible = |visible: bool| {
             let was_visible = shared_ev.window_visible.swap(visible, Ordering::Relaxed);
@@ -1628,6 +1794,7 @@ fn run_app(headless: bool) -> Result<()> {
                             set_host_visible(false);
                         } else {
                             srv_ev.graceful_shutdown();
+                            let _ = instance_guard.take();
                             *control_flow = ControlFlow::Exit;
                         }
                     }
@@ -1867,6 +2034,25 @@ fn run_app(headless: bool) -> Result<()> {
                                     &mut overlay_expanded,
                                     &overlay_timer_active,
                                 );
+                            } else {
+                                if !embed_state.headless_mode {
+                                    overlay_expanded = true;
+                                    embed_state.bar_visible = true;
+                                    let _ = overlay_webview.set_visible(true);
+                                    strata_win_player::window::toggle_webview_visibility(
+                                        overlay_hwnd,
+                                        true,
+                                    );
+                                    player_bridge::apply_overlay_bounds(
+                                        &overlay_webview,
+                                        overlay_hwnd,
+                                        main_hwnd,
+                                        true,
+                                    );
+                                }
+                                let _ = overlay_webview.evaluate_script(
+                                    "window.pollState && window.pollState();",
+                                );
                             }
                         }
                     }
@@ -1925,6 +2111,7 @@ fn run_app(headless: bool) -> Result<()> {
                         &overlay_timer_active,
                     );
                     srv_ev.graceful_shutdown();
+                    let _ = instance_guard.take();
                     *control_flow = ControlFlow::Exit;
                 }
                 AppEvent::SyncSessionStatus => {
@@ -1949,6 +2136,7 @@ fn run_app(headless: bool) -> Result<()> {
                     set_host_visible(false);
                 } else {
                     srv_ev.graceful_shutdown();
+                    let _ = instance_guard.take();
                     *control_flow = ControlFlow::Exit;
                 }
             }
@@ -2264,6 +2452,87 @@ mod m3_ui_tests {
         assert!(payload.assist_only);
         assert!(payload.group_code.is_none());
         assert!(payload.group_worker.is_none());
+
+        let _ = std::fs::remove_file(cfg);
+        let _ = std::fs::remove_dir(dir);
+    }
+
+    #[test]
+    fn v5_1_0_worker_test_route_and_single_instance_exe_comparison() {
+        assert!(exe_paths_match(
+            std::path::Path::new(r"C:\Users\Demo\StrataRemote.exe"),
+            std::path::Path::new(r"\\?\c:\users\demo\strataremote.exe"),
+        ));
+        assert!(!exe_paths_match(
+            std::path::Path::new(r"C:\Users\Demo\v5.0.5\StrataRemote.exe"),
+            std::path::Path::new(r"C:\Users\Demo\v5.1.0\StrataRemote.exe"),
+        ));
+
+        let unique_mutex = format!(
+            "Local\\Strata_SingleInstance_Test_{}_{}\0",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        );
+        let mutex_u16: Vec<u16> = unique_mutex.encode_utf16().collect();
+        let g1 = SingleInstanceGuard::acquire_named(
+            PCWSTR(mutex_u16.as_ptr()),
+            w!("Strata_NonExistent_Window_Title_XYZ"),
+        )
+        .unwrap()
+        .expect("first acquire must succeed");
+        let g2 = SingleInstanceGuard::acquire_named(
+            PCWSTR(mutex_u16.as_ptr()),
+            w!("Strata_NonExistent_Window_Title_XYZ"),
+        )
+        .unwrap();
+        assert!(g2.is_none(), "second acquire while held must return None");
+        drop(g1);
+        let g3 = SingleInstanceGuard::acquire_named(
+            PCWSTR(mutex_u16.as_ptr()),
+            w!("Strata_NonExistent_Window_Title_XYZ"),
+        )
+        .unwrap();
+        assert!(g3.is_some(), "re-acquire after drop must succeed");
+
+        let dir = std::env::temp_dir().join(format!("strata-v510-worker-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let cfg = dir.join("host.json");
+        let store = HostStateStore::load_or_create(&cfg);
+        let server = Arc::new(HostServer::new(store));
+        let shared = Arc::new(UiShared {
+            device_group: device_group::DeviceGroup::new(server.clone()),
+            lan_watcher: strata_win_player::discovery::LanDiscoveryWatcher::start(
+                server.store.state().host_id,
+                server.store.state().device_code,
+            ),
+            player: Mutex::new(None),
+            ui_proxy: Mutex::new(None),
+            server,
+            thumb_bytes: Mutex::new(Vec::new()),
+            snapshot: Mutex::new(None),
+            firewall_rule_ok: AtomicBool::new(false),
+            ipv6_binding_disabled: AtomicBool::new(false),
+            window_visible: AtomicBool::new(true),
+        });
+
+        let bad_resp = handle_custom_protocol(
+            &shared,
+            wry::http::Request::builder()
+                .method("POST")
+                .uri("/api/worker-test")
+                .header("Content-Type", "application/json")
+                .body(br#"{"worker":"http://demo.workers.dev"}"#.to_vec())
+                .unwrap(),
+        );
+        assert_eq!(bad_resp.status().as_u16(), 200);
+        let bad_json: serde_json::Value = serde_json::from_slice(bad_resp.body()).unwrap();
+        assert_eq!(bad_json["ok"], false);
+        assert_eq!(bad_json["mode"], "custom_worker");
+        assert!(bad_json["rtt_ms"].is_null());
+        assert!(bad_json["message"]
+            .as_str()
+            .unwrap()
+            .contains("国内直连 *.workers.dev 容易被阻断，建议在 Cloudflare 绑定自定义域名"));
 
         let _ = std::fs::remove_file(cfg);
         let _ = std::fs::remove_dir(dir);

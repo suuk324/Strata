@@ -15,6 +15,8 @@ struct FloatingMouseButtonsOverlay: View {
     @AppStorage("strata.floatingMouseBtns.normY") private var savedNormY: Double = 0.72
 
     @State private var rightDown = false
+    @GestureState private var leftGestureActive = false
+    @GestureState private var rightGestureActive = false
     @State private var isMovingGroup = false
     @State private var dragStartCenter: CGPoint = .zero
     @State private var currentCenter: CGPoint = .zero
@@ -32,6 +34,7 @@ struct FloatingMouseButtonsOverlay: View {
                 mouseCircleButton(isLeft: true, isPressed: leftDown)
                     .gesture(
                         DragGesture(minimumDistance: 0)
+                            .updating($leftGestureActive) { _, active, _ in active = true }
                             .onChanged { _ in
                                 if !leftDown {
                                     leftDown = true
@@ -40,12 +43,14 @@ struct FloatingMouseButtonsOverlay: View {
                                 }
                             }
                             .onEnded { _ in
-                                if leftDown {
-                                    leftDown = false
-                                    session.sendInput([.mouseButton(button: 1, down: false)])
-                                }
+                                releaseLeftMouse()
                             }
                     )
+                    .onChange(of: leftGestureActive) { active in
+                        if !active {
+                            releaseLeftMouse()
+                        }
+                    }
 
                 // Subtle draggable grip pill to reposition the button pair
                 Capsule()
@@ -81,6 +86,7 @@ struct FloatingMouseButtonsOverlay: View {
                 mouseCircleButton(isLeft: false, isPressed: rightDown)
                     .gesture(
                         DragGesture(minimumDistance: 0)
+                            .updating($rightGestureActive) { _, active, _ in active = true }
                             .onChanged { _ in
                                 if !rightDown {
                                     rightDown = true
@@ -89,12 +95,14 @@ struct FloatingMouseButtonsOverlay: View {
                                 }
                             }
                             .onEnded { _ in
-                                if rightDown {
-                                    rightDown = false
-                                    session.sendInput([.mouseButton(button: 2, down: false)])
-                                }
+                                releaseRightMouse()
                             }
                     )
+                    .onChange(of: rightGestureActive) { active in
+                        if !active {
+                            releaseRightMouse()
+                        }
+                    }
             }
             .position(x: currentCenter.x, y: currentCenter.y)
         }
@@ -118,6 +126,20 @@ struct FloatingMouseButtonsOverlay: View {
             if !releases.isEmpty {
                 session.sendReliableReleases(releases)
             }
+        }
+    }
+
+    private func releaseLeftMouse() {
+        if leftDown {
+            leftDown = false
+            session.sendInput([.mouseButton(button: 1, down: false)])
+        }
+    }
+
+    private func releaseRightMouse() {
+        if rightDown {
+            rightDown = false
+            session.sendInput([.mouseButton(button: 2, down: false)])
         }
     }
 

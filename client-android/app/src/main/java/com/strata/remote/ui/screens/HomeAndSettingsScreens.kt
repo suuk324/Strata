@@ -3,29 +3,35 @@ package com.strata.remote.ui.screens
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
+import android.net.Uri
 import android.provider.Settings
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -35,60 +41,49 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.ScreenShare
 import androidx.compose.material.icons.automirrored.rounded.StopScreenShare
 import androidx.compose.material.icons.rounded.AccessibilityNew
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.Cancel
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.FolderOpen
-import androidx.compose.material.icons.rounded.Info
-import androidx.compose.material.icons.rounded.LaptopMac
-import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.NetworkCheck
-import androidx.compose.material.icons.rounded.PhoneAndroid
-import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.PowerSettingsNew
-import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.SupportAgent
-import androidx.compose.material.icons.rounded.Terminal
-import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material.icons.rounded.Warning
-import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationRail
-import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -96,7 +91,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -106,33 +100,40 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
 import com.strata.remote.AspectScaleMode
 import com.strata.remote.AssistCaptureService
 import com.strata.remote.BuildConfig
-import com.strata.remote.DeviceSource
+import com.strata.remote.FramePacingMode
+import com.strata.remote.HubConnectionState
 import com.strata.remote.LegacyLanAssistPeer
 import com.strata.remote.MergedDeviceView
-import com.strata.remote.PersistedSettings
 import com.strata.remote.QrJoinPayload
 import com.strata.remote.RecoveryQrParser
 import com.strata.remote.StrataProtocolConstants
 import com.strata.remote.StrataSessionManager
+import com.strata.remote.StreamOrientationMode
 import com.strata.remote.ThemePreference
 import com.strata.remote.TouchControlMode
 import com.strata.remote.V5DiagReport
 import com.strata.remote.ui.components.QrBitmapTools
 import com.strata.remote.ui.components.QrScannerDialog
+import com.strata.remote.ui.components.StrataBrandBadge
+import com.strata.remote.ui.components.StrataCard
+import com.strata.remote.ui.components.StrataSectionLabel
+import com.strata.remote.ui.components.StrataSettingToggleRow
+import com.strata.remote.ui.components.formatDeviceCode
 import com.strata.remote.ui.theme.LocalStrataPalette
 import org.json.JSONObject
+import java.security.MessageDigest
 
-enum class MainTab(val title: String, val icon: ImageVector) {
-    DEVICES("我的设备", Icons.Rounded.Devices),
-    ASSIST("远程协助", Icons.Rounded.SupportAgent),
-    SETTINGS("设置", Icons.Rounded.Settings),
+enum class MainTab(val title: String, val shortTitle: String, val icon: ImageVector) {
+    DEVICES("我的设备", "设备", Icons.Rounded.Devices),
+    ASSIST("远程协助", "协助", Icons.Rounded.SupportAgent),
+    SETTINGS("设置", "设置", Icons.Rounded.Settings),
 }
 
 @Composable
@@ -142,15 +143,38 @@ fun MainAppScaffold(
 ) {
     val p = LocalStrataPalette.current
     val settings by manager.settings.collectAsState()
+    val devices by manager.devices.collectAsState()
+    val sessionSnap by manager.session.collectAsState()
+    val pinPromptRequest by manager.pinPromptRequest.collectAsState()
+
     var activeTab by remember { mutableStateOf(MainTab.DEVICES) }
+    var detailDeviceId by remember { mutableStateOf<String?>(null) }
+    var pendingViewOnlyAfterPin by remember { mutableStateOf(false) }
 
     var showSpaceSheet by remember { mutableStateOf(false) }
     var showQrScanner by remember { mutableStateOf(false) }
     var qrAssistCallback by remember { mutableStateOf<((QrJoinPayload) -> Unit)?>(null) }
     var conflictJoinRequest by remember { mutableStateOf<QrJoinPayload.GroupSpace?>(null) }
-    var detailDevice by remember { mutableStateOf<MergedDeviceView?>(null) }
     var showOnboarding by remember(settings.onboardingSeen) {
         mutableStateOf(!settings.onboardingSeen)
+    }
+
+    LaunchedEffect(sessionSnap.active, pendingViewOnlyAfterPin) {
+        if (sessionSnap.active && pendingViewOnlyAfterPin) {
+            pendingViewOnlyAfterPin = false
+            manager.setViewOnly(true)
+        } else if (!sessionSnap.active && pinPromptRequest == null) {
+            pendingViewOnlyAfterPin = false
+        }
+    }
+
+    fun launchViewOnly(device: MergedDeviceView) {
+        pendingViewOnlyAfterPin = true
+        manager.connectDevice(device, headless = false)
+        if (manager.session.value.active) {
+            pendingViewOnlyAfterPin = false
+            manager.setViewOnly(true)
+        }
     }
 
     fun handleGroupJoinRequest(req: QrJoinPayload.GroupSpace) {
@@ -161,86 +185,243 @@ fun MainAppScaffold(
         }
     }
 
+    val detailDevice = detailDeviceId?.let { id -> devices.firstOrNull { it.deviceId == id } }
+
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(p.canvas)
-            .windowInsetsPadding(WindowInsets.safeDrawing),
+            .statusBarsPadding()
+            .displayCutoutPadding(),
     ) {
         val useRail = maxWidth >= 640.dp
         if (useRail) {
             Row(modifier = Modifier.fillMaxSize()) {
-                NavigationRail(
-                    containerColor = p.card,
-                    contentColor = p.textPrimary,
-                ) {
-                    Spacer(Modifier.height(16.dp))
-                    MainTab.entries.forEach { tab ->
-                        NavigationRailItem(
-                            selected = activeTab == tab,
-                            onClick = { activeTab = tab },
-                            icon = { Icon(tab.icon, contentDescription = tab.title) },
-                            label = { Text(tab.title, fontSize = 11.sp) },
-                        )
-                    }
-                }
-                Box(
+                // iPad-aligned Left Sidebar (236.dp)
+                Column(
                     modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight(),
+                        .width(236.dp)
+                        .fillMaxHeight()
+                        .background(p.sidebar)
+                        .navigationBarsPadding()
+                        .padding(vertical = 16.dp),
                 ) {
-                    TabBody(
-                        tab = activeTab,
-                        manager = manager,
-                        onOpenSpaceSheet = { showSpaceSheet = true },
-                        onOpenScanner = { onResult ->
-                            qrAssistCallback = onResult
-                            showQrScanner = true
-                        },
-                        onInspectDevice = { detailDevice = it },
-                        onHandleGroupJoin = ::handleGroupJoinRequest,
-                        onRequestStartAssistCapture = onRequestStartAssistCapture,
-                        onReopenOnboarding = { showOnboarding = true },
-                    )
-                }
-            }
-        } else {
-            Scaffold(
-                containerColor = p.canvas,
-                bottomBar = {
-                    NavigationBar(
-                        containerColor = p.card,
-                        tonalElevation = 0.dp,
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        MainTab.entries.forEach { tab ->
-                            NavigationBarItem(
-                                selected = activeTab == tab,
-                                onClick = { activeTab = tab },
-                                icon = { Icon(tab.icon, contentDescription = tab.title) },
-                                label = { Text(tab.title, fontSize = 11.sp) },
+                        StrataBrandBadge(size = 36.dp, cornerRadius = 10.dp)
+                        Column {
+                            Text("Strata 远程", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = p.textPrimary)
+                            Text("v${BuildConfig.VERSION_NAME} · 120Hz 原画", fontSize = 11.sp, color = p.textSecondary)
+                        }
+                    }
+
+                    Spacer(Modifier.height(14.dp))
+
+                    MainTab.entries.forEach { tab ->
+                        val selected = activeTab == tab
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 3.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (selected) p.brand.copy(alpha = 0.14f) else Color.Transparent)
+                                .clickable {
+                                    activeTab = tab
+                                    if (tab != MainTab.DEVICES) detailDeviceId = null
+                                }
+                                .padding(horizontal = 14.dp, vertical = 11.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(11.dp),
+                        ) {
+                            Icon(
+                                tab.icon,
+                                contentDescription = tab.title,
+                                tint = if (selected) p.brand else p.textSecondary,
+                                modifier = Modifier.size(19.dp),
+                            )
+                            Text(
+                                tab.title,
+                                fontSize = 14.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (selected) p.brand else p.textPrimary,
                             )
                         }
                     }
-                },
-            ) { innerPadding ->
+
+                    Spacer(Modifier.weight(1f))
+
+                    Button(
+                        onClick = {
+                            qrAssistCallback = null
+                            showQrScanner = true
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp),
+                    ) {
+                        Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("扫一扫绑定电脑", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                    }
+                }
+
+                VerticalDivider(color = p.border)
+
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .navigationBarsPadding(),
+                ) {
+                    if (activeTab == MainTab.DEVICES && detailDevice != null) {
+                        DeviceDetailScreen(
+                            device = detailDevice,
+                            onBack = { detailDeviceId = null },
+                            onEnterDesktop = { manager.connectGroupDevice(detailDevice, headless = false) },
+                            onViewOnly = { launchViewOnly(detailDevice) },
+                            onOpenTools = { manager.connectGroupDevice(detailDevice, headless = true) },
+                            onWol = { manager.sendWol(detailDevice) },
+                            onKickFromGroup = if (detailDevice.source.hasGroup) {
+                                {
+                                    manager.removeGroupCard(detailDevice.deviceId)
+                                    detailDeviceId = null
+                                }
+                            } else {
+                                null
+                            },
+                        )
+                    } else {
+                        TabBody(
+                            tab = activeTab,
+                            manager = manager,
+                            onOpenSpaceSheet = { showSpaceSheet = true },
+                            onOpenScanner = { onResult ->
+                                qrAssistCallback = onResult
+                                showQrScanner = true
+                            },
+                            onInspectDevice = { dev ->
+                                if (dev.allowDirect) {
+                                    detailDeviceId = dev.deviceId
+                                } else {
+                                    manager.showToast("该设备仅支持作为控制端，暂不支持被远程控制")
+                                }
+                            },
+                            onViewOnlyDevice = ::launchViewOnly,
+                            onSwitchToSettings = { activeTab = MainTab.SETTINGS },
+                            onSwitchToAssist = { activeTab = MainTab.ASSIST },
+                            onHandleGroupJoin = ::handleGroupJoinRequest,
+                            onRequestStartAssistCapture = onRequestStartAssistCapture,
+                            onReopenOnboarding = { showOnboarding = true },
+                        )
+                    }
+                }
+            }
+        } else {
+            val showingDetail = activeTab == MainTab.DEVICES && detailDevice != null
+            Box(modifier = Modifier.fillMaxSize()) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(innerPadding),
+                        .navigationBarsPadding(),
                 ) {
-                    TabBody(
-                        tab = activeTab,
-                        manager = manager,
-                        onOpenSpaceSheet = { showSpaceSheet = true },
-                        onOpenScanner = { onResult ->
-                            qrAssistCallback = onResult
-                            showQrScanner = true
-                        },
-                        onInspectDevice = { detailDevice = it },
-                        onHandleGroupJoin = ::handleGroupJoinRequest,
-                        onRequestStartAssistCapture = onRequestStartAssistCapture,
-                        onReopenOnboarding = { showOnboarding = true },
-                    )
+                    if (activeTab == MainTab.DEVICES && detailDevice != null) {
+                        DeviceDetailScreen(
+                            device = detailDevice,
+                            onBack = { detailDeviceId = null },
+                            onEnterDesktop = { manager.connectGroupDevice(detailDevice, headless = false) },
+                            onViewOnly = { launchViewOnly(detailDevice) },
+                            onOpenTools = { manager.connectGroupDevice(detailDevice, headless = true) },
+                            onWol = { manager.sendWol(detailDevice) },
+                            onKickFromGroup = if (detailDevice.source.hasGroup) {
+                                {
+                                    manager.removeGroupCard(detailDevice.deviceId)
+                                    detailDeviceId = null
+                                }
+                            } else {
+                                null
+                            },
+                        )
+                    } else {
+                        TabBody(
+                            tab = activeTab,
+                            manager = manager,
+                            onOpenSpaceSheet = { showSpaceSheet = true },
+                            onOpenScanner = { onResult ->
+                                qrAssistCallback = onResult
+                                showQrScanner = true
+                            },
+                            onInspectDevice = { dev ->
+                                if (dev.allowDirect) {
+                                    detailDeviceId = dev.deviceId
+                                } else {
+                                    manager.showToast("该设备仅支持作为控制端，暂不支持被远程控制")
+                                }
+                            },
+                            onViewOnlyDevice = ::launchViewOnly,
+                            onSwitchToSettings = { activeTab = MainTab.SETTINGS },
+                            onSwitchToAssist = { activeTab = MainTab.ASSIST },
+                            onHandleGroupJoin = ::handleGroupJoinRequest,
+                            onRequestStartAssistCapture = onRequestStartAssistCapture,
+                            onReopenOnboarding = { showOnboarding = true },
+                            bottomContentPadding = 84.dp,
+                        )
+                    }
+                }
+
+                // Floating Capsule Tab Bar (1:1 aligned with iOS HomeView.floatingLiquidGlassTabBar)
+                if (!showingDetail) {
+                    Surface(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .navigationBarsPadding()
+                            .padding(horizontal = 24.dp, vertical = 10.dp),
+                        shape = CircleShape,
+                        color = if (p.isDark) Color(0xE6161B29) else Color(0xF5FFFFFF),
+                        border = BorderStroke(1.dp, p.border),
+                        shadowElevation = 14.dp,
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 6.dp, vertical = 5.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            MainTab.entries.forEach { tab ->
+                                val isSelected = activeTab == tab
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(50.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (isSelected) p.brand.copy(alpha = if (p.isDark) 0.28f else 0.14f) else Color.Transparent,
+                                        )
+                                        .clickable { activeTab = tab },
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.Center,
+                                ) {
+                                    Icon(
+                                        tab.icon,
+                                        contentDescription = tab.shortTitle,
+                                        tint = if (isSelected) p.brand else p.textSecondary,
+                                        modifier = Modifier.size(19.dp),
+                                    )
+                                    Text(
+                                        tab.shortTitle,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (isSelected) p.brand else p.textSecondary,
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -250,6 +431,7 @@ fun MainAppScaffold(
         GroupSpaceModal(
             manager = manager,
             settings = settings,
+            devices = devices,
             onDismiss = { showSpaceSheet = false },
             onRequestJoin = { req -> handleGroupJoinRequest(req) },
             onOpenScanner = {
@@ -279,7 +461,7 @@ fun MainAppScaffold(
                 val cb = qrAssistCallback
                 qrAssistCallback = null
                 if (parsed == null) {
-                    manager.showToast("未识别到有效 Strata 码")
+                    manager.showToast("未识别到有效 Strata 二维码")
                 } else if (cb != null) {
                     cb(parsed)
                 } else {
@@ -299,10 +481,10 @@ fun MainAppScaffold(
         AlertDialog(
             onDismissRequest = { conflictJoinRequest = null },
             containerColor = p.card,
-            title = { Text("当前已在其他设备空间", fontWeight = FontWeight.Bold) },
+            title = { Text("扫描到新的设备空间", fontWeight = FontWeight.Bold) },
             text = {
                 Text(
-                    "您当前已加入一个设备空间。\n\n• 选择「合并保留配置」将在保持现有网络偏好下加入新空间；\n• 选择「切换新空间」将完全切换到新同步码空间。",
+                    "当前已加入一个设备空间。请选择将新设备合并加入，或切换到新的设备空间，防止误覆盖已有设备。",
                     fontSize = 13.sp,
                     color = p.textSecondary,
                 )
@@ -313,50 +495,41 @@ fun MainAppScaffold(
                         conflictJoinRequest = null
                         manager.joinGroupSpace(req.code, req.workerUrl, req.mqttUrl, mergeDevices = true)
                     },
-                ) {
-                    Text("合并加入")
-                }
+                ) { Text("合并加入") }
             },
             dismissButton = {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TextButton(onClick = { conflictJoinRequest = null }) {
-                        Text("取消")
-                    }
+                    TextButton(onClick = { conflictJoinRequest = null }) { Text("取消") }
                     OutlinedButton(
                         onClick = {
                             conflictJoinRequest = null
                             manager.joinGroupSpace(req.code, req.workerUrl, req.mqttUrl, mergeDevices = false)
                         },
-                    ) {
-                        Text("完全切换")
-                    }
+                    ) { Text("切换新空间") }
                 }
             },
         )
     }
 
-    detailDevice?.let { dev ->
-        DeviceDetailDialog(
-            device = dev,
-            onDismiss = { detailDevice = null },
-            onConnect = {
-                detailDevice = null
-                manager.connectGroupDevice(dev, headless = false)
+    pinPromptRequest?.let { req ->
+        PinPromptDialog(
+            req = req,
+            onDismiss = {
+                pendingViewOnlyAfterPin = false
+                manager.dismissPinPrompt()
             },
-            onHeadless = {
-                detailDevice = null
-                manager.connectGroupDevice(dev, headless = true)
-            },
-            onWol = { manager.sendWol(dev) },
-            onRemoveCard = {
-                manager.removeGroupCard(dev.deviceId)
-                detailDevice = null
-            },
+            onSubmit = { pin -> manager.submitPinPrompt(pin) },
         )
     }
 
     if (showOnboarding) {
         OnboardingDialog(
+            onScanNow = {
+                showOnboarding = false
+                manager.updateSettings({ it.copy(onboardingSeen = true) })
+                qrAssistCallback = null
+                showQrScanner = true
+            },
             onFinish = {
                 showOnboarding = false
                 manager.updateSettings({ it.copy(onboardingSeen = true) })
@@ -372,33 +545,37 @@ private fun TabBody(
     onOpenSpaceSheet: () -> Unit,
     onOpenScanner: (((QrJoinPayload) -> Unit)?) -> Unit,
     onInspectDevice: (MergedDeviceView) -> Unit,
+    onViewOnlyDevice: (MergedDeviceView) -> Unit,
+    onSwitchToSettings: () -> Unit,
+    onSwitchToAssist: () -> Unit,
     onHandleGroupJoin: (QrJoinPayload.GroupSpace) -> Unit,
     onRequestStartAssistCapture: () -> Unit,
     onReopenOnboarding: () -> Unit,
+    bottomContentPadding: androidx.compose.ui.unit.Dp = 24.dp,
 ) {
     when (tab) {
         MainTab.DEVICES -> DevicesHomeTab(
             manager = manager,
             onOpenSpaceSheet = onOpenSpaceSheet,
-            onScanJoin = {
-                onOpenScanner { parsed ->
-                    if (parsed is QrJoinPayload.GroupSpace) {
-                        onHandleGroupJoin(parsed)
-                    } else {
-                        manager.showToast("请扫描设备空间同步二维码")
-                    }
-                }
-            },
+            onScanAny = { onOpenScanner(null) },
             onInspectDevice = onInspectDevice,
+            onViewOnlyDevice = onViewOnlyDevice,
+            onSwitchToSettings = onSwitchToSettings,
+            onSwitchToAssist = onSwitchToAssist,
+            bottomContentPadding = bottomContentPadding,
         )
         MainTab.ASSIST -> RemoteAssistTab(
             manager = manager,
             onRequestStartAssistCapture = onRequestStartAssistCapture,
             onScanAssist = { onDecoded -> onOpenScanner(onDecoded) },
+            onHandleGroupJoin = onHandleGroupJoin,
+            bottomContentPadding = bottomContentPadding,
         )
         MainTab.SETTINGS -> SettingsTab(
             manager = manager,
+            onOpenSpaceSheet = onOpenSpaceSheet,
             onReopenOnboarding = onReopenOnboarding,
+            bottomContentPadding = bottomContentPadding,
         )
     }
 }
@@ -407,63 +584,187 @@ private fun TabBody(
 private fun DevicesHomeTab(
     manager: StrataSessionManager,
     onOpenSpaceSheet: () -> Unit,
-    onScanJoin: () -> Unit,
+    onScanAny: () -> Unit,
     onInspectDevice: (MergedDeviceView) -> Unit,
+    onViewOnlyDevice: (MergedDeviceView) -> Unit,
+    onSwitchToSettings: () -> Unit,
+    onSwitchToAssist: () -> Unit,
+    bottomContentPadding: androidx.compose.ui.unit.Dp,
 ) {
     val p = LocalStrataPalette.current
     val devices by manager.devices.collectAsState()
     val settings by manager.settings.collectAsState()
+    val hubStatus by manager.hubStatus.collectAsState()
+
+    var searchQuery by remember { mutableStateOf("") }
+    var showSearchBar by remember { mutableStateOf(false) }
+
+    val filteredDevices = remember(devices, searchQuery) {
+        val q = searchQuery.trim()
+        if (q.isEmpty()) devices
+        else devices.filter {
+            it.hostName.contains(q, ignoreCase = true) ||
+                it.gpuName.contains(q, ignoreCase = true) ||
+                it.deviceCode.contains(q, ignoreCase = true)
+        }
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // Header Bar — completely free of geek jargon!
+        // Top Header Bar
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 18.dp, vertical = 14.dp),
+                .padding(horizontal = 16.dp, vertical = 12.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Column {
-                Text(
-                    "Strata 远程",
-                    fontSize = 24.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = p.textPrimary,
-                )
-                val spaceSummary = if (settings.groupCode.isNotBlank()) {
-                    "我的设备空间 · 共 ${devices.size} 台设备"
+            Column(modifier = Modifier.weight(1f)) {
+                Text("我的设备", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = p.textPrimary)
+                val summary = if (settings.groupCode.isNotBlank()) {
+                    "设备空间已就绪 · ${devices.size} 台设备"
                 } else {
-                    "离线局域网与 USB 设备自动发现"
+                    "局域网 / USB 设备自动发现"
                 }
-                Text(spaceSummary, fontSize = 12.sp, color = p.textSecondary)
+                Text(summary, fontSize = 12.sp, color = p.textSecondary)
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = p.surface2,
+                    shape = CircleShape,
+                    color = p.brand.copy(alpha = 0.12f),
                     modifier = Modifier
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable(onClick = onScanJoin),
+                        .clip(CircleShape)
+                        .clickable(onClick = onOpenSpaceSheet),
                 ) {
-                    Icon(
-                        Icons.Rounded.QrCodeScanner,
-                        contentDescription = "扫码入组",
-                        tint = p.brand,
-                        modifier = Modifier.padding(10.dp).size(20.dp),
-                    )
+                    Row(
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Icon(
+                            if (settings.groupCode.isNotBlank()) Icons.Rounded.Shield else Icons.Rounded.Add,
+                            contentDescription = null,
+                            tint = p.brand,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Text(
+                            if (settings.groupCode.isNotBlank()) "设备空间 (${devices.size})" else "加入空间",
+                            color = p.brand,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
                 }
-                Button(
-                    onClick = onOpenSpaceSheet,
-                    shape = RoundedCornerShape(12.dp),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                IconButton(
+                    onClick = { showSearchBar = !showSearchBar; if (!showSearchBar) searchQuery = "" },
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .background(p.surface2),
+                ) {
+                    Icon(Icons.Rounded.Search, contentDescription = "搜索设备", tint = p.textPrimary, modifier = Modifier.size(18.dp))
+                }
+                IconButton(
+                    onClick = {
+                        manager.restartGroupEngine()
+                        manager.showToast("正在刷新局域网与设备空间")
+                    },
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .background(p.surface2),
+                ) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = "刷新", tint = p.textPrimary, modifier = Modifier.size(18.dp))
+                }
+                IconButton(
+                    onClick = onScanAny,
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .background(p.brand),
+                ) {
+                    Icon(Icons.Rounded.QrCodeScanner, contentDescription = "扫码绑定", tint = Color.White, modifier = Modifier.size(18.dp))
+                }
+            }
+        }
+
+        AnimatedVisibility(visible = showSearchBar) {
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                placeholder = { Text("搜索电脑名称、显卡或 9 位设备码") },
+                singleLine = true,
+                leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                trailingIcon = {
+                    if (searchQuery.isNotEmpty()) {
+                        IconButton(onClick = { searchQuery = "" }) {
+                            Icon(Icons.Rounded.Close, contentDescription = "清除")
+                        }
+                    }
+                },
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 10.dp),
+            )
+        }
+
+        // Custom Worker Error Highlight Banner (1:1 aligned with iOS HomeView.swift:445-472)
+        val showWorkerError = settings.groupCode.isNotBlank() &&
+            hubStatus != null &&
+            hubStatus?.state == HubConnectionState.ERROR &&
+            (hubStatus?.isCustomWorker == true || settings.workerUrl.isNotBlank())
+
+        if (showWorkerError) {
+            val hub = hubStatus!!
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 10.dp),
+                shape = RoundedCornerShape(14.dp),
+                color = p.danger.copy(alpha = 0.12f),
+                border = BorderStroke(1.dp, p.danger.copy(alpha = 0.30f)),
+            ) {
+                Row(
+                    modifier = Modifier.padding(12.dp),
+                    verticalAlignment = Alignment.Top,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Icon(
-                        if (settings.groupCode.isBlank()) Icons.Rounded.Add else Icons.Rounded.Devices,
+                        Icons.Rounded.Warning,
                         contentDescription = null,
-                        modifier = Modifier.size(18.dp),
+                        tint = p.danger,
+                        modifier = Modifier
+                            .padding(top = 2.dp)
+                            .size(18.dp),
                     )
-                    Spacer(Modifier.width(6.dp))
-                    Text(if (settings.groupCode.isBlank()) "设备空间" else "空间管理", fontSize = 13.sp)
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Text(
+                            "自建信令 Worker 连接异常（${hub.state.label}）",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = p.textPrimary,
+                        )
+                        Text(
+                            hub.detail?.takeIf { it.isNotBlank() }
+                                ?: "请检查 Worker 地址、域名解析或 TLS 握手是否正常。",
+                            fontSize = 11.5.sp,
+                            color = p.textSecondary,
+                        )
+                    }
+                    TextButton(
+                        onClick = onSwitchToSettings,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    ) {
+                        Text("去检查", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.danger)
+                    }
                 }
             }
         }
@@ -475,48 +776,60 @@ private fun DevicesHomeTab(
                 else -> 1
             }
 
-            if (devices.isEmpty()) {
+            if (filteredDevices.isEmpty()) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(24.dp),
+                        .padding(horizontal = 18.dp, vertical = 16.dp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(22.dp),
-                        color = p.card,
-                        border = BorderStroke(1.dp, p.border),
-                        modifier = Modifier.fillMaxWidth(if (cols > 1) 0.7f else 1f),
+                    StrataCard(
+                        cornerRadius = 22.dp,
+                        modifier = Modifier.fillMaxWidth(if (cols > 1) 0.72f else 1f),
                     ) {
                         Column(
-                            modifier = Modifier.padding(24.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 22.dp, vertical = 34.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(14.dp),
                         ) {
-                            Icon(
-                                Icons.Rounded.Wifi,
-                                contentDescription = null,
-                                tint = p.cyan,
-                                modifier = Modifier.size(44.dp),
-                            )
+                            StrataBrandBadge(size = 66.dp, cornerRadius = 17.dp)
                             Text(
-                                "正在寻找同局域网或设备空间主机",
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = 16.sp,
+                                if (searchQuery.isNotBlank()) "未找到匹配设备" else "还没有绑定的电脑",
+                                fontSize = 19.sp,
+                                fontWeight = FontWeight.Bold,
                                 color = p.textPrimary,
                             )
                             Text(
-                                "• 确保电脑已开启 Strata 桌面端并与手机在同一 Wi-Fi 或 USB 共享网络\n• 或点击右上角「设备空间」扫码 / 粘贴 16 位同步码跨网段连接",
+                                if (searchQuery.isNotBlank()) {
+                                    "请更换搜索关键词，或点击右上角刷新局域网。"
+                                } else {
+                                    "在 Windows 电脑上打开「Strata Remote」，用下方扫码即可 1 秒安全绑定，在家出门全自动高速直连。"
+                                },
                                 fontSize = 13.sp,
                                 color = p.textSecondary,
-                                lineHeight = 20.sp,
+                                textAlign = TextAlign.Center,
+                                lineHeight = 19.sp,
                             )
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                OutlinedButton(onClick = onScanJoin, shape = RoundedCornerShape(12.dp)) {
-                                    Text("扫码加入")
+                            Button(
+                                onClick = onScanAny,
+                                shape = CircleShape,
+                                contentPadding = PaddingValues(horizontal = 24.dp, vertical = 12.dp),
+                            ) {
+                                Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("扫一扫电脑二维码", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                TextButton(onClick = onOpenSpaceSheet) {
+                                    Text(
+                                        if (settings.groupCode.isNotBlank()) "管理设备空间" else "加入已有设备空间",
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
                                 }
-                                Button(onClick = onOpenSpaceSheet, shape = RoundedCornerShape(12.dp)) {
-                                    Text("创建或管理空间")
+                                TextButton(onClick = onSwitchToAssist) {
+                                    Text("9 位码 / 手动 IP 直连", fontWeight = FontWeight.SemiBold, color = p.textSecondary)
                                 }
                             }
                         }
@@ -525,551 +838,36 @@ private fun DevicesHomeTab(
             } else {
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(cols),
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 20.dp),
+                    contentPadding = PaddingValues(
+                        start = 16.dp,
+                        end = 16.dp,
+                        top = 4.dp,
+                        bottom = bottomContentPadding,
+                    ),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    items(devices, key = { it.deviceId }) { dev ->
+                    items(filteredDevices, key = { it.deviceId }) { dev ->
                         DeviceCardItem(
                             device = dev,
                             onConnect = { manager.connectGroupDevice(dev, headless = false) },
+                            onViewOnly = { onViewOnlyDevice(dev) },
                             onOpenTools = { manager.connectGroupDevice(dev, headless = true) },
                             onWol = { manager.sendWol(dev) },
-                            onMore = { onInspectDevice(dev) },
-                        )
-                    }
-                    item(span = { GridItemSpan(cols) }) {
-                        Spacer(Modifier.height(12.dp))
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun DeviceCardItem(
-    device: MergedDeviceView,
-    onConnect: () -> Unit,
-    onOpenTools: () -> Unit,
-    onWol: () -> Unit,
-    onMore: () -> Unit,
-) {
-    val p = LocalStrataPalette.current
-    val connectable = device.canConnect
-    val controllable = device.canRemoteControl
-    val isControllerOnly = !device.allowDirect
-    val cardAlpha = if (connectable) 1f else 0.72f
-
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .alpha(cardAlpha),
-        shape = RoundedCornerShape(20.dp),
-        color = p.card,
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (device.usbReachable || device.lanReachable) p.brand.copy(alpha = 0.35f) else p.border,
-        ),
-        shadowElevation = if (p.isDark) 0.dp else 2.dp,
-    ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.Top,
-            ) {
-                Row(
-                    modifier = Modifier.weight(1f),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(if (connectable) p.brand.copy(alpha = 0.14f) else p.surface2),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        val icon = when {
-                            device.os.contains("mac", ignoreCase = true) -> Icons.Rounded.LaptopMac
-                            device.os.contains("android", ignoreCase = true) -> Icons.Rounded.PhoneAndroid
-                            else -> Icons.Rounded.Computer
-                        }
-                        Icon(
-                            icon,
-                            contentDescription = null,
-                            tint = if (connectable) p.brand else p.textSecondary,
-                            modifier = Modifier.size(24.dp),
-                        )
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = device.hostName.ifBlank { device.deviceId },
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 16.sp,
-                            color = p.textPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        val spec = listOfNotNull(
-                            device.os.ifBlank { null },
-                            device.gpuName.ifBlank { null },
-                            device.resolution.ifBlank { null },
-                        ).joinToString(" · ")
-                        Text(
-                            text = spec.ifEmpty { "等待同步硬件摘要" },
-                            fontSize = 12.sp,
-                            color = p.textSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-                IconButton(onClick = onMore, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Rounded.MoreHoriz, contentDescription = "设备详情", tint = p.textSecondary)
-                }
-            }
-
-            // Status / Route badges (zero jargon)
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                val badgeColor = when {
-                    isControllerOnly && connectable -> p.brand
-                    isControllerOnly -> p.offlineBadge
-                    device.usbReachable -> p.online
-                    device.lanReachable -> p.brand
-                    device.online -> p.cyan
-                    else -> p.offlineBadge
-                }
-                val badgeText = if (isControllerOnly) {
-                    if (connectable) "在线 · 仅控制端" else "离线 · 仅控制端"
-                } else {
-                    device.routeBadgeLabel ?: "离线"
-                }
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = badgeColor.copy(alpha = 0.15f),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    ) {
-                        if (device.usbReachable) {
-                            Icon(Icons.Rounded.Usb, contentDescription = null, tint = badgeColor, modifier = Modifier.size(13.dp))
-                        } else {
-                            Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(badgeColor))
-                        }
-                        Text(badgeText, color = badgeColor, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                    }
-                }
-                if (device.source == DeviceSource.GROUP_AND_LAN) {
-                    Surface(shape = RoundedCornerShape(8.dp), color = p.surface2) {
-                        Text(
-                            "双通道就绪",
-                            color = p.textSecondary,
-                            fontSize = 11.sp,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                        )
-                    }
-                }
-            }
-
-            // Primary action bar
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Button(
-                    onClick = onConnect,
-                    enabled = controllable,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.weight(1f),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = p.brand,
-                        disabledContainerColor = p.surface2,
-                        disabledContentColor = p.textSecondary,
-                    ),
-                ) {
-                    if (controllable) {
-                        Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp))
-                    }
-                    Text(
-                        when {
-                            isControllerOnly -> "仅控制端 · 不可被控"
-                            connectable -> "连接屏幕"
-                            else -> "离线"
-                        },
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 13.sp,
-                    )
-                }
-
-                if (controllable && device.isDesktopHost) {
-                    OutlinedButton(
-                        onClick = onOpenTools,
-                        shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                    ) {
-                        Icon(Icons.Rounded.FolderOpen, contentDescription = "文件与终端", modifier = Modifier.size(17.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("文件/终端", fontSize = 12.sp)
-                    }
-                }
-
-                // Strictly conditional WOL — only offline Windows/Desktop + wired MAC + reachable LAN IP!
-                if (!connectable && device.allowDirect && device.isDesktopHost && device.wolCapable && device.macAddr.isNotBlank()) {
-                    OutlinedButton(
-                        onClick = onWol,
-                        shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                    ) {
-                        Icon(Icons.Rounded.PowerSettingsNew, contentDescription = "远程开机", tint = p.warn, modifier = Modifier.size(17.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("唤醒", fontSize = 12.sp)
-                    }
-                }
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun GroupSpaceModal(
-    manager: StrataSessionManager,
-    settings: PersistedSettings,
-    onDismiss: () -> Unit,
-    onRequestJoin: (QrJoinPayload.GroupSpace) -> Unit,
-    onOpenScanner: () -> Unit,
-) {
-    val context = LocalContext.current
-    val p = LocalStrataPalette.current
-    var pasteCode by remember { mutableStateOf("") }
-    var showQrCard by remember { mutableStateOf(false) }
-    var confirmResetKey by remember { mutableStateOf(false) }
-
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        containerColor = p.card,
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            Text("我的设备空间", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = p.textPrimary)
-            Text(
-                "同一设备空间下的所有电脑与手机自动完成端到端密钥认证，无需登录账号、无需记密码，随时一键直连。",
-                fontSize = 13.sp,
-                color = p.textSecondary,
-            )
-
-            if (settings.groupCode.isBlank()) {
-                Button(
-                    onClick = { manager.createNewGroupSpace() },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp),
-                ) {
-                    Icon(Icons.Rounded.Add, contentDescription = null)
-                    Spacer(Modifier.width(6.dp))
-                    Text("创建新的设备空间")
-                }
-            } else {
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = p.surface2,
-                    border = BorderStroke(1.dp, p.brand.copy(alpha = 0.35f)),
-                ) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth().padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text("当前同步码（请妥善保管）", fontSize = 12.sp, color = p.textSecondary)
-                        Text(
-                            settings.groupCode,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 17.sp,
-                            color = p.cyan,
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(
-                                onClick = {
-                                    val cm = context.getSystemService(ClipboardManager::class.java)
-                                    cm?.setPrimaryClip(ClipData.newPlainText("StrataCode", manager.buildRecoveryUri()))
-                                    manager.showToast("已复制设备空间恢复链接")
-                                },
-                                shape = RoundedCornerShape(10.dp),
-                            ) {
-                                Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("复制恢复码", fontSize = 12.sp)
-                            }
-                            OutlinedButton(
-                                onClick = { showQrCard = !showQrCard },
-                                shape = RoundedCornerShape(10.dp),
-                            ) {
-                                Icon(Icons.Rounded.QrCode2, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text(if (showQrCard) "收起二维码" else "展示二维码", fontSize = 12.sp)
-                            }
-                        }
-                        if (showQrCard) {
-                            val bmp = remember(settings.groupCode, settings.workerUrl) {
-                                QrBitmapTools.generate(manager.buildRecoveryUri(), 480)
-                            }
-                            bmp?.let {
-                                Box(
-                                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Image(
-                                        bitmap = it.asImageBitmap(),
-                                        contentDescription = "设备空间二维码",
-                                        modifier = Modifier.size(190.dp).clip(RoundedCornerShape(12.dp)),
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            HorizontalDivider(color = p.border)
-
-            Text("扫码或输入同步码加入现有空间", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = p.textPrimary)
-            OutlinedTextField(
-                value = pasteCode,
-                onValueChange = { pasteCode = it },
-                label = { Text("输入空间恢复码、导出 JSON 或恢复链接") },
-                placeholder = { Text("STRATA-GRP-... 或 {\"code\":\"...\"}") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp),
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                OutlinedButton(
-                    onClick = onOpenScanner,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("摄像头扫码")
-                }
-                Button(
-                    onClick = {
-                        val parsed = RecoveryQrParser.parse(pasteCode)
-                        if (parsed is QrJoinPayload.GroupSpace) {
-                            onDismiss()
-                            onRequestJoin(parsed)
-                        } else if (manager.validateGroupCode(pasteCode)) {
-                            onDismiss()
-                            onRequestJoin(QrJoinPayload.GroupSpace(pasteCode.trim(), null, null))
-                        } else {
-                            manager.showToast("同步码或恢复信息格式无效")
-                        }
-                    },
-                    enabled = pasteCode.isNotBlank(),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Text("立即加入")
-                }
-            }
-
-            HorizontalDivider(color = p.border)
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                TextButton(
-                    onClick = { confirmResetKey = true },
-                    colors = ButtonDefaults.textButtonColors(contentColor = p.warn),
-                ) {
-                    Text("重置本机密钥")
-                }
-                if (settings.groupCode.isNotBlank()) {
-                    TextButton(
-                        onClick = {
-                            manager.leaveGroupSpace()
-                            onDismiss()
-                        },
-                        colors = ButtonDefaults.textButtonColors(contentColor = p.danger),
-                    ) {
-                        Text("退出当前空间")
-                    }
-                }
-            }
-            Spacer(Modifier.height(16.dp))
-        }
-    }
-
-    if (confirmResetKey) {
-        AlertDialog(
-            onDismissRequest = { confirmResetKey = false },
-            containerColor = p.card,
-            title = { Text("重置本机密钥？", fontWeight = FontWeight.Bold) },
-            text = { Text("将生成全新的本机 Ed25519 身份密钥；如在已配对设备空间内，其他设备将重新识别为新终端。", fontSize = 13.sp, color = p.textSecondary) },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        confirmResetKey = false
-                        manager.resetIdentityKey()
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = p.danger),
-                ) {
-                    Text("确认重置")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmResetKey = false }) { Text("取消") }
-            },
-        )
-    }
-}
-
-@Composable
-private fun DeviceDetailDialog(
-    device: MergedDeviceView,
-    onDismiss: () -> Unit,
-    onConnect: () -> Unit,
-    onHeadless: () -> Unit,
-    onWol: () -> Unit,
-    onRemoveCard: () -> Unit,
-) {
-    val p = LocalStrataPalette.current
-    var confirmKick by remember { mutableStateOf(false) }
-
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(
-            shape = RoundedCornerShape(22.dp),
-            color = p.card,
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Column(
-                modifier = Modifier.padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        device.hostName.ifBlank { device.deviceId },
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 18.sp,
-                        color = p.textPrimary,
-                    )
-                    IconButton(onClick = onDismiss) {
-                        Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = p.textSecondary)
-                    }
-                }
-                DetailLine("系统平台", device.os)
-                if (!device.allowDirect) DetailLine("设备角色", "仅控制端（不支持被桌面端远控）")
-                if (device.gpuName.isNotBlank()) DetailLine("显卡架构", device.gpuName)
-                if (device.resolution.isNotBlank()) DetailLine("屏幕分辨率", device.resolution)
-                if (device.lanIps.isNotEmpty()) DetailLine("局域网地址", device.lanIps.joinToString(", "))
-                if (device.macAddr.isNotBlank()) DetailLine("网卡 MAC", device.macAddr)
-                DetailLine("连接来源", device.source.wire)
-
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = onConnect,
-                        enabled = device.canRemoteControl,
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(12.dp),
-                    ) {
-                        Text(
-                            when {
-                                !device.allowDirect -> "仅控制端 · 不可被控"
-                                device.canConnect -> "连接桌面"
-                                else -> "设备离线"
+                            onOpenDetail = { onInspectDevice(dev) },
+                            onKickFromGroup = if (dev.source.hasGroup) {
+                                { manager.removeGroupCard(dev.deviceId) }
+                            } else {
+                                null
                             },
                         )
                     }
-                    if (device.canRemoteControl && device.isDesktopHost) {
-                        OutlinedButton(
-                            onClick = onHeadless,
-                            shape = RoundedCornerShape(12.dp),
-                        ) {
-                            Text("文件/终端")
-                        }
-                    }
-                }
-                if (!device.canConnect && device.allowDirect && device.isDesktopHost && device.wolCapable && device.macAddr.isNotBlank()) {
-                    OutlinedButton(
-                        onClick = onWol,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                    ) {
-                        Icon(Icons.Rounded.PowerSettingsNew, contentDescription = null, tint = p.warn, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("发送局域网唤醒 (WOL)")
-                    }
-                }
-                if (device.source.hasGroup) {
-                    TextButton(
-                        onClick = { confirmKick = true },
-                        colors = ButtonDefaults.textButtonColors(contentColor = p.danger),
-                        modifier = Modifier.align(Alignment.End),
-                    ) {
-                        Icon(Icons.Rounded.DeleteForever, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("踢出该设备（撤销空间信任）", fontSize = 12.sp)
+                    item(span = { GridItemSpan(cols) }) {
+                        Spacer(Modifier.height(6.dp))
                     }
                 }
             }
         }
-    }
-
-    if (confirmKick) {
-        AlertDialog(
-            onDismissRequest = { confirmKick = false },
-            containerColor = p.card,
-            title = { Text("踢出 ${device.hostName}？", fontWeight = FontWeight.Bold) },
-            text = { Text("确认从当前设备空间移除并撤销该设备认证卡片？此操作会通知空间内成员注销信任。", fontSize = 13.sp, color = p.textSecondary) },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        confirmKick = false
-                        onRemoveCard()
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = p.danger),
-                ) {
-                    Text("确认踢出")
-                }
-            },
-            dismissButton = { TextButton(onClick = { confirmKick = false }) { Text("取消") } },
-        )
-    }
-}
-
-@Composable
-private fun DetailLine(label: String, value: String) {
-    val p = LocalStrataPalette.current
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
-        Text(label, fontSize = 12.sp, color = p.textSecondary)
-        Text(value, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = p.textPrimary)
     }
 }
 
@@ -1078,6 +876,8 @@ private fun RemoteAssistTab(
     manager: StrataSessionManager,
     onRequestStartAssistCapture: () -> Unit,
     onScanAssist: ((QrJoinPayload) -> Unit) -> Unit,
+    onHandleGroupJoin: (QrJoinPayload.GroupSpace) -> Unit,
+    bottomContentPadding: androidx.compose.ui.unit.Dp,
 ) {
     val context = LocalContext.current
     val p = LocalStrataPalette.current
@@ -1085,99 +885,144 @@ private fun RemoteAssistTab(
     val a11yEnabled by manager.assistAccessibilityEnabled.collectAsState()
     val legacyPeers by manager.legacyLanAssistPeers.collectAsState()
     val settings by manager.settings.collectAsState()
+    val devices by manager.devices.collectAsState()
 
     var assistCode9 by remember { mutableStateOf("") }
     var assistPin by remember { mutableStateOf("") }
 
     var showManualAdvanced by remember { mutableStateOf(false) }
     var manualHost by remember { mutableStateOf("") }
-    var manualPort by remember { mutableStateOf("55000") }
+    var manualPort by remember { mutableStateOf("47990") }
     var manualPin by remember { mutableStateOf("") }
-    var manualToken by remember { mutableStateOf("") }
+    var manualKeyOrFp by remember { mutableStateOf("") }
 
     var mobileAssistHost by remember { mutableStateOf("") }
     var mobileAssistFp by remember { mutableStateOf("") }
     var mobileAssistPin by remember { mutableStateOf("") }
 
+    fun resolveDirectEd25519Hex(rawInput: String): Pair<Boolean, String> {
+        val clean = rawInput.trim()
+        if (clean.isEmpty()) return true to ""
+        if (Regex("^[0-9A-Fa-f]{64}$").matches(clean)) return true to clean.lowercase()
+        if (Regex("^[0-9A-Fa-f]{16}$").matches(clean)) {
+            val targetFp = clean.uppercase()
+            val match = devices.firstOrNull { dev ->
+                val hex = dev.ed25519Hex.trim()
+                if (!Regex("^[0-9A-Fa-f]{64}$").matches(hex)) return@firstOrNull false
+                val keyBytes = ByteArray(32) { i -> hex.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
+                val sha = MessageDigest.getInstance("SHA-256").digest(keyBytes)
+                val fp = sha.take(8).joinToString("") { "%02X".format(it) }
+                fp == targetFp
+            }
+            if (match != null) return true to match.ed25519Hex.lowercase()
+            return false to ""
+        }
+        return false to ""
+    }
+
+    val (keyOrFpValid, resolvedHex) = remember(manualKeyOrFp, devices) { resolveDirectEd25519Hex(manualKeyOrFp) }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(18.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = bottomContentPadding),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         item {
-            Text("远程协助", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = p.textPrimary)
-            Text("临时帮他人控制电脑，或共享本机屏幕接受协助", fontSize = 12.sp, color = p.textSecondary)
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("远程协助", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = p.textPrimary)
+                Text("通过 9 位设备码或扫码快速协助电脑，或共享本机屏幕接受协助", fontSize = 12.sp, color = p.textSecondary)
+            }
         }
 
-        // Card 1: 9-digit PIN remote assist (Mode 5)
+        // Card 1: 扫一扫快速识别
         item {
-            Surface(
-                shape = RoundedCornerShape(20.dp),
-                color = p.card,
-                border = BorderStroke(1.dp, p.border),
+            StrataCard(
+                cornerRadius = 18.dp,
+                modifier = Modifier.clickable {
+                    onScanAssist { parsed ->
+                        when (parsed) {
+                            is QrJoinPayload.TemporaryHostAssist -> {
+                                if (parsed.deviceCode.isNotEmpty()) assistCode9 = parsed.deviceCode
+                                assistPin = parsed.pin
+                                manager.connectTemporaryAssistQr(parsed)
+                            }
+                            is QrJoinPayload.AssistCode -> {
+                                assistCode9 = parsed.code
+                                assistPin = parsed.pin
+                                manager.connectPinAssist(parsed.code, parsed.pin)
+                            }
+                            is QrJoinPayload.LegacyAndroidAssist -> {
+                                mobileAssistHost = "${parsed.host}:${parsed.port}"
+                                mobileAssistFp = parsed.fp
+                                mobileAssistPin = parsed.pin
+                                manager.connectLegacyAndroidAssist(parsed.host, parsed.port, parsed.fp, parsed.pin)
+                            }
+                            is QrJoinPayload.GroupSpace -> onHandleGroupJoin(parsed)
+                        }
+                    }
+                },
             ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(50.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(p.brand),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, tint = Color.White, modifier = Modifier.size(26.dp))
+                    }
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text("扫一扫电脑端二维码（推荐）", fontSize = 15.5.sp, fontWeight = FontWeight.Bold, color = p.textPrimary)
+                        Text(
+                            "支持设备空间码、恢复 JSON、一次性协助码与安卓互助码",
+                            fontSize = 12.sp,
+                            color = p.textSecondary,
+                        )
+                    }
+                    Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = p.textSecondary)
+                }
+            }
+        }
+
+        // Card 2: 9-digit PIN remote assist
+        item {
+            StrataCard(cornerRadius = 18.dp) {
                 Column(
-                    modifier = Modifier.fillMaxWidth().padding(18.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(18.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column {
-                            Text("协助他人电脑", fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = p.textPrimary)
-                            Text("输入对方电脑端展示的 9 位设备码与一次性密码", fontSize = 12.sp, color = p.textSecondary)
-                        }
-                        IconButton(
-                            onClick = {
-                                onScanAssist { parsed ->
-                                    when (parsed) {
-                                        is QrJoinPayload.TemporaryHostAssist -> {
-                                            if (parsed.deviceCode.isNotEmpty()) assistCode9 = parsed.deviceCode
-                                            assistPin = parsed.pin
-                                            manager.connectTemporaryAssistQr(parsed)
-                                        }
-                                        is QrJoinPayload.AssistCode -> {
-                                            assistCode9 = parsed.code
-                                            assistPin = parsed.pin
-                                            manager.connectPinAssist(parsed.code, parsed.pin)
-                                        }
-                                        is QrJoinPayload.LegacyAndroidAssist -> {
-                                            mobileAssistHost = "${parsed.host}:${parsed.port}"
-                                            mobileAssistFp = parsed.fp
-                                            mobileAssistPin = parsed.pin
-                                            manager.connectLegacyAndroidAssist(parsed.host, parsed.port, parsed.fp, parsed.pin)
-                                        }
-                                        is QrJoinPayload.GroupSpace ->
-                                            manager.showToast("此为设备空间同步码，请从首页右上角或「管理设备空间」扫码加入")
-                                    }
-                                }
-                            },
-                        ) {
-                            Icon(Icons.Rounded.QrCodeScanner, contentDescription = "扫码填写", tint = p.brand)
-                        }
-                    }
+                    Text("通过 9 位设备码远程协助电脑", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = p.textPrimary)
+                    Text("输入对方电脑端显示的 9 位设备码与一次性 PIN / 固定访问密码", fontSize = 12.sp, color = p.textSecondary)
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        OutlinedTextField(
-                            value = assistCode9,
-                            onValueChange = { assistCode9 = it.filter { ch -> ch.isDigit() }.take(9) },
-                            label = { Text("9 位设备码") },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            singleLine = true,
-                            modifier = Modifier.weight(1.2f),
-                            shape = RoundedCornerShape(12.dp),
-                        )
-                        OutlinedTextField(
-                            value = assistPin,
-                            onValueChange = { assistPin = it.take(12) },
-                            label = { Text("一次性 PIN") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(12.dp),
-                        )
-                    }
+                    OutlinedTextField(
+                        value = assistCode9,
+                        onValueChange = { assistCode9 = it.filter { ch -> ch.isDigit() }.take(9) },
+                        label = { Text("9 位设备码（如 937676976）") },
+                        supportingText = if (assistCode9.length == 9) {
+                            { Text("已格式化：${formatDeviceCode(assistCode9)}", fontFamily = FontFamily.Monospace) }
+                        } else null,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                    )
+                    OutlinedTextField(
+                        value = assistPin,
+                        onValueChange = { assistPin = it.take(16) },
+                        label = { Text("6 位一次性 PIN / 固定访问密码") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                    )
 
                     Button(
                         onClick = { manager.connectPinAssist(assistCode9, assistPin) },
@@ -1185,24 +1030,22 @@ private fun RemoteAssistTab(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(12.dp),
                     ) {
-                        Text("发起远程协助", fontWeight = FontWeight.SemiBold)
+                        Text("立即协助连接", fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
         }
 
-        // Card 2: Android Controlled Remote Assist (AssistCaptureService + AssistGestureService)
+        // Card 3: 本机作为被协助端 (AssistCaptureService + AssistGestureService 100% preserved!)
         item {
-            Surface(
-                shape = RoundedCornerShape(20.dp),
-                color = p.card,
-                border = BorderStroke(
-                    1.dp,
-                    if (assistState.running) p.online.copy(alpha = 0.5f) else p.border,
-                ),
+            StrataCard(
+                cornerRadius = 18.dp,
+                borderColor = if (assistState.running) p.online.copy(alpha = 0.55f) else p.border,
             ) {
                 Column(
-                    modifier = Modifier.fillMaxWidth().padding(18.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(18.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Row(
@@ -1211,38 +1054,39 @@ private fun RemoteAssistTab(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("本机安卓被控协助", fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = p.textPrimary)
-                            Text("共享本机安卓画面，并授权对方远程点击/滑动手势", fontSize = 12.sp, color = p.textSecondary)
+                            Text("本机安卓被协助（屏幕共享）", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = p.textPrimary)
+                            Text("共享本机安卓画面，并授权对方远程点击与滑动手势", fontSize = 12.sp, color = p.textSecondary)
                         }
                         Surface(
-                            shape = RoundedCornerShape(8.dp),
+                            shape = CircleShape,
                             color = (if (assistState.running) p.online else p.surface2).copy(alpha = 0.18f),
                         ) {
                             Text(
                                 if (assistState.running) "共享中" else "未开启",
                                 color = if (assistState.running) p.online else p.textSecondary,
                                 fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                             )
                         }
                     }
 
-                    // Accessibility permission guide row
+                    // Accessibility permission status row
                     Surface(
                         shape = RoundedCornerShape(12.dp),
                         color = p.surface2,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable {
+                                context.startActivity(
+                                    Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                )
+                            },
                     ) {
                         Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    context.startActivity(
-                                        Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-                                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                                    )
-                                }
-                                .padding(12.dp),
+                            modifier = Modifier.padding(12.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -1257,7 +1101,7 @@ private fun RemoteAssistTab(
                                     tint = if (a11yEnabled) p.online else p.warn,
                                 )
                                 Column {
-                                    Text("远程触控无障碍权限", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = p.textPrimary)
+                                    Text("远程触控无障碍授权", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = p.textPrimary)
                                     Text(
                                         if (a11yEnabled) "已授权 · 允许安全注入点击与滑动" else "点按前往系统设置开启「Strata 协助触控」",
                                         fontSize = 11.sp,
@@ -1268,7 +1112,7 @@ private fun RemoteAssistTab(
                             Text(
                                 if (a11yEnabled) "已就绪" else "去开启",
                                 color = if (a11yEnabled) p.online else p.brand,
-                                fontWeight = FontWeight.SemiBold,
+                                fontWeight = FontWeight.Bold,
                                 fontSize = 12.sp,
                             )
                         }
@@ -1282,7 +1126,7 @@ private fun RemoteAssistTab(
                         ) {
                             Icon(Icons.AutoMirrored.Rounded.ScreenShare, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("开启本机屏幕共享")
+                            Text("开启本机屏幕共享", fontWeight = FontWeight.SemiBold)
                         }
                     } else {
                         if (assistState.message.isNotBlank()) {
@@ -1306,7 +1150,9 @@ private fun RemoteAssistTab(
                                     Image(
                                         bitmap = bmp.asImageBitmap(),
                                         contentDescription = "本机协助二维码",
-                                        modifier = Modifier.size(110.dp).clip(RoundedCornerShape(10.dp)),
+                                        modifier = Modifier
+                                            .size(108.dp)
+                                            .clip(RoundedCornerShape(10.dp)),
                                     )
                                 }
                                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -1317,7 +1163,6 @@ private fun RemoteAssistTab(
                             }
                         }
 
-                        // Incoming requester approval prompt
                         val reqId = assistState.requestId
                         if (reqId != null) {
                             Surface(
@@ -1326,7 +1171,9 @@ private fun RemoteAssistTab(
                                 border = BorderStroke(1.dp, p.brand.copy(alpha = 0.45f)),
                             ) {
                                 Column(
-                                    modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(12.dp),
                                     verticalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
                                     Text(
@@ -1351,54 +1198,41 @@ private fun RemoteAssistTab(
                         }
 
                         if (assistState.sharing) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Column {
-                                    Text("允许对方控制本机触控", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = p.textPrimary)
-                                    Text(
-                                        if (assistState.inputPossible) "无障碍已激活，可随时一键关闭" else "需先开启上方无障碍权限",
-                                        fontSize = 11.sp,
-                                        color = p.textSecondary,
-                                    )
-                                }
-                                Switch(
-                                    checked = assistState.controlling,
-                                    enabled = assistState.inputPossible,
-                                    onCheckedChange = { AssistCaptureService.control(it) },
-                                )
-                            }
+                            StrataSettingToggleRow(
+                                title = "允许对方控制本机触控",
+                                subtitle = if (assistState.inputPossible) "无障碍已激活，可随时一键关闭" else "需先开启上方无障碍权限",
+                                checked = assistState.controlling,
+                                enabled = assistState.inputPossible,
+                                onCheckedChange = { AssistCaptureService.control(it) },
+                            )
                         }
 
                         OutlinedButton(
                             onClick = { AssistCaptureService.stopSharing() },
                             modifier = Modifier.fillMaxWidth(),
                             colors = ButtonDefaults.outlinedButtonColors(contentColor = p.danger),
+                            border = BorderStroke(1.dp, p.danger.copy(alpha = 0.4f)),
                             shape = RoundedCornerShape(12.dp),
                         ) {
                             Icon(Icons.AutoMirrored.Rounded.StopScreenShare, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("停止屏幕共享")
+                            Text("一键停止屏幕共享", fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
             }
         }
 
-        // Card 3: Control another Android phone running AssistCaptureService
+        // Card 4: 控制其他安卓手机（同局域网）
         item {
-            Surface(
-                shape = RoundedCornerShape(20.dp),
-                color = p.card,
-                border = BorderStroke(1.dp, p.border),
-            ) {
+            StrataCard(cornerRadius = 18.dp) {
                 Column(
-                    modifier = Modifier.fillMaxWidth().padding(18.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(18.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text("控制其他安卓手机（同局域网）", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = p.textPrimary)
+                    Text("控制其他安卓手机（同局域网）", fontWeight = FontWeight.Bold, fontSize = 15.5.sp, color = p.textPrimary)
                     if (legacyPeers.isNotEmpty()) {
                         legacyPeers.forEach { peer ->
                             LegacyAndroidPeerRow(peer = peer, pin = mobileAssistPin) { host, port, fp, pin ->
@@ -1449,14 +1283,14 @@ private fun RemoteAssistTab(
             }
         }
 
-        // Card 4: Collapsible Manual IP / DDNS Direct Connect (Mode 6 + Mode 7)
+        // Card 5: Manual IP / DDNS Direct Connect (64-hex ed25519Hex or 16-hex fingerprint; ZERO deprecated token field)
         item {
-            Surface(
-                shape = RoundedCornerShape(20.dp),
-                color = p.card,
-                border = BorderStroke(1.dp, p.border),
-            ) {
-                Column(modifier = Modifier.fillMaxWidth().padding(18.dp)) {
+            StrataCard(cornerRadius = 18.dp) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(18.dp),
+                ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1464,9 +1298,9 @@ private fun RemoteAssistTab(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Column {
-                            Text("高级入口 · 手动 IP / DDNS 直连", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = p.textPrimary)
-                            Text("端口映射、WireGuard 内网或纯 IP 地址直连（支持保存历史）", fontSize = 12.sp, color = p.textSecondary)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("手动 IP / DDNS 直连（高级）", fontWeight = FontWeight.Bold, fontSize = 15.5.sp, color = p.textPrimary)
+                            Text("支持公网 IPv6、DDNS 与 64 位 Ed25519 公钥 / 16 位指纹校验", fontSize = 11.5.sp, color = p.textSecondary)
                         }
                         Icon(
                             if (showManualAdvanced) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
@@ -1491,7 +1325,7 @@ private fun RemoteAssistTab(
                                             .clickable {
                                                 manualHost = preset.host
                                                 manualPort = preset.port.toString()
-                                                manualToken = preset.token
+                                                manualKeyOrFp = preset.ed25519Hex
                                             },
                                     ) {
                                         Row(
@@ -1499,16 +1333,17 @@ private fun RemoteAssistTab(
                                             horizontalArrangement = Arrangement.SpaceBetween,
                                         ) {
                                             Text("${preset.host}:${preset.port}", fontSize = 13.sp, color = p.textPrimary)
-                                            Text("点击填入", fontSize = 11.sp, color = p.brand)
+                                            Text("点击填入", fontSize = 11.sp, color = p.brand, fontWeight = FontWeight.SemiBold)
                                         }
                                     }
                                 }
                             }
+
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedTextField(
                                     value = manualHost,
                                     onValueChange = { manualHost = it },
-                                    label = { Text("IP 或域名") },
+                                    label = { Text("IP / IPv6 / DDNS 域名") },
                                     singleLine = true,
                                     modifier = Modifier.weight(1.4f),
                                     shape = RoundedCornerShape(12.dp),
@@ -1523,56 +1358,58 @@ private fun RemoteAssistTab(
                                     shape = RoundedCornerShape(12.dp),
                                 )
                             }
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedTextField(
-                                    value = manualPin,
-                                    onValueChange = { manualPin = it },
-                                    label = { Text("PIN（可选）") },
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(12.dp),
-                                )
-                                OutlinedTextField(
-                                    value = manualToken,
-                                    onValueChange = { manualToken = it },
-                                    label = { Text("空间配对令牌（可选）") },
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(12.dp),
-                                )
-                            }
+
+                            OutlinedTextField(
+                                value = manualPin,
+                                onValueChange = { manualPin = it },
+                                label = { Text("访问密码 / 6 位 PIN（可选）") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(12.dp),
+                            )
+
+                            OutlinedTextField(
+                                value = manualKeyOrFp,
+                                onValueChange = { manualKeyOrFp = it },
+                                label = { Text("64 位 Ed25519 公钥或 16 位指纹（可选）") },
+                                isError = !keyOrFpValid,
+                                supportingText = if (!keyOrFpValid) {
+                                    { Text("未匹配到已知设备的 16 位指纹，请直接填写 64 位 Ed25519 公钥", color = p.danger) }
+                                } else null,
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(12.dp),
+                            )
+
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Button(
                                     onClick = {
                                         manager.connectManualHost(
-                                            manualHost,
-                                            manualPort.toIntOrNull() ?: 55000,
-                                            manualPin,
-                                            manualToken,
+                                            host = manualHost,
+                                            port = manualPort.toIntOrNull() ?: 47990,
+                                            pin = manualPin,
+                                            ed25519Hex = resolvedHex,
                                             headless = false,
                                         )
                                     },
-                                    enabled = manualHost.isNotBlank(),
+                                    enabled = manualHost.isNotBlank() && keyOrFpValid,
                                     modifier = Modifier.weight(1f),
                                     shape = RoundedCornerShape(12.dp),
-                                ) {
-                                    Text("直连桌面")
-                                }
+                                ) { Text("直连桌面") }
+
                                 OutlinedButton(
                                     onClick = {
                                         manager.connectManualHost(
-                                            manualHost,
-                                            manualPort.toIntOrNull() ?: 55000,
-                                            manualPin,
-                                            manualToken,
+                                            host = manualHost,
+                                            port = manualPort.toIntOrNull() ?: 47990,
+                                            pin = manualPin,
+                                            ed25519Hex = resolvedHex,
                                             headless = true,
                                         )
                                     },
-                                    enabled = manualHost.isNotBlank(),
+                                    enabled = manualHost.isNotBlank() && keyOrFpValid,
                                     shape = RoundedCornerShape(12.dp),
-                                ) {
-                                    Text("仅文件/终端")
-                                }
+                                ) { Text("仅文件/终端") }
                             }
                         }
                     }
@@ -1594,13 +1431,15 @@ private fun LegacyAndroidPeerRow(
         color = p.surface2,
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(peer.name, fontWeight = FontWeight.Medium, color = p.textPrimary, fontSize = 13.sp)
-                Text("${peer.host}:${peer.port}", color = p.textSecondary, fontSize = 11.sp)
+                Text("${peer.host}:${peer.port}", color = p.textSecondary, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
             }
             Button(
                 onClick = { onConnect(peer.host, peer.port, peer.fingerprint, pin) },
@@ -1614,124 +1453,353 @@ private fun LegacyAndroidPeerRow(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SettingsTab(
     manager: StrataSessionManager,
+    onOpenSpaceSheet: () -> Unit,
     onReopenOnboarding: () -> Unit,
+    bottomContentPadding: androidx.compose.ui.unit.Dp,
 ) {
+    val context = LocalContext.current
     val p = LocalStrataPalette.current
     val settings by manager.settings.collectAsState()
+    val devices by manager.devices.collectAsState()
+    val hubStatus by manager.hubStatus.collectAsState()
+    val isTestingWorker by manager.isTestingWorker.collectAsState()
+    val workerTestResult by manager.workerTestResult.collectAsState()
     val diagRunning by manager.diagRunning.collectAsState()
     val diagReport by manager.diagReport.collectAsState()
 
+    var workerUrlEdit by remember(settings.workerUrl) { mutableStateOf(settings.workerUrl) }
+    var assistWorkerUrlEdit by remember(settings.assistWorkerUrl) { mutableStateOf(settings.assistWorkerUrl) }
     var turnEnabled by remember(settings.customTurn) { mutableStateOf(settings.customTurn.enabled) }
     var turnUrls by remember(settings.customTurn) { mutableStateOf(settings.customTurn.urls.joinToString("\n")) }
     var turnUser by remember(settings.customTurn) { mutableStateOf(settings.customTurn.username) }
     var turnPass by remember(settings.customTurn) { mutableStateOf(settings.customTurn.credential) }
-    var workerUrlEdit by remember(settings.workerUrl) { mutableStateOf(settings.workerUrl) }
-    var mqttUrlEdit by remember(settings.mqttUrl) { mutableStateOf(settings.mqttUrl) }
-    var showSelfHostGuide by remember { mutableStateOf(false) }
+
+    var showWorkerGuide by remember { mutableStateOf(false) }
+    var showCoturnGuide by remember { mutableStateOf(false) }
+
+    val dockerCoturnSample = """
+        docker run -d --name strata-turn --restart unless-stopped --network host \
+          coturn/coturn -n --log-file=stdout --lt-cred-mech \
+          --user=strata:your-strong-secret \
+          --realm=turn.example.com --listening-port=3478 --tls-listening-port=443
+    """.trimIndent()
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(18.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = bottomContentPadding),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         item {
-            Text("设置", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = p.textPrimary)
-            Text("主题外观、默认触控手势与高级网络诊断", fontSize = 12.sp, color = p.textSecondary)
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("设置", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = p.textPrimary)
+                Text("私有信令 Worker、v5 网络诊断、画质与操控偏好", fontSize = 12.sp, color = p.textSecondary)
+            }
         }
 
-        // Theme & UI preferences
+        // 1. Device Space Quick Entry
         item {
-            Surface(
-                shape = RoundedCornerShape(20.dp),
-                color = p.card,
-                border = BorderStroke(1.dp, p.border),
+            StrataSectionLabel("我的设备空间")
+            Spacer(Modifier.height(6.dp))
+            StrataCard(
+                cornerRadius = 18.dp,
+                modifier = Modifier.clickable(onClick = onOpenSpaceSheet),
             ) {
-                Column(
-                    modifier = Modifier.fillMaxWidth().padding(18.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Text("外观主题", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = p.textPrimary)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        ThemePreference.entries.forEach { pref ->
-                            FilterChip(
-                                selected = settings.themePreference == pref,
-                                onClick = { manager.updateSettings({ it.copy(themePreference = pref) }) },
-                                label = { Text(pref.label, fontSize = 12.sp) },
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text(
+                            if (settings.groupCode.isNotBlank()) "管理设备空间（${devices.size} 台设备）" else "创建或加入设备空间",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = p.textPrimary,
+                        )
+                        Text(
+                            if (settings.groupCode.isNotBlank()) "查看恢复码、二维码、空间成员与密钥重置" else "跨网自动加密同步电脑名片与直连线路",
+                            fontSize = 12.sp,
+                            color = p.textSecondary,
+                        )
+                    }
+                    Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = p.textSecondary)
+                }
+            }
+        }
+
+        // 2. Private Signal Worker (1:1 aligned with iOS v5.1.0!)
+        item {
+            StrataSectionLabel("私有信令 Worker（可选）")
+            Spacer(Modifier.height(6.dp))
+            StrataCard(cornerRadius = 18.dp) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(11.dp),
+                ) {
+                    // Live Hub Status Row
+                    val statusDot = when {
+                        hubStatus == null -> p.offlineBadge
+                        hubStatus!!.isConnected -> p.online
+                        hubStatus!!.state == HubConnectionState.ERROR -> p.danger
+                        else -> p.warn
+                    }
+                    val statusTitle = when {
+                        hubStatus == null -> if (settings.groupCode.isBlank()) {
+                            "未加入设备空间（默认内置加密信令）"
+                        } else {
+                            "信令连接状态等待中"
+                        }
+                        else -> {
+                            val prefix = if (hubStatus!!.isCustomWorker) "自建 Worker" else "内置加密信令"
+                            "$prefix · ${hubStatus!!.state.label}"
+                        }
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(9.dp)
+                                    .clip(CircleShape)
+                                    .background(statusDot),
                             )
+                            Text(statusTitle, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = p.textPrimary)
+                        }
+                        hubStatus?.worker?.takeIf { it.isNotBlank() }?.let { w ->
+                            Text(w, fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = p.textSecondary)
+                        }
+                        hubStatus?.detail?.takeIf { it.isNotBlank() }?.let { detail ->
+                            Text(detail, fontSize = 12.sp, color = p.danger)
                         }
                     }
 
                     HorizontalDivider(color = p.border)
-                    Text("默认操控与画面偏好", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = p.textPrimary)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf(
-                            TouchControlMode.TRACKPAD,
-                            TouchControlMode.DIRECT_TOUCH,
-                            TouchControlMode.TABLET_MULTI,
-                        ).forEach { mode ->
-                            FilterChip(
-                                selected = settings.touchMode == mode,
-                                onClick = { manager.updateSettings({ it.copy(touchMode = mode) }) },
-                                label = { Text(mode.label, fontSize = 11.sp) },
-                            )
-                        }
-                    }
+
+                    Text("99% 的用户可以留空，免费使用内置加密信令服务。", fontSize = 12.5.sp, color = p.textSecondary)
+
+                    OutlinedTextField(
+                        value = workerUrlEdit,
+                        onValueChange = {
+                            workerUrlEdit = it
+                            manager.clearWorkerTestResult()
+                        },
+                        label = { Text("设备空间同步 Worker 地址（留空用默认）") },
+                        placeholder = { Text("https://signal.your-domain.com") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                    )
 
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        AspectScaleMode.entries.forEach { am ->
-                            FilterChip(
-                                selected = settings.aspectMode == am,
-                                onClick = { manager.updateSettings({ it.copy(aspectMode = am) }) },
-                                label = { Text(am.label, fontSize = 12.sp) },
+                        if (settings.groupCode.isNotBlank()) {
+                            Button(
+                                onClick = {
+                                    val clean = StrataProtocolConstants.sanitizeWorkerUrl(workerUrlEdit)
+                                    workerUrlEdit = clean
+                                    manager.updateSettings({ it.copy(workerUrl = clean) }, restartGroup = true)
+                                    manager.showToast("已应用 Worker 配置并重连设备空间")
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("应用并重连设备空间", fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+
+                        OutlinedButton(
+                            onClick = { manager.testWorkerConnectivity(workerUrlEdit) },
+                            enabled = !isTestingWorker,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            if (isTestingWorker) {
+                                CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp)
+                                Spacer(Modifier.width(6.dp))
+                                Text("测试中…", fontSize = 12.sp)
+                            } else {
+                                Icon(Icons.Rounded.Bolt, contentDescription = null, tint = p.brand, modifier = Modifier.size(17.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("一键测试 Worker 连通性", fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+
+                    // Worker Test Result Card
+                    workerTestResult?.let { res ->
+                        val resColor = if (res.ok) p.online else p.danger
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = resColor.copy(alpha = 0.10f),
+                            border = BorderStroke(1.dp, resColor.copy(alpha = 0.30f)),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(11.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Icon(
+                                            if (res.ok) Icons.Rounded.CheckCircle else Icons.Rounded.Cancel,
+                                            contentDescription = null,
+                                            tint = resColor,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Text(
+                                            if (res.ok) "连通正常" else "连通失败",
+                                            color = resColor,
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                    }
+                                    res.rttMs?.let { rtt ->
+                                        Text(
+                                            "${rtt.toInt()} ms",
+                                            color = p.textSecondary,
+                                            fontSize = 12.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                        )
+                                    }
+                                }
+                                Text(
+                                    res.message,
+                                    color = if (res.ok) p.textPrimary else p.danger,
+                                    fontSize = 12.sp,
+                                )
+                            }
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = assistWorkerUrlEdit,
+                        onValueChange = { assistWorkerUrlEdit = it },
+                        label = { Text("远程协助 9 位码信令地址（留空用默认）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        TextButton(
+                            onClick = {
+                                val cleanAssist = StrataProtocolConstants.sanitizeWorkerUrl(assistWorkerUrlEdit)
+                                assistWorkerUrlEdit = cleanAssist
+                                manager.updateSettings({ it.copy(assistWorkerUrl = cleanAssist) })
+                                manager.showToast("已保存远程协助信令地址")
+                            },
+                        ) {
+                            Text("保存协助信令地址", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                        TextButton(
+                            onClick = {
+                                val uri = Uri.parse(
+                                    "https://deploy.workers.cloudflare.com/?url=https://github.com/suuk324/StrataRemote/tree/main/workers/signal-worker",
+                                )
+                                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+                            },
+                        ) {
+                            Text("Cloudflare 一键部署", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            Spacer(Modifier.width(4.dp))
+                            Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(14.dp))
+                        }
+                    }
+
+                    HorizontalDivider(color = p.border)
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showWorkerGuide = !showWorkerGuide },
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "3 分钟免费自建私人信令中心（两种零门槛方式）",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = p.brand,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Icon(
+                            if (showWorkerGuide) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                            contentDescription = null,
+                            tint = p.brand,
+                        )
+                    }
+
+                    AnimatedVisibility(visible = showWorkerGuide) {
+                        val cliCmd = "git clone https://github.com/suuk324/StrataRemote.git\ncd StrataRemote/workers/signal-worker\nnpm install\nnpx wrangler deploy"
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(p.surface2)
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text("仅转发端到端加密握手信令与在线名片，绝不经过桌面视频与文件流量。", fontSize = 11.5.sp, color = p.textSecondary)
+                            Text("方式一：命令行 4 行部署（推荐）：", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.textPrimary)
+                            Text(cliCmd, fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = p.cyan)
+                            OutlinedButton(
+                                onClick = {
+                                    val cm = context.getSystemService(ClipboardManager::class.java)
+                                    cm?.setPrimaryClip(ClipData.newPlainText("WorkerCmd", cliCmd))
+                                    manager.showToast("已复制 Worker 部署命令")
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(5.dp))
+                                Text("复制 Worker 部署命令", fontSize = 11.5.sp)
+                            }
+                            HorizontalDivider(color = p.border)
+                            Text("方式二：零命令行网页一键导入 GitHub：", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.textPrimary)
+                            Text(
+                                "1. Fork suuk324/StrataRemote 到自己的 GitHub 账号。\n" +
+                                    "2. 在 Cloudflare Workers & Pages 导入 Fork，Root directory 填 workers/signal-worker 点击 Deploy。\n" +
+                                    "3. 若国内直连 *.workers.dev 受限，可在 Worker Domains 绑定自己的域名。",
+                                fontSize = 11.5.sp,
+                                color = p.textSecondary,
+                                lineHeight = 17.sp,
                             )
                         }
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("连入桌面后自动静音电脑扬声器", fontSize = 13.sp, color = p.textPrimary)
-                            Text("声音专注手机输出，断开时自动恢复", fontSize = 11.sp, color = p.textSecondary)
-                        }
-                        Switch(
-                            checked = settings.autoMuteHost,
-                            onCheckedChange = { v -> manager.updateSettings({ it.copy(autoMuteHost = v) }) },
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("双指捏合自由缩放画面", fontSize = 13.sp, color = p.textPrimary)
-                            Text("高分屏查看小文字与精细菜单时放大视图", fontSize = 11.sp, color = p.textSecondary)
-                        }
-                        Switch(
-                            checked = settings.pinchZoomEnabled,
-                            onCheckedChange = { v -> manager.updateSettings({ it.copy(pinchZoomEnabled = v) }) },
-                        )
                     }
                 }
             }
         }
 
-        // Advanced Network Section (Plain-language Diagnostics + Custom TURN + Worker Self-Host)
+        // 3. One-Click v5 Network Diagnostics + Cloudflare / Custom TURN
         item {
-            Surface(
-                shape = RoundedCornerShape(20.dp),
-                color = p.card,
-                border = BorderStroke(1.dp, p.border),
-            ) {
+            StrataSectionLabel("网络诊断与 TURN 中继")
+            Spacer(Modifier.height(6.dp))
+            StrataCard(cornerRadius = 18.dp) {
                 Column(
-                    modifier = Modifier.fillMaxWidth().padding(18.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Row(
@@ -1740,8 +1808,8 @@ private fun SettingsTab(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column {
-                            Text("高级网络", fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = p.textPrimary)
-                            Text("NAT 类型探测、IPv6 通畅度与自建中继配置", fontSize = 12.sp, color = p.textSecondary)
+                            Text("一键 v5 网络诊断", fontWeight = FontWeight.Bold, fontSize = 15.5.sp, color = p.textPrimary)
+                            Text("NAT 类型、IPv6、USB、STUN 与中继连通体检", fontSize = 12.sp, color = p.textSecondary)
                         }
                         Icon(Icons.Rounded.NetworkCheck, contentDescription = null, tint = p.cyan)
                     }
@@ -1753,17 +1821,13 @@ private fun SettingsTab(
                         shape = RoundedCornerShape(12.dp),
                     ) {
                         if (diagRunning) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                color = Color.White,
-                                strokeWidth = 2.dp,
-                            )
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), color = Color.White, strokeWidth = 2.dp)
                             Spacer(Modifier.width(8.dp))
-                            Text("正在体检当前网络…")
+                            Text("正在检测 STUN / IPv6 / USB / TURN…")
                         } else {
                             Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("一键网络诊断（大白话报告）")
+                            Text("一键开始网络诊断（大白话报告）")
                         }
                     }
 
@@ -1773,17 +1837,12 @@ private fun SettingsTab(
 
                     HorizontalDivider(color = p.border)
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("自定义 TURN 中继 (coturn / Cloudflare)", fontWeight = FontWeight.Medium, fontSize = 14.sp, color = p.textPrimary)
-                            Text("对称型 NAT4 或严苛企业网下提供稳妥保底通道", fontSize = 11.sp, color = p.textSecondary)
-                        }
-                        Switch(checked = turnEnabled, onCheckedChange = { turnEnabled = it })
-                    }
+                    StrataSettingToggleRow(
+                        title = "Cloudflare TURN / 自建 coturn 中继",
+                        subtitle = "仅对称 NAT4 或严格公司内网直连失败时作为保底通道",
+                        checked = turnEnabled,
+                        onCheckedChange = { turnEnabled = it },
+                    )
 
                     AnimatedVisibility(visible = turnEnabled) {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1791,7 +1850,7 @@ private fun SettingsTab(
                                 value = turnUrls,
                                 onValueChange = { turnUrls = it },
                                 label = { Text("TURN 服务器地址（每行一个）") },
-                                placeholder = { Text("turn:turn.example.com:3478?transport=udp") },
+                                placeholder = { Text("turn:turn.cloudflare.com:3478?transport=udp") },
                                 minLines = 2,
                                 maxLines = 4,
                                 modifier = Modifier.fillMaxWidth(),
@@ -1801,7 +1860,7 @@ private fun SettingsTab(
                                 OutlinedTextField(
                                     value = turnUser,
                                     onValueChange = { turnUser = it },
-                                    label = { Text("用户名") },
+                                    label = { Text("TURN 用户名") },
                                     singleLine = true,
                                     modifier = Modifier.weight(1f),
                                     shape = RoundedCornerShape(12.dp),
@@ -1809,144 +1868,251 @@ private fun SettingsTab(
                                 OutlinedTextField(
                                     value = turnPass,
                                     onValueChange = { turnPass = it },
-                                    label = { Text("凭证密码") },
+                                    label = { Text("Credential 密钥") },
                                     visualTransformation = PasswordVisualTransformation(),
                                     singleLine = true,
                                     modifier = Modifier.weight(1f),
                                     shape = RoundedCornerShape(12.dp),
                                 )
                             }
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = p.surface2,
-                                border = BorderStroke(1.dp, p.border),
+
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { showCoturnGuide = !showCoturnGuide }
+                                    .padding(vertical = 4.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Text(
-                                    "获取免费或自建 TURN 指引（仅严格对称 NAT 兜底使用）：\n" +
-                                        "1. Cloudflare Calls 免费 TURN：登录 Cloudflare Dashboard -> Calls (TURN) 创建 TURN Key，将返回的 TURN 地址（含 3478/443）与用户名/凭证填入上方即可。\n" +
-                                        "2. 自有 VPS 一键 Docker coturn（需在安全组放行 UDP/TCP 3478 与 TCP 443）：\n" +
-                                        "docker run -d --name strata-turn --restart unless-stopped --network host coturn/coturn -n --log-file=stdout --lt-cred-mech --user=strata:your-strong-secret --realm=turn.example.com --listening-port=3478 --tls-listening-port=443",
-                                    fontSize = 11.sp,
-                                    lineHeight = 16.sp,
-                                    color = p.textSecondary,
-                                    modifier = Modifier.padding(12.dp),
+                                Text("查看 Cloudflare TURN 1TB 免费申请 & Docker coturn 命令", fontSize = 12.sp, color = p.brand, fontWeight = FontWeight.SemiBold)
+                                Icon(
+                                    if (showCoturnGuide) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                    contentDescription = null,
+                                    tint = p.brand,
                                 )
+                            }
+
+                            AnimatedVisibility(visible = showCoturnGuide) {
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = p.surface2,
+                                    border = BorderStroke(1.dp, p.border),
+                                ) {
+                                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(
+                                            "1. Cloudflare Calls 免费 TURN（每月 1TB）：登录 dash.cloudflare.com → Calls → TURN Keys 创建密钥，填入上方即可。",
+                                            fontSize = 11.5.sp,
+                                            color = p.textSecondary,
+                                        )
+                                        Text("2. 自有 VPS 一行 Docker 启动 coturn（放行 3478/443）：", fontSize = 11.5.sp, color = p.textPrimary, fontWeight = FontWeight.Medium)
+                                        Text(dockerCoturnSample, fontSize = 10.5.sp, fontFamily = FontFamily.Monospace, color = p.cyan)
+                                        TextButton(
+                                            onClick = {
+                                                val cm = context.getSystemService(ClipboardManager::class.java)
+                                                cm?.setPrimaryClip(ClipData.newPlainText("CoturnDocker", dockerCoturnSample))
+                                                manager.showToast("已复制 Docker coturn 启动命令")
+                                            },
+                                        ) {
+                                            Text("复制 Docker 启动命令", fontSize = 11.5.sp)
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
 
-                    OutlinedTextField(
-                        value = workerUrlEdit,
-                        onValueChange = { workerUrlEdit = it },
-                        label = { Text("信令中枢地址 (Worker URL)") },
-                        singleLine = true,
+                    Button(
+                        onClick = {
+                            val parsedUrls = turnUrls.lines()
+                                .flatMap { it.split(',') }
+                                .map { it.trim() }
+                                .filter { it.isNotEmpty() }
+                            val cleanWorker = StrataProtocolConstants.sanitizeWorkerUrl(workerUrlEdit)
+                            val cleanAssist = StrataProtocolConstants.sanitizeWorkerUrl(assistWorkerUrlEdit)
+                            workerUrlEdit = cleanWorker
+                            assistWorkerUrlEdit = cleanAssist
+                            manager.updateSettings(
+                                { s ->
+                                    s.copy(
+                                        workerUrl = cleanWorker,
+                                        assistWorkerUrl = cleanAssist,
+                                        customTurn = s.customTurn.copy(
+                                            enabled = turnEnabled,
+                                            urls = parsedUrls,
+                                            username = turnUser.trim(),
+                                            credential = turnPass,
+                                        ),
+                                    )
+                                },
+                                restartGroup = true,
+                            )
+                            manager.showToast("网络与中继配置已加密保存")
+                        },
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(12.dp),
-                    )
-                    OutlinedTextField(
-                        value = mqttUrlEdit,
-                        onValueChange = { mqttUrlEdit = it },
-                        label = { Text("备用 MQTT 网关（可选）") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                    )
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(
-                            onClick = { showSelfHostGuide = true },
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Icon(Icons.Rounded.Info, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("3 分钟自建引导", fontSize = 12.sp)
-                        }
-                        Button(
-                            onClick = {
-                                val parsedUrls = turnUrls.lines()
-                                    .flatMap { it.split(',') }
-                                    .map { it.trim() }
-                                    .filter { it.isNotEmpty() }
-                                manager.updateSettings(
-                                    { s ->
-                                        s.copy(
-                                            workerUrl = com.strata.remote.StrataProtocolConstants.sanitizeWorkerUrl(workerUrlEdit),
-                                            mqttUrl = mqttUrlEdit.trim(),
-                                            customTurn = s.customTurn.copy(
-                                                enabled = turnEnabled,
-                                                urls = parsedUrls,
-                                                username = turnUser.trim(),
-                                                credential = turnPass,
-                                            ),
-                                        )
-                                    },
-                                    restartGroup = true,
-                                )
-                                manager.showToast("高级网络配置已加密保存")
-                            },
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Text("保存网络配置", fontSize = 12.sp)
-                        }
+                    ) {
+                        Text("保存网络与中继配置", fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
         }
 
-        // About & Onboarding
+        // 4. 串流画质与操控偏好
         item {
-            Surface(
-                shape = RoundedCornerShape(20.dp),
-                color = p.card,
-                border = BorderStroke(1.dp, p.border),
-            ) {
-                Row(
+            StrataSectionLabel("串流画质与操控偏好")
+            Spacer(Modifier.height(6.dp))
+            StrataCard(cornerRadius = 18.dp) {
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable(onClick = onReopenOnboarding)
-                        .padding(18.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Column {
-                        Text("Strata Remote v${BuildConfig.VERSION_NAME}", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = p.textPrimary)
-                        Text("Rust 纯净零外部 TLS 架构 · 点击重新查看上手指引", fontSize = 12.sp, color = p.textSecondary)
+                    Text("默认帧步调模式", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = p.textPrimary)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FramePacingMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = settings.framePacingMode == mode,
+                                onClick = { manager.setFramePacingMode(mode) },
+                                label = { Text(mode.label, fontSize = 12.sp) },
+                            )
+                        }
                     }
-                    Icon(Icons.Rounded.Security, contentDescription = null, tint = p.brand)
+
+                    StrataSettingToggleRow(
+                        title = "默认开启真 4:4:4 无损文字色彩",
+                        subtitle = "若设备硬件不支持，串流时将自动回落并同步关闭",
+                        checked = settings.trueColor444,
+                        onCheckedChange = { v -> manager.updateSettings({ it.copy(trueColor444 = v) }) },
+                    )
+
+                    StrataSettingToggleRow(
+                        title = "进入后台自动画中画 (PiP)",
+                        subtitle = "切出 App 时自动收缩为悬浮小窗继续观看",
+                        checked = settings.autoEnterPip,
+                        onCheckedChange = { v -> manager.updateSettings({ it.copy(autoEnterPip = v) }) },
+                    )
+
+                    HorizontalDivider(color = p.border)
+
+                    Text("进远控默认屏幕方向", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = p.textPrimary)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        StreamOrientationMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = settings.streamOrientationMode == mode,
+                                onClick = { manager.setStreamOrientationMode(mode) },
+                                label = { Text(mode.label, fontSize = 12.sp) },
+                            )
+                        }
+                    }
+
+                    Text("默认操控模式", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = p.textPrimary)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TouchControlMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = settings.touchMode == mode,
+                                onClick = { manager.updateSettings({ it.copy(touchMode = mode) }) },
+                                label = { Text(mode.label, fontSize = 11.5.sp) },
+                            )
+                        }
+                    }
+
+                    Text("画面适配比例", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = p.textPrimary)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        AspectScaleMode.entries.forEach { am ->
+                            FilterChip(
+                                selected = settings.aspectMode == am,
+                                onClick = { manager.updateSettings({ it.copy(aspectMode = am) }) },
+                                label = { Text(am.label, fontSize = 12.sp) },
+                            )
+                        }
+                    }
+
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("触控板指针灵敏度", fontSize = 13.sp, color = p.textPrimary)
+                        Text(String.format("%.2fx", settings.trackpadSensitivity), fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = p.brand)
+                    }
+                    Slider(
+                        value = settings.trackpadSensitivity,
+                        onValueChange = { v -> manager.updateSettings({ it.copy(trackpadSensitivity = v) }) },
+                        valueRange = 0.4f..3.5f,
+                        colors = SliderDefaults.colors(activeTrackColor = p.brand),
+                    )
+
+                    StrataSettingToggleRow(
+                        title = "连入桌面后自动静音电脑扬声器",
+                        subtitle = "声音专注本机输出，断开时自动恢复",
+                        checked = settings.autoMuteHost,
+                        onCheckedChange = { v -> manager.updateSettings({ it.copy(autoMuteHost = v) }) },
+                    )
+                    StrataSettingToggleRow(
+                        title = "双指捏合自由缩放画面",
+                        subtitle = "高分屏查看小文字与精细菜单时放大视图",
+                        checked = settings.pinchZoomEnabled,
+                        onCheckedChange = { v -> manager.updateSettings({ it.copy(pinchZoomEnabled = v) }) },
+                    )
+                    StrataSettingToggleRow(
+                        title = "双指自然滚动方向",
+                        checked = settings.naturalScrolling,
+                        onCheckedChange = { v -> manager.updateSettings({ it.copy(naturalScrolling = v) }) },
+                    )
+                    StrataSettingToggleRow(
+                        title = "外接键盘 Command / Meta 映射为 Windows 键",
+                        checked = settings.cmdMapsToWin,
+                        onCheckedChange = { v -> manager.updateSettings({ it.copy(cmdMapsToWin = v) }) },
+                    )
+                    StrataSettingToggleRow(
+                        title = "外接键盘 Fn 映射为 Esc",
+                        checked = settings.fnMapsToEsc,
+                        onCheckedChange = { v -> manager.updateSettings({ it.copy(fnMapsToEsc = v) }) },
+                    )
                 }
             }
         }
-    }
 
-    if (showSelfHostGuide) {
-        AlertDialog(
-            onDismissRequest = { showSelfHostGuide = false },
-            containerColor = p.card,
-            title = { Text("3 分钟免费自建引导", fontWeight = FontWeight.Bold) },
-            text = {
-                Text(
-                    "免费个人自建信令中枢（Worker）两种方式，不经过任何音视频媒体流量：\n\n" +
-                        "方式一 · 一键命令行部署（推荐）：\n" +
-                        "进入仓库 workers/signal-worker 目录运行：\n" +
-                        "npx wrangler deploy\n" +
-                        "按提示登录 Cloudflare 免费账号，自动创建 Worker 与 Durable Objects 并输出专属 HTTPS 地址。\n\n" +
-                        "方式二 · 控制台手动部署：\n" +
-                        "1. Cloudflare Dashboard -> Workers & Pages -> 创建 Worker；\n" +
-                        "2. 粘贴 workers/signal-worker/src/index.js 并绑定 Durable Objects 类名 SIGNAL_HUB；\n" +
-                        "3. 若国内网络访问 *.workers.dev 受限，可在 Worker Settings -> Domains & Routes 绑定自己的域名。\n\n" +
-                        "可选 · 免费/自建 TURN 中继：\n" +
-                        "仅直连失败时需要，打开本页「自定义 TURN 中继」开关即可查看 Cloudflare Calls TURN 与 VPS Docker coturn 部署指引。",
-                    fontSize = 13.sp,
-                    color = p.textSecondary,
-                    lineHeight = 19.sp,
-                )
-            },
-            confirmButton = {
-                Button(onClick = { showSelfHostGuide = false }) { Text("知道了") }
-            },
-        )
+        // 5. Appearance & About
+        item {
+            StrataSectionLabel("外观主题与关于")
+            Spacer(Modifier.height(6.dp))
+            StrataCard(cornerRadius = 18.dp) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text("界面主题", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = p.textPrimary)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ThemePreference.entries.forEach { pref ->
+                            FilterChip(
+                                selected = settings.themePreference == pref,
+                                onClick = { manager.updateSettings({ it.copy(themePreference = pref) }) },
+                                label = { Text(pref.label, fontSize = 12.sp) },
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = p.border)
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(onClick = onReopenOnboarding),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column {
+                            Text("Strata Remote v${BuildConfig.VERSION_NAME}", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = p.textPrimary)
+                            Text("端到端加密零月费远程桌面 · 点击查看新手引导", fontSize = 12.sp, color = p.textSecondary)
+                        }
+                        Icon(Icons.Rounded.Security, contentDescription = null, tint = p.brand)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1956,14 +2122,19 @@ private fun DiagReportCard(report: V5DiagReport) {
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = p.surface2,
-        border = BorderStroke(1.dp, p.cyan.copy(alpha = 0.3f)),
+        border = BorderStroke(1.dp, p.cyan.copy(alpha = 0.30f)),
     ) {
         Column(
-            modifier = Modifier.fillMaxWidth().padding(14.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(report.summary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = p.textPrimary)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 DiagBadge("NAT：${report.natLabel}", p.cyan)
                 DiagBadge(if (report.ipv6Available) "IPv6 畅通" else "纯 IPv4", if (report.ipv6Available) p.online else p.warn)
                 DiagBadge("直连预测：${report.p2pEstimatedRate}", p.brand)
@@ -2001,71 +2172,11 @@ private fun DiagBadge(text: String, color: Color) {
         color = color.copy(alpha = 0.14f),
     ) {
         Text(
-            text,
+            text = text,
             color = color,
             fontSize = 11.sp,
             fontWeight = FontWeight.Medium,
             modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
         )
-    }
-}
-
-@Composable
-private fun OnboardingDialog(onFinish: () -> Unit) {
-    val p = LocalStrataPalette.current
-    Dialog(onDismissRequest = onFinish) {
-        Surface(
-            shape = RoundedCornerShape(24.dp),
-            color = p.card,
-        ) {
-            Column(
-                modifier = Modifier.padding(22.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
-            ) {
-                Text("欢迎使用 Strata 远程", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = p.textPrimary)
-                OnboardingStep(
-                    num = "1",
-                    title = "本地极速发现与 6 路穿透",
-                    desc = "同 Wi-Fi 或 USB 共享直连 <20ms 即开即连，跨网智能优先 IPv6 / P2P 打洞。",
-                )
-                OnboardingStep(
-                    num = "2",
-                    title = "10-bit HDR10 与 240Hz 硬件指针",
-                    desc = "原生硬件解码配合独立超高刷新率远程鼠标层，文字清晰、FPS 游戏跟手流畅。",
-                )
-                OnboardingStep(
-                    num = "3",
-                    title = "多指手势与全能工具箱",
-                    desc = "三指上滑快速唤出键盘；右侧控制中心一键切 4:4:4 办公 / 120Hz 游戏 / 文件传输 / 远程终端。",
-                )
-                Button(
-                    onClick = onFinish,
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp),
-                ) {
-                    Text("立即体验", fontWeight = FontWeight.SemiBold)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun OnboardingStep(num: String, title: String, desc: String) {
-    val p = LocalStrataPalette.current
-    Row(
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        verticalAlignment = Alignment.Top,
-    ) {
-        Box(
-            modifier = Modifier.size(26.dp).clip(CircleShape).background(p.brand.copy(alpha = 0.18f)),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(num, color = p.brand, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-        }
-        Column {
-            Text(title, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = p.textPrimary)
-            Text(desc, fontSize = 12.sp, color = p.textSecondary)
-        }
     }
 }

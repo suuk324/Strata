@@ -55,6 +55,9 @@ object StrataNative {
     external fun nativeDiagRun(turnJson: String?, callback: StrataCallback): Boolean
 
     @JvmStatic
+    external fun nativeTestWorker(workerUrl: String, callback: StrataCallback): Boolean
+
+    @JvmStatic
     external fun nativeRtcConnectV5(
         groupHandle: Long,
         optionsJson: String,

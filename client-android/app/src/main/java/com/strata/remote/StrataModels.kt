@@ -10,6 +10,8 @@ object StrataProtocolConstants {
     const val EVENT_TELEMETRY = 4
     const val EVENT_CURSOR = 5
     const val EVENT_DIAG = 6
+    const val EVENT_HUB_STATUS = 7
+    const val EVENT_WORKER_TEST = 8
 
     const val VIDEO_FLAG_KEYFRAME = 1
     const val VIDEO_FLAG_FULL_RANGE = 2
@@ -149,6 +151,7 @@ enum class ConnectionPhase {
     RELAY,
     CONNECTED,
     RECONNECTING,
+    DISCONNECTING,
     ERROR,
     CLOSED;
 
@@ -158,13 +161,17 @@ enum class ConnectionPhase {
             "connecting_p2p" -> CONNECTING_P2P
             "punching_5g" -> PUNCHING_5G
             "relay", "connecting_relay", "turn_relay" -> RELAY
-            "connected", "connected_lan", "connected_p2p", "connected_relay", "upgrading_direct" -> CONNECTED
+            "connected", "connected_lan", "connected_p2p", "connected_relay", "upgrading_direct", "streaming" -> CONNECTED
             "reconnecting" -> RECONNECTING
+            "disconnecting" -> DISCONNECTING
             "error", "failed" -> ERROR
             "closed", "disconnected" -> CLOSED
             else -> IDLE
         }
     }
+
+    val isStreaming: Boolean
+        get() = this == CONNECTED
 
     val stageIndex: Int
         get() = when (this) {
@@ -174,7 +181,7 @@ enum class ConnectionPhase {
             PUNCHING_5G -> 3
             RELAY, RECONNECTING -> 4
             CONNECTED -> 5
-            ERROR, CLOSED -> 0
+            DISCONNECTING, ERROR, CLOSED -> 0
         }
 
     val displayTitle: String
@@ -186,9 +193,104 @@ enum class ConnectionPhase {
             RELAY -> "正在启用中转通道并持续尝试直连提升…"
             CONNECTED -> "已连接"
             RECONNECTING -> "网络波动，正在恢复连接…"
+            DISCONNECTING -> "正在等待电脑端确认退出…"
             ERROR -> "连接未成功"
             CLOSED -> "会话已结束"
         }
+}
+
+enum class SessionExitOutcome(val warningNotice: String? = null) {
+    NO_SESSION(null),
+    CONFIRMED(null),
+    UNCONFIRMED("未能确认电脑已自动恢复，如遇声音或输入异常请稍候重试"),
+    AUDIO_RESTORE_FAILED("电脑端可能未能恢复默认音频输出，请在电脑声音设置确认"),
+    TAKEN_OVER(null);
+}
+
+enum class HubConnectionState(val wire: String, val label: String) {
+    CONNECTING("connecting", "信令连接中…"),
+    CONNECTED("connected", "信令已就绪"),
+    DISCONNECTED("disconnected", "信令已断开"),
+    ERROR("error", "信令连接异常");
+
+    companion object {
+        fun fromWire(value: String): HubConnectionState = when (value.lowercase()) {
+            "connecting" -> CONNECTING
+            "connected" -> CONNECTED
+            "disconnected" -> DISCONNECTED
+            "error" -> ERROR
+            else -> DISCONNECTED
+        }
+    }
+}
+
+data class HubStatus(
+    val state: HubConnectionState,
+    val mode: String,
+    val worker: String,
+    val detail: String? = null,
+    val updatedAtMs: Long = System.currentTimeMillis(),
+) {
+    val isCustomWorker: Boolean get() = mode == "custom_worker"
+    val isConnected: Boolean get() = state == HubConnectionState.CONNECTED
+
+    companion object {
+        fun parse(rawJson: String): HubStatus? {
+            val obj = runCatching { JSONObject(rawJson) }.getOrNull() ?: return null
+            val rawState = obj.optNonNullString("state") ?: return null
+            return HubStatus(
+                state = HubConnectionState.fromWire(rawState),
+                mode = obj.optNonNullString("mode") ?: "emqx_default",
+                worker = obj.optNonNullString("worker").orEmpty(),
+                detail = obj.optNonNullString("detail"),
+            )
+        }
+    }
+}
+
+data class WorkerTestResult(
+    val ok: Boolean,
+    val mode: String,
+    val worker: String,
+    val rttMs: Double? = null,
+    val message: String,
+    val testedAtMs: Long = System.currentTimeMillis(),
+) {
+    val isCustomWorker: Boolean get() = mode == "custom_worker"
+
+    companion object {
+        fun parse(rawJson: String): WorkerTestResult? {
+            val obj = runCatching { JSONObject(rawJson) }.getOrNull() ?: return null
+            if (!obj.has("ok")) return null
+            val rtt = if (obj.has("rtt_ms") && !obj.isNull("rtt_ms")) {
+                obj.optDouble("rtt_ms").takeIf { !it.isNaN() && it >= 0.0 }
+            } else {
+                null
+            }
+            return WorkerTestResult(
+                ok = obj.optBoolean("ok", false),
+                mode = obj.optNonNullString("mode") ?: "emqx_default",
+                worker = obj.optNonNullString("worker").orEmpty(),
+                rttMs = rtt,
+                message = obj.optNonNullString("message").orEmpty(),
+            )
+        }
+    }
+}
+
+data class ControlPermissionInput(
+    val viewOnly: Boolean = false,
+    val hostAllowInputControl: Boolean = true,
+    val isForegroundActive: Boolean = true,
+    val inPipMode: Boolean = false,
+    val connectionPhase: ConnectionPhase = ConnectionPhase.IDLE,
+) {
+    val canControl: Boolean
+        get() = !viewOnly &&
+            hostAllowInputControl &&
+            isForegroundActive &&
+            !inPipMode &&
+            connectionPhase == ConnectionPhase.CONNECTED
 }
 
 data class SessionStateEvent(
@@ -560,8 +662,8 @@ enum class ScenePreset(
     val height: Int? = null,
 ) {
     OFFICE_444("office_444", "办公 4:4:4", "无损色彩文字清晰 · 60fps", 60, 20_000, "hevc", true, false),
-    GAME_120("game_120", "游戏 120Hz", "极速低延迟 · 40Mbps", 120, 40_000, "hevc", false, false),
-    CELLULAR_5G("cellular_5g", "5G 省流", "稳定流畅 · 4Mbps 720p", 30, 4_000, "hevc", false, false, 1280, 720),
+    GAME_120("game_120hz", "游戏 120Hz", "极速低延迟 · 40Mbps", 120, 40_000, "hevc", false, false),
+    CELLULAR_5G("5g_saver", "5G 省流", "稳定流畅 · 4.5Mbps 720p", 30, 4_500, "h264", false, false, 1280, 720),
     HDR_CINEMA("hdr_cinema", "HDR 观影", "10-bit BT.2020 · 25Mbps", 60, 25_000, "hevc", false, true);
 }
 
@@ -606,6 +708,30 @@ enum class AspectScaleMode(val id: String, val label: String) {
     FILL("fill", "铺满屏幕");
 }
 
+enum class FramePacingMode(val id: String, val label: String) {
+    ULTRA_LOW_LATENCY("ultra_low_latency", "极速模式"),
+    SMOOTH("smooth", "丝滑防抖");
+}
+
+enum class StreamOrientationMode(val id: String, val label: String) {
+    AUTO_LANDSCAPE("auto_landscape", "自动横屏"),
+    PORTRAIT("portrait", "保持竖屏"),
+    FOLLOW_GRAVITY("follow_gravity", "跟随重力");
+}
+
+data class StreamOrientationState(
+    val mode: StreamOrientationMode = StreamOrientationMode.AUTO_LANDSCAPE,
+    val isLocked: Boolean = false,
+    val isLandscape: Boolean = true,
+    val landscapeFlipped180: Boolean = false,
+)
+
+data class PinPromptRequest(
+    val device: MergedDeviceView,
+    val headless: Boolean = false,
+    val errorMessage: String? = null,
+)
+
 enum class ThemePreference(val id: String, val label: String) {
     SYSTEM("system", "跟随系统"),
     DARK("dark", "深色质感"),
@@ -616,6 +742,7 @@ sealed class ActiveConnectionTarget {
     data class GroupDevice(
         val device: MergedDeviceView,
         val headless: Boolean = false,
+        val pin: String? = null,
     ) : ActiveConnectionTarget()
 
     data class PinAssist(
@@ -638,7 +765,7 @@ sealed class ActiveConnectionTarget {
         val host: String,
         val port: Int,
         val pin: String,
-        val token: String = "",
+        val ed25519Hex: String = "",
         val headless: Boolean = false,
     ) : ActiveConnectionTarget()
 
@@ -649,6 +776,83 @@ sealed class ActiveConnectionTarget {
         val pin: String,
         val clientId: String,
     ) : ActiveConnectionTarget()
+}
+
+fun encodeReliableInputEventsJson(items: List<BinaryInputItem>): JSONObject {
+    val events = JSONArray()
+    for (item in items) {
+        val obj = when (item) {
+            is BinaryInputItem.MouseMoveAbs -> JSONObject().put(
+                "MouseMoveAbs",
+                JSONObject().put("x_norm", item.xNorm).put("y_norm", item.yNorm),
+            )
+            is BinaryInputItem.MouseMoveRel -> JSONObject().put(
+                "MouseMoveRel",
+                JSONObject().put("dx", item.dx).put("dy", item.dy),
+            )
+            is BinaryInputItem.MouseButton -> JSONObject().put(
+                "MouseButton",
+                JSONObject().put("button", item.button).put("down", item.down),
+            )
+            is BinaryInputItem.MouseWheel -> JSONObject().put(
+                "MouseWheel",
+                JSONObject().put("dx", item.dx).put("dy", item.dy),
+            )
+            is BinaryInputItem.Key -> JSONObject().put(
+                "KeyEvent",
+                JSONObject()
+                    .put("vk", item.vk)
+                    .put("scancode", item.scancode)
+                    .put("down", item.down)
+                    .put("extended", item.extended),
+            )
+            is BinaryInputItem.GamepadState -> JSONObject().put(
+                "GamepadState",
+                JSONObject()
+                    .put("buttons", item.buttons)
+                    .put("lt", item.lt)
+                    .put("rt", item.rt)
+                    .put("lx", item.lx)
+                    .put("ly", item.ly)
+                    .put("rx", item.rx)
+                    .put("ry", item.ry),
+            )
+            is BinaryInputItem.UnicodeText -> JSONObject().put(
+                "UnicodeText",
+                JSONObject().put("text", item.text),
+            )
+            is BinaryInputItem.LockStateSync -> JSONObject().put(
+                "LockStateSync",
+                JSONObject().put("caps_lock", item.capsLock).put("num_lock", item.numLock),
+            )
+            is BinaryInputItem.TouchContact -> JSONObject().put(
+                "TouchContact",
+                JSONObject()
+                    .put("id", item.id)
+                    .put("phase", item.phase)
+                    .put("x_norm", item.xNorm)
+                    .put("y_norm", item.yNorm),
+            )
+            is BinaryInputItem.PenContact -> JSONObject().put(
+                "PenContact",
+                JSONObject()
+                    .put("phase", item.phase)
+                    .put("x_norm", item.xNorm)
+                    .put("y_norm", item.yNorm)
+                    .put("pressure", item.pressure)
+                    .put("tilt_x", item.tiltX)
+                    .put("tilt_y", item.tiltY)
+                    .put("buttons", item.buttons),
+            )
+        }
+        events.put(obj)
+    }
+    return JSONObject().put("type", "input").put("events", events)
+}
+
+private fun JSONObject.optNonNullString(key: String): String? {
+    if (!has(key) || isNull(key)) return null
+    return optString(key, "").takeUnless { it == "null" }
 }
 
 private fun JSONObject.optStringList(key: String): List<String> {

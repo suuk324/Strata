@@ -17,8 +17,8 @@ use strata_core_ffi::{
     strata_rtc_connect_assist, strata_rtc_connect_headless, strata_rtc_connect_manual,
     strata_rtc_connect_v5, strata_rtc_destroy, strata_rtc_disconnect, strata_rtc_network_changed,
     strata_rtc_request_keyframe, strata_rtc_send_control, strata_rtc_send_control_stream,
-    strata_rtc_send_input, strata_rtc_send_input_bin, strata_rtc_send_mic_opus, Callbacks,
-    StrataGroupHandle, StrataRtcHandle,
+    strata_rtc_send_input, strata_rtc_send_input_bin, strata_rtc_send_mic_opus,
+    strata_test_worker, Callbacks, StrataGroupHandle, StrataRtcHandle,
 };
 
 const AUDIO_SAMPLE_RATE: i32 = 48_000;
@@ -38,7 +38,7 @@ struct BridgeCtx {
     id: u64,
     callback: GlobalRef,
     active: AtomicBool,
-    one_shot_diag: bool,
+    one_shot_kind: Option<u32>,
     opus_dec: Mutex<Option<(OpusDecoder, Vec<i16>)>>,
 }
 
@@ -134,7 +134,7 @@ fn clear_pending_exception(env: &mut JNIEnv<'_>) {
     }
 }
 
-fn register_ctx(env: &JNIEnv, callback: &JObject, one_shot_diag: bool) -> Option<(u64, Arc<BridgeCtx>)> {
+fn register_ctx(env: &JNIEnv, callback: &JObject, one_shot_kind: Option<u32>) -> Option<(u64, Arc<BridgeCtx>)> {
     if callback.is_null() {
         return None;
     }
@@ -144,7 +144,7 @@ fn register_ctx(env: &JNIEnv, callback: &JObject, one_shot_diag: bool) -> Option
         id,
         callback: global,
         active: AtomicBool::new(true),
-        one_shot_diag,
+        one_shot_kind,
         opus_dec: Mutex::new(None),
     });
     if let Ok(mut map) = contexts().lock() {
@@ -185,7 +185,7 @@ extern "C" fn c_event_cb(ctx_ptr: *mut c_void, kind: u32, data: *const u8, len: 
         } else {
             unsafe { std::slice::from_raw_parts(data, len) }
         };
-        let one_shot_done = ctx.one_shot_diag && kind == 6;
+        let one_shot_done = ctx.one_shot_kind == Some(kind);
         with_callback_env(|env| {
             let Ok(arr) = env.byte_array_from_slice(slice) else {
                 return;
@@ -360,7 +360,7 @@ pub extern "system" fn Java_com_strata_remote_StrataNative_nativeGroupStart(
     let Some(c_cfg) = cstr_from_jstring(&mut env, &config_json) else {
         return 0;
     };
-    let Some((ctx_id, _ctx)) = register_ctx(&env, &callback, false) else {
+    let Some((ctx_id, _ctx)) = register_ctx(&env, &callback, None) else {
         return 0;
     };
     let handle = strata_group_start(
@@ -508,7 +508,7 @@ pub extern "system" fn Java_com_strata_remote_StrataNative_nativeDiagRun(
 ) -> jboolean {
     ensure_jvm(&env);
     let c_turn = cstr_from_jstring(&mut env, &turn_json);
-    let Some((ctx_id, _)) = register_ctx(&env, &callback, true) else {
+    let Some((ctx_id, _)) = register_ctx(&env, &callback, Some(6)) else {
         return 0;
     };
     struct DiagnosticContext(u64);
@@ -523,6 +523,31 @@ pub extern "system" fn Java_com_strata_remote_StrataNative_nativeDiagRun(
         ctx_id as usize,
         DiagnosticContext(ctx_id),
     );
+    1
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_strata_remote_StrataNative_nativeTestWorker(
+    mut env: JNIEnv,
+    _class: JClass,
+    worker_url: JString,
+    callback: JObject,
+) -> jboolean {
+    ensure_jvm(&env);
+    let c_url = cstr_from_jstring(&mut env, &worker_url);
+    let Some((ctx_id, _)) = register_ctx(&env, &callback, Some(8)) else {
+        return 0;
+    };
+    let url_ptr: *const c_char = c_url.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+    let started = strata_test_worker(
+        url_ptr,
+        event_only_callbacks(),
+        ctx_id as usize as *mut c_void,
+    );
+    if !started {
+        unregister_ctx(ctx_id);
+        return 0;
+    }
     1
 }
 
@@ -552,7 +577,7 @@ fn spawn_rtc_session(
         .as_deref()
         .copied()
         .unwrap_or(std::ptr::null_mut());
-    let Some((ctx_id, _)) = register_ctx(env, callback, false) else {
+    let Some((ctx_id, _)) = register_ctx(env, callback, None) else {
         return 0;
     };
     let rtc_ptr = unsafe {

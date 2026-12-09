@@ -6,7 +6,7 @@
 //! - Registers global emergency hotkey `Ctrl + Alt + Home` to immediately clear all curtains & lock PC.
 //! - Zero driver / topology modifications: crashing or killing the process immediately vanishes all curtains!
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -20,15 +20,16 @@ use windows::Win32::Graphics::Gdi::{
     PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, VK_HOME,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, PostMessageW,
-    PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes, SetWindowDisplayAffinity,
-    ShowWindow, TranslateMessage, LWA_ALPHA, MSG, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE,
-    WM_HOTKEY, WM_PAINT, WM_USER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    PostQuitMessage, PostThreadMessageW, RegisterClassW, SetLayeredWindowAttributes,
+    SetWindowDisplayAffinity, ShowWindow, TranslateMessage, LWA_ALPHA, MSG, SW_SHOWNOACTIVATE,
+    WDA_EXCLUDEFROMCAPTURE, WM_HOTKEY, WM_PAINT, WM_QUIT, WM_USER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WM_CURTAIN_CLOSE: u32 = WM_USER + 42;
@@ -39,7 +40,8 @@ static ACTIVE_CURTAIN: Mutex<Option<CurtainHandle>> = Mutex::new(None);
 
 struct CurtainHandle {
     hwnds: Arc<Mutex<Vec<isize>>>,
-    stopping: Arc<AtomicBool>,
+    closing: Arc<AtomicBool>,
+    thread_id: Arc<AtomicU32>,
     thread_handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -64,16 +66,29 @@ pub fn apply_privacy_mode(mode: &str) {
 pub fn disable_privacy_curtain() {
     let handle_opt = ACTIVE_CURTAIN.lock().unwrap().take();
     if let Some(mut handle) = handle_opt {
-        handle.stopping.store(true, Ordering::Release);
+        handle.closing.store(true, Ordering::Release);
         let hwnds: Vec<isize> = handle.hwnds.lock().unwrap().clone();
+        let mut posted_to_window = false;
         for raw in hwnds {
             unsafe {
-                let _ = PostMessageW(
+                if PostMessageW(
                     HWND(raw as *mut core::ffi::c_void),
                     WM_CURTAIN_CLOSE,
                     WPARAM(0),
                     LPARAM(0),
-                );
+                )
+                .is_ok()
+                {
+                    posted_to_window = true;
+                }
+            }
+        }
+        if !posted_to_window {
+            let tid = handle.thread_id.load(Ordering::Acquire);
+            if tid != 0 {
+                unsafe {
+                    let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+                }
             }
         }
         if let Some(th) = handle.thread_handle.take() {
@@ -94,25 +109,46 @@ fn ensure_curtain_active() {
     let rects: Vec<RECT> = displays.into_iter().map(|d| d.rect).collect();
     let hwnds = Arc::new(Mutex::new(Vec::<isize>::new()));
     let hwnds_bg = hwnds.clone();
-    let stopping = Arc::new(AtomicBool::new(false));
-    let stopping_bg = stopping.clone();
+    let closing = Arc::new(AtomicBool::new(false));
+    let closing_bg = closing.clone();
+    let thread_id = Arc::new(AtomicU32::new(0));
+    let thread_id_bg = thread_id.clone();
 
     let th = thread::Builder::new()
         .name("lumadesk-privacy".to_string())
         .spawn(move || {
-            run_curtain_loop(rects, hwnds_bg, stopping_bg);
+            run_curtain_loop(rects, hwnds_bg, closing_bg, thread_id_bg);
         })
         .ok();
 
     *ACTIVE_CURTAIN.lock().unwrap() = Some(CurtainHandle {
         hwnds,
-        stopping,
+        closing,
+        thread_id,
         thread_handle: th,
     });
 }
 
-fn run_curtain_loop(rects: Vec<RECT>, hwnds_store: Arc<Mutex<Vec<isize>>>, stopping: Arc<AtomicBool>) {
+unsafe fn destroy_curtain_windows(created: Vec<HWND>) {
+    for (idx, hwnd) in created.into_iter().enumerate() {
+        if idx == 0 {
+            let _ = UnregisterHotKey(hwnd, HOTKEY_UNLOCK_ID);
+        }
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+fn run_curtain_loop(
+    rects: Vec<RECT>,
+    hwnds_store: Arc<Mutex<Vec<isize>>>,
+    closing: Arc<AtomicBool>,
+    thread_id: Arc<AtomicU32>,
+) {
     unsafe {
+        thread_id.store(GetCurrentThreadId(), Ordering::Release);
+        if closing.load(Ordering::Acquire) {
+            return;
+        }
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         let class_name = w!("LumaDeskPrivacyCurtainV5");
 
@@ -175,25 +211,24 @@ fn run_curtain_loop(rects: Vec<RECT>, hwnds_store: Arc<Mutex<Vec<isize>>>, stopp
             let mut g = hwnds_store.lock().unwrap();
             *g = created.iter().map(|h| h.0 as isize).collect();
         }
+        if closing.load(Ordering::Acquire) {
+            destroy_curtain_windows(created);
+            return;
+        }
         info!(
             "Privacy curtain active on {} monitor(s) with WDA_EXCLUDEFROMCAPTURE (Ctrl+Alt+Home to unlock)",
             created.len()
         );
 
         let mut msg = MSG::default();
-        while !stopping.load(Ordering::Acquire)
+        while !closing.load(Ordering::Acquire)
             && GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0
         {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
 
-        for (idx, hwnd) in created.into_iter().enumerate() {
-            if idx == 0 {
-                let _ = UnregisterHotKey(hwnd, HOTKEY_UNLOCK_ID);
-            }
-            let _ = DestroyWindow(hwnd);
-        }
+        destroy_curtain_windows(created);
     }
 }
 
@@ -262,5 +297,55 @@ unsafe extern "system" fn curtain_wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn privacy_curtain_closing_flag_exits_without_blocking_getmessage() {
+        let hwnds = Arc::new(Mutex::new(Vec::new()));
+        let closing = Arc::new(AtomicBool::new(true));
+        let thread_id = Arc::new(AtomicU32::new(0));
+        let rect = RECT {
+            left: 0,
+            top: 0,
+            right: 64,
+            bottom: 64,
+        };
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let hwnds_bg = hwnds.clone();
+        let closing_bg = closing.clone();
+        let tid_bg = thread_id.clone();
+        let th = thread::spawn(move || {
+            run_curtain_loop(vec![rect], hwnds_bg, closing_bg, tid_bg);
+            let _ = done_tx.send(());
+        });
+        assert!(
+            done_rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok(),
+            "run_curtain_loop deadlocked when closing flag was set"
+        );
+        th.join().unwrap();
+        assert_ne!(thread_id.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn rapid_privacy_mode_toggle_does_not_deadlock() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let th = thread::spawn(move || {
+            for _ in 0..8 {
+                apply_privacy_mode("black");
+                apply_privacy_mode("wallpaper");
+                disable_privacy_curtain();
+            }
+            let _ = done_tx.send(());
+        });
+        assert!(
+            done_rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok(),
+            "rapid privacy curtain toggling deadlocked"
+        );
+        th.join().unwrap();
     }
 }

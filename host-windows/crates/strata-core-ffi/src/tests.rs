@@ -2,7 +2,7 @@ use super::*;
 use crate::directory::{GroupCardPayload, LanPeerInput};
 use crate::session_runner::{
     build_diag_json, decompress_cursor_rgba, EVENT_CONTROL, EVENT_CURSOR, EVENT_DEVICES,
-    EVENT_STATE, EVENT_TELEMETRY,
+    EVENT_HUB_STATUS, EVENT_STATE, EVENT_TELEMETRY, EVENT_WORKER_TEST,
 };
 use base64::Engine as _;
 use flate2::write::{DeflateEncoder, ZlibEncoder};
@@ -1557,4 +1557,190 @@ async fn v5_0_5_network_changed_sends_hub_reconnect_and_supports_disconnect() {
         .json_events(EVENT_STATE)
         .iter()
         .any(|s| s["state"] == "disconnected"));
+}
+
+#[test]
+fn v5_1_0_hub_disconnect_clears_online_devices_and_emits_hub_status_events() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let secret = GroupSecret::generate();
+    let host_id = HostIdentity::generate();
+    let host_device_id = "host-offline-1";
+    let host_card = GroupCardPayload {
+        name: "OfflineCheckPC".into(),
+        os: "Windows".into(),
+        gpu: "RTX 4070".into(),
+        resolution: "1920x1080".into(),
+        fingerprint: host_id.fingerprint(),
+        device_code: Some("111222333".into()),
+        identity_pub_b64: Some(base64::engine::general_purpose::STANDARD.encode(host_id.public_bytes())),
+        mac: None,
+        allow_direct: true,
+    };
+    let card_cipher = secret
+        .seal(&EnvelopeContext::Card { device: host_device_id }, &host_card)
+        .unwrap();
+
+    let (ws_url, server_task) = rt.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let cards_msg = json!({
+                "type": "cards",
+                "cards": [{
+                    "device_id": host_device_id,
+                    "ciphertext": card_cipher,
+                    "updated_at": 1000,
+                    "online": true,
+                }]
+            });
+            ws.send(Message::Text(cards_msg.to_string())).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = ws.close(None).await;
+            drop(ws);
+        });
+        (url, srv)
+    });
+
+    let cap = CapturedEvents::default();
+    let (cbs, ctx) = cap.callbacks();
+    let cfg = CString::new(
+        json!({
+            "group_code": secret.code().as_str(),
+            "worker": ws_url,
+            "local_device_id": "ctrl-offline-1",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let grp = strata_group_start(cfg.as_ptr(), cbs, ctx);
+    assert!(!grp.is_null());
+
+    // Wait for initial online device snapshot
+    for _ in 0..40 {
+        if cap.json_events(EVENT_DEVICES).iter().any(|snap| {
+            snap.as_array()
+                .is_some_and(|a| a.iter().any(|d| d["device_id"] == host_device_id && d["online"] == true))
+        }) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    rt.block_on(server_task).unwrap();
+    for _ in 0..40 {
+        let hub_evs = cap.json_events(EVENT_HUB_STATUS);
+        let dev_snaps = cap.json_events(EVENT_DEVICES);
+        let has_disconnected = hub_evs.iter().any(|e| e["state"] == "disconnected");
+        let last_offline = dev_snaps.last().is_some_and(|snap| {
+            snap.as_array()
+                .is_some_and(|a| a.iter().any(|d| d["device_id"] == host_device_id && d["online"] == false))
+        });
+        if has_disconnected && last_offline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let hub_evs = cap.json_events(EVENT_HUB_STATUS);
+    assert!(hub_evs.iter().any(|e| e["state"] == "connecting" && e["mode"] == "custom_worker"));
+    assert!(hub_evs.iter().any(|e| e["state"] == "connected" && e["detail"].is_null()));
+    assert!(hub_evs.iter().any(|e| {
+        e["state"] == "disconnected"
+            && e["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("信令连接已断开"))
+    }));
+
+    let last_devs = cap.json_events(EVENT_DEVICES).pop().unwrap();
+    let peer = last_devs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["device_id"] == host_device_id)
+        .unwrap();
+    assert_eq!(peer["online"], false, "group disconnect must clear online flag");
+
+    strata_group_destroy(grp);
+
+    // Invalid Worker URL immediately emits EVENT_HUB_STATUS with state = "error"
+    let bad_cap = CapturedEvents::default();
+    let (bad_cbs, bad_ctx) = bad_cap.callbacks();
+    let bad_cfg = CString::new(
+        json!({
+            "group_code": secret.code().as_str(),
+            "worker": "http://example.org/invalid",
+            "local_device_id": "ctrl-bad-worker",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let bad_grp = strata_group_start(bad_cfg.as_ptr(), bad_cbs, bad_ctx);
+    assert!(!bad_grp.is_null());
+    let bad_evs = bad_cap.json_events(EVENT_HUB_STATUS);
+    assert!(
+        bad_evs.iter().any(|e| e["state"] == "error" && e["detail"].is_string()),
+        "expected error EVENT_HUB_STATUS for invalid worker URL, got {bad_evs:?}"
+    );
+    strata_group_destroy(bad_grp);
+}
+
+#[test]
+fn v5_1_0_strata_test_worker_emits_event_worker_test() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (ws_url, server_task) = rt.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            ws.send(Message::Text(r#"{"type":"cards","cards":[]}"#.into()))
+                .await
+                .unwrap();
+            let _ = ws.next().await;
+        });
+        (url, srv)
+    });
+
+    let cap = CapturedEvents::default();
+    let (cbs, ctx) = cap.callbacks();
+    let worker_c = CString::new(ws_url.clone()).unwrap();
+    assert!(strata_test_worker(worker_c.as_ptr(), cbs, ctx));
+
+    rt.block_on(server_task).unwrap();
+    for _ in 0..40 {
+        if !cap.json_events(EVENT_WORKER_TEST).is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let results = cap.json_events(EVENT_WORKER_TEST);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["ok"], true);
+    assert_eq!(results[0]["mode"], "custom_worker");
+    assert_eq!(results[0]["worker"], ws_url.trim_end_matches('/'));
+    assert!(results[0]["rtt_ms"].as_f64().is_some());
+    assert!(results[0]["message"].as_str().unwrap().contains("连通正常"));
+
+    // Invalid URL reports ok = false on EVENT_WORKER_TEST
+    let err_cap = CapturedEvents::default();
+    let (err_cbs, err_ctx) = err_cap.callbacks();
+    let bad_c = CString::new("http://bad-demo.workers.dev").unwrap();
+    assert!(strata_test_worker(bad_c.as_ptr(), err_cbs, err_ctx));
+    for _ in 0..40 {
+        if !err_cap.json_events(EVENT_WORKER_TEST).is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let err_res = err_cap.json_events(EVENT_WORKER_TEST);
+    assert_eq!(err_res.len(), 1);
+    assert_eq!(err_res[0]["ok"], false);
+    assert!(err_res[0]["rtt_ms"].is_null());
+    assert!(err_res[0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("国内直连 *.workers.dev 容易被阻断，建议在 Cloudflare 绑定自定义域名"));
 }

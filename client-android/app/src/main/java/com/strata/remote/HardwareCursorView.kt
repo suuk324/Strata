@@ -141,14 +141,9 @@ class HardwareCursorView(context: Context) : View(context) {
         val viewH = height.toFloat()
         if (viewW <= 0f || viewH <= 0f) return
 
-        val rect = fitAspectRect(viewW, viewH, vw, vh, mode)
-        val baseX = rect[0] + (xn / 65535f) * (rect[2] - rect[0])
-        val baseY = rect[1] + (yn / 65535f) * (rect[3] - rect[1])
-
-        val cx = viewW * 0.5f
-        val cy = viewH * 0.5f
-        val screenX = (baseX - cx) * zoom + cx + px
-        val screenY = (baseY - cy) * zoom + cy + py
+        val rendered = RenderedVideoViewport.computeRenderedRect(viewW, viewH, vw, vh, mode, zoom, px, py)
+        val screenX = rendered[0] + (xn / 65535f) * (rendered[2] - rendered[0])
+        val screenY = rendered[1] + (yn / 65535f) * (rendered[3] - rendered[1])
 
         if (curShape != null && !curShape.bitmap.isRecycled) {
             val densityScale = (resources.displayMetrics.density / 1.5f).coerceIn(0.85f, 1.8f)

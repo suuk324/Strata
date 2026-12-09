@@ -92,9 +92,10 @@ pub(super) struct ActiveSessionControl {
     on_preempt: Option<Box<dyn FnOnce(&str) + Send>>,
 }
 
-#[derive(Default)]
 struct Runtime {
     connected: bool,
+    hub_state: String,
+    hub_error: Option<String>,
     host_active: bool,
     active_peer: Option<String>,
     active_session_id: Option<[u8; 16]>,
@@ -103,6 +104,24 @@ struct Runtime {
     commands: Option<mpsc::Sender<HubCommand>>,
     devices: HashMap<String, Device>,
     viewers: HashMap<String, Viewer>,
+}
+
+impl Default for Runtime {
+    fn default() -> Self {
+        Self {
+            connected: false,
+            hub_state: "connecting".to_string(),
+            hub_error: None,
+            host_active: false,
+            active_peer: None,
+            active_session_id: None,
+            active_control: None,
+            session_epoch: 0,
+            commands: None,
+            devices: HashMap::new(),
+            viewers: HashMap::new(),
+        }
+    }
 }
 
 pub(super) struct SessionClaim {
@@ -439,11 +458,23 @@ impl DeviceGroup {
                         .as_str()
                         .cmp(&b["card"]["name"].as_str())
                 });
+                let hub_state = if format.is_some() {
+                    state.hub_state.as_str()
+                } else {
+                    "disconnected"
+                };
+                let hub_error = if format.is_some() {
+                    state.hub_error.as_deref()
+                } else {
+                    None
+                };
                 Ok(json!({
                     "configured": format.is_some(),
                     "worker": format.as_ref().map_or("", |c| c.worker.as_str()),
                     "allow_direct": format.is_some_and(|c| c.allow_direct),
                     "connected": state.connected,
+                    "hub_state": hub_state,
+                    "hub_error": hub_error,
                     "host_active": state.host_active,
                     "devices": devices
                 }))
@@ -490,6 +521,12 @@ impl DeviceGroup {
                         let _ = tx.try_send(HubCommand::RemoveCard);
                     }
                     self.server.store.save_device_group(None)?;
+                    {
+                        let mut st = self.state.lock().unwrap();
+                        st.connected = false;
+                        st.hub_state = "disconnected".into();
+                        st.hub_error = None;
+                    }
                     self.reload
                         .send_modify(|version| *version = version.wrapping_add(1));
                     return Ok(json!({"ok": true}));
@@ -571,6 +608,12 @@ impl DeviceGroup {
                         allow_direct,
                         member_keys,
                     }))?;
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.connected = false;
+                    st.hub_state = "connecting".into();
+                    st.hub_error = None;
+                }
                 self.reload
                     .send_modify(|version| *version = version.wrapping_add(1));
 
@@ -708,14 +751,27 @@ impl DeviceGroup {
         let mut reload = self.reload.subscribe();
         loop {
             let version = *reload.borrow_and_update();
-            if let Ok((cfg, secret)) = self.settings() {
-                if let Err(error) = self.run_group(cfg, secret, &mut reload).await {
-                    tracing::warn!("Device group synchronization ended: {error:#}");
+            let mut had_error = false;
+            let configured = match self.settings() {
+                Ok((cfg, secret)) => {
+                    if let Err(error) = self.run_group(cfg, secret, &mut reload).await {
+                        tracing::warn!("Device group synchronization ended: {error:#}");
+                        had_error = true;
+                    }
+                    true
                 }
-            }
+                Err(_) => false,
+            };
             {
                 let mut state = self.state.lock().unwrap();
                 state.connected = false;
+                if !configured {
+                    state.hub_state = "disconnected".into();
+                    state.hub_error = None;
+                } else if !had_error {
+                    state.hub_state = "connecting".into();
+                    state.hub_error = None;
+                }
                 state.commands = None;
                 state.devices.clear();
                 state.viewers.clear();
@@ -777,7 +833,22 @@ impl DeviceGroup {
         reload: &mut watch::Receiver<u64>,
     ) -> Result<()> {
         let local = self.local_id();
-        let hub = GroupHubClient::new(&cfg.worker, &secret.room_id(), &local, Role::Host)?;
+        {
+            let mut state = self.state.lock().unwrap();
+            state.connected = false;
+            state.hub_state = "connecting".into();
+            state.hub_error = None;
+        }
+        let hub = match GroupHubClient::new(&cfg.worker, &secret.room_id(), &local, Role::Host) {
+            Ok(hub) => hub,
+            Err(error) => {
+                let mut state = self.state.lock().unwrap();
+                state.connected = false;
+                state.hub_state = "error".into();
+                state.hub_error = Some(format!("Worker 地址格式无效：{error}"));
+                return Err(error);
+            }
+        };
         let (commands, rx) = mpsc::channel(128);
         let (tx, mut events) = mpsc::channel(128);
         let hub_task = tokio::spawn(hub.run(rx, tx));
@@ -818,9 +889,27 @@ impl DeviceGroup {
                 event = events.recv() => {
                     let Some(event) = event else { break };
                     match event {
+                        HubEvent::Connected => {
+                            let mut state = self.state.lock().unwrap();
+                            state.connected = true;
+                            state.hub_state = "connected".into();
+                            state.hub_error = None;
+                        }
+                        HubEvent::ConnectError { detail } => {
+                            tracing::warn!("Device group hub connect error: {detail}");
+                            let mut state = self.state.lock().unwrap();
+                            state.connected = false;
+                            state.hub_state = "error".into();
+                            state.hub_error = Some(detail);
+                            for device in state.devices.values_mut() {
+                                device.online = false;
+                            }
+                        }
                         HubEvent::Cards { cards } => {
                             let mut state = self.state.lock().unwrap();
                             state.connected = true;
+                            state.hub_state = "connected".into();
+                            state.hub_error = None;
                             state.devices.clear();
                             for card in cards { update_card(&mut state, &secret, &local, card); }
                             let identities: Vec<_> = state.devices.values().filter_map(|device| {
@@ -859,6 +948,8 @@ impl DeviceGroup {
                         HubEvent::Disconnected => {
                             let mut state = self.state.lock().unwrap();
                             state.connected = false;
+                            state.hub_state = "disconnected".into();
+                            state.hub_error = Some("信令连接已断开，正在重连".into());
                             for device in state.devices.values_mut() { device.online = false; }
                         }
                         HubEvent::RtcSignal { device_id, target_device_id, session_id, ciphertext } => {
@@ -1529,6 +1620,39 @@ mod tests {
         assert_eq!(dev["allow_direct"], false);
         assert_eq!(dev["card"]["allow_direct"], false);
         assert_eq!(dev["wol_eligible"], false);
+
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn v5_1_0_group_status_exposes_live_hub_state_and_error() {
+        let directory = std::env::temp_dir().join(format!("strata-v510-hub-{}", Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("host_config.json");
+        let server = Arc::new(HostServer::new(HostStateStore::load_or_create(&path)));
+        let group = DeviceGroup::new(server);
+
+        let unconfigured = group.api("status", b"").unwrap();
+        assert_eq!(unconfigured["configured"], false);
+        assert_eq!(unconfigured["hub_state"], "disconnected");
+        assert!(unconfigured["hub_error"].is_null());
+
+        group.ensure_default_group().unwrap();
+        let initial = group.api("status", b"").unwrap();
+        assert_eq!(initial["configured"], true);
+        assert_eq!(initial["hub_state"], "connecting");
+        assert!(initial["hub_error"].is_null());
+
+        {
+            let mut st = group.state.lock().unwrap();
+            st.connected = false;
+            st.hub_state = "error".into();
+            st.hub_error = Some("DNS 解析失败或域名被阻断".into());
+        }
+        let errored = group.api("status", b"").unwrap();
+        assert_eq!(errored["hub_state"], "error");
+        assert_eq!(errored["hub_error"], "DNS 解析失败或域名被阻断");
 
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(directory).unwrap();

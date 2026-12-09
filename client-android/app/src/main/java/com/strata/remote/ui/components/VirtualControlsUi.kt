@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.view.KeyEvent
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -41,8 +42,10 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DragIndicator
+import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.Mouse
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -53,6 +56,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -83,7 +88,6 @@ import com.strata.remote.ui.theme.LocalStrataPalette
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
-import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
@@ -311,6 +315,7 @@ fun VirtualControlsOverlay(
     controller: TouchAndPeripheralController,
     onProfileChange: (VirtualControlProfile) -> Unit,
     onExitEdit: () -> Unit,
+    canControl: Boolean = true,
 ) {
     val context = LocalContext.current
     val p = LocalStrataPalette.current
@@ -320,6 +325,7 @@ fun VirtualControlsOverlay(
 
     // Active pointer states for simultaneous multi-touch play mode
     val pressedButtonIds = remember { mutableStateMapOf<String, Boolean>() }
+    val activePressedItems = remember { mutableMapOf<String, VirtualControlItem>() }
     val stickOffsets = remember { mutableStateMapOf<String, Offset>() }
     val activeWasdState = remember { mutableStateOf(BooleanArray(4)) } // W, A, S, D
 
@@ -344,7 +350,13 @@ fun VirtualControlsOverlay(
     }
 
     fun triggerItemPress(item: VirtualControlItem, down: Boolean) {
-        pressedButtonIds[item.id] = down
+        if (down) {
+            pressedButtonIds[item.id] = true
+            activePressedItems[item.id] = item
+        } else {
+            pressedButtonIds.remove(item.id)
+            activePressedItems.remove(item.id)
+        }
         when (item.type) {
             VirtualControlType.KEY_BUTTON, VirtualControlType.MOBA_WHEEL ->
                 controller.sendVirtualKeyState(item.vk, item.scan, down, item.extended)
@@ -360,12 +372,41 @@ fun VirtualControlsOverlay(
         }
     }
 
+    fun forceReleaseAllVirtualInputs() {
+        syncWasd(false, false, false, false)
+        stickOffsets.clear()
+        val itemsToRelease = activePressedItems.values.toList()
+        activePressedItems.clear()
+        pressedButtonIds.clear()
+        itemsToRelease.forEach { item ->
+            when (item.type) {
+                VirtualControlType.KEY_BUTTON, VirtualControlType.MOBA_WHEEL ->
+                    controller.sendVirtualKeyState(item.vk, item.scan, false, item.extended)
+                VirtualControlType.MOUSE_BUTTON ->
+                    controller.sendMouseButton(item.mouseButton, false)
+                else -> Unit
+            }
+        }
+    }
+
+    LaunchedEffect(canControl, editMode, profile.items) {
+        if (!canControl || editMode) {
+            forceReleaseAllVirtualInputs()
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            forceReleaseAllVirtualInputs()
+        }
+    }
+
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .then(
-                if (!editMode && profile.items.isNotEmpty()) {
-                    Modifier.pointerInput(profile.items) {
+                if (!editMode && canControl && profile.items.isNotEmpty()) {
+                    Modifier.pointerInput(profile.items, canControl) {
                         val pointerTargets = mutableMapOf<PointerId, VirtualControlItem>()
                         val lastPositions = mutableMapOf<PointerId, Offset>()
                         val w = size.width.toFloat().coerceAtLeast(1f)
@@ -373,7 +414,6 @@ fun VirtualControlsOverlay(
                         awaitPointerEventScope {
                             while (true) {
                                 val event = awaitPointerEvent()
-                                var consumeAny = false
                                 for (change in event.changes) {
                                     val pid = change.id
                                     if (change.pressed && !pointerTargets.containsKey(pid)) {
@@ -388,7 +428,6 @@ fun VirtualControlsOverlay(
                                         if (hit != null) {
                                             pointerTargets[pid] = hit
                                             lastPositions[pid] = change.position
-                                            consumeAny = true
                                             change.consume()
                                             when (hit.type) {
                                                 VirtualControlType.WASD_JOYSTICK -> Unit
@@ -399,7 +438,6 @@ fun VirtualControlsOverlay(
                                     } else if (change.pressed && pointerTargets.containsKey(pid)) {
                                         val hit = pointerTargets[pid]!!
                                         change.consume()
-                                        consumeAny = true
                                         val cx = hit.xNorm * w
                                         val cy = hit.yNorm * h
                                         when (hit.type) {
@@ -442,7 +480,6 @@ fun VirtualControlsOverlay(
                                         }
                                     }
                                 }
-                                if (consumeAny) Unit
                             }
                         }
                     }
@@ -507,7 +544,7 @@ fun VirtualControlsOverlay(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .clip(CircleShape)
-                                .background(Color(0x551A1F2E))
+                                .background(Color(0x55121622))
                                 .border(
                                     if (isSelected) 2.5.dp else 1.5.dp,
                                     if (isSelected) p.cyan else Color(0x66FFFFFF),
@@ -533,7 +570,7 @@ fun VirtualControlsOverlay(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .clip(CircleShape)
-                                .background(Color(0x281A1F2E))
+                                .background(Color(0x28121622))
                                 .border(
                                     if (isSelected) 2.dp else 1.dp,
                                     if (isSelected) p.cyan else Color(0x40FFFFFF),
@@ -546,9 +583,9 @@ fun VirtualControlsOverlay(
                     }
                     else -> {
                         val bgColor = when {
-                            isPressed -> p.brand.copy(alpha = 0.88f)
-                            item.type == VirtualControlType.MOBA_WHEEL -> Color(0x70212738)
-                            else -> Color(0x661A1F2E)
+                            isPressed -> p.brand.copy(alpha = 0.90f)
+                            item.type == VirtualControlType.MOBA_WHEEL -> Color(0x701E2638)
+                            else -> Color(0x66121622)
                         }
                         Box(
                             modifier = Modifier
@@ -584,12 +621,13 @@ fun VirtualControlsOverlay(
                     .align(Alignment.TopCenter)
                     .padding(top = 12.dp, start = 12.dp, end = 12.dp)
                     .fillMaxWidth(0.95f),
-                shape = RoundedCornerShape(18.dp),
-                color = Color(0xE8161C2C),
-                shadowElevation = 10.dp,
+                shape = RoundedCornerShape(20.dp),
+                color = Color(0xEC121622),
+                border = BorderStroke(1.dp, Color(0x2EFFFFFF)),
+                shadowElevation = 12.dp,
             ) {
                 Column(
-                    modifier = Modifier.padding(12.dp),
+                    modifier = Modifier.padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Row(
@@ -597,7 +635,7 @@ fun VirtualControlsOverlay(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text("虚拟按键编辑器 · 拖动定位", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                        Text("虚拟按键布局编辑器 · 拖动定位", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             IconButton(
                                 onClick = {
@@ -754,6 +792,13 @@ fun FloatingMouseButtonsOverlay(
     var leftDown by remember { mutableStateOf(false) }
     var rightDown by remember { mutableStateOf(false) }
 
+    DisposableEffect(Unit) {
+        onDispose {
+            if (leftDown) controller.sendMouseButton(MouseBtn.LEFT, false)
+            if (rightDown) controller.sendMouseButton(MouseBtn.RIGHT, false)
+        }
+    }
+
     Surface(
         modifier = modifier
             .offset { IntOffset(offsetX.roundToInt(), offsetY.roundToInt()) }
@@ -764,34 +809,39 @@ fun FloatingMouseButtonsOverlay(
                     offsetY += dragAmount.y
                 }
             },
-        shape = RoundedCornerShape(24.dp),
-        color = Color(0xB8181F2E),
-        shadowElevation = 6.dp,
+        shape = CircleShape,
+        color = Color(0xCC121622),
+        border = BorderStroke(1.dp, Color(0x30FFFFFF)),
+        shadowElevation = 10.dp,
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
         ) {
             Icon(Icons.Rounded.DragIndicator, contentDescription = null, tint = Color(0x88FFFFFF), modifier = Modifier.size(16.dp))
-            MouseHoldPill("L", leftDown) { down ->
-                leftDown = down
-                controller.sendMouseButton(MouseBtn.LEFT, down)
+            MouseHoldCircle("L", leftDown) { down ->
+                if (leftDown != down) {
+                    leftDown = down
+                    controller.sendMouseButton(MouseBtn.LEFT, down)
+                }
             }
             MouseTapPill("中", onClick = { controller.sendMouseClick(MouseBtn.MIDDLE) })
-            MouseHoldPill("R", rightDown) { down ->
-                rightDown = down
-                controller.sendMouseButton(MouseBtn.RIGHT, down)
+            MouseHoldCircle("R", rightDown) { down ->
+                if (rightDown != down) {
+                    rightDown = down
+                    controller.sendMouseButton(MouseBtn.RIGHT, down)
+                }
             }
             IconButton(
                 onClick = { controller.sendMouseWheel(0, 120) },
-                modifier = Modifier.size(28.dp),
+                modifier = Modifier.size(30.dp),
             ) {
                 Icon(Icons.Rounded.KeyboardArrowUp, contentDescription = "上滚", tint = Color.White, modifier = Modifier.size(18.dp))
             }
             IconButton(
                 onClick = { controller.sendMouseWheel(0, -120) },
-                modifier = Modifier.size(28.dp),
+                modifier = Modifier.size(30.dp),
             ) {
                 Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "下滚", tint = Color.White, modifier = Modifier.size(18.dp))
             }
@@ -806,6 +856,15 @@ fun VirtualMouseSilhouetteWidget(
 ) {
     var offsetX by remember { mutableFloatStateOf(0f) }
     var offsetY by remember { mutableFloatStateOf(0f) }
+    var leftDown by remember { mutableStateOf(false) }
+    var rightDown by remember { mutableStateOf(false) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            if (leftDown) controller.sendMouseButton(MouseBtn.LEFT, false)
+            if (rightDown) controller.sendMouseButton(MouseBtn.RIGHT, false)
+        }
+    }
 
     Surface(
         modifier = modifier
@@ -817,26 +876,40 @@ fun VirtualMouseSilhouetteWidget(
                     offsetY += dragAmount.y
                 }
             },
-        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp, bottomStart = 20.dp, bottomEnd = 20.dp),
-        color = Color(0xBA1A2234),
-        border = androidx.compose.foundation.BorderStroke(1.dp, Color(0x44FFFFFF)),
+        shape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp, bottomStart = 22.dp, bottomEnd = 22.dp),
+        color = Color(0xCC121622),
+        border = BorderStroke(1.dp, Color(0x38FFFFFF)),
+        shadowElevation = 10.dp,
     ) {
         Column(
             modifier = Modifier
-                .width(96.dp)
-                .padding(6.dp),
+                .width(108.dp)
+                .padding(8.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                MouseHoldPill("左", false, modifier = Modifier.weight(1f)) { down ->
-                    controller.sendMouseButton(MouseBtn.LEFT, down)
+                Icon(Icons.Rounded.Mouse, contentDescription = null, tint = Color.White.copy(alpha = 0.65f), modifier = Modifier.size(12.dp))
+                Text("虚拟鼠标", color = Color.White.copy(alpha = 0.7f), fontSize = 9.5.sp, fontWeight = FontWeight.Medium)
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                MouseHoldPill("左", leftDown, modifier = Modifier.weight(1f)) { down ->
+                    if (leftDown != down) {
+                        leftDown = down
+                        controller.sendMouseButton(MouseBtn.LEFT, down)
+                    }
                 }
-                MouseHoldPill("右", false, modifier = Modifier.weight(1f)) { down ->
-                    controller.sendMouseButton(MouseBtn.RIGHT, down)
+                MouseHoldPill("右", rightDown, modifier = Modifier.weight(1f)) { down ->
+                    if (rightDown != down) {
+                        rightDown = down
+                        controller.sendMouseButton(MouseBtn.RIGHT, down)
+                    }
                 }
             }
             Row(
@@ -850,7 +923,7 @@ fun VirtualMouseSilhouetteWidget(
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
                         .clickable { controller.sendMouseWheel(0, 120) }
-                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                        .padding(horizontal = 10.dp, vertical = 3.dp),
                 )
                 Text(
                     "▼",
@@ -859,10 +932,39 @@ fun VirtualMouseSilhouetteWidget(
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
                         .clickable { controller.sendMouseWheel(0, -120) }
-                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                        .padding(horizontal = 10.dp, vertical = 3.dp),
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun MouseHoldCircle(
+    label: String,
+    active: Boolean,
+    onState: (Boolean) -> Unit,
+) {
+    val p = LocalStrataPalette.current
+    Box(
+        modifier = Modifier
+            .size(36.dp)
+            .clip(CircleShape)
+            .background(if (active) p.brand else Color(0x2EFFFFFF))
+            .border(1.dp, if (active) Color.White else Color(0x38FFFFFF), CircleShape)
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val ev = awaitPointerEvent()
+                        val pressed = ev.changes.any { it.pressed }
+                        onState(pressed)
+                        ev.changes.forEach { it.consume() }
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(label, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
     }
 }
 
@@ -873,11 +975,12 @@ private fun MouseHoldPill(
     modifier: Modifier = Modifier,
     onState: (Boolean) -> Unit,
 ) {
+    val p = LocalStrataPalette.current
     Box(
         modifier = modifier
-            .height(30.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .background(if (active) Color(0xFF007AFF) else Color(0x33FFFFFF))
+            .height(32.dp)
+            .clip(RoundedCornerShape(11.dp))
+            .background(if (active) p.brand else Color(0x2EFFFFFF))
             .pointerInput(Unit) {
                 awaitPointerEventScope {
                     while (true) {
@@ -888,7 +991,7 @@ private fun MouseHoldPill(
                     }
                 }
             }
-            .padding(horizontal = 12.dp),
+            .padding(horizontal = 10.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(label, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
@@ -899,8 +1002,8 @@ private fun MouseHoldPill(
 private fun MouseTapPill(label: String, onClick: () -> Unit) {
     Box(
         modifier = Modifier
-            .height(30.dp)
-            .clip(RoundedCornerShape(10.dp))
+            .height(32.dp)
+            .clip(RoundedCornerShape(11.dp))
             .background(Color(0x28FFFFFF))
             .clickable(onClick = onClick)
             .padding(horizontal = 10.dp),
@@ -915,6 +1018,9 @@ fun KeyboardShortcutBar(
     controller: TouchAndPeripheralController,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
+    onSwitchToNativeIme: (() -> Unit)? = null,
+    onSendClipboard: (() -> Unit)? = null,
+    onSendCtrlAltDel: (() -> Unit)? = null,
 ) {
     val p = LocalStrataPalette.current
     var ctrlLatched by remember { mutableStateOf(false) }
@@ -924,12 +1030,7 @@ fun KeyboardShortcutBar(
     var showFullQwerty by remember { mutableStateOf(true) }
     var imeDraft by remember { mutableStateOf("") }
 
-    fun sendWithLatchedMods(vk: Int, scan: Int, extended: Boolean = false) {
-        if (ctrlLatched) controller.sendVirtualKeyState(0xA2, 0x1D, true)
-        if (altLatched) controller.sendVirtualKeyState(0xA4, 0x38, true)
-        if (shiftLatched) controller.sendVirtualKeyState(0xA0, 0x2A, true)
-        if (winLatched) controller.sendVirtualKeyState(0x5B, 0x5B, true, extended = true)
-        controller.sendVirtualKeyTap(vk, scan, extended)
+    fun releaseLatched() {
         if (winLatched) controller.sendVirtualKeyState(0x5B, 0x5B, false, extended = true)
         if (shiftLatched) controller.sendVirtualKeyState(0xA0, 0x2A, false)
         if (altLatched) controller.sendVirtualKeyState(0xA4, 0x38, false)
@@ -940,36 +1041,68 @@ fun KeyboardShortcutBar(
         winLatched = false
     }
 
+    DisposableEffect(Unit) {
+        onDispose { releaseLatched() }
+    }
+
+    fun sendWithLatchedMods(vk: Int, scan: Int, extended: Boolean = false) {
+        if (ctrlLatched) controller.sendVirtualKeyState(0xA2, 0x1D, true)
+        if (altLatched) controller.sendVirtualKeyState(0xA4, 0x38, true)
+        if (shiftLatched) controller.sendVirtualKeyState(0xA0, 0x2A, true)
+        if (winLatched) controller.sendVirtualKeyState(0x5B, 0x5B, true, extended = true)
+        controller.sendVirtualKeyTap(vk, scan, extended)
+        releaseLatched()
+    }
+
     Surface(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 8.dp, vertical = 6.dp),
         shape = RoundedCornerShape(20.dp),
-        color = Color(0xEB151A28),
-        border = androidx.compose.foundation.BorderStroke(1.dp, Color(0x33FFFFFF)),
-        shadowElevation = 12.dp,
+        color = Color(0xEA121622),
+        border = BorderStroke(1.dp, Color(0x2EFFFFFF)),
+        shadowElevation = 14.dp,
     ) {
         Column(
             modifier = Modifier.padding(10.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            // Top bar: IME Chinese text box + mode toggle + close
+            // Top bar: Quick switch to Native IME + quick text box + clipboard + Ctrl+Alt+Del + close
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
+                if (onSwitchToNativeIme != null) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = p.brand.copy(alpha = 0.25f),
+                        border = BorderStroke(1.dp, p.brand.copy(alpha = 0.55f)),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(onClick = onSwitchToNativeIme),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(Icons.Rounded.Keyboard, contentDescription = null, tint = p.cyan, modifier = Modifier.size(14.dp))
+                            Text("系统输入法", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
                 Box(
                     modifier = Modifier
                         .weight(1f)
                         .height(34.dp)
                         .clip(RoundedCornerShape(10.dp))
-                        .background(Color(0x22FFFFFF))
+                        .background(Color(0x1EFFFFFF))
                         .padding(horizontal = 10.dp),
                     contentAlignment = Alignment.CenterStart,
                 ) {
                     if (imeDraft.isEmpty()) {
-                        Text("系统输入法打字 / 中文直发到电脑…", color = Color(0x88FFFFFF), fontSize = 12.sp)
+                        Text("粘贴或输入中文直发到电脑…", color = Color(0x80FFFFFF), fontSize = 11.5.sp)
                     }
                     BasicTextField(
                         value = imeDraft,
@@ -996,17 +1129,17 @@ fun KeyboardShortcutBar(
                             imeDraft = ""
                         }
                     },
-                    modifier = Modifier.size(34.dp),
+                    modifier = Modifier.size(32.dp),
                 ) {
                     Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = "发送文本", tint = p.cyan, modifier = Modifier.size(18.dp))
                 }
                 TextButton(
                     onClick = { showFullQwerty = !showFullQwerty },
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    contentPadding = PaddingValues(horizontal = 7.dp, vertical = 2.dp),
                 ) {
-                    Text(if (showFullQwerty) "仅快捷行" else "全键盘", color = p.cyan, fontSize = 11.sp)
+                    Text(if (showFullQwerty) "仅快捷" else "65%键盘", color = p.cyan, fontSize = 11.sp)
                 }
-                IconButton(onClick = onClose, modifier = Modifier.size(32.dp)) {
+                IconButton(onClick = onClose, modifier = Modifier.size(30.dp)) {
                     Icon(Icons.Rounded.Close, contentDescription = "收起键盘", tint = Color.White, modifier = Modifier.size(18.dp))
                 }
             }
@@ -1029,6 +1162,12 @@ fun KeyboardShortcutBar(
                 KeyCap("↑") { sendWithLatchedMods(0x26, 0x48, true) }
                 KeyCap("↓") { sendWithLatchedMods(0x28, 0x50, true) }
                 KeyCap("→") { sendWithLatchedMods(0x27, 0x4D, true) }
+                if (onSendClipboard != null) {
+                    KeyCap("同步剪贴板") { onSendClipboard() }
+                }
+                if (onSendCtrlAltDel != null) {
+                    KeyCap("Ctrl+Alt+Del") { onSendCtrlAltDel() }
+                }
                 (1..12).forEach { f ->
                     val vk = 0x6F + f
                     val scan = if (f <= 10) 0x3A + f else if (f == 11) 0x57 else 0x58
@@ -1039,32 +1178,32 @@ fun KeyboardShortcutBar(
             if (showFullQwerty) {
                 val rows = remember {
                     listOf(
-                        listOf("1" to KeyEvent.KEYCODE_1, "2" to KeyEvent.KEYCODE_2, "3" to KeyEvent.KEYCODE_3, "4" to KeyEvent.KEYCODE_4, "5" to KeyEvent.KEYCODE_5, "6" to KeyEvent.KEYCODE_6, "7" to KeyEvent.KEYCODE_7, "8" to KeyEvent.KEYCODE_8, "9" to KeyEvent.KEYCODE_9, "0" to KeyEvent.KEYCODE_0, "⌫" to KeyEvent.KEYCODE_DEL),
-                        listOf("Q" to KeyEvent.KEYCODE_Q, "W" to KeyEvent.KEYCODE_W, "E" to KeyEvent.KEYCODE_E, "R" to KeyEvent.KEYCODE_R, "T" to KeyEvent.KEYCODE_T, "Y" to KeyEvent.KEYCODE_Y, "U" to KeyEvent.KEYCODE_U, "I" to KeyEvent.KEYCODE_I, "O" to KeyEvent.KEYCODE_O, "P" to KeyEvent.KEYCODE_P),
-                        listOf("A" to KeyEvent.KEYCODE_A, "S" to KeyEvent.KEYCODE_S, "D" to KeyEvent.KEYCODE_D, "F" to KeyEvent.KEYCODE_F, "G" to KeyEvent.KEYCODE_G, "H" to KeyEvent.KEYCODE_H, "J" to KeyEvent.KEYCODE_J, "K" to KeyEvent.KEYCODE_K, "L" to KeyEvent.KEYCODE_L, "⏎" to KeyEvent.KEYCODE_ENTER),
+                        listOf("1" to KeyEvent.KEYCODE_1, "2" to KeyEvent.KEYCODE_2, "3" to KeyEvent.KEYCODE_3, "4" to KeyEvent.KEYCODE_4, "5" to KeyEvent.KEYCODE_5, "6" to KeyEvent.KEYCODE_6, "7" to KeyEvent.KEYCODE_7, "8" to KeyEvent.KEYCODE_8, "9" to KeyEvent.KEYCODE_9, "0" to KeyEvent.KEYCODE_0, "-" to KeyEvent.KEYCODE_MINUS, "=" to KeyEvent.KEYCODE_EQUALS, "⌫" to KeyEvent.KEYCODE_DEL),
+                        listOf("Q" to KeyEvent.KEYCODE_Q, "W" to KeyEvent.KEYCODE_W, "E" to KeyEvent.KEYCODE_E, "R" to KeyEvent.KEYCODE_R, "T" to KeyEvent.KEYCODE_T, "Y" to KeyEvent.KEYCODE_Y, "U" to KeyEvent.KEYCODE_U, "I" to KeyEvent.KEYCODE_I, "O" to KeyEvent.KEYCODE_O, "P" to KeyEvent.KEYCODE_P, "[" to KeyEvent.KEYCODE_LEFT_BRACKET, "]" to KeyEvent.KEYCODE_RIGHT_BRACKET),
+                        listOf("A" to KeyEvent.KEYCODE_A, "S" to KeyEvent.KEYCODE_S, "D" to KeyEvent.KEYCODE_D, "F" to KeyEvent.KEYCODE_F, "G" to KeyEvent.KEYCODE_G, "H" to KeyEvent.KEYCODE_H, "J" to KeyEvent.KEYCODE_J, "K" to KeyEvent.KEYCODE_K, "L" to KeyEvent.KEYCODE_L, ";" to KeyEvent.KEYCODE_SEMICOLON, "⏎" to KeyEvent.KEYCODE_ENTER),
                         listOf("Z" to KeyEvent.KEYCODE_Z, "X" to KeyEvent.KEYCODE_X, "C" to KeyEvent.KEYCODE_C, "V" to KeyEvent.KEYCODE_V, "B" to KeyEvent.KEYCODE_B, "N" to KeyEvent.KEYCODE_N, "M" to KeyEvent.KEYCODE_M, "," to KeyEvent.KEYCODE_COMMA, "." to KeyEvent.KEYCODE_PERIOD, "/" to KeyEvent.KEYCODE_SLASH, "Space" to KeyEvent.KEYCODE_SPACE),
                     )
                 }
                 rows.forEach { row ->
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(3.5.dp),
                     ) {
                         row.forEach { (label, keyCode) ->
-                            val weight = if (label == "Space") 1.8f else if (label == "⏎" || label == "⌫") 1.3f else 1f
+                            val weight = if (label == "Space") 1.85f else if (label == "⏎" || label == "⌫") 1.35f else 1f
                             Box(
                                 modifier = Modifier
                                     .weight(weight)
-                                    .height(34.dp)
+                                    .height(33.dp)
                                     .clip(RoundedCornerShape(8.dp))
-                                    .background(Color(0x2BFFFFFF))
+                                    .background(Color(0x28FFFFFF))
                                     .clickable {
                                         val m = WindowsVkMap.lookup(keyCode)
                                         if (m != null) sendWithLatchedMods(m.vk, m.scan, m.extended)
                                     },
                                 contentAlignment = Alignment.Center,
                             ) {
-                                Text(label, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                Text(label, color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
                             }
                         }
                     }
@@ -1080,7 +1219,7 @@ private fun KeyCap(label: String, onClick: () -> Unit) {
         modifier = Modifier
             .height(30.dp)
             .clip(RoundedCornerShape(8.dp))
-            .background(Color(0x28FFFFFF))
+            .background(Color(0x26FFFFFF))
             .clickable(onClick = onClick)
             .padding(horizontal = 9.dp),
         contentAlignment = Alignment.Center,
@@ -1091,11 +1230,12 @@ private fun KeyCap(label: String, onClick: () -> Unit) {
 
 @Composable
 private fun ModCap(label: String, active: Boolean, onClick: () -> Unit) {
+    val p = LocalStrataPalette.current
     Box(
         modifier = Modifier
             .height(30.dp)
             .clip(RoundedCornerShape(8.dp))
-            .background(if (active) Color(0xFF007AFF) else Color(0x28FFFFFF))
+            .background(if (active) p.brand else Color(0x26FFFFFF))
             .clickable(onClick = onClick)
             .padding(horizontal = 10.dp),
         contentAlignment = Alignment.Center,

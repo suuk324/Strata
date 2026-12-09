@@ -2,6 +2,9 @@ package com.strata.remote
 
 import android.util.Base64
 import org.json.JSONObject
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -262,5 +265,224 @@ object RecoveryQrParser {
     fun sha256Hex(bytes: ByteArray): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
         return digest.joinToString("") { "%02x".format(it) }
+    }
+}
+
+/**
+ * Resumable `.part` file download writer that preserves partially received bytes across
+ * network handoffs (`RECONNECTING -> CONNECTED`) and app restarts, resuming by `offset`.
+ */
+class ResumablePartDownload private constructor(
+    var transferId: String,
+    val remotePath: String,
+    val fileName: String,
+    val partFile: File,
+    val metaFile: File,
+    val targetFile: File,
+    private var out: FileOutputStream,
+    private val digest: MessageDigest,
+    receivedBytes: Long,
+    val totalBytes: Long,
+) {
+    var receivedBytes: Long = receivedBytes
+        private set
+
+    fun buildDownloadReqJson(newTransferId: String = transferId): JSONObject {
+        transferId = newTransferId
+        return JSONObject().apply {
+            put("type", "file_download_req")
+            put("transfer_id", newTransferId)
+            put("remote_path", remotePath)
+            put("offset", receivedBytes)
+        }
+    }
+
+    fun appendChunk(offset: Long, data: ByteArray): Boolean {
+        if (data.isEmpty()) return false
+        if (offset != receivedBytes) return false
+        if (totalBytes > 0L && receivedBytes + data.size > totalBytes) return false
+        out.write(data)
+        out.flush()
+        digest.update(data)
+        receivedBytes += data.size
+        return true
+    }
+
+    fun finishAndPublish(ok: Boolean, expectedShaHex: String): Pair<Boolean, String?> {
+        runCatching { out.flush() }
+        runCatching { out.close() }
+        if (!ok) {
+            return false to null
+        }
+        val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+        val shaMatch = expectedShaHex.isEmpty() || expectedShaHex.equals(actualSha, ignoreCase = true)
+        if (!shaMatch) {
+            runCatching { partFile.delete() }
+            runCatching { metaFile.delete() }
+            return false to "SHA-256 校验未通过"
+        }
+        runCatching { metaFile.delete() }
+        val finalTarget = resolveUniqueTarget(targetFile)
+        if (partFile.renameTo(finalTarget)) {
+            return true to finalTarget.absolutePath
+        }
+        val copied = runCatching {
+            partFile.copyTo(finalTarget, overwrite = true)
+            partFile.delete()
+            true
+        }.getOrDefault(false)
+        return if (copied) {
+            true to finalTarget.absolutePath
+        } else {
+            false to "保存下载文件失败"
+        }
+    }
+
+    fun closeQuietly() {
+        runCatching { out.flush() }
+        runCatching { out.close() }
+    }
+
+    fun abortAndDelete() {
+        closeQuietly()
+        runCatching { partFile.delete() }
+        runCatching { metaFile.delete() }
+    }
+
+    private fun resolveUniqueTarget(preferred: File): File {
+        if (!preferred.exists()) return preferred
+        val name = preferred.name
+        val dot = name.lastIndexOf('.')
+        val stem = if (dot > 0) name.substring(0, dot) else name
+        val ext = if (dot > 0) name.substring(dot) else ""
+        for (i in 1..99) {
+            val candidate = File(preferred.parentFile, "$stem ($i)$ext")
+            if (!candidate.exists()) return candidate
+        }
+        return preferred
+    }
+
+    companion object {
+        fun openOrResume(
+            transferId: String,
+            stagingDir: File,
+            targetDir: File,
+            remotePath: String,
+            fileName: String,
+            totalBytes: Long,
+        ): ResumablePartDownload? {
+            if (!stagingDir.exists()) stagingDir.mkdirs()
+            if (!targetDir.exists()) targetDir.mkdirs()
+            val safeName = FilePathGuard.sanitizeFileName(fileName)
+            val partFile = File(stagingDir, "$safeName.part")
+            val metaFile = File(stagingDir, "$safeName.part.meta")
+            val targetFile = File(targetDir, safeName)
+            val digest = MessageDigest.getInstance("SHA-256")
+
+            var resumeOffset = 0L
+            if (partFile.exists() && metaFile.exists()) {
+                val meta = runCatching { JSONObject(metaFile.readText(Charsets.UTF_8)) }.getOrNull()
+                val sameRemote = meta?.optString("remote_path") == remotePath
+                val sameSize = meta?.optLong("total_size", -1L) == totalBytes
+                val existingLen = partFile.length()
+                if (sameRemote && sameSize && existingLen in 1 until totalBytes.coerceAtLeast(Long.MAX_VALUE)) {
+                    val hashed = runCatching {
+                        val buf = ByteArray(64 * 1024)
+                        FileInputStream(partFile).use { fis ->
+                            var remaining = existingLen
+                            while (remaining > 0) {
+                                val n = fis.read(buf, 0, minOf(buf.size.toLong(), remaining).toInt())
+                                if (n <= 0) break
+                                digest.update(buf, 0, n)
+                                remaining -= n
+                            }
+                        }
+                        true
+                    }.getOrDefault(false)
+                    if (hashed) {
+                        resumeOffset = existingLen
+                    }
+                }
+            }
+
+            if (resumeOffset == 0L) {
+                runCatching { partFile.delete() }
+                runCatching {
+                    metaFile.writeText(
+                        JSONObject().apply {
+                            put("remote_path", remotePath)
+                            put("total_size", totalBytes)
+                        }.toString(),
+                        Charsets.UTF_8,
+                    )
+                }
+            }
+
+            val out = runCatching { FileOutputStream(partFile, resumeOffset > 0L) }.getOrNull() ?: return null
+            return ResumablePartDownload(
+                transferId = transferId,
+                remotePath = remotePath,
+                fileName = safeName,
+                partFile = partFile,
+                metaFile = metaFile,
+                targetFile = targetFile,
+                out = out,
+                digest = digest,
+                receivedBytes = resumeOffset,
+                totalBytes = totalBytes,
+            )
+        }
+    }
+}
+
+/**
+ * Tracks resumable upload progress and in-flight ACK offsets across network switches.
+ */
+class ResumableUploadTracker(
+    var transferId: String,
+    val fileName: String,
+    val remoteDir: String,
+    val totalSize: Long,
+) {
+    var ackedBytes: Long = 0L
+    var sentBytes: Long = 0L
+    var waitingForInit: Boolean = false
+    var needsResume: Boolean = true
+    var paused: Boolean = false
+    var cancelled: Boolean = false
+    val pendingAckOffsets: LinkedHashSet<Long> = LinkedHashSet()
+
+    fun buildInitJson(): JSONObject {
+        waitingForInit = true
+        needsResume = false
+        pendingAckOffsets.clear()
+        pendingAckOffsets.add(ackedBytes)
+        return JSONObject().apply {
+            put("type", "file_upload_init")
+            put("transfer_id", transferId)
+            put("file_name", fileName)
+            if (remoteDir.isNotBlank()) {
+                put("target_dir", remoteDir)
+            }
+            put("total_size", totalSize)
+            put("offset", ackedBytes)
+        }
+    }
+
+    fun onAck(offset: Long): Boolean {
+        val removed = pendingAckOffsets.remove(offset)
+        if (offset > ackedBytes) {
+            ackedBytes = offset
+        }
+        waitingForInit = false
+        return removed || offset == ackedBytes
+    }
+
+    fun prepareReconnectResume(newTransferId: String = transferId) {
+        transferId = newTransferId
+        waitingForInit = false
+        needsResume = true
+        pendingAckOffsets.clear()
+        sentBytes = ackedBytes
     }
 }

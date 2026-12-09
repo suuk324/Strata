@@ -292,6 +292,7 @@
   .tag-green { background: var(--green-soft); color: var(--green); }
   .tag-blue { background: var(--accent-soft); color: var(--accent); }
   .tag-amber { background: var(--amber-soft); color: var(--amber); }
+  .tag-danger { background: var(--danger-soft); color: var(--danger); }
 
   /* Local Host Bar on My Devices */
   .host-banner {
@@ -763,7 +764,7 @@
     <div class="brand">
       <img src="/api/brand-icon.png" alt="Strata Remote" />
       <span class="brand-title">Strata Remote</span>
-      <span class="tag" style="font-size:10.5px;padding:2px 7px;">v5.0.5</span>
+      <span class="tag" style="font-size:10.5px;padding:2px 7px;">v5.1.0</span>
       <span class="brand-dot" id="sideDot"></span>
       <span class="brand-sub" id="sideStatusText">等待连接</span>
     </div>
@@ -1056,9 +1057,9 @@
           <div class="setting-row">
             <div>
               <div class="setting-label">关于 Strata Remote（Strata 远程）</div>
-              <div class="setting-desc">版本 v5.0.5 · 纯 Rust v5 低延迟引擎 · 单 UDP 47990 端到端加密</div>
+              <div class="setting-desc">版本 v5.1.0 · 纯 Rust v5 低延迟引擎 · 单 UDP 47990 端到端加密</div>
             </div>
-            <span class="tag tag-blue">v5.0.5</span>
+            <span class="tag tag-blue">v5.1.0</span>
           </div>
         </div>
       </div>
@@ -1352,12 +1353,15 @@
               <div class="card-title">3 分钟免费自建私人信令中心 (Cloudflare Worker)</div>
               <div class="card-sub"><strong>绝大多数用户无需自建！下方地址留空即可免费使用内置端到端加密信令（服务端无法解密任何数据）。</strong></div>
             </div>
-            <div style="display:flex;gap:6px;">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end;">
+              <span class="tag tag-blue" id="workerStatusTag">内置加密信令 · 连接中</span>
               <button type="button" class="btn btn-soft btn-sm" onclick="openExternalUrl('https://github.com/suuk324/StrataRemote/tree/main/workers/signal-worker')">查看 Worker 源码</button>
               <button type="button" class="btn btn-soft btn-sm" onclick="openExternalUrl('https://deploy.workers.cloudflare.com/?url=https://github.com/suuk324/StrataRemote/tree/main/workers/signal-worker')">一键网页部署到 Cloudflare</button>
               <button type="button" class="btn btn-soft btn-sm" onclick="openExternalUrl('https://dash.cloudflare.com')">打开 Cloudflare</button>
             </div>
           </div>
+
+          <div class="diag-box" id="workerHubErrorBox" style="display:none;margin-bottom:12px;"></div>
 
           <div style="font-size:12.5px;color:var(--text-2);line-height:1.65;">
             <div style="font-weight:700;color:var(--text);margin-top:2px;">方式一：命令行部署</div>
@@ -1386,8 +1390,12 @@ npx wrangler deploy</pre>
               <label for="sMediaPort">本机流媒体 UDP 监听端口</label>
               <input class="input input-mono" id="sMediaPort" type="number" min="1024" max="65535" />
             </div>
-            <button type="button" class="btn btn-soft" style="height:36px;" onclick="saveAdvancedNetwork()">应用端口 / Worker</button>
+            <div style="display:flex;gap:8px;">
+              <button type="button" class="btn btn-soft" style="height:36px;" onclick="saveAdvancedNetwork()">应用端口 / Worker</button>
+              <button type="button" class="btn btn-soft" style="height:36px;" id="btnWorkerTest" onclick="testWorkerConnectivity()">测试 Worker 连通性</button>
+            </div>
           </div>
+          <div class="diag-box" id="workerTestResultBox" style="display:none;margin-top:10px;"></div>
 
           <div class="setting-row" style="margin-top:10px;">
             <div>
@@ -2088,19 +2096,111 @@ function toggleYuv444(checked) {
   saveSettingPatch(patch);
 }
 
+function renderWorkerStatus() {
+  const tag = document.getElementById('workerStatusTag');
+  const errBox = document.getElementById('workerHubErrorBox');
+  if (!tag) return;
+  if (!groupStatus) {
+    tag.textContent = '内置加密信令 · 连接中';
+    tag.className = 'tag tag-blue';
+    if (errBox) errBox.style.display = 'none';
+    return;
+  }
+  if (!groupStatus.configured) {
+    tag.textContent = '未加入设备空间';
+    tag.className = 'tag';
+    if (errBox) errBox.style.display = 'none';
+    return;
+  }
+  const hasCustom = Boolean(groupStatus.worker && groupStatus.worker.trim());
+  const prefix = hasCustom ? '自建 Worker' : '内置加密信令';
+  const hs = groupStatus.hub_state || (groupStatus.connected ? 'connected' : 'connecting');
+  if (hs === 'connected') {
+    tag.textContent = `${prefix} · 已连接`;
+    tag.className = 'tag tag-green';
+  } else if (hs === 'error') {
+    tag.textContent = `${prefix} · 连接失败`;
+    tag.className = 'tag tag-danger';
+  } else if (hs === 'disconnected') {
+    tag.textContent = `${prefix} · 重连中`;
+    tag.className = 'tag tag-amber';
+  } else {
+    tag.textContent = `${prefix} · 连接中`;
+    tag.className = 'tag tag-blue';
+  }
+  if (errBox) {
+    if (groupStatus.hub_error && hs !== 'connected') {
+      errBox.style.display = 'block';
+      errBox.style.borderColor = hs === 'error' ? 'rgba(239,68,68,0.4)' : 'rgba(245,158,11,0.4)';
+      errBox.style.background = hs === 'error' ? 'rgba(239,68,68,0.08)' : 'var(--amber-soft)';
+      errBox.textContent = groupStatus.hub_error;
+    } else {
+      errBox.style.display = 'none';
+    }
+  }
+}
+
+async function testWorkerConnectivity() {
+  const btn = document.getElementById('btnWorkerTest');
+  const box = document.getElementById('workerTestResultBox');
+  const worker = (document.getElementById('sWorkerCustom').value || '').trim();
+  btn.disabled = true;
+  btn.textContent = '正在探测...';
+  box.style.display = 'block';
+  box.style.borderColor = 'var(--border)';
+  box.style.background = 'var(--surface-2)';
+  box.textContent = worker
+    ? `正在测试自建 Worker 连通性 (${worker})…`
+    : '正在测试内置加密信令 (EMQX WSS) 连通性…';
+  try {
+    const res = await fetch('/api/worker-test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ worker }),
+    });
+    const j = await res.json();
+    box.style.borderColor = j.ok ? 'rgba(16,185,129,0.4)' : 'rgba(239,68,68,0.4)';
+    box.style.background = j.ok ? 'var(--green-soft)' : 'rgba(239,68,68,0.08)';
+    box.textContent = j.message || (j.ok ? '连通正常' : '测试失败');
+  } catch (e) {
+    box.style.borderColor = 'rgba(239,68,68,0.4)';
+    box.style.background = 'rgba(239,68,68,0.08)';
+    box.textContent = '测试请求异常: ' + String(e);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '测试 Worker 连通性';
+  }
+}
+
 async function saveAdvancedNetwork() {
   const worker = (document.getElementById('sWorkerCustom').value || '').trim();
   const port = Number(document.getElementById('sMediaPort').value);
-  if (port >= 1024 && port <= 65535) {
-    await saveSettingPatch({ media_port: port, custom_signaling_url: worker });
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+    toast('流媒体 UDP 端口需在 1024 ~ 65535 之间');
+    return;
   }
-  await fetch('/api/group/configure', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ worker, allow_direct: true }),
-  }).catch(() => {});
-  toast('端口与专属 Worker 设置已应用');
-  refreshAllDevices();
+  try {
+    const res = await fetch('/api/group/configure', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ worker, allow_direct: true }),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || data?.error || data?.ok === false) {
+      toast(data?.error || data?.message || `Worker 配置保存失败 (HTTP ${res.status})`);
+      return;
+    }
+    const normalizedWorker = typeof data?.worker === 'string' ? data.worker : worker;
+    await saveSettingPatch({
+      media_port: port,
+      signaling_mode: normalizedWorker ? 'cloudflare_custom' : 'emqx_cn_e2ee',
+      custom_signaling_url: normalizedWorker,
+    });
+    toast('端口与专属 Worker 设置已应用');
+    refreshAllDevices();
+  } catch (e) {
+    toast('Worker 配置保存失败：' + (e?.message || '请稍后重试'));
+  }
 }
 
 async function runV5Diagnose() {
@@ -2375,7 +2475,14 @@ async function runNetSelfTest() {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 8000);
   try {
-    const res = await fetch('/api/net-self-test', { method: 'POST', signal: controller.signal });
+    const [res, gRes] = await Promise.all([
+      fetch('/api/net-self-test', { method: 'POST', signal: controller.signal }),
+      fetch('/api/group/status', { signal: controller.signal }).then(r => r.ok ? r.json() : null).catch(() => null),
+    ]);
+    if (gRes) {
+      groupStatus = gRes;
+      renderWorkerStatus();
+    }
     const d = await res.json().catch(() => null);
     if (!res.ok || d?.ok !== true || !Array.isArray(d.lan_ipv4s) || !Number.isInteger(d.media_port)) {
       throw new Error(typeof d?.error === 'string' ? d.error : '宿主未返回有效自检结果，请重试');
@@ -2391,13 +2498,35 @@ async function runNetSelfTest() {
     const turnLine = d.turn_active && d.turn_relayed_addr
       ? `已分配中继地址：${d.turn_relayed_addr}`
       : (d.turn_mode === 'off' || !d.turn_mode ? '未启用' : '已配置，待分配');
+    const gState = gRes || groupStatus;
+    const activeWorker = (gState && gState.worker && gState.worker.trim())
+      || (snapshot?.settings?.signaling_mode === 'cloudflare_custom' ? (snapshot?.settings?.custom_signaling_url || '').trim() : '');
+    let signalLine;
+    if (activeWorker) {
+      const hs = gState?.hub_state || 'connecting';
+      if (hs === 'connected') {
+        signalLine = `自建 Worker 在线（${activeWorker}）` + (d.signaling_online ? '' : '；协助信令重连中');
+      } else if (hs === 'error') {
+        signalLine = `自建 Worker 连接失败（${gState?.hub_error || activeWorker}）`;
+      } else {
+        signalLine = `自建 Worker 重连中（${activeWorker}）`;
+      }
+    } else if (gState?.hub_state === 'connected' && d.signaling_online) {
+      signalLine = '在线（内置 EMQX WSS 加密信令已连接）';
+    } else if (gState?.hub_state === 'error') {
+      signalLine = `内置加密信令连接失败（${gState.hub_error || '请检查网络'}）`;
+    } else if (gState?.hub_state === 'connected' || d.signaling_online) {
+      signalLine = '部分在线（内置加密信令连接中）';
+    } else {
+      signalLine = '离线 / 重连中';
+    }
     const lines = [
       '外网未验证。请用已配对的设备从目标外网试连，看到桌面并能操作后再确认。',
       '• 物理局域网网卡：' + ((d.lan_ipv4s || []).join(', ') || '未检测到'),
       '• 代理旁路状态：' + tunLine,
       '• STUN 公网映射：' + (d.stun_public_addr || '未获取到') + '（有效回包 ' + (d.stun_reply_count || 0) + ' 个 · ' + natLabel + '）',
       '• UPnP 自动映射：' + upnpLine,
-      '• 端到端加密信令：' + (d.signaling_online ? '在线（EMQX WSS 已连接）' : '离线 / 重连中'),
+      '• 端到端加密信令：' + signalLine,
       '• 外网中继兜底：' + turnLine,
     ];
     box.style.borderColor = 'rgba(245,158,11,0.45)';
@@ -2448,6 +2577,7 @@ async function refreshAllDevices() {
       groupStatus = gRes;
       const wInp = document.getElementById('sWorkerCustom');
       if (wInp && document.activeElement !== wInp) wInp.value = gRes.worker || '';
+      renderWorkerStatus();
     }
     if (lRes && Array.isArray(lRes.peers)) lanPeers = lRes.peers;
     renderMergedDevices();

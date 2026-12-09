@@ -164,6 +164,7 @@ pub struct PlayerLiveState {
     pub connecting: bool,
     pub phase: String,
     pub message: String,
+    pub detail: String,
     pub peer_name: String,
     pub headless: bool,
     pub route: String,
@@ -385,17 +386,12 @@ impl PlayerSessionHandle {
                     Ok(rt) => rt.block_on(run_session_loop(target, cmd_rx, n_handle.clone(), n_notify.clone())),
                     Err(e) => Err(anyhow!("tokio init failed: {e}")),
                 };
-                let reason = match res {
-                    Ok(r) => r,
-                    Err(e) => format!("连接已结束：{e:#}"),
-                };
-                {
+                let reason = {
                     let mut st = n_handle.state.lock().unwrap();
-                    st.connected = false;
-                    st.connecting = false;
-                    st.phase = "disconnected".into();
-                    st.message = reason.clone();
-                }
+                    let cancelled = n_handle.disconnect_requested.load(Ordering::Acquire);
+                    apply_session_exit_state(&mut st, res, cancelled)
+                };
+                n_notify(PlayerUiNotification::StateChanged);
                 n_notify(PlayerUiNotification::Disconnected(reason));
             })
             .context("Failed to spawn v5 controller session thread")?;
@@ -2155,9 +2151,65 @@ fn route_label(route: &ActiveRoute) -> String {
     }
 }
 
+fn apply_session_exit_state(
+    st: &mut PlayerLiveState,
+    res: Result<String>,
+    cancelled: bool,
+) -> String {
+    st.connected = false;
+    st.connecting = false;
+    match res {
+        Ok(r) => {
+            st.phase = "disconnected".into();
+            st.detail.clear();
+            st.message = r.clone();
+            r
+        }
+        Err(e) => {
+            let err_text = e.to_string();
+            let reason = format!("连接已结束：{e:#}");
+            st.phase = if cancelled { "disconnected" } else { "failed" }.into();
+            st.detail = err_text;
+            st.message = reason.clone();
+            reason
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_exit_preserves_failed_phase_and_detail_on_error() {
+        let mut st = PlayerLiveState {
+            connected: false,
+            connecting: true,
+            phase: "connecting".into(),
+            message: "正在连接...".into(),
+            ..Default::default()
+        };
+        let reason = apply_session_exit_state(&mut st, Err(anyhow!("P2P 打洞超时")), false);
+        assert!(!st.connected);
+        assert!(!st.connecting);
+        assert_eq!(st.phase, "failed");
+        assert_eq!(st.detail, "P2P 打洞超时");
+        assert!(st.message.contains("P2P 打洞超时"));
+        assert_eq!(reason, st.message);
+
+        let mut st_ok = PlayerLiveState {
+            connected: true,
+            connecting: false,
+            phase: "streaming".into(),
+            detail: "stale".into(),
+            ..Default::default()
+        };
+        let ok_reason = apply_session_exit_state(&mut st_ok, Ok("已主动断开".into()), true);
+        assert!(!st_ok.connected);
+        assert_eq!(st_ok.phase, "disconnected");
+        assert!(st_ok.detail.is_empty());
+        assert_eq!(ok_reason, "已主动断开");
+    }
 
     #[test]
     fn win_player_assist_defaults_to_emqx_and_strips_legacy_fake_domain() {
