@@ -299,7 +299,6 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
         // Pinned Left: Switch to PC Full Keyboard
         let pcBtn = makeKeyButton(title: "PC全键盘", bg: UIColor(red: 0.16, green: 0.50, blue: 1.0, alpha: 0.42)) { [weak self] in
             StrataHaptics.light()
-            self?.suppressHideUntil = CACurrentMediaTime() + 0.65
             self?.releaseAllStickyModifiers()
             self?.textView.resignFirstResponder()
             self?.onSwitchToPcKeyboard?()
@@ -393,7 +392,6 @@ final class ZeroLatencyImeHostView: UIView, UITextViewDelegate {
         // Pinned Right: Hide Keyboard
         let hideBtn = makeKeyButton(title: "收起", bg: UIColor.white.withAlphaComponent(0.18)) { [weak self] in
             StrataHaptics.light()
-            self?.suppressHideUntil = 0
             self?.releaseAllStickyModifiers()
             self?.textView.resignFirstResponder()
             self?.onDismissKeyboard?()
@@ -448,8 +446,7 @@ private final class ZeroLatencyImeTextView: UITextView {
             let usage = key.keyCode.rawValue
             // Leave printable keys and editing shortcuts to UIKit and the active IME.
             guard usage == 0x29 || (0x3A...0x45).contains(usage) || (0x49...0x52).contains(usage),
-                  let code = GCKeyCode(rawValue: Int(usage)),
-                  let mapping = HardwareInputManager.hidToWindowsScancode(code) else { continue }
+                  let mapping = HardwareInputManager.hidToWindowsScancode(key.keyCode) else { continue }
             onPhysicalKey?(mapping.scancode, mapping.extended)
             unhandled.remove(press)
         }
