@@ -15,6 +15,15 @@
       "tintColor": "#007AFF",
       "versions": [
         {
+          "version": "5.0.5",
+          "buildVersion": "30",
+          "date": "2026-12-09T06:21:04Z",
+          "localizedDescription": "Strata Remote v5.0.5 (Build 30) — P2P 长窗口打洞增强（STUN 5 服重发、主机 NAT 缓存防误判、Symmetric×Symmetric 邻近端口探测）、Wi-Fi↔5G 切网强制新网卡重建与共享 Hub 主动重连（退避可瞬时取消）、视频解码防假死自愈（DPB 深度校验、RFI 自动升级 IDR、iOS 解码器阶梯看门狗、4:4:4 自动持久化回退）与输入控制权单一真相源（彻底修复小窗/控制中心/锁屏/切应用/仅观看返回后无法操控）；IPA 4.60 MB，保持单 Target、零第三方 Swift 依赖、iOS 16.0+（SideStore 免费签名兼容）。",
+          "downloadURL": "https://github.com/suuk324/StrataRemote/releases/download/v5.0.5/Strata.ipa",
+          "size": 4597644,
+          "minOSVersion": "16.0"
+        },
+        {
           "version": "5.0.4",
           "buildVersion": "29",
           "date": "2026-12-09T04:29:17Z",
