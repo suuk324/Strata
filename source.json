@@ -15,6 +15,15 @@
       "tintColor": "#007AFF",
       "versions": [
         {
+          "version": "5.0.4",
+          "buildVersion": "29",
+          "date": "2026-12-09T04:29:17Z",
+          "localizedDescription": "Strata Remote v5.0.4 (Build 29) — Wi-Fi↔5G 无缝切网漫游与原地恢复、平板触控原子帧与防幽灵指卡死、NVENC VBV/参考帧流畅度优化、全端 A/B 审计 P0/P1/P2 清零（iOS 解码恢复/音频解耦/FFI 注册表/外设键鼠与原生输入法、PC 控 PC/TURN 438 续期/WASAPI/单窗口/文件/终端/JNI）与私人信令大白话教程；IPA 4.57 MB，保持单 Target、零第三方 Swift 依赖、iOS 16.0+（SideStore 免费签名兼容）。",
+          "downloadURL": "https://github.com/suuk324/StrataRemote/releases/download/v5.0.4/Strata.ipa",
+          "size": 4571279,
+          "minOSVersion": "16.0"
+        },
+        {
           "version": "5.0.3",
           "buildVersion": "28",
           "date": "2026-12-09T02:15:00Z",
