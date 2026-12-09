@@ -445,8 +445,9 @@ private final class ZeroLatencyImeTextView: UITextView {
             guard let key = press.key else { continue }
             let usage = key.keyCode.rawValue
             // Leave printable keys and editing shortcuts to UIKit and the active IME.
-            guard usage == 0x29 || (0x3A...0x45).contains(usage) || (0x49...0x52).contains(usage),
-                  let mapping = HardwareInputManager.hidToWindowsScancode(key.keyCode) else { continue }
+            guard usage == 0x29 || (0x3A...0x45).contains(usage) || (0x49...0x52).contains(usage) else { continue }
+            let code = GCKeyCode(rawValue: Int(usage))
+            guard let mapping = HardwareInputManager.hidToWindowsScancode(code) else { continue }
             onPhysicalKey?(mapping.scancode, mapping.extended)
             unhandled.remove(press)
         }
