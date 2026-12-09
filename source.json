@@ -15,6 +15,15 @@
       "tintColor": "#007AFF",
       "versions": [
         {
+          "version": "5.0.3",
+          "buildVersion": "28",
+          "date": "2026-12-09T02:15:00Z",
+          "localizedDescription": "Strata Remote v5.0.3 (Build 28) — Pacer 令牌桶平滑发送与关键帧零截断根治卡顿、同空间设备顶号接管提示、iOS 麦克风回传回调修复、硬件不支持 YUV 4:4:4 自动安全回退 4:2:0、默认标准均衡场景预设与 8 项跨端稳定性隐患收口；IPA 4.51 MB，保持单 Target、零第三方 Swift 依赖、iOS 16.0+（SideStore 免费签名兼容）。",
+          "downloadURL": "https://github.com/suuk324/StrataRemote/releases/download/v5.0.3/Strata.ipa",
+          "size": 4512743,
+          "minOSVersion": "16.0"
+        },
+        {
           "version": "5.0.2",
           "buildVersion": "27",
           "date": "2026-12-09T00:42:27Z",
