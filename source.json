@@ -15,6 +15,15 @@
       "tintColor": "#007AFF",
       "versions": [
         {
+          "version": "5.0.2",
+          "buildVersion": "27",
+          "date": "2026-12-09T00:42:27Z",
+          "localizedDescription": "Strata Remote v5.0.2 (Build 27) — 实测 10 项核心修复：无 TURN 保留 8s 完整打洞窗、同设备抢占重连与占线拒连提示、EMQX Offer 幂等重发、路由真实显示 P2P/LAN/USB（彻底移除 5G 对撞直连误导）、Pacer 与编码器双向联动调速及真实 AIMD 拥塞降码率、场景预设支持一键关闭与标准均衡默认档、临时协助二维码归位并与设备空间严格隔离、Windows 防火墙规则检测精准化、移动端仅控制端诚实状态展示、WoL 严格条件收敛与 Cloudflare TURN/Worker 保姆级引导；IPA 4.51 MB，保持单 Target、零第三方 Swift 依赖、iOS 16.0+（SideStore 免费签名兼容）。",
+          "downloadURL": "https://github.com/suuk324/StrataRemote/releases/download/v5.0.2/Strata.ipa",
+          "size": 4509715,
+          "minOSVersion": "16.0"
+        },
+        {
           "version": "5.0.1",
           "buildVersion": "26",
           "date": "2026-12-08T23:15:55Z",
