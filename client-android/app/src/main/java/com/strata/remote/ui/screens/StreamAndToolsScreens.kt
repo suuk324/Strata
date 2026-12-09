@@ -899,7 +899,7 @@ private fun ControlCenterDrawer(
                 when (section) {
                     ControlCenterSection.QUALITY -> {
                         Text("场景预设（再次点击已选场景可关闭恢复标准）", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                        val isBalancedDefault = snap.activePresetId == null
+                        val isBalancedDefault = snap.activePresetId == null || snap.activePresetId == "balanced"
                         Surface(
                             shape = RoundedCornerShape(14.dp),
                             color = if (isBalancedDefault) p.brand.copy(alpha = 0.22f) else Color(0x18FFFFFF),

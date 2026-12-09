@@ -278,6 +278,9 @@ final class StreamMTKContainerView: UIView, UIPointerInteractionDelegate, UIPenc
         session.videoDecoder.onSampleBuffer = { [weak self] sampleBuffer, isIdr in
             self?.pipManager?.enqueueSampleBuffer(sampleBuffer, isIdr: isIdr)
         }
+        session.videoDecoder.onYuv444Fallback = { [weak session] in
+            session?.handleDecoderYuv444Fallback()
+        }
         pipManager?.onRequestKeyframe = { [weak session] in
             session?.requestKeyframe()
         }

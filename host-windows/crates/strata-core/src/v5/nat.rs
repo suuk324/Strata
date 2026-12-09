@@ -339,12 +339,30 @@ impl PunchAttempt<'_> {
         let auth = &coordinator.auth;
         let direct_sent = async {
             let syn = auth.encode(SYN, 0, direct_nonce, [0; 8]);
-            futures_util::future::join_all(
-                self.direct
-                    .iter()
-                    .map(|&(peer, kind)| self.socket.send(&syn, peer, kind)),
-            )
-            .await;
+            let (local_candidates, wan_candidates): (Vec<_>, Vec<_>) = self
+                .direct
+                .iter()
+                .copied()
+                .partition(|&(_, kind)| matches!(kind, DirectKind::Usb | DirectKind::Lan));
+            if !local_candidates.is_empty() {
+                futures_util::future::join_all(
+                    local_candidates
+                        .iter()
+                        .map(|&(peer, kind)| self.socket.send(&syn, peer, kind)),
+                )
+                .await;
+                if !wan_candidates.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+            if !wan_candidates.is_empty() {
+                futures_util::future::join_all(
+                    wan_candidates
+                        .iter()
+                        .map(|&(peer, kind)| self.socket.send(&syn, peer, kind)),
+                )
+                .await;
+            }
         };
         let waves = async {
             if let Some(peer) = self.srflx {

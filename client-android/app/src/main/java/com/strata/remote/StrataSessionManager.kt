@@ -75,7 +75,7 @@ data class SessionUiSnapshot(
     val privacyMode: String = "off",
     val hostMuted: Boolean = false,
     val gameImeEnglish: Boolean = false,
-    val activePresetId: String? = null,
+    val activePresetId: String? = "balanced",
     val fps: Int = 60,
     val bitrateKbps: Int = 15_000,
     val codec: String = "hevc",
@@ -147,6 +147,8 @@ class StrataSessionManager(context: Context) {
     private val downloadStates = LinkedHashMap<String, ActiveDownload>()
     private val uploadStates = LinkedHashMap<String, ActiveUpload>()
     private var lastClipEchoText: String? = null
+    @Volatile
+    private var remoteTakenOverReason: String? = null
     private var micGenCounter = AtomicInteger(1)
     private var currentTermId = 1
     @Volatile
@@ -489,6 +491,8 @@ class StrataSessionManager(context: Context) {
         val opts = JSONObject().apply {
             put("mode", mode)
             put("stream_mode", if (headless) "headless" else "stream")
+            put("scene_preset", "balanced")
+            put("yuv444", false)
             put("peer_id", device.deviceId)
             if (device.deviceCode.isNotEmpty()) put("device_code", device.deviceCode)
             if (device.ed25519Hex.isNotEmpty()) put("ed25519_hex", device.ed25519Hex)
@@ -674,6 +678,8 @@ class StrataSessionManager(context: Context) {
         val opts = JSONObject().apply {
             put("mode", "manual_ip")
             put("stream_mode", if (headless) "headless" else "stream")
+            put("scene_preset", "balanced")
+            put("yuv444", false)
             put("manual_endpoint", formattedEndpoint)
             put("pin", pin.trim())
             if (token.trim().isNotEmpty()) put("token", token.trim())
@@ -838,6 +844,7 @@ class StrataSessionManager(context: Context) {
         audioPlayer = PcmViewerAudio(48_000, 2)
         cursorView.clear()
         touchController.resetZoomAndPan()
+        remoteTakenOverReason = null
         _session.value = SessionUiSnapshot(
             target = target,
             active = true,
@@ -956,7 +963,7 @@ class StrataSessionManager(context: Context) {
                 (current.videoWidth in 1..1280)
             _session.update {
                 it.copy(
-                    activePresetId = null,
+                    activePresetId = "balanced",
                     fps = 60,
                     bitrateKbps = 15_000,
                     codec = defaultCodec,
@@ -1005,7 +1012,7 @@ class StrataSessionManager(context: Context) {
         val validHdr = hdr10 && _session.value.supportsHdr10 && validCodec == "hevc"
         _session.update {
             it.copy(
-                activePresetId = null,
+                activePresetId = "balanced",
                 fps = fps,
                 bitrateKbps = bitrateKbps,
                 codec = validCodec,
@@ -1427,6 +1434,13 @@ class StrataSessionManager(context: Context) {
             }
             StrataProtocolConstants.EVENT_STATE -> {
                 val st = SessionStateEvent.parse(String(data, Charsets.UTF_8)) ?: return
+                val takenReason = remoteTakenOverReason ?: st.detail.takeIf { it.contains("接管") }
+                if ((st.phase == ConnectionPhase.CLOSED || st.phase == ConnectionPhase.ERROR) && takenReason != null) {
+                    remoteTakenOverReason = null
+                    showToast(takenReason)
+                    disconnectSession(silent = false)
+                    return
+                }
                 val nextRoute = routeDisplayLabel(st.route)
                 _session.update { snap ->
                     val nextPhase = st.phase
@@ -1608,6 +1622,13 @@ class StrataSessionManager(context: Context) {
             }
             "route_drain" -> {
                 _session.update { it.copy(noticeBanner = "已无感升级为直连通道") }
+            }
+            "session_taken_over" -> {
+                val reason = obj.optString("reason", "连接已被设备空间内其他设备接管")
+                    .ifEmpty { "连接已被设备空间内其他设备接管" }
+                remoteTakenOverReason = reason
+                showToast(reason)
+                disconnectSession(silent = false)
             }
             "clipboard" -> {
                 val txt = obj.optString("text", "")

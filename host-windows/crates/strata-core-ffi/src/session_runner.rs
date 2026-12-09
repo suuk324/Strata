@@ -681,6 +681,83 @@ pub async fn run_v5_session(
     );
 }
 
+pub(crate) struct PendingUpgradeGate<T> {
+    pub upgrading: bool,
+    pub route_drain_seen: bool,
+    pub switched: bool,
+    pub pending_path: Option<T>,
+    pub drain_deadline: Option<std::time::Instant>,
+}
+
+impl<T> Default for PendingUpgradeGate<T> {
+    fn default() -> Self {
+        Self {
+            upgrading: false,
+            route_drain_seen: false,
+            switched: false,
+            pending_path: None,
+            drain_deadline: None,
+        }
+    }
+}
+
+impl<T> PendingUpgradeGate<T> {
+    pub fn on_path_ready(&mut self, path: T, now: std::time::Instant, grace: Duration) -> Option<T> {
+        if self.switched {
+            return None;
+        }
+        self.upgrading = true;
+        if self.route_drain_seen {
+            self.switched = true;
+            self.pending_path = None;
+            self.drain_deadline = None;
+            self.upgrading = false;
+            return Some(path);
+        }
+        self.pending_path = Some(path);
+        self.drain_deadline = Some(now + grace);
+        None
+    }
+
+    pub fn on_route_drain(&mut self) -> Option<T> {
+        self.route_drain_seen = true;
+        if self.switched {
+            return None;
+        }
+        if let Some(path) = self.pending_path.take() {
+            self.switched = true;
+            self.drain_deadline = None;
+            self.upgrading = false;
+            return Some(path);
+        }
+        self.upgrading = true;
+        None
+    }
+
+    pub fn poll_deadline(&mut self, now: std::time::Instant) -> Option<T> {
+        if self.switched || !self.drain_deadline.is_some_and(|d| now >= d) {
+            return None;
+        }
+        self.drain_deadline = None;
+        if let Some(path) = self.pending_path.take() {
+            self.switched = true;
+            self.upgrading = false;
+            return Some(path);
+        }
+        None
+    }
+}
+
+pub(crate) fn is_peer_silent_timed_out(
+    last_peer_rx: std::time::Instant,
+    now: std::time::Instant,
+    limit: Duration,
+) -> bool {
+    now.saturating_duration_since(last_peer_rx) >= limit
+}
+
+const PEER_SILENCE_TIMEOUT: Duration = Duration::from_secs(15);
+
 async fn run_v5_session_inner(
     opts: &ConnectOptions,
     group_ctx: &GroupContextSnapshot,
@@ -690,8 +767,8 @@ async fn run_v5_session_inner(
     let profile = build_stream_profile(opts);
     let mut est = establish_session(opts, group_ctx, &profile, sink).await?;
     let mut last_codec_flags = 0u32;
-    let mut upgrading = false;
-    let mut pending_drained_switch: Option<DirectPath> = None;
+    let mut upgrade_gate: PendingUpgradeGate<DirectPath> = PendingUpgradeGate::default();
+    let mut last_peer_rx = std::time::Instant::now();
 
     sink.emit_json(
         EVENT_STATE,
@@ -714,6 +791,13 @@ async fn run_v5_session_inner(
 
     loop {
         let now_std = std::time::Instant::now();
+        if let Some(direct) = upgrade_gate.poll_deadline(now_std) {
+            switch_to_direct(&mut est, direct, &mut upgrade_gate.upgrading, sink);
+        }
+        let observed_rx = last_peer_rx.max(est.session.last_rx_at());
+        if is_peer_silent_timed_out(observed_rx, now_std, PEER_SILENCE_TIMEOUT) {
+            anyhow::bail!("与电脑的连接已中断（超时无响应）");
+        }
         let rt_out = est.session.poll_runtime(now_std, MAX_BURST_BYTES, MAX_BURST_BYTES)?;
         for pkt in rt_out.datagrams {
             let _ = est.transport.send(pkt.bytes).await;
@@ -721,11 +805,15 @@ async fn run_v5_session_inner(
         if let Some(telem) = rt_out.telemetry {
             sink.emit_json(
                 EVENT_TELEMETRY,
-                &telemetry_json(&telem, &est.transport, upgrading, last_codec_flags),
+                &telemetry_json(&telem, &est.transport, upgrade_gate.upgrading, last_codec_flags),
             );
         }
 
-        let deadline = tokio::time::Instant::from_std(est.session.next_runtime_deadline());
+        let mut next_wake = est.session.next_runtime_deadline().min(observed_rx + PEER_SILENCE_TIMEOUT);
+        if let Some(drain_due) = upgrade_gate.drain_deadline {
+            next_wake = next_wake.min(drain_due);
+        }
+        let deadline = tokio::time::Instant::from_std(next_wake);
 
         tokio::select! {
             biased;
@@ -780,9 +868,11 @@ async fn run_v5_session_inner(
             ev = est.transport.recv_session(&mut est.session) => {
                 match ev {
                     Ok(TransportEvent::RoundTrip(rtt)) => {
+                        last_peer_rx = std::time::Instant::now().max(est.session.last_rx_at());
                         est.session.record_rtt(rtt);
                     }
                     Ok(TransportEvent::Session(received)) => {
+                        last_peer_rx = std::time::Instant::now().max(est.session.last_rx_at());
                         match received {
                             Received::Video(frame) => {
                                 let f = u32::from(frame.metadata.flags);
@@ -820,25 +910,69 @@ async fn run_v5_session_inner(
                             }
                             Received::Reliable(ReliableStream::Control | ReliableStream::Bulk, msgs) => {
                                 for raw in msgs {
+                                    let mut taken_over_reason: Option<String> = None;
                                     if let Ok(val) = serde_json::from_slice::<Value>(&raw) {
-                                        if val.get("type").and_then(|v| v.as_str()) == Some("route_drain") {
-                                            upgrading = true;
-                                            emit_state(&est.transport, "upgrading_direct", None, sink);
-                                            if let Some(sid) = val.get("session_id") {
-                                                if let Ok(reply) = serde_json::to_vec(&json!({
-                                                    "type": "route_drained",
-                                                    "session_id": sid,
-                                                })) {
-                                                    est.session.queue_reliable(ReliableStream::Control, &reply);
+                                        match val.get("type").and_then(|v| v.as_str()) {
+                                            Some("route_drain") => {
+                                                if let Some(sid) = val.get("session_id") {
+                                                    if let Ok(reply) = serde_json::to_vec(&json!({
+                                                        "type": "route_drained",
+                                                        "session_id": sid,
+                                                    })) {
+                                                        est.session.queue_reliable(ReliableStream::Control, &reply);
+                                                        if let Ok(flush_out) = est.session.poll_runtime(
+                                                            std::time::Instant::now(),
+                                                            MAX_BURST_BYTES,
+                                                            0,
+                                                        ) {
+                                                            for pkt in flush_out.datagrams {
+                                                                let _ = est.transport.send(pkt.bytes).await;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                if let Some(direct) = upgrade_gate.on_route_drain() {
+                                                    switch_to_direct(
+                                                        &mut est,
+                                                        direct,
+                                                        &mut upgrade_gate.upgrading,
+                                                        sink,
+                                                    );
+                                                } else if upgrade_gate.upgrading {
+                                                    emit_state(&est.transport, "upgrading_direct", None, sink);
                                                 }
                                             }
-                                            if let Some(direct) = pending_drained_switch.take() {
-                                                switch_to_direct(&mut est, direct, &mut upgrading, sink);
+                                            Some("session_taken_over") => {
+                                                taken_over_reason = Some(
+                                                    val.get("reason")
+                                                        .and_then(|v| v.as_str())
+                                                        .filter(|s| !s.is_empty())
+                                                        .unwrap_or("连接已被设备空间内其他设备接管")
+                                                        .to_string(),
+                                                );
                                             }
+                                            _ => {}
                                         }
                                     }
                                     sink.emit_event(EVENT_CONTROL, &raw);
+                                    if let Some(reason) = taken_over_reason {
+                                        return Ok(reason);
+                                    }
                                 }
+                            }
+                            Received::Realtime(UdpChannel::SessionClose, payload) => {
+                                if payload == b"taken_over" {
+                                    let msg = serde_json::to_vec(&json!({
+                                        "type": "session_taken_over",
+                                        "reason": "连接已被设备空间内其他设备接管",
+                                    }))
+                                    .unwrap_or_default();
+                                    if !msg.is_empty() {
+                                        sink.emit_event(EVENT_CONTROL, &msg);
+                                    }
+                                    return Ok("连接已被设备空间内其他设备接管".into());
+                                }
+                                return Ok("电脑端已结束远程控制".into());
                             }
                             Received::Realtime(_, _) | Received::Pending | Received::Input(_) | Received::Rfi(_) => {}
                         }
@@ -852,12 +986,19 @@ async fn run_v5_session_inner(
                 } else {
                     std::future::pending().await
                 }
-            } => {
+            }, if !upgrade_gate.switched && est.upgrade_rx.is_some() => {
                 if changed.is_ok() {
                     let path = est.upgrade_rx.as_ref().and_then(|rx| rx.borrow().clone());
                     if let Some(direct) = path {
-                        pending_drained_switch = Some(direct.clone());
-                        switch_to_direct(&mut est, direct, &mut upgrading, sink);
+                        if let Some(ready) = upgrade_gate.on_path_ready(
+                            direct,
+                            std::time::Instant::now(),
+                            Duration::from_millis(800),
+                        ) {
+                            switch_to_direct(&mut est, ready, &mut upgrade_gate.upgrading, sink);
+                        } else if upgrade_gate.upgrading {
+                            emit_state(&est.transport, "upgrading_direct", None, sink);
+                        }
                     }
                 }
             }
@@ -1253,7 +1394,13 @@ async fn connect_offline_candidates(
                     _hub_guard: None,
                 });
             }
-            Err(e) => last_err = e,
+            Err(e) => {
+                let msg = format!("{e:#}");
+                last_err = e;
+                if msg.contains("v5 session rejected:") {
+                    break;
+                }
+            }
         }
     }
     Err(last_err)

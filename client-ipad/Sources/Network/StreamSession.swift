@@ -12,12 +12,14 @@ enum SessionExitOutcome: Equatable {
     case confirmed
     case unconfirmed
     case audioRestoreFailed
+    case takenOver(String)
 
     var warningNotice: String? {
         switch self {
         case .noSession, .confirmed: return nil
         case .unconfirmed: return "未能确认电脑已自动恢复，如遇声音或输入异常请稍候重试"
         case .audioRestoreFailed: return "电脑端可能未能恢复默认音频输出，请在电脑声音设置确认"
+        case .takenOver(let reason): return reason
         }
     }
 }
@@ -126,6 +128,7 @@ final class LumaStreamSession: ObservableObject {
     @Published private(set) var activeScenePreset: String? = nil
     @Published private(set) var activePrivacyMode: String = "off"
     @Published private(set) var activeHostMute: Bool = false
+    @Published private(set) var takenOverReason: String? = nil
 
     let videoDecoder = HardwareVideoDecoder()
     let audioPlayer = LowLatencyAudioPlayer()
@@ -216,6 +219,7 @@ final class LumaStreamSession: ObservableObject {
             guard let self else { return }
             self.teardownTransportOnNetQueue()
             self.userRequestedDisconnect = false
+            DispatchQueue.main.async { self.takenOverReason = nil }
             self.connectionGeneration &+= 1
             let gen = self.connectionGeneration
             let headless = (panel == .files || panel == .terminal)
@@ -350,6 +354,7 @@ final class LumaStreamSession: ObservableObject {
             guard let self else { return }
             self.teardownTransportOnNetQueue()
             self.userRequestedDisconnect = false
+            DispatchQueue.main.async { self.takenOverReason = nil }
             self.connectionGeneration &+= 1
             let gen = self.connectionGeneration
             self.isHeadlessSession = false
@@ -407,6 +412,7 @@ final class LumaStreamSession: ObservableObject {
             guard let self else { return }
             self.teardownTransportOnNetQueue()
             self.userRequestedDisconnect = false
+            DispatchQueue.main.async { self.takenOverReason = nil }
             self.connectionGeneration &+= 1
             let gen = self.connectionGeneration
             self.isHeadlessSession = false
@@ -630,7 +636,12 @@ final class LumaStreamSession: ObservableObject {
             if !userRequestedDisconnect {
                 DispatchQueue.main.async {
                     self.activeRouteLabel = "已断开"
-                    self.state = .failed(detail)
+                    if self.takenOverReason != nil || detail.contains("接管") {
+                        self.takenOverReason = self.takenOverReason ?? detail
+                        self.state = .idle
+                    } else {
+                        self.state = .failed(detail)
+                    }
                     self.terminalStatus = .closed(detail)
                 }
             }
@@ -853,6 +864,17 @@ final class LumaStreamSession: ObservableObject {
             if let st = try? JSONDecoder().decode(MicUplinkStatus.self, from: data) {
                 handleMicUplinkStatus(st)
             }
+        case "session_taken_over":
+            let reason = (value["reason"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                ?? "连接已被设备空间内其他设备接管"
+            userRequestedDisconnect = true
+            connected = false
+            localInputEnabled = false
+            stopMicrophone()
+            DispatchQueue.main.async {
+                self.takenOverReason = reason
+                self.state = .idle
+            }
         default:
             break
         }
@@ -1014,6 +1036,20 @@ final class LumaStreamSession: ObservableObject {
                 codec: nextCodec,
                 scenePreset: nil
             )
+        }
+    }
+
+    func handleDecoderYuv444Fallback() {
+        netQueue.async { [weak self] in
+            guard let self else { return }
+            DispatchQueue.main.async {
+                if self.actualYuv444 {
+                    self.latestHostNotice = "当前设备硬件不支持 YUV 4:4:4，已自动降级为 4:2:0"
+                }
+            }
+            if self.actualYuv444 {
+                self.updateColorMode(hdr10: self.actualHdr10, yuv444: false)
+            }
         }
     }
 

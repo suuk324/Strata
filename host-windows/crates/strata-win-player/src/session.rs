@@ -852,12 +852,34 @@ async fn run_session_loop(
     let mut keepalive_tick = tokio::time::interval(Duration::from_millis(250));
     let mut poll_tick = tokio::time::interval(Duration::from_millis(8));
     poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_peer_rx = Instant::now();
+    let mut pending_upgrade: Option<DirectPath> = None;
+    let mut route_drain_seen = false;
+    let mut upgrade_switched = false;
+    let mut upgrade_deadline: Option<tokio::time::Instant> = None;
 
     let disconnect_reason = loop {
         if handle.disconnect_requested.load(Ordering::Acquire) {
             send_ctrl_json(&mut established.session, &json!({"type": "disconnect"}));
             flush_session_outbound(&mut established, &handle).await;
             break "已主动断开远程连接".to_string();
+        }
+        if !upgrade_switched {
+            if let Some(due) = upgrade_deadline {
+                if tokio::time::Instant::now() >= due {
+                    upgrade_deadline = None;
+                    if let Some(direct) = pending_upgrade.take() {
+                        upgrade_switched = true;
+                        established.route.switch_and_release(direct, &mut established.session);
+                        handle.state.lock().unwrap().route = route_label(&established.route);
+                    }
+                }
+            }
+        }
+        if Instant::now().saturating_duration_since(last_peer_rx.max(established.session.last_rx_at()))
+            >= Duration::from_secs(15)
+        {
+            break "与电脑的连接已中断（超时无响应）".to_string();
         }
 
         flush_session_outbound(&mut established, &handle).await;
@@ -956,9 +978,11 @@ async fn run_session_loop(
             recv = established.route.recv_session(&mut established.session) => {
                 match recv {
                     Ok(TransportEvent::Session(Received::Video(frame))) => {
+                        last_peer_rx = Instant::now().max(established.session.last_rx_at());
                         handle.push_render_cmd(RenderCommand::Video(frame));
                     }
                     Ok(TransportEvent::Session(Received::Audio(frames))) => {
+                        last_peer_rx = Instant::now().max(established.session.last_rx_at());
                         if let Some(ap) = handle.audio_playback.lock().unwrap().as_mut() {
                             for f in &frames {
                                 ap.push_opus_frame(f);
@@ -966,14 +990,20 @@ async fn run_session_loop(
                         }
                     }
                     Ok(TransportEvent::Session(Received::Cursor(pos))) => {
+                        last_peer_rx = Instant::now().max(established.session.last_rx_at());
                         handle.push_render_cmd(RenderCommand::CursorPos(pos));
                     }
                     Ok(TransportEvent::Session(Received::CursorShape(shape))) => {
+                        last_peer_rx = Instant::now().max(established.session.last_rx_at());
                         handle.push_render_cmd(RenderCommand::CursorShape(shape));
                     }
                     Ok(TransportEvent::Session(Received::Reliable(ReliableStream::Control | ReliableStream::Bulk, messages))) => {
+                        last_peer_rx = Instant::now().max(established.session.last_rx_at());
                         for raw in messages {
                             if let Ok(msg) = serde_json::from_slice::<Value>(&raw) {
+                                if msg.get("type").and_then(|v| v.as_str()) == Some("route_drain") {
+                                    route_drain_seen = true;
+                                }
                                 if let Some(reason) = handle_host_json_message(
                                     &msg,
                                     &handle,
@@ -984,13 +1014,31 @@ async fn run_session_loop(
                                 ) {
                                     return Ok(reason);
                                 }
+                                if route_drain_seen && !upgrade_switched {
+                                    flush_session_outbound(&mut established, &handle).await;
+                                    if let Some(direct) = pending_upgrade.take() {
+                                        upgrade_switched = true;
+                                        upgrade_deadline = None;
+                                        established.route.switch_and_release(direct, &mut established.session);
+                                        handle.state.lock().unwrap().route = route_label(&established.route);
+                                    }
+                                }
                             }
                         }
                     }
+                    Ok(TransportEvent::Session(Received::Realtime(lumadesk_proto::media::UdpChannel::SessionClose, payload))) => {
+                        if payload == b"taken_over" {
+                            break "连接已被设备空间内其他设备接管".to_string();
+                        }
+                        break "远端主机已断开会话".to_string();
+                    }
                     Ok(TransportEvent::RoundTrip(rtt)) => {
+                        last_peer_rx = Instant::now().max(established.session.last_rx_at());
                         handle.state.lock().unwrap().rtt_ms = rtt.as_secs_f64() * 1000.0;
                     }
-                    Ok(_) => {}
+                    Ok(_) => {
+                        last_peer_rx = Instant::now().max(established.session.last_rx_at());
+                    }
                     Err(e) => break format!("传输通道中断：{e:#}"),
                 }
             }
@@ -1000,12 +1048,19 @@ async fn run_session_loop(
                 } else {
                     std::future::pending().await
                 }
-            } => {
+            }, if !upgrade_switched && established.upgrade_rx.is_some() => {
                 if changed.is_ok() {
                     let path = established.upgrade_rx.as_ref().and_then(|rx| rx.borrow().clone());
                     if let Some(direct) = path {
-                        established.route.switch(direct);
-                        handle.state.lock().unwrap().route = route_label(&established.route);
+                        if route_drain_seen {
+                            upgrade_switched = true;
+                            upgrade_deadline = None;
+                            established.route.switch_and_release(direct, &mut established.session);
+                            handle.state.lock().unwrap().route = route_label(&established.route);
+                        } else {
+                            pending_upgrade = Some(direct);
+                            upgrade_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(800));
+                        }
                     }
                 }
             }
@@ -1314,6 +1369,15 @@ fn handle_host_json_message(
                 }
             }
         }
+        "session_taken_over" => {
+            let reason = msg
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("连接已被设备空间内其他设备接管")
+                .to_string();
+            return Some(reason);
+        }
         "disconnected_ack" => {
             return Some("远端主机已断开会话".into());
         }
@@ -1492,9 +1556,11 @@ impl ActiveRoute {
         }
     }
 
-    fn switch(&mut self, direct: DirectPath) {
+    fn switch_and_release(&mut self, direct: DirectPath, session: &mut Session) {
         if let Self::Migrating(m) = self {
             m.switch(direct);
+            let _ = m.release_drained_relay();
+            session.set_route(m.current_route());
         }
     }
 }
@@ -1751,15 +1817,36 @@ async fn establish_v5_session(target: &ConnectTarget) -> Result<EstablishedContr
                 session_label: s_label.clone(),
                 task,
             };
-            hub_handle.send_signal(&V5Signal::SessionOffer(offer)).await?;
+            let offer_signal = V5Signal::SessionOffer(offer);
+            hub_handle.send_signal(&offer_signal).await?;
 
-            // Wait for SessionAnswer
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+            // Wait for SessionAnswer with idempotent offer resends at 2.5s and 5.5s
+            let started_wait = tokio::time::Instant::now();
+            let resend_at = [
+                started_wait + Duration::from_millis(2500),
+                started_wait + Duration::from_millis(5500),
+            ];
+            let deadline = started_wait + Duration::from_secs(12);
+            let mut next_resend = 0usize;
             let answer = loop {
-                let ev = tokio::time::timeout_at(deadline, ev_rx.recv())
-                    .await
-                    .context("等待设备响应超时")?
-                    .ok_or_else(|| anyhow!("设备空间信令连接已断开"))?;
+                let step_deadline = if next_resend < resend_at.len() {
+                    resend_at[next_resend].min(deadline)
+                } else {
+                    deadline
+                };
+                let ev_opt = match tokio::time::timeout_at(step_deadline, ev_rx.recv()).await {
+                    Ok(Some(ev)) => Some(ev),
+                    Ok(None) => anyhow::bail!("设备空间信令连接已断开"),
+                    Err(_) => None,
+                };
+                let Some(ev) = ev_opt else {
+                    if next_resend < resend_at.len() && tokio::time::Instant::now() < deadline {
+                        next_resend += 1;
+                        let _ = hub_handle.send_signal(&offer_signal).await;
+                        continue;
+                    }
+                    anyhow::bail!("等待设备响应超时");
+                };
                 if let HubEvent::RtcSignal {
                     device_id,
                     session_id,
@@ -1773,8 +1860,12 @@ async fn establish_v5_session(target: &ConnectTarget) -> Result<EstablishedContr
                             recipient: local_device_id,
                             session: &s_label,
                         };
-                        if let Ok(V5Signal::SessionAnswer(ans)) = secret.open(&ctx, &ciphertext) {
-                            break ans;
+                        if let Ok(sig) = secret.open(&ctx, &ciphertext) {
+                            match sig {
+                                V5Signal::SessionAnswer(ans) => break ans,
+                                V5Signal::SessionClose(close) => anyhow::bail!(close.reason),
+                                _ => {}
+                            }
                         }
                     }
                 }

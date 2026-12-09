@@ -45,7 +45,7 @@ impl HostSession {
         let effective_bitrate = if initial_route == Route::Lan {
             bitrate_limit
         } else {
-            bitrate_limit.min(10_000)
+            bitrate_limit.min(12_000)
         };
         let mut initial_profile = profile.clone();
         initial_profile.bitrate_kbps = effective_bitrate;
@@ -80,7 +80,9 @@ impl HostSession {
             current_fps: u32::from(profile.fps),
             current_codec: initial_codec,
             last_rfi_sent: 0,
+            consecutive_rfi_periods: 0,
             last_aimd_adjust: Instant::now(),
+            preempt_rx: None,
             outbound_control: VecDeque::new(),
             mic_sequence: 0,
             mic_generation: 0,
@@ -118,6 +120,10 @@ impl HostSession {
         Ok(host)
     }
 
+    pub fn attach_preempt(&mut self, rx: tokio::sync::oneshot::Receiver<String>) {
+        self.preempt_rx = Some(rx);
+    }
+
     pub async fn run(
         mut self,
         mut route: HostRoute,
@@ -128,15 +134,16 @@ impl HostSession {
         let server = self.server.clone();
         let (fast_tx, mut fast_rx) = mpsc::channel::<Vec<u8>>(128);
         let (control_tx, mut control_rx) = mpsc::channel::<Vec<u8>>(128);
-        let (shaped_tx, mut shaped_rx) = mpsc::channel::<Vec<u8>>(128);
+        let (shaped_tx, mut shaped_rx) = mpsc::channel::<Vec<u8>>(1024);
         let rate = self.effective_bitrate.clamp(500, 50_000);
+        let pacer_rate = pacer_rate_kbps(route.current_route(), rate);
         let pacer = Pacer::spawn(
             route.current_route().mtu(),
-            rate,
+            pacer_rate,
             if self.mode == StreamMode::Headless {
-                rate
+                pacer_rate
             } else {
-                (rate / 4).max(250)
+                (rate / 4).max(250).min(pacer_rate)
             },
             move |packet| {
                 let tx = match packet.class {
@@ -162,6 +169,7 @@ impl HostSession {
         let mut prepare: Option<tokio::task::JoinHandle<Result<PreparedVideo>>> = None;
         let mut draining = false;
         let mut watch_upgrade = route.current_route() == Route::Relay;
+        let mut preempt_rx = self.preempt_rx.take();
         loop {
             let media_due = self.wire.next_runtime_deadline();
             tokio::select! {
@@ -169,6 +177,51 @@ impl HostSession {
                 Some(bytes) = fast_rx.recv() => { route.send(bytes).await?; }
                 Some(bytes) = control_rx.recv() => {
                     if bytes.len() <= route.current_route().mtu() { route.send(bytes).await?; }
+                }
+                Some(bytes) = shaped_rx.recv() => {
+                    let mtu = route.current_route().mtu();
+                    if bytes.len() <= mtu { route.send(bytes).await?; }
+                    for _ in 0..16 {
+                        match shaped_rx.try_recv() {
+                            Ok(extra) => {
+                                if extra.len() <= mtu {
+                                    route.send(extra).await?;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+                reason = async {
+                    match preempt_rx.as_mut() {
+                        Some(rx) => rx.await.ok(),
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    preempt_rx = None;
+                    if let Some(new_device_name) = reason {
+                        let _ = self.send_control(json!({
+                            "type": "session_taken_over",
+                            "reason": format!("连接已被 {new_device_name} 接管"),
+                            "taken_over_by": new_device_name,
+                        }));
+                        let _ = self.flush_outbound_control();
+                        if let Ok(out) = self.wire.poll_runtime(Instant::now(), MAX_BURST_BYTES, 0) {
+                            for packet in out.datagrams {
+                                if packet.bytes.len() <= route.current_route().mtu() {
+                                    let _ = route.send(packet.bytes).await;
+                                }
+                            }
+                        }
+                        if let Ok(close_pkt) = self.wire.send_realtime(UdpChannel::SessionClose, b"taken_over") {
+                            if close_pkt.len() <= route.current_route().mtu() {
+                                let _ = route.send(close_pkt).await;
+                            }
+                        }
+                        let _ = self.cleanup_resources(&server);
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        return Ok(());
+                    }
                 }
                 result = upgrade.changed(), if watch_upgrade => {
                     watch_upgrade = false;
@@ -181,6 +234,9 @@ impl HostSession {
                             self.send_control(json!({"type":"route_drain", "session_id":self.id}))?;
                             self.wire.set_route(route.current_route());
                             self.current_route = route.current_route();
+                            if self.current_route == Route::Lan {
+                                self.effective_bitrate = self.bitrate_limit;
+                            }
                             self.update_bitrate();
                             let mtu = route.current_route().mtu();
                             control_waiting.retain(|packet: &PacedPacket| packet.bytes.len() <= mtu);
@@ -269,22 +325,24 @@ impl HostSession {
                     }
                 } => {
                     prepare = None;
-                    if let Ok(packets) = self.wire.seal_prepared_video(result??) {
-                        tx.publish_video(packets)?;
+                    let prepared = result??;
+                    let is_keyframe = prepared.is_keyframe;
+                    if let Ok(packets) = self.wire.seal_prepared_video(prepared) {
+                        tx.publish_video_frame(packets, is_keyframe)?;
                     }
                 }
                 frame = async {
                     let Some(video) = video.as_mut() else { return std::future::pending().await; };
                     video.changed().await.ok()?;
                     let frame = video.borrow_and_update().clone();
+                    if let Some(ref f) = frame {
+                        f.taken.store(true, std::sync::atomic::Ordering::Release);
+                    }
                     frame
                 }, if prepare.is_none() && video.is_some() => {
                     if let (Some(frame), Some(plan)) = (frame, self.wire.video_preparation()) {
                         prepare = Some(tokio::task::spawn_blocking(move || plan.prepare(&frame.frame, frame.recovery)));
                     } else { video = None; }
-                }
-                Some(bytes) = shaped_rx.recv() => {
-                    if bytes.len() <= route.current_route().mtu() { route.send(bytes).await?; }
                 }
             }
         }

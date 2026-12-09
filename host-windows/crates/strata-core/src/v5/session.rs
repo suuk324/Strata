@@ -112,6 +112,7 @@ pub struct Session {
     arq_fragments: [HashMap<u64, ArqFragments>; 2],
     metrics: Measurements,
     peer_loss: Option<f64>,
+    last_rx_at: Instant,
 }
 
 impl Session {
@@ -143,7 +144,12 @@ impl Session {
             arq_fragments: std::array::from_fn(|_| HashMap::new()),
             metrics: Measurements::new(Instant::now()),
             peer_loss: None,
+            last_rx_at: Instant::now(),
         }
+    }
+
+    pub fn last_rx_at(&self) -> Instant {
+        self.last_rx_at
     }
 
     pub fn route(&self) -> Route {
@@ -291,6 +297,7 @@ impl Session {
             "replayed v5 datagram"
         );
         self.metrics.wire_bytes += datagram.len() as u64;
+        self.last_rx_at = now;
         if !matches!(
             header.channel,
             UdpChannel::ReliableControl | UdpChannel::ReliableBulk
@@ -372,6 +379,7 @@ pub struct VideoPreparation {
 pub struct PreparedVideo {
     route: Route,
     frame_id: u32,
+    pub is_keyframe: bool,
     data: Vec<Vec<u8>>,
     parity: Vec<Vec<u8>>,
 }
@@ -384,13 +392,21 @@ pub struct LatestPreparedVideo {
 
 impl LatestPreparedVideo {
     pub fn replace(&self, frame: PreparedVideo) {
-        let old = self
-            .pending
-            .lock()
-            .expect("prepared video slot poisoned")
-            .replace(frame);
+        let dropped = {
+            let mut slot = self.pending.lock().expect("prepared video slot poisoned");
+            if let Some(existing) = slot.as_ref() {
+                if existing.is_keyframe && !frame.is_keyframe {
+                    Some(frame)
+                } else {
+                    slot.replace(frame)
+                }
+            } else {
+                *slot = Some(frame);
+                None
+            }
+        };
         self.ready.notify_one();
-        drop(old);
+        drop(dropped);
     }
 
     async fn next(&self) -> PreparedVideo {
@@ -511,6 +527,7 @@ impl VideoPreparation {
         Ok(PreparedVideo {
             route: self.route,
             frame_id: header.meta.frame_id,
+            is_keyframe: frame.metadata.flags & KEYFRAME != 0,
             data,
             parity,
         })
@@ -1275,7 +1292,8 @@ impl Session {
 
     pub fn publish_video(&mut self, frame: &VideoFrame, pacer: &PacerTx) -> Result<()> {
         pacer.set_mtu(self.route.mtu());
-        pacer.publish_video(self.packetize_video(frame)?)
+        let is_keyframe = frame.metadata.flags & KEYFRAME != 0;
+        pacer.publish_video_frame(self.packetize_video(frame)?, is_keyframe)
     }
 
     fn receive_media(
@@ -1801,8 +1819,10 @@ impl Session {
                 }
                 _ = tokio::task::yield_now(), if video_work.is_some() => {
                     if video_work.as_mut().expect("video work exists").step(self)? {
-                        let done = video_work.take().expect("video work completed").finish(self);
-                        pacer.publish_video(done)?;
+                        let work = video_work.take().expect("video work completed");
+                        let is_keyframe = work.frame.is_keyframe;
+                        let done = work.finish(self);
+                        pacer.publish_video_frame(done, is_keyframe)?;
                     }
                 }
             }

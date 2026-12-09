@@ -186,6 +186,10 @@ struct StreamView: View {
         .onChange(of: session.hdrFallbackNoticeGeneration) { _ in
             showToast(session.hdrFallbackNotice)
         }
+        .onChange(of: session.takenOverReason) { reason in
+            guard let reason, !reason.isEmpty else { return }
+            disconnectAndExit(outcome: .takenOver(reason))
+        }
         .onChange(of: activeKeyboardMode) { _ in updateHardwareCapture() }
         .onChange(of: showControlCenter) { _ in
             updateHardwareCapture()
@@ -1164,14 +1168,16 @@ struct StreamView: View {
         }
     }
 
-    private func disconnectAndExit() {
+    private func disconnectAndExit(outcome: SessionExitOutcome? = nil) {
         guard !isExiting else { return }
         isExiting = true
         showControlCenter = false
         setForegroundInputEnabled(false)
         releaseAllControlState()
         session.setMicUplinkEnabled(false)
-        session.disconnect(completion: onExit)
+        session.disconnect { defaultOutcome in
+            onExit(outcome ?? defaultOutcome)
+        }
     }
 
     private func showToast(_ text: String) {

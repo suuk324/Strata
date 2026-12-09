@@ -1037,3 +1037,47 @@ fn v5_0_2_route_labels_and_allow_direct_wol_gating() {
     assert!(win.allow_direct);
     assert!(!win.wol_capable);
 }
+
+#[test]
+fn v5_0_3_hot_upgrade_single_switch_and_client_silent_timeout() {
+    use crate::session_runner::{is_peer_silent_timed_out, PendingUpgradeGate};
+
+    // 1) path ready BEFORE route_drain: wait for route_drain, switch ONCE on drain, never twice!
+    let t0 = std::time::Instant::now();
+    let mut gate = PendingUpgradeGate::<&'static str>::default();
+    assert_eq!(gate.on_path_ready("p2p", t0, Duration::from_millis(800)), None);
+    assert!(gate.upgrading && !gate.switched);
+    assert_eq!(gate.on_route_drain(), Some("p2p"));
+    assert!(gate.switched && !gate.upgrading);
+    // Repeated drain or path updates or deadline must NOT trigger a second switch
+    assert_eq!(gate.on_route_drain(), None);
+    assert_eq!(gate.on_path_ready("p2p-2", t0 + Duration::from_millis(10), Duration::from_millis(800)), None);
+    assert_eq!(gate.poll_deadline(t0 + Duration::from_secs(2)), None);
+
+    // 2) route_drain BEFORE path ready: switch immediately once path becomes ready
+    let mut gate2 = PendingUpgradeGate::<&'static str>::default();
+    assert_eq!(gate2.on_route_drain(), None);
+    assert!(gate2.upgrading && !gate2.switched);
+    assert_eq!(gate2.on_path_ready("lan", t0, Duration::from_millis(800)), Some("lan"));
+    assert!(gate2.switched && !gate2.upgrading);
+    assert_eq!(gate2.on_route_drain(), None);
+
+    // 3) dropped route_drain fallback fires once after 800ms grace
+    let mut gate3 = PendingUpgradeGate::<&'static str>::default();
+    assert_eq!(gate3.on_path_ready("p2p", t0, Duration::from_millis(800)), None);
+    assert_eq!(gate3.poll_deadline(t0 + Duration::from_millis(799)), None);
+    assert_eq!(gate3.poll_deadline(t0 + Duration::from_millis(800)), Some("p2p"));
+    assert_eq!(gate3.poll_deadline(t0 + Duration::from_secs(1)), None);
+
+    // 4) silent peer timeout threshold (15s)
+    assert!(!is_peer_silent_timed_out(
+        t0,
+        t0 + Duration::from_millis(14_999),
+        Duration::from_secs(15)
+    ));
+    assert!(is_peer_silent_timed_out(
+        t0,
+        t0 + Duration::from_secs(15),
+        Duration::from_secs(15)
+    ));
+}

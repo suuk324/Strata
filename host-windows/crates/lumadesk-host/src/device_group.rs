@@ -84,14 +84,47 @@ struct Viewer {
     touched: Instant,
 }
 
+pub(super) struct ActiveSessionControl {
+    #[allow(dead_code)]
+    session_id: [u8; 16],
+    preempt_tx: Option<tokio::sync::oneshot::Sender<String>>,
+    abort_tx: tokio::sync::watch::Sender<bool>,
+    on_preempt: Option<Box<dyn FnOnce(&str) + Send>>,
+}
+
 #[derive(Default)]
 struct Runtime {
     connected: bool,
     host_active: bool,
     active_peer: Option<String>,
+    active_session_id: Option<[u8; 16]>,
+    active_control: Option<ActiveSessionControl>,
+    session_epoch: u64,
     commands: Option<mpsc::Sender<HubCommand>>,
     devices: HashMap<String, Device>,
     viewers: HashMap<String, Viewer>,
+}
+
+pub(super) struct SessionClaim {
+    group: Arc<DeviceGroup>,
+    session_id: [u8; 16],
+}
+
+impl Drop for SessionClaim {
+    fn drop(&mut self) {
+        self.group.server.set_v5_lan_peer(None);
+        self.group.telemetry.send_replace(None);
+        let mut state = self.group.state.lock().unwrap();
+        if state.active_session_id == Some(self.session_id) {
+            state.host_active = false;
+            state.active_peer = None;
+            state.active_session_id = None;
+            state.active_control = None;
+            state.session_epoch = state.session_epoch.wrapping_add(1);
+        }
+        drop(state);
+        self.group.session_ended.notify_waiters();
+    }
 }
 
 pub struct DeviceGroup {
@@ -99,10 +132,13 @@ pub struct DeviceGroup {
     state: Mutex<Runtime>,
     reload: watch::Sender<u64>,
     disconnect: tokio::sync::Notify,
+    session_ended: tokio::sync::Notify,
+    preempt_lock: tokio::sync::Mutex<()>,
     configure: Mutex<()>,
     telemetry: watch::Sender<Option<V5Telemetry>>,
     topology: Arc<Mutex<Option<Value>>>,
     pin_gate: Arc<Mutex<v5::PinGate>>,
+    fixed_pin_gate: Arc<Mutex<v5::FixedPinGate>>,
     #[cfg(test)]
     test_hooks: Mutex<v5::AssistTestHooks>,
 }
@@ -114,13 +150,166 @@ impl DeviceGroup {
             state: Mutex::default(),
             reload: watch::channel(0).0,
             disconnect: tokio::sync::Notify::new(),
+            session_ended: tokio::sync::Notify::new(),
+            preempt_lock: tokio::sync::Mutex::new(()),
             configure: Mutex::new(()),
             telemetry: watch::channel(None).0,
             topology: Arc::new(Mutex::new(None)),
             pin_gate: Arc::new(Mutex::new(v5::PinGate::default())),
+            fixed_pin_gate: Arc::new(Mutex::new(v5::FixedPinGate::default())),
             #[cfg(test)]
             test_hooks: Mutex::default(),
         })
+    }
+
+    pub(super) fn device_display_name(&self, device_id: &str) -> String {
+        self.state
+            .lock()
+            .unwrap()
+            .devices
+            .get(device_id)
+            .map(|d| d.card.name.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "其他空间设备".to_string())
+    }
+
+    pub(super) fn is_session_busy(&self) -> bool {
+        if self.server.store.telemetry().connected {
+            return true;
+        }
+        let state = self.state.lock().unwrap();
+        state.host_active || state.active_control.is_some()
+    }
+
+    pub(super) fn try_claim_session_if_idle(
+        self: &Arc<Self>,
+        session_id: [u8; 16],
+        peer_id: String,
+        on_preempt: Option<Box<dyn FnOnce(&str) + Send>>,
+    ) -> Option<(
+        SessionClaim,
+        tokio::sync::oneshot::Receiver<String>,
+        tokio::sync::watch::Receiver<bool>,
+    )> {
+        if self.server.store.telemetry().connected {
+            return None;
+        }
+        let mut state = self.state.lock().unwrap();
+        if state.host_active || state.active_control.is_some() {
+            return None;
+        }
+        let (preempt_tx, preempt_rx) = tokio::sync::oneshot::channel();
+        let (abort_tx, abort_rx) = tokio::sync::watch::channel(false);
+        state.host_active = true;
+        state.active_peer = Some(peer_id);
+        state.active_session_id = Some(session_id);
+        state.session_epoch = state.session_epoch.wrapping_add(1);
+        state.active_control = Some(ActiveSessionControl {
+            session_id,
+            preempt_tx: Some(preempt_tx),
+            abort_tx,
+            on_preempt,
+        });
+        Some((
+            SessionClaim {
+                group: self.clone(),
+                session_id,
+            },
+            preempt_rx,
+            abort_rx,
+        ))
+    }
+
+    pub(super) async fn claim_session_with_preempt(
+        self: &Arc<Self>,
+        session_id: [u8; 16],
+        peer_id: String,
+        peer_display_name: &str,
+        on_preempt: Option<Box<dyn FnOnce(&str) + Send>>,
+    ) -> Result<(
+        SessionClaim,
+        tokio::sync::oneshot::Receiver<String>,
+        tokio::sync::watch::Receiver<bool>,
+    )> {
+        let _guard = self.preempt_lock.lock().await;
+        let existing = {
+            let mut state = self.state.lock().unwrap();
+            let ctrl = state.active_control.take();
+            let active = state.host_active || state.active_peer.is_some() || ctrl.is_some();
+            (active, ctrl, state.active_session_id)
+        };
+        if existing.0 {
+            if let Some(mut ctrl) = existing.1 {
+                if let Some(cb) = ctrl.on_preempt.take() {
+                    cb(peer_display_name);
+                }
+                if let Some(tx) = ctrl.preempt_tx.take() {
+                    let _ = tx.send(peer_display_name.to_string());
+                }
+                let abort_tx = ctrl.abort_tx;
+                let released = tokio::time::timeout(Duration::from_millis(550), async {
+                    loop {
+                        let notified = self.session_ended.notified();
+                        {
+                            let st = self.state.lock().unwrap();
+                            if !st.host_active && st.active_session_id != existing.2 {
+                                return;
+                            }
+                        }
+                        notified.await;
+                    }
+                })
+                .await
+                .is_ok();
+                if !released {
+                    let _ = abort_tx.send(true);
+                    let _ = tokio::time::timeout(Duration::from_millis(350), async {
+                        loop {
+                            let notified = self.session_ended.notified();
+                            {
+                                let st = self.state.lock().unwrap();
+                                if !st.host_active && st.active_session_id != existing.2 {
+                                    return;
+                                }
+                            }
+                            notified.await;
+                        }
+                    })
+                    .await;
+                }
+            }
+            let mut state = self.state.lock().unwrap();
+            state.host_active = false;
+            state.active_peer = None;
+            state.active_session_id = None;
+            state.active_control = None;
+            state.session_epoch = state.session_epoch.wrapping_add(1);
+        }
+        ensure!(
+            !self.server.store.telemetry().connected,
+            "电脑正被其他设备远程控制中"
+        );
+        let (preempt_tx, preempt_rx) = tokio::sync::oneshot::channel();
+        let (abort_tx, abort_rx) = tokio::sync::watch::channel(false);
+        let mut state = self.state.lock().unwrap();
+        state.host_active = true;
+        state.active_peer = Some(peer_id);
+        state.active_session_id = Some(session_id);
+        state.session_epoch = state.session_epoch.wrapping_add(1);
+        state.active_control = Some(ActiveSessionControl {
+            session_id,
+            preempt_tx: Some(preempt_tx),
+            abort_tx,
+            on_preempt,
+        });
+        Ok((
+            SessionClaim {
+                group: self.clone(),
+                session_id,
+            },
+            preempt_rx,
+            abort_rx,
+        ))
     }
 
     pub fn ensure_default_group(&self) -> Result<()> {
@@ -526,11 +715,10 @@ impl DeviceGroup {
             }
             {
                 let mut state = self.state.lock().unwrap();
-                let host_active = state.host_active;
-                *state = Runtime {
-                    host_active,
-                    ..Runtime::default()
-                };
+                state.connected = false;
+                state.commands = None;
+                state.devices.clear();
+                state.viewers.clear();
             }
             if *reload.borrow() == version && reload.changed().await.is_err() {
                 break;
@@ -583,7 +771,7 @@ impl DeviceGroup {
     }
 
     async fn run_group(
-        &self,
+        self: &Arc<Self>,
         cfg: DeviceGroupConfig,
         secret: GroupSecret,
         reload: &mut watch::Receiver<u64>,
@@ -712,16 +900,17 @@ impl DeviceGroup {
                                         .as_ref()
                                         .map(|h| (h.peer.as_str(), h.session_id))
                                         .unzip();
-                                    let (recorded_peer, host_active_flag) = {
+                                    let (recorded_peer, recorded_sid, host_active_flag) = {
                                         let st = self.state.lock().unwrap();
-                                        (st.active_peer.clone(), st.host_active)
+                                        (st.active_peer.clone(), st.active_session_id, st.host_active)
                                     };
                                     let decision = decide_offer_arbitration(
                                         active_peer_id,
-                                        active_sid,
+                                        active_sid.or(recorded_sid),
                                         recorded_peer.as_deref(),
                                         host_active_flag,
                                         self.server.store.telemetry().connected,
+                                        true,
                                         &device_id,
                                         offer.session_id,
                                     );
@@ -734,29 +923,6 @@ impl DeviceGroup {
                                             }
                                         }
                                         continue;
-                                    }
-                                    // Same device reconnecting with a newer SessionOffer (incl. Wi-Fi <-> 5G switch): preempt stale session!
-                                    if decision == OfferArbitration::PreemptSameDevice {
-                                        tracing::info!(peer = %device_id, new_session = %session_id, "Preempting stale session from same device");
-                                        tasks.abort_all();
-                                        self.disconnect.notify_waiters();
-                                        let _ = tokio::time::timeout(Duration::from_millis(650), async {
-                                            loop {
-                                                let drained = tasks.join_next().await.is_none();
-                                                let released = !self.state.lock().unwrap().host_active && !self.server.store.telemetry().connected;
-                                                if drained && released {
-                                                    break;
-                                                }
-                                                if drained {
-                                                    tokio::time::sleep(Duration::from_millis(15)).await;
-                                                }
-                                            }
-                                        }).await;
-                                        active = None;
-                                        self.telemetry.send_replace(None);
-                                        let mut state = self.state.lock().unwrap();
-                                        state.host_active = false;
-                                        state.active_peer = None;
                                     }
                                     if decision == OfferArbitration::RejectBusyOther {
                                         if let Ok(ans) = strata_core::v5::signal::reject_offer(
@@ -775,6 +941,59 @@ impl DeviceGroup {
                                         }
                                         continue;
                                     }
+                                    if decision == OfferArbitration::PreemptTakeover {
+                                        tracing::info!(peer = %device_id, new_session = %session_id, "Device Space member taking over active session");
+                                    }
+                                    let new_device_name = self.device_display_name(&device_id);
+                                    let close_cmds = commands.clone();
+                                    let close_code = secret.code();
+                                    let close_local = local.clone();
+                                    let close_peer = device_id.clone();
+                                    let close_label = session_id.clone();
+                                    let close_sid = offer.session_id;
+                                    let on_preempt: Box<dyn FnOnce(&str) + Send> = Box::new(move |taker| {
+                                        if let Ok(close_secret) = GroupSecret::from_code(&close_code) {
+                                            let close = V5Signal::SessionClose(strata_core::v5::signal::SessionClose {
+                                                session_id: close_sid,
+                                                reason: format!("session_taken_over:{taker}"),
+                                            });
+                                            if let Ok(reply) = encrypted_signal(&close_secret, &close_local, &close_peer, &close_label, &close) {
+                                                let _ = close_cmds.try_send(reply);
+                                            }
+                                        }
+                                    });
+                                    let claim_result = self
+                                        .claim_session_with_preempt(
+                                            offer.session_id,
+                                            device_id.clone(),
+                                            &new_device_name,
+                                            Some(on_preempt),
+                                        )
+                                        .await;
+                                    let (claim, preempt_rx, abort_rx) = match claim_result {
+                                        Ok(claimed) => claimed,
+                                        Err(err) => {
+                                            if let Ok(ans) = strata_core::v5::signal::reject_offer(
+                                                &offer,
+                                                &self.server.store.identity(),
+                                                err.to_string(),
+                                                strata_core::v5::signal::NatProfile {
+                                                    mapping: strata_core::v5::signal::Mapping::Cone,
+                                                    port_stride: None,
+                                                },
+                                                offer.initial_stream_profile.clone(),
+                                            ) {
+                                                if let Ok(reply) = encrypted_signal(&secret, &local, &device_id, &session_id, &V5Signal::SessionAnswer(ans)) {
+                                                    let _ = commands.try_send(reply);
+                                                }
+                                            }
+                                            continue;
+                                        }
+                                    };
+                                    if active.take().is_some() {
+                                        tasks.abort_all();
+                                        while tasks.join_next().await.is_some() {}
+                                    }
                                     let (updates, rx) = mpsc::channel(16);
                                     let answer_cache = Arc::new(Mutex::new(None));
                                     active = Some(v5::Active {
@@ -784,15 +1003,10 @@ impl DeviceGroup {
                                         updates,
                                         answer_cache: answer_cache.clone(),
                                     });
-                                    {
-                                        let mut state = self.state.lock().unwrap();
-                                        state.host_active = true;
-                                        state.active_peer = Some(device_id.clone());
-                                    }
                                     tasks.spawn(v5::serve_offer(
                                         self.server.clone(), local.clone(), device_id, session_id,
                                         secret.code(), commands.clone(), rx, self.telemetry.clone(), self.topology.clone(), offer, key,
-                                        answer_cache,
+                                        answer_cache, claim, preempt_rx, abort_rx,
                                     ));
                                 }
                                 V5Signal::PunchUpdate(update) => {
@@ -818,20 +1032,14 @@ impl DeviceGroup {
                     if let Some(Ok(Err(error))) = ended {
                         tracing::info!("v5 group session ended: {error:#}");
                     }
-                    active = None;
-                    self.telemetry.send_replace(None);
-                    let mut state = self.state.lock().unwrap();
-                    state.host_active = false;
-                    state.active_peer = None;
+                    if tasks.is_empty() {
+                        active = None;
+                    }
                 }
             }
         }
-        if active.is_some() {
+        if active.is_some() || !tasks.is_empty() {
             tasks.shutdown().await;
-            self.telemetry.send_replace(None);
-            let mut state = self.state.lock().unwrap();
-            state.host_active = false;
-            state.active_peer = None;
         }
         hub_task.abort();
         Ok(())
@@ -1229,27 +1437,33 @@ mod tests {
     }
 
     #[test]
-    fn v5_0_2_offer_arbitration_assist_only_isolation_and_allow_direct_wol_gating() {
+    fn v5_0_3_offer_arbitration_option1_and_isolation() {
         let sid1 = [1u8; 16];
         let sid2 = [2u8; 16];
         assert_eq!(
-            decide_offer_arbitration(Some("phone-a"), Some(sid1), Some("phone-a"), true, true, "phone-a", sid1),
+            decide_offer_arbitration(Some("phone-a"), Some(sid1), Some("phone-a"), true, true, true, "phone-a", sid1),
             OfferArbitration::ResendCached
         );
         assert_eq!(
-            decide_offer_arbitration(Some("phone-a"), Some(sid1), Some("phone-a"), true, true, "phone-a", sid2),
-            OfferArbitration::PreemptSameDevice
+            decide_offer_arbitration(Some("phone-a"), Some(sid1), Some("phone-a"), true, true, true, "phone-a", sid2),
+            OfferArbitration::PreemptTakeover
         );
         assert_eq!(
-            decide_offer_arbitration(None, None, Some("phone-a"), true, false, "phone-a", sid2),
-            OfferArbitration::PreemptSameDevice
+            decide_offer_arbitration(None, None, Some("phone-a"), true, false, true, "phone-a", sid2),
+            OfferArbitration::PreemptTakeover
         );
+        // Option 1: same-space device phone-b can preempt and take over phone-a
         assert_eq!(
-            decide_offer_arbitration(Some("phone-a"), Some(sid1), Some("phone-a"), true, true, "phone-b", sid2),
+            decide_offer_arbitration(Some("phone-a"), Some(sid1), Some("phone-a"), true, false, true, "phone-b", sid2),
+            OfferArbitration::PreemptTakeover
+        );
+        // Option 1: non-group stranger is strictly rejected when busy
+        assert_eq!(
+            decide_offer_arbitration(Some("phone-a"), Some(sid1), Some("phone-a"), true, false, false, "stranger", sid2),
             OfferArbitration::RejectBusyOther
         );
         assert_eq!(
-            decide_offer_arbitration(None, None, None, false, false, "phone-b", sid2),
+            decide_offer_arbitration(None, None, None, false, false, false, "phone-b", sid2),
             OfferArbitration::AcceptFresh
         );
 
@@ -1324,7 +1538,7 @@ mod tests {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OfferArbitration {
     ResendCached,
-    PreemptSameDevice,
+    PreemptTakeover,
     RejectBusyOther,
     AcceptFresh,
 }
@@ -1335,16 +1549,17 @@ fn decide_offer_arbitration(
     recorded_peer: Option<&str>,
     host_active: bool,
     telemetry_connected: bool,
+    is_group_member: bool,
     incoming_peer: &str,
     incoming_session: [u8; 16],
 ) -> OfferArbitration {
     if active_peer == Some(incoming_peer) && active_session == Some(incoming_session) {
         return OfferArbitration::ResendCached;
     }
-    if active_peer == Some(incoming_peer) || recorded_peer == Some(incoming_peer) {
-        return OfferArbitration::PreemptSameDevice;
-    }
-    if active_peer.is_some() || host_active || telemetry_connected {
+    if host_active || active_peer.is_some() || recorded_peer.is_some() || telemetry_connected {
+        if is_group_member {
+            return OfferArbitration::PreemptTakeover;
+        }
         return OfferArbitration::RejectBusyOther;
     }
     OfferArbitration::AcceptFresh

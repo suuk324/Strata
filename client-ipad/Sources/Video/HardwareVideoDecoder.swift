@@ -25,6 +25,7 @@ final class HardwareVideoDecoder {
     var onDecodedFrame: ((CVPixelBuffer, Double, Bool, Bool, UInt64) -> Void)?
     var onSampleBuffer: ((CMSampleBuffer, Bool) -> Void)?
     var onDecodeError: (() -> Void)?
+    var onYuv444Fallback: (() -> Void)?
 
     private let decodeQueue = DispatchQueue(label: "com.lumadesk.vtdecode", qos: .userInteractive)
     private var foregroundObserver: NSObjectProtocol?
@@ -269,8 +270,15 @@ final class HardwareVideoDecoder {
                 if status == kVTInvalidSessionErr {
                     self.recoverInlineDecoder(generation: generation)
                 } else if status != noErr {
-                    self.needsKeyframe = true
-                    self.onDecodeError?()
+                    if self.activeYuv444 {
+                        self.activeYuv444 = false
+                        self.resetInlineDecoder()
+                        self.needsKeyframe = true
+                        DispatchQueue.main.async { self.onYuv444Fallback?() }
+                    } else {
+                        self.needsKeyframe = true
+                        self.onDecodeError?()
+                    }
                 } else if let pb = imageBuffer {
                     let ms = (CACurrentMediaTime() - t0) * 1000.0
                     self.onDecodedFrame?(pb, ms, fullRangeCopy, hdr10Copy, connectionGeneration)
@@ -381,6 +389,31 @@ final class HardwareVideoDecoder {
                 outputCallback: nil,
                 decompressionSessionOut: &newSession
             )
+            // If native 4:4:4 decompression is still unsupported on this device, safely fall back to 4:2:0
+            if createStatus != noErr {
+                let yuv420Fmt: OSType = activeFullRange
+                    ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                    : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                let yuv420Attrs: [String: Any] = [
+                    kCVPixelBufferPixelFormatTypeKey as String: yuv420Fmt,
+                    kCVPixelBufferMetalCompatibilityKey as String: true
+                ]
+                createStatus = VTDecompressionSessionCreate(
+                    allocator: kCFAllocatorDefault,
+                    formatDescription: formatDesc,
+                    decoderSpecification: nil,
+                    imageBufferAttributes: yuv420Attrs as CFDictionary,
+                    outputCallback: nil,
+                    decompressionSessionOut: &newSession
+                )
+                if createStatus == noErr {
+                    activeYuv444 = false
+                    needsKeyframe = true
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onYuv444Fallback?()
+                    }
+                }
+            }
         }
         if createStatus == noErr, let created = newSession {
             VTSessionSetProperty(created, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)

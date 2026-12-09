@@ -100,6 +100,8 @@ pub struct HostSettings {
     pub use_fixed_pin: bool,
     #[serde(default)]
     pub fixed_pin_hash: Option<String>,
+    #[serde(default)]
+    pub fixed_pin_dpapi_b64: String,
     #[serde(default = "default_save_dir")]
     pub file_save_dir: String,
     #[serde(default = "default_signaling_mode")]
@@ -195,6 +197,7 @@ impl Default for HostSettings {
             mic_auto_default: true,
             use_fixed_pin: false,
             fixed_pin_hash: None,
+            fixed_pin_dpapi_b64: String::new(),
             file_save_dir: default_save_dir(),
             signaling_mode: default_signaling_mode(),
             custom_signaling_url: String::new(),
@@ -560,33 +563,68 @@ impl HostStateStore {
     }
 
     pub fn consume_v5_pin(&self, pin: &str) -> bool {
+        let input = pin.trim();
+        if input.is_empty() {
+            return false;
+        }
         let mut current = self.inner.write().unwrap();
-        if current.pin != pin { return false; }
+        if current.settings.use_fixed_pin {
+            if let Some(ref hash) = current.settings.fixed_pin_hash {
+                if verify_password(input, hash) {
+                    return true;
+                }
+            }
+        }
+        if current.pin != input {
+            return false;
+        }
         let mut updated = current.clone();
-        while updated.pin == pin { updated.pin = generate_pin(); }
-        if self.write_state(&updated).is_err() { return false; }
+        while updated.pin == input {
+            updated.pin = generate_pin();
+        }
+        if self.write_state(&updated).is_err() {
+            return false;
+        }
         *current = updated;
         drop(current);
         self.notify_state_changed();
         true
     }
 
+    pub fn fixed_pin_plaintext(&self) -> Option<String> {
+        let g = self.inner.read().unwrap();
+        if !g.settings.use_fixed_pin || g.settings.fixed_pin_dpapi_b64.is_empty() {
+            return None;
+        }
+        let bytes = unprotect_bytes_b64(&g.settings.fixed_pin_dpapi_b64).ok()?;
+        let pin = String::from_utf8(bytes).ok()?;
+        let trimmed = pin.trim().to_string();
+        (!trimmed.is_empty()).then_some(trimmed)
+    }
+
     pub fn set_fixed_pin(&self, plain_pin: &str) {
-        let hashed = hash_password(plain_pin.trim());
+        let trimmed = plain_pin.trim();
+        let hashed = hash_password(trimmed);
+        let dpapi_b64 = protect_bytes_b64(trimmed.as_bytes()).unwrap_or_default();
         {
             let mut g = self.inner.write().unwrap();
             g.settings.use_fixed_pin = true;
             g.settings.fixed_pin_hash = Some(hashed);
+            g.settings.fixed_pin_dpapi_b64 = dpapi_b64;
         }
         let _ = self.save();
+        self.notify_state_changed();
     }
 
     pub fn update_settings(&self, mut settings: HostSettings) {
         {
             let mut g = self.inner.write().unwrap();
-            // Preserve stored fixed_pin_hash & DPAPI TURN secrets unless explicitly replaced
+            // Preserve stored fixed_pin_hash & DPAPI secrets unless explicitly replaced
             if settings.fixed_pin_hash.is_none() {
                 settings.fixed_pin_hash = g.settings.fixed_pin_hash.clone();
+            }
+            if settings.fixed_pin_dpapi_b64.is_empty() {
+                settings.fixed_pin_dpapi_b64 = g.settings.fixed_pin_dpapi_b64.clone();
             }
             if settings.cf_turn_api_token_dpapi_b64.is_empty() {
                 settings.cf_turn_api_token_dpapi_b64 = g.settings.cf_turn_api_token_dpapi_b64.clone();
@@ -611,8 +649,13 @@ impl HostStateStore {
         let mut fields = serde_json::to_value(&previous)?;
         let fields_map = fields.as_object_mut().ok_or_else(|| anyhow!("invalid host settings"))?;
         for (key, value) in patch {
-            if matches!(key.as_str(), "fixed_pin_hash" | "cf_turn_api_token_dpapi_b64" | "turn_credential_dpapi_b64")
-                || !fields_map.contains_key(&key)
+            if matches!(
+                key.as_str(),
+                "fixed_pin_hash"
+                    | "fixed_pin_dpapi_b64"
+                    | "cf_turn_api_token_dpapi_b64"
+                    | "turn_credential_dpapi_b64"
+            ) || !fields_map.contains_key(&key)
             {
                 return Err(anyhow!("field cannot be saved by the settings patch: {key}"));
             }

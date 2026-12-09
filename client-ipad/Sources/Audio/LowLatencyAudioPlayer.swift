@@ -228,10 +228,14 @@ final class LowLatencyAudioPlayer {
             guard let self = self else { return }
             self.micUplinkEnabled = enabled
             self.removeMicTapOnQueue()
-            self.micLock.lock()
-            self.onMicAudioChunk = enabled ? onChunk : nil
-            self.micLock.unlock()
-            self.onMicCaptureEvent = enabled ? onEvent : nil
+            if let onChunk {
+                self.micLock.lock()
+                self.onMicAudioChunk = onChunk
+                self.micLock.unlock()
+            }
+            if let onEvent {
+                self.onMicCaptureEvent = onEvent
+            }
             self.lastAllowMic = enabled
             if enabled { self.shouldBePlaying = true }
             if enabled && self.interrupted {
@@ -420,10 +424,6 @@ final class LowLatencyAudioPlayer {
             self.shouldBePlaying = false
             self.micUplinkEnabled = false
             self.removeMicTapOnQueue()
-            self.micLock.lock()
-            self.onMicAudioChunk = nil
-            self.micLock.unlock()
-            self.onMicCaptureEvent = nil
             self.resetPlaybackQueue()
             self.engine.stop()
             self.isStarted = false

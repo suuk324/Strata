@@ -122,7 +122,9 @@ pub struct HostSession {
     current_fps: u32,
     current_codec: Codec,
     last_rfi_sent: u64,
+    consecutive_rfi_periods: u64,
     last_aimd_adjust: Instant,
+    preempt_rx: Option<tokio::sync::oneshot::Receiver<String>>,
     outbound_control: VecDeque<Value>,
     mic_sequence: u32,
     mic_generation: u32,
@@ -147,13 +149,30 @@ pub struct HostSession {
     last_host_state_poll: Instant,
 }
 
-pub fn compute_aimd_bitrate(current: u32, limit: u32, loss_pct: f64, rfi_delta: u64) -> u32 {
+pub fn pacer_rate_kbps(route: Route, encoder_kbps: u32) -> u32 {
+    let encoder_kbps = encoder_kbps.clamp(500, 50_000);
+    match route {
+        Route::Lan => encoder_kbps.saturating_mul(3).max(150_000),
+        Route::Wan | Route::Relay => encoder_kbps
+            .saturating_mul(15)
+            .saturating_div(10)
+            .max(encoder_kbps.saturating_add(4_000))
+            .min(60_000),
+    }
+}
+
+pub fn compute_aimd_bitrate(
+    current: u32,
+    limit: u32,
+    loss_pct: f64,
+    consecutive_rfi_periods: u64,
+) -> u32 {
     let limit = limit.clamp(500, 50_000);
-    let floor = limit.min(1_500);
+    let floor = limit.min(2_500);
     let current = current.clamp(floor, limit);
-    if loss_pct >= 3.0 || rfi_delta > 0 {
-        ((current * 3) / 4).max(floor)
-    } else if loss_pct <= 0.1 && current < limit {
+    if loss_pct >= 4.0 || consecutive_rfi_periods >= 2 {
+        ((current * 4) / 5).max(floor)
+    } else if loss_pct <= 0.5 && consecutive_rfi_periods == 0 && current < limit {
         let step = (limit / 8).clamp(1_000, 3_000);
         current.saturating_add(step).min(limit)
     } else {
@@ -342,47 +361,47 @@ impl HostSession {
                 codec,
             } => {
                 if let Some(kbps) = bitrate_kbps {
-                    self.bitrate_limit = kbps.clamp(500, 50_000);
-                    self.effective_bitrate = self.bitrate_limit;
-                    self.last_aimd_adjust = Instant::now();
+                    let next_limit = kbps.clamp(500, 50_000);
+                    let limit_changed = next_limit != self.bitrate_limit;
+                    self.bitrate_limit = next_limit;
+                    self.effective_bitrate = if self.current_route == Route::Lan {
+                        self.bitrate_limit
+                    } else if limit_changed {
+                        self.bitrate_limit.min(self.effective_bitrate.max(12_000))
+                    } else {
+                        self.effective_bitrate.min(self.bitrate_limit)
+                    };
+                    if limit_changed {
+                        self.last_aimd_adjust = Instant::now();
+                    }
                     self.update_bitrate();
                 }
-                let format_touched = full_range.is_some()
-                    || hdr10.is_some()
-                    || yuv444.is_some()
-                    || width.is_some()
-                    || height.is_some()
-                    || fps.is_some()
-                    || codec.is_some();
-                if let Some(fr) = full_range {
-                    self.current_full_range = fr;
-                }
-                if let Some(h) = hdr10 {
-                    self.current_hdr10 = h;
-                    if h {
-                        self.current_yuv444 = false;
-                    }
-                }
-                if let Some(y) = yuv444 {
-                    self.current_yuv444 = y && !self.current_hdr10;
-                }
-                if let Some(w) = width {
-                    self.current_width = w;
-                }
-                if let Some(h) = height {
-                    self.current_height = h;
-                }
-                if let Some(f) = fps {
-                    self.current_fps = f;
-                }
-                if let Some(c) = codec.as_deref() {
-                    if c.eq_ignore_ascii_case("hevc") {
-                        self.current_codec = Codec::H265;
-                    } else if c.eq_ignore_ascii_case("h264") {
-                        self.current_codec = Codec::H264;
-                    }
-                }
-                if format_touched {
+                let next_full_range = full_range.unwrap_or(self.current_full_range);
+                let next_hdr10 = hdr10.unwrap_or(self.current_hdr10);
+                let next_yuv444 = yuv444.unwrap_or(self.current_yuv444) && !next_hdr10;
+                let next_width = width.unwrap_or(self.current_width);
+                let next_height = height.unwrap_or(self.current_height);
+                let next_fps = fps.unwrap_or(self.current_fps);
+                let next_codec = match codec.as_deref() {
+                    Some(c) if c.eq_ignore_ascii_case("hevc") => Codec::H265,
+                    Some(c) if c.eq_ignore_ascii_case("h264") => Codec::H264,
+                    _ => self.current_codec,
+                };
+                let format_changed = next_full_range != self.current_full_range
+                    || next_hdr10 != self.current_hdr10
+                    || next_yuv444 != self.current_yuv444
+                    || next_width != self.current_width
+                    || next_height != self.current_height
+                    || next_fps != self.current_fps
+                    || next_codec != self.current_codec;
+                self.current_full_range = next_full_range;
+                self.current_hdr10 = next_hdr10;
+                self.current_yuv444 = next_yuv444;
+                self.current_width = next_width;
+                self.current_height = next_height;
+                self.current_fps = next_fps;
+                self.current_codec = next_codec;
+                if format_changed {
                     self.capture_command(CaptureCommand::Format {
                         full_range: self.current_full_range,
                         hdr10: self.current_hdr10,
@@ -1039,12 +1058,13 @@ impl HostSession {
         let rate = self.effective_bitrate.clamp(500, 50_000);
         self.capture_command(CaptureCommand::Bitrate(rate));
         if let Some(pacer) = &self.pacer_tx {
+            let pacer_rate = pacer_rate_kbps(self.current_route, rate);
             let bulk = if self.mode == StreamMode::Headless {
-                rate
+                pacer_rate
             } else {
-                (rate / 4).max(250)
+                (rate / 4).max(250).min(pacer_rate)
             };
-            pacer.set_limits(self.current_route.mtu(), rate, bulk);
+            pacer.set_limits(self.current_route.mtu(), pacer_rate, bulk);
         }
     }
 
@@ -1052,6 +1072,7 @@ impl HostSession {
         let rfi_delta = report.rfi_sent.saturating_sub(self.last_rfi_sent);
         self.last_rfi_sent = report.rfi_sent;
         if self.current_route == Route::Lan {
+            self.consecutive_rfi_periods = 0;
             if self.effective_bitrate != self.bitrate_limit {
                 self.effective_bitrate = self.bitrate_limit.clamp(500, 50_000);
                 self.update_bitrate();
@@ -1059,11 +1080,16 @@ impl HostSession {
             }
             return;
         }
+        if rfi_delta > 0 {
+            self.consecutive_rfi_periods = self.consecutive_rfi_periods.saturating_add(1);
+        } else {
+            self.consecutive_rfi_periods = 0;
+        }
         let loss_pct = report.loss_pct.unwrap_or(0.0);
-        let min_interval = if loss_pct >= 3.0 || rfi_delta > 0 {
+        let min_interval = if loss_pct >= 4.0 || self.consecutive_rfi_periods >= 2 {
             Duration::from_secs(1)
         } else {
-            Duration::from_secs(2)
+            Duration::from_millis(1_500)
         };
         if now.duration_since(self.last_aimd_adjust) < min_interval {
             return;
@@ -1072,7 +1098,7 @@ impl HostSession {
             self.effective_bitrate,
             self.bitrate_limit,
             loss_pct,
-            rfi_delta,
+            self.consecutive_rfi_periods,
         );
         if next != self.effective_bitrate {
             self.effective_bitrate = next;
@@ -1141,16 +1167,24 @@ mod tests {
     }
 
     #[test]
-    fn v5_0_2_aimd_bitrate_pacer_update_and_quality_partial_payload() {
-        // High loss or RFI triggers multiplicative decrease floored at min(limit, 1500)
-        assert_eq!(compute_aimd_bitrate(20_000, 30_000, 4.0, 0), 15_000);
-        assert_eq!(compute_aimd_bitrate(20_000, 30_000, 0.0, 1), 15_000);
-        assert_eq!(compute_aimd_bitrate(1_800, 10_000, 5.0, 1), 1_500);
-        assert_eq!(compute_aimd_bitrate(1_000, 1_000, 5.0, 1), 1_000);
+    fn v5_0_3_aimd_bitrate_pacer_headroom_and_quality_partial_payload() {
+        // LAN gets >= 3x headroom (at least 150 Mbps); WAN/Relay gets 1.5x headroom capped at 60 Mbps
+        assert_eq!(pacer_rate_kbps(Route::Lan, 20_000), 150_000);
+        assert_eq!(pacer_rate_kbps(Route::Wan, 10_000), 15_000);
+        assert_eq!(pacer_rate_kbps(Route::Wan, 4_000), 8_000);
+        assert_eq!(pacer_rate_kbps(Route::Relay, 45_000), 60_000);
+
+        // Single-period transient RFI (<4% loss) does NOT slash bitrate
+        assert_eq!(compute_aimd_bitrate(20_000, 30_000, 0.0, 1), 20_000);
+        // Sustained congestion (loss >= 4% or >=2 consecutive RFI periods) cuts gently by 0.8x, floored at min(limit, 2500)
+        assert_eq!(compute_aimd_bitrate(20_000, 30_000, 4.0, 0), 16_000);
+        assert_eq!(compute_aimd_bitrate(20_000, 30_000, 0.0, 2), 16_000);
+        assert_eq!(compute_aimd_bitrate(2_700, 10_000, 5.0, 2), 2_500);
+        assert_eq!(compute_aimd_bitrate(1_500, 1_500, 5.0, 2), 1_500);
 
         // Zero loss ramps additively up toward user limit and never exceeds limit
-        let ramped = compute_aimd_bitrate(10_000, 20_000, 0.0, 0);
-        assert!(ramped > 10_000 && ramped <= 20_000);
+        let ramped = compute_aimd_bitrate(12_000, 20_000, 0.0, 0);
+        assert!(ramped > 12_000 && ramped <= 20_000);
         assert_eq!(compute_aimd_bitrate(19_500, 20_000, 0.0, 0), 20_000);
 
         // Live Pacer limit update stays lock-free and updates atomically

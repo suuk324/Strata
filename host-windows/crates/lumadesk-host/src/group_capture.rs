@@ -38,6 +38,7 @@ pub enum Codec {
 pub struct CapturedVideo {
     pub frame: VideoFrame,
     pub recovery: Option<RfiRequest>,
+    pub taken: AtomicBool,
 }
 use tokio::sync::mpsc;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
@@ -159,6 +160,75 @@ struct ColorMode {
     yuv444: bool,
     width: u32,
     height: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NormalizedCaptureConfig {
+    pub full_range: bool,
+    pub hdr10: bool,
+    pub yuv444: bool,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub codec: Codec,
+}
+
+pub(crate) fn normalize_capture_config(
+    src_w: u32,
+    src_h: u32,
+    full_range: bool,
+    hdr10: bool,
+    yuv444: bool,
+    req_w: u32,
+    req_h: u32,
+    fps: u32,
+    codec: Codec,
+) -> NormalizedCaptureConfig {
+    let (width, height) = fit_stream_resolution(src_w, src_h, req_w, req_h).unwrap_or((req_w, req_h));
+    NormalizedCaptureConfig {
+        full_range,
+        hdr10,
+        yuv444: yuv444 && !hdr10,
+        width,
+        height,
+        fps,
+        codec,
+    }
+}
+
+pub(crate) fn should_rebuild_capture_path(
+    src_w: u32,
+    src_h: u32,
+    current_color: (bool, bool, bool, u32, u32),
+    current_fps: u32,
+    current_codec: Codec,
+    next_color: (bool, bool, bool, u32, u32),
+    next_fps: u32,
+    next_codec: Codec,
+) -> bool {
+    let current = normalize_capture_config(
+        src_w,
+        src_h,
+        current_color.0,
+        current_color.1,
+        current_color.2,
+        current_color.3,
+        current_color.4,
+        current_fps,
+        current_codec,
+    );
+    let next = normalize_capture_config(
+        src_w,
+        src_h,
+        next_color.0,
+        next_color.1,
+        next_color.2,
+        next_color.3,
+        next_color.4,
+        next_fps,
+        next_codec,
+    );
+    current != next
 }
 
 #[derive(Default)]
@@ -512,7 +582,35 @@ fn capture(
                         width,
                         height,
                     };
-                    if next_color != color || fps != next_fps || codec != next_codec {
+                    let (src_w, src_h) = path
+                        .as_ref()
+                        .map(|p| p.source.native_size())
+                        .unwrap_or((color.width, color.height));
+                    let rebuild = path.is_none()
+                        || should_rebuild_capture_path(
+                            src_w,
+                            src_h,
+                            (
+                                color.full_range,
+                                color.hdr10,
+                                color.yuv444,
+                                color.width,
+                                color.height,
+                            ),
+                            fps,
+                            codec,
+                            (
+                                next_color.full_range,
+                                next_color.hdr10,
+                                next_color.yuv444,
+                                next_color.width,
+                                next_color.height,
+                            ),
+                            next_fps,
+                            next_codec,
+                        );
+                    color = next_color;
+                    if rebuild {
                         // Drop existing DXGI OutputDuplication before re-creating so Windows
                         // never rejects DuplicateOutput and forces a fallback to slower WGC.
                         drop(path.take());
@@ -858,24 +956,39 @@ fn capture(
                 if p.encoder.is_yuv444 {
                     flags |= YUV444;
                 }
-                video.send_replace(Some(Arc::new(CapturedVideo {
-                    frame: VideoFrame {
-                        metadata: VideoMetadata {
-                            frame_id,
-                            pts_us: frame.timestamp_us,
-                            width: p.width as u16,
-                            height: p.height as u16,
-                            codec: if p.codec == Codec::H265 {
-                                VideoCodecId::Hevc
-                            } else {
-                                VideoCodecId::H264
-                            },
-                            flags,
+                let mut candidate = Some(VideoFrame {
+                    metadata: VideoMetadata {
+                        frame_id,
+                        pts_us: frame.timestamp_us,
+                        width: p.width as u16,
+                        height: p.height as u16,
+                        codec: if p.codec == Codec::H265 {
+                            VideoCodecId::Hevc
+                        } else {
+                            VideoCodecId::H264
                         },
-                        bytes: frame.data,
+                        flags,
                     },
-                    recovery: recovery.take(),
-                })));
+                    bytes: frame.data,
+                });
+                let is_key = (flags & KEYFRAME) != 0;
+                video.send_if_modified(|current| {
+                    if let Some(prev) = current.as_ref() {
+                        if (prev.frame.metadata.flags & KEYFRAME) != 0
+                            && !is_key
+                            && !prev.taken.load(Ordering::Acquire)
+                        {
+                            return false;
+                        }
+                    }
+                    let frame = candidate.take().expect("captured video candidate");
+                    *current = Some(Arc::new(CapturedVideo {
+                        frame,
+                        recovery: recovery.take(),
+                        taken: AtomicBool::new(false),
+                    }));
+                    true
+                });
             }
             last_frame = Instant::now();
         }
@@ -1227,5 +1340,63 @@ mod tests {
         drop(rt);
         let _ = std::fs::remove_dir_all(&temp_dir);
         Ok(())
+    }
+
+    #[test]
+    fn v5_0_3_normalized_resolution_avoids_spurious_nvenc_rebuild() {
+        // Initial profile requested (0, 0) on a 2560x1440 monitor -> actual output is 2560x1440.
+        // Client quality payload with explicit (2560, 1440) and identical fps/codec/color must NOT trigger DXGI+NVENC rebuild.
+        assert!(!should_rebuild_capture_path(
+            2560,
+            1440,
+            (true, false, false, 0, 0),
+            60,
+            Codec::H265,
+            (true, false, false, 2560, 1440),
+            60,
+            Codec::H265,
+        ));
+        // Repeated explicit (1920, 1080) must also not rebuild.
+        assert!(!should_rebuild_capture_path(
+            2560,
+            1440,
+            (true, false, false, 1920, 1080),
+            60,
+            Codec::H265,
+            (true, false, false, 1920, 1080),
+            60,
+            Codec::H265,
+        ));
+        // Actual changes to resolution, fps, 4:4:4, or codec DO rebuild.
+        assert!(should_rebuild_capture_path(
+            2560,
+            1440,
+            (true, false, false, 0, 0),
+            60,
+            Codec::H265,
+            (true, false, false, 1920, 1080),
+            60,
+            Codec::H265,
+        ));
+        assert!(should_rebuild_capture_path(
+            2560,
+            1440,
+            (true, false, false, 0, 0),
+            60,
+            Codec::H265,
+            (true, false, false, 2560, 1440),
+            120,
+            Codec::H265,
+        ));
+        assert!(should_rebuild_capture_path(
+            2560,
+            1440,
+            (true, false, false, 0, 0),
+            60,
+            Codec::H265,
+            (true, false, true, 2560, 1440),
+            60,
+            Codec::H265,
+        ));
     }
 }

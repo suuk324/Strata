@@ -184,6 +184,9 @@ pub(super) async fn serve_offer(
     offer: SessionOffer,
     pinned_peer: [u8; 32],
     answer_cache: Arc<Mutex<Option<SessionAnswer>>>,
+    claim: SessionClaim,
+    preempt_rx: tokio::sync::oneshot::Receiver<String>,
+    abort_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let settings = server.store.settings();
     ensure!(
@@ -214,6 +217,9 @@ pub(super) async fn serve_offer(
         false,
         false,
         Some(answer_cache),
+        claim,
+        preempt_rx,
+        abort_rx,
     )
     .await
 }
@@ -228,6 +234,9 @@ async fn serve_assist_offer(
     updates: mpsc::Receiver<Candidates>,
     offer: SessionOffer,
     locally_approved: bool,
+    claim: SessionClaim,
+    preempt_rx: tokio::sync::oneshot::Receiver<String>,
+    abort_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let server = group.server.clone();
     let identity = server.store.identity().clone();
@@ -260,8 +269,19 @@ async fn serve_assist_offer(
         skip_stun,
         empty_inventory,
         None,
+        claim,
+        preempt_rx,
+        abort_rx,
     )
     .await
+}
+
+async fn wait_abort(abort_rx: &mut watch::Receiver<bool>) {
+    while !*abort_rx.borrow() {
+        if abort_rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -279,6 +299,47 @@ async fn serve_wan_offer(
     skip_stun: bool,
     empty_inventory: bool,
     answer_cache: Option<Arc<Mutex<Option<SessionAnswer>>>>,
+    _claim: SessionClaim,
+    preempt_rx: tokio::sync::oneshot::Receiver<String>,
+    mut abort_rx: watch::Receiver<bool>,
+) -> Result<()> {
+    tokio::select! {
+        _ = wait_abort(&mut abort_rx) => Err(anyhow!("v5 session preempted")),
+        result = serve_wan_offer_inner(
+            server,
+            peer,
+            label,
+            sink,
+            &mut updates,
+            status,
+            topology,
+            offer,
+            pinned_peer,
+            locally_approved,
+            skip_stun,
+            empty_inventory,
+            answer_cache,
+            preempt_rx,
+        ) => result,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_wan_offer_inner(
+    server: Arc<HostServer>,
+    peer: String,
+    label: String,
+    sink: SignalSink,
+    updates: &mut mpsc::Receiver<Candidates>,
+    status: watch::Sender<Option<V5Telemetry>>,
+    topology: Arc<Mutex<Option<Value>>>,
+    offer: SessionOffer,
+    pinned_peer: [u8; 32],
+    locally_approved: bool,
+    skip_stun: bool,
+    empty_inventory: bool,
+    answer_cache: Option<Arc<Mutex<Option<SessionAnswer>>>>,
+    preempt_rx: tokio::sync::oneshot::Receiver<String>,
 ) -> Result<()> {
     let settings = server.store.settings();
     ensure!(
@@ -484,20 +545,22 @@ async fn serve_wan_offer(
             route
         }
     };
-    let result = crate::group_session::HostSession::new_approved(
+    let mut host = crate::group_session::HostSession::new_approved(
         server.clone(),
         peer,
         label,
         wire,
         negotiated,
         locally_approved,
-    )?
-    .run(
-        crate::group_session::HostRoute::Network(route),
-        status,
-        upgrade_rx,
-    )
-    .await;
+    )?;
+    host.attach_preempt(preempt_rx);
+    let result = host
+        .run(
+            crate::group_session::HostRoute::Network(route),
+            status,
+            upgrade_rx,
+        )
+        .await;
     if let Some(job) = upgrade_job {
         job.abort();
     }
@@ -1555,6 +1618,256 @@ mod tests {
         signal_task.abort();
         Ok(())
     }
+
+    #[tokio::test]
+    async fn mode5_option1_cross_device_takeover_and_stranger_rejection() -> Result<()> {
+        use tokio::net::UdpSocket;
+
+        let dir = TempDir(std::env::temp_dir().join(format!("strata-m5-opt1-{}", Uuid::new_v4())));
+        std::fs::create_dir(&dir.0)?;
+        let (worker_url, signal_task) = spawn_mock_signal_room().await?;
+        let (server, group) = setup_assist_host(&dir.0, &worker_url, None)?;
+        let initial = server.store.state();
+
+        // Build an active HostSession for phone-a over TestSocket (headless)
+        let host_sock = Arc::new(UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?);
+        let peer_sock = Arc::new(UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?);
+        let host_addr = host_sock.local_addr()?;
+        let peer_addr = peer_sock.local_addr()?;
+
+        let peer_id_keys = lumadesk_proto::crypto::HostIdentity::generate();
+        let pending = strata_core::v5::signal::PendingOffer::new(
+            &peer_id_keys,
+            "phone-a".to_string(),
+            NatProfile {
+                mapping: Mapping::Cone,
+                port_stride: None,
+            },
+            Candidates::default(),
+            test_assist_profile(StreamMode::Headless),
+        )?;
+        let sid_a = pending.offer().session_id;
+        let (ans, host_keys) = accept_offer(
+            pending.offer(),
+            &peer_id_keys.public_bytes(),
+            &server.store.identity(),
+            NatProfile {
+                mapping: Mapping::Cone,
+                port_stride: None,
+            },
+            Candidates::default(),
+            test_assist_profile(StreamMode::Headless),
+        )?;
+        let peer_keys = pending.finish(&ans, &server.store.identity().public_bytes())?;
+        let host_wire = Session::new(sid_a, StreamMode::Headless, Route::Lan, SessionRole::Host, host_keys);
+        let mut peer_wire = Session::new(
+            sid_a,
+            StreamMode::Headless,
+            Route::Lan,
+            SessionRole::Controller,
+            peer_keys,
+        );
+
+        let (claim_a, preempt_rx, _abort_rx) = group
+            .try_claim_session_if_idle(sid_a, "phone-a".into(), None)
+            .context("expected idle claim")?;
+        let mut host = crate::group_session::HostSession::new_approved(
+            server.clone(),
+            "phone-a".into(),
+            "sess-a".into(),
+            host_wire,
+            test_assist_profile(StreamMode::Headless),
+            false,
+        )?;
+        host.attach_preempt(preempt_rx);
+        let (status_tx, _) = watch::channel(None);
+        let (_upgrade_tx, upgrade_rx) = watch::channel(None);
+        let host_session_task = tokio::spawn(async move {
+            let _claim = claim_a;
+            host.run(
+                crate::group_session::HostRoute::TestSocket(host_sock, peer_addr),
+                status_tx,
+                upgrade_rx,
+            )
+            .await
+        });
+        assert!(group.is_session_busy());
+
+        // Start assist listener and verify a stranger PIN assist attempt is strictly rejected without burning PIN
+        let assist_task = tokio::spawn(group.clone().run_v5_assist());
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let err = match strata_core::v5::assist::connect_assist(
+            strata_core::v5::assist::AssistConnectConfig {
+                device_code: initial.device_code.clone(),
+                pin: Zeroizing::new(initial.pin.clone()),
+                controller_id: "stranger-ctrl".into(),
+                identity: lumadesk_proto::crypto::HostIdentity::generate(),
+                signaling: AssistSignaling::Worker(worker_url),
+                stream_profile: test_assist_profile(StreamMode::Headless),
+                local_turn: None,
+                cloudflare_turn: None,
+                stun_servers: Some(Vec::new()),
+                stun_timeout: Duration::from_millis(50),
+                offer_timeout: Duration::from_secs(3),
+                upnp_candidates: Vec::new(),
+                network_inventory: Some(NetworkInventory::default()),
+            },
+        )
+        .await
+        {
+            Ok(_) => anyhow::bail!("stranger must be rejected while host is controlled"),
+            Err(e) => e,
+        };
+        assert!(
+            format!("{err:#}").contains("电脑正被其他设备远程控制中"),
+            "unexpected busy error: {err:#}"
+        );
+        assert_eq!(
+            server.store.state().pin,
+            initial.pin,
+            "busy rejection must not consume random one-time PIN"
+        );
+
+        // Option 1: another member of the Device Space ("iPhone 16 Pro") takes over cleanly!
+        let sid_b = [0x22u8; 16];
+        let take_task = {
+            let group = group.clone();
+            tokio::spawn(async move {
+                group
+                    .claim_session_with_preempt(sid_b, "phone-b".into(), "iPhone 16 Pro", None)
+                    .await
+            })
+        };
+
+        let mut saw_takeover_json = false;
+        let mut saw_session_close = false;
+        let mut buf = [0u8; 1500];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline && !(saw_takeover_json && saw_session_close) {
+            if let Ok(Ok((n, from))) = tokio::time::timeout(Duration::from_millis(200), peer_sock.recv_from(&mut buf)).await {
+                if from == host_addr {
+                    if let Ok(rx) = peer_wire.ingest(&buf[..n], Instant::now()) {
+                        match rx {
+                            strata_core::v5::session::Received::Reliable(_, msgs) => {
+                                for raw in msgs {
+                                    if let Ok(val) = serde_json::from_slice::<Value>(&raw) {
+                                        if val.get("type").and_then(Value::as_str) == Some("session_taken_over") {
+                                            let reason = val.get("reason").and_then(Value::as_str).unwrap_or("");
+                                            assert!(reason.contains("iPhone 16 Pro"), "unexpected reason: {reason}");
+                                            saw_takeover_json = true;
+                                        }
+                                    }
+                                }
+                            }
+                            strata_core::v5::session::Received::Realtime(lumadesk_proto::media::UdpChannel::SessionClose, payload) => {
+                                assert_eq!(payload, b"taken_over");
+                                saw_session_close = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        assert!(saw_takeover_json, "preempted session did not receive session_taken_over JSON");
+        assert!(saw_session_close, "preempted session did not receive SessionClose");
+
+        let (claim_b, _, _) = take_task.await??;
+        let _ = host_session_task.await;
+        assert!(group.is_session_busy());
+        drop(claim_b);
+        assert!(!group.is_session_busy());
+
+        assist_task.abort();
+        signal_task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mode5_assist_fixed_pin_works_and_does_not_rotate_random_pin() -> Result<()> {
+        let dir = TempDir(std::env::temp_dir().join(format!("strata-m5-fixpin-{}", Uuid::new_v4())));
+        std::fs::create_dir(&dir.0)?;
+        let (worker_url, signal_task) = spawn_mock_signal_room().await?;
+        let (server, group) = setup_assist_host(&dir.0, &worker_url, None)?;
+        group.test_hooks.lock().unwrap().skip_stun = true;
+        server.store.set_fixed_pin("StrataFixed99");
+        let random_pin_before = server.store.state().pin;
+        let active_code = server.store.state().device_code;
+
+        let host_task = tokio::spawn(group.clone().run_v5_assist());
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let mut conn = strata_core::v5::assist::connect_assist(
+            strata_core::v5::assist::AssistConnectConfig {
+                device_code: active_code.clone(),
+                pin: Zeroizing::new("StrataFixed99".into()),
+                controller_id: "assist-fixed-ctrl".into(),
+                identity: lumadesk_proto::crypto::HostIdentity::generate(),
+                signaling: AssistSignaling::Worker(worker_url.clone()),
+                stream_profile: test_assist_profile(StreamMode::Headless),
+                local_turn: None,
+                cloudflare_turn: None,
+                stun_servers: Some(Vec::new()),
+                stun_timeout: Duration::from_millis(50),
+                offer_timeout: Duration::from_secs(3),
+                upnp_candidates: Vec::new(),
+                network_inventory: None,
+            },
+        )
+        .await?;
+
+        let close = conn
+            .session
+            .send_realtime(lumadesk_proto::media::UdpChannel::SessionClose, &[1])?;
+        conn.route.send(close).await?;
+        drop(conn);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while group.is_session_busy() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        assert_eq!(
+            server.store.state().pin,
+            random_pin_before,
+            "using fixed PIN must NOT rotate the random 6-digit PIN"
+        );
+
+        // Random 6-digit PIN still works simultaneously and DOES rotate once consumed
+        tokio::time::sleep(Duration::from_millis(550)).await;
+        let mut conn2 = strata_core::v5::assist::connect_assist(
+            strata_core::v5::assist::AssistConnectConfig {
+                device_code: active_code,
+                pin: Zeroizing::new(random_pin_before.clone()),
+                controller_id: "assist-rand-ctrl".into(),
+                identity: lumadesk_proto::crypto::HostIdentity::generate(),
+                signaling: AssistSignaling::Worker(worker_url),
+                stream_profile: test_assist_profile(StreamMode::Headless),
+                local_turn: None,
+                cloudflare_turn: None,
+                stun_servers: Some(Vec::new()),
+                stun_timeout: Duration::from_millis(50),
+                offer_timeout: Duration::from_secs(3),
+                upnp_candidates: Vec::new(),
+                network_inventory: None,
+            },
+        )
+        .await?;
+        let close2 = conn2
+            .session
+            .send_realtime(lumadesk_proto::media::UdpChannel::SessionClose, &[1])?;
+        conn2.route.send(close2).await?;
+        drop(conn2);
+        assert_ne!(
+            server.store.state().pin,
+            random_pin_before,
+            "random 6-digit PIN must still rotate once consumed"
+        );
+
+        host_task.abort();
+        signal_task.abort();
+        Ok(())
+    }
 }
 
 impl DeviceGroup {
@@ -1594,248 +1907,448 @@ impl DeviceGroup {
     }
 
     pub async fn run_v5_lan(self: Arc<Self>) {
-        'listener: loop {
-            let mut packets = self.server.attach_v5_lan_transport();
-            let mut reload = self.reload.subscribe();
-            while let Some((remote, raw)) = packets.recv().await {
-                if !(45..=Route::Lan.mtu()).contains(&raw.len()) {
-                    continue;
+        let mut packets = self.server.attach_v5_lan_transport();
+        let mut reload = self.reload.subscribe();
+        let mut lan_tasks = tokio::task::JoinSet::new();
+        let mut active_lan: Option<(SocketAddr, mpsc::Sender<(SocketAddr, Vec<u8>)>)> = None;
+
+        loop {
+            tokio::select! {
+                ended = lan_tasks.join_next(), if !lan_tasks.is_empty() => {
+                    if let Some(Ok(Err(error))) = ended {
+                        tracing::info!("v5 LAN session ended: {error:#}");
+                    }
+                    if lan_tasks.is_empty() {
+                        active_lan = None;
+                    }
                 }
-                let settings = self.server.store.settings();
-                if !settings.allow_remote_control || self.server.store.telemetry().connected {
-                    continue;
+                changed = reload.changed() => {
+                    if changed.is_err() {
+                        lan_tasks.abort_all();
+                        return;
+                    }
+                    lan_tasks.abort_all();
+                    while lan_tasks.join_next().await.is_some() {}
+                    active_lan = None;
                 }
-                let state_config = self.server.store.state();
-                let local = state_config.host_id.clone();
-                let session_label = raw[..16]
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>();
-                let mut group = None;
-                let offer = if let Some(offer) = serde_json::from_slice::<V5Signal>(&raw[16..])
-                    .ok()
-                    .and_then(|signal| {
-                        if let V5Signal::SessionOffer(offer) = signal {
-                            Some(offer)
-                        } else {
-                            None
+                _ = self.disconnect.notified() => {
+                    lan_tasks.abort_all();
+                    while lan_tasks.join_next().await.is_some() {}
+                    active_lan = None;
+                }
+                incoming = packets.recv() => {
+                    let Some((remote, raw)) = incoming else {
+                        lan_tasks.abort_all();
+                        while lan_tasks.join_next().await.is_some() {}
+                        return;
+                    };
+                    if let Some((peer_addr, tx)) = active_lan.as_ref() {
+                        if *peer_addr == remote && (1..=Route::Lan.mtu()).contains(&raw.len()) {
+                            let _ = tx.try_send((remote, raw));
+                            continue;
                         }
-                    }) {
-                    // Temporary controllers prove knowledge of the displayed one-time PIN
-                    // inside the signed ephemeral session. They never become group members.
-                    if session_label != super::v5::session_label(&offer.session_id)
-                        || !self
-                            .pin_gate
+                    }
+                    if !(45..=Route::Lan.mtu()).contains(&raw.len()) {
+                        continue;
+                    }
+                    let settings = self.server.store.settings();
+                    let state_config = self.server.store.state();
+                    let local = state_config.host_id.clone();
+                    let session_label = raw[..16]
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>();
+                    let mut group: Option<GroupSecret> = None;
+                    let offer = if let Some(offer) = serde_json::from_slice::<V5Signal>(&raw[16..])
+                        .ok()
+                        .and_then(|signal| match signal {
+                            V5Signal::SessionOffer(offer) => Some(offer),
+                            _ => None,
+                        }) {
+                        if session_label != super::v5::session_label(&offer.session_id)
+                            || verify_offer_signature(&offer).is_err()
+                        {
+                            continue;
+                        }
+                        Some((offer.clone(), offer.client_ed25519_pub))
+                    } else {
+                        let Ok((cfg, secret)) = self.settings() else {
+                            continue;
+                        };
+                        if !cfg.allow_direct || settings.require_manual_approval {
+                            continue;
+                        }
+                        let opaque = URL_SAFE_NO_PAD.encode(&raw[16..]);
+                        let offer = cfg.member_keys.iter().find_map(|(id, key)| {
+                            let key = decode_key(key)?;
+                            let decrypted = strata_core::v5::lan::open_group_signal(
+                                &secret,
+                                id,
+                                &local,
+                                &session_label,
+                                &opaque,
+                            )
+                            .ok()?;
+                            let V5Signal::SessionOffer(offer) = decrypted else {
+                                return None;
+                            };
+                            (offer.client_device_id == *id
+                                && super::v5::session_label(&offer.session_id) == session_label)
+                                .then_some((offer, key))
+                        });
+                        group = Some(secret);
+                        offer
+                    };
+                    let Some((offer, key)) = offer else {
+                        continue;
+                    };
+
+                    let send_lan_reject = |reason: &str, group_secret: Option<&GroupSecret>| {
+                        let Some(socket) = self.server.shared_udp_socket() else {
+                            return;
+                        };
+                        let Ok(answer) = reject_offer(
+                            &offer,
+                            &self.server.store.identity(),
+                            reason,
+                            NatProfile {
+                                mapping: Mapping::Cone,
+                                port_stride: None,
+                            },
+                            offer.initial_stream_profile.clone(),
+                        ) else {
+                            return;
+                        };
+                        let response = V5Signal::SessionAnswer(answer);
+                        let ciphertext = if let Some(secret) = group_secret {
+                            strata_core::v5::lan::seal_group_signal(
+                                secret,
+                                &local,
+                                &offer.client_device_id,
+                                &session_label,
+                                &response,
+                            )
+                            .and_then(|reply| URL_SAFE_NO_PAD.decode(reply).map_err(Into::into))
+                        } else {
+                            serde_json::to_vec(&response).map_err(Into::into)
+                        };
+                        if let Ok(ciphertext) = ciphertext {
+                            let packet = [offer.session_id.as_slice(), ciphertext.as_slice()].concat();
+                            if packet.len() <= Route::Lan.mtu() {
+                                tokio::spawn(async move {
+                                    let _ = socket.send_to(&packet, remote).await;
+                                });
+                            }
+                        }
+                    };
+
+                    if !settings.allow_remote_control {
+                        send_lan_reject("宿主当前不允许远程控制", group.as_ref());
+                        continue;
+                    }
+
+                    let fixed_pin = if group.is_none() {
+                        self.server.store.fixed_pin_plaintext()
+                    } else {
+                        None
+                    };
+                    let random_allowed = if group.is_none() {
+                        self.pin_gate
                             .lock()
                             .unwrap()
                             .admit(&state_config.pin, Instant::now())
-                    {
-                        continue;
-                    }
-                    Some((offer.clone(), offer.client_ed25519_pub))
-                } else {
-                    let Ok((cfg, secret)) = self.settings() else {
-                        continue;
+                    } else {
+                        false
                     };
-                    if !cfg.allow_direct || settings.require_manual_approval {
+                    let fixed_allowed = if group.is_none() && fixed_pin.is_some() {
+                        self.fixed_pin_gate.lock().unwrap().admit(Instant::now())
+                    } else {
+                        false
+                    };
+                    if group.is_none() && !random_allowed && !fixed_allowed {
+                        send_lan_reject("连接验证码已失效或错误次数过多，请刷新后重试", None);
                         continue;
                     }
-                    let opaque = URL_SAFE_NO_PAD.encode(&raw[16..]);
-                    let offer = cfg.member_keys.iter().find_map(|(id, key)| {
-                        let key = decode_key(key)?;
-                        let decrypted = strata_core::v5::lan::open_group_signal(
-                            &secret,
-                            id,
-                            &local,
-                            &session_label,
-                            &opaque,
-                        )
-                        .ok()?;
-                        let V5Signal::SessionOffer(offer) = decrypted else {
-                            return None;
-                        };
-                        (offer.client_device_id == *id
-                            && super::v5::session_label(&offer.session_id) == session_label)
-                            .then_some((offer, key))
-                    });
-                    group = Some(secret);
-                    offer
-                };
-                let Some((offer, key)) = offer else {
-                    continue;
-                };
-                let negotiated = profile(offer.initial_stream_profile.clone(), &self.server);
-                let Ok((answer, keys)) = accept_offer(
-                    &offer,
-                    &key,
-                    &self.server.store.identity(),
-                    NatProfile {
-                        mapping: Mapping::Cone,
-                        port_stride: None,
-                    },
-                    Candidates::default(),
-                    negotiated.clone(),
-                ) else {
-                    continue;
-                };
-                let response = V5Signal::SessionAnswer(answer);
-                let ciphertext = if let Some(secret) = &group {
-                    strata_core::v5::lan::seal_group_signal(
-                        secret,
-                        &local,
-                        &offer.client_device_id,
-                        &session_label,
-                        &response,
-                    )
-                    .and_then(|reply| URL_SAFE_NO_PAD.decode(reply).map_err(Into::into))
-                } else {
-                    serde_json::to_vec(&response).map_err(Into::into)
-                };
-                let Ok(ciphertext) = ciphertext else {
-                    continue;
-                };
-                let answer_packet = [offer.session_id.as_slice(), ciphertext.as_slice()].concat();
-                if answer_packet.len() > Route::Lan.mtu() {
-                    continue;
-                }
-                let Some(socket) = self.server.shared_udp_socket() else {
-                    continue;
-                };
-                {
-                    let mut state = self.state.lock().unwrap();
-                    if state.host_active {
-                        continue;
-                    }
-                    state.host_active = true;
-                    state.active_peer = Some(offer.client_device_id.clone());
-                }
-                let _claim = LanClaim(self.clone());
-                self.server.set_v5_lan_peer(Some(remote));
-                let mut wire = Session::new(
-                    offer.session_id,
-                    negotiated.mode,
-                    Route::Lan,
-                    SessionRole::Host,
-                    keys,
-                );
-                let mut locally_approved = false;
-                let established = async {
-                    socket.send_to(&answer_packet, remote).await?;
-                    loop {
-                        let (source, request) =
-                            packets.recv().await.context("LAN ingress closed")?;
-                        if source != remote {
-                            continue;
-                        }
-                        if raw == request {
-                            socket.send_to(&answer_packet, remote).await?;
-                        } else if let Ok(strata_core::v5::session::Received::Realtime(
-                            lumadesk_proto::media::UdpChannel::PunchProbe,
-                            proof,
-                        )) = wire.receive(&request)
+
+                    // Option 1: verified Device Space members preempt any active session;
+                    // stranger PIN connections are strictly rejected when busy.
+                    let (claim, preempt_rx, mut abort_rx) = if let Some(ref secret) = group {
+                        let device_name = self.device_display_name(&offer.client_device_id);
+                        match self
+                            .claim_session_with_preempt(
+                                offer.session_id,
+                                offer.client_device_id.clone(),
+                                &device_name,
+                                None,
+                            )
+                            .await
                         {
-                            let confirmed = if group.is_some() {
-                                ensure!(proof.len() == 32, "invalid LAN confirmation");
-                                proof
-                            } else {
-                                ensure!(proof.len() == 64, "invalid assistance proof");
-                                let challenge: [u8; 32] = proof[..32].try_into()?;
-                                let salt = assistance_salt(
-                                    &state_config.device_code,
-                                    &self.server.store.identity().public_bytes(),
-                                );
-                                let pin = Zeroizing::new(state_config.pin.clone());
-                                let key = tokio::task::spawn_blocking(move || {
-                                    lumadesk_proto::crypto::derive_v5_pin_key(&pin, &salt)
-                                })
-                                .await??;
-                                let key = Zeroizing::new(key);
-                                let expected = assistance_proof(&key, &challenge, false);
-                                let diff = proof[32..]
-                                    .iter()
-                                    .zip(expected)
-                                    .fold(0, |diff, (a, b)| diff | (a ^ b));
-                                if diff != 0 {
-                                    let exhausted = {
-                                        let mut gate = self.pin_gate.lock().unwrap();
-                                        gate.reject();
-                                        gate.is_exhausted()
-                                    };
-                                    if exhausted {
-                                        let _ = self.server.store.consume_v5_pin(&state_config.pin);
-                                    }
-                                    anyhow::bail!("assistance proof rejected");
-                                }
-                                if self.server.store.settings().require_manual_approval {
-                                    ensure!(approve_assistance_for(&self).await?, "本机未批准远程协助");
-                                    locally_approved = true;
-                                }
-                                ensure!(
-                                    self.server.store.consume_v5_pin(&state_config.pin),
-                                    "assistance PIN expired"
-                                );
-                                let mut receipt = challenge.to_vec();
-                                receipt.extend(assistance_proof(&key, &challenge, true));
-                                receipt
-                            };
-                            let receipt = wire.send_realtime(
-                                lumadesk_proto::media::UdpChannel::PunchProbe,
-                                &confirmed,
-                            )?;
-                            socket.send_to(&receipt, remote).await?;
-                            socket.send_to(&receipt, remote).await?;
-                            return Ok::<_, anyhow::Error>(());
-                        }
-                    }
-                };
-                let result = tokio::select! {
-                    _ = self.disconnect.notified() => continue 'listener,
-                    _ = reload.changed() => continue 'listener,
-                    result = tokio::time::timeout(if group.is_none() && settings.require_manual_approval { Duration::from_secs(60) } else { Duration::from_secs(2) }, established) => result,
-                };
-                if !matches!(result, Ok(Ok(()))) {
-                    continue 'listener;
-                }
-                match crate::group_session::HostSession::new_approved(
-                    self.server.clone(),
-                    offer.client_device_id,
-                    session_label,
-                    wire,
-                    negotiated,
-                    locally_approved,
-                ) {
-                    Ok(host) => {
-                        let (_upgrade, upgrade_rx) = watch::channel(None);
-                        let route = crate::group_session::HostRoute::SharedLan {
-                            server: self.server.clone(),
-                            peer: remote,
-                            packets,
-                        };
-                        tokio::select! {
-                            _ = self.disconnect.notified() => {},
-                            _ = reload.changed() => {},
-                            result = host.run(route, self.telemetry.clone(), upgrade_rx) => {
-                                if let Err(error) = result { tracing::info!("v5 LAN session ended: {error:#}"); }
+                            Ok(claimed) => claimed,
+                            Err(err) => {
+                                send_lan_reject(&err.to_string(), Some(secret));
+                                continue;
                             }
                         }
+                    } else if self.is_session_busy() {
+                        send_lan_reject("电脑正被其他设备远程控制中", None);
+                        continue;
+                    } else {
+                        match self.try_claim_session_if_idle(
+                            offer.session_id,
+                            offer.client_device_id.clone(),
+                            None,
+                        ) {
+                            Some(claimed) => claimed,
+                            None => {
+                                send_lan_reject("电脑正被其他设备远程控制中", None);
+                                continue;
+                            }
+                        }
+                    };
+
+                    if !lan_tasks.is_empty() {
+                        lan_tasks.abort_all();
+                        while lan_tasks.join_next().await.is_some() {}
+                        active_lan = None;
                     }
-                    Err(error) => tracing::info!("v5 LAN setup rejected: {error:#}"),
+
+                    let negotiated = profile(offer.initial_stream_profile.clone(), &self.server);
+                    let Ok((answer, keys)) = accept_offer(
+                        &offer,
+                        &key,
+                        &self.server.store.identity(),
+                        NatProfile {
+                            mapping: Mapping::Cone,
+                            port_stride: None,
+                        },
+                        Candidates::default(),
+                        negotiated.clone(),
+                    ) else {
+                        drop(claim);
+                        continue;
+                    };
+                    let response = V5Signal::SessionAnswer(answer);
+                    let ciphertext = if let Some(ref secret) = group {
+                        strata_core::v5::lan::seal_group_signal(
+                            secret,
+                            &local,
+                            &offer.client_device_id,
+                            &session_label,
+                            &response,
+                        )
+                        .and_then(|reply| URL_SAFE_NO_PAD.decode(reply).map_err(Into::into))
+                    } else {
+                        serde_json::to_vec(&response).map_err(Into::into)
+                    };
+                    let Ok(ciphertext) = ciphertext else {
+                        drop(claim);
+                        continue;
+                    };
+                    let answer_packet =
+                        [offer.session_id.as_slice(), ciphertext.as_slice()].concat();
+                    if answer_packet.len() > Route::Lan.mtu() {
+                        drop(claim);
+                        continue;
+                    }
+                    let Some(socket) = self.server.shared_udp_socket() else {
+                        drop(claim);
+                        continue;
+                    };
+
+                    let (session_pkt_tx, mut session_pkt_rx) =
+                        mpsc::channel::<(SocketAddr, Vec<u8>)>(1024);
+                    active_lan = Some((remote, session_pkt_tx));
+                    let group_ctx = self.clone();
+                    let telemetry = self.telemetry.clone();
+                    let server = self.server.clone();
+                    let is_group_session = group.is_some();
+                    let require_manual_approval = settings.require_manual_approval;
+                    let raw_offer = raw;
+                    let offer_client_id = offer.client_device_id.clone();
+
+                    lan_tasks.spawn(async move {
+                        let _claim = claim;
+                        server.set_v5_lan_peer(Some(remote));
+                        let mut wire = Session::new(
+                            offer.session_id,
+                            negotiated.mode,
+                            Route::Lan,
+                            SessionRole::Host,
+                            keys,
+                        );
+                        let mut locally_approved = false;
+                        let established = async {
+                            socket.send_to(&answer_packet, remote).await?;
+                            loop {
+                                let (source, request) = session_pkt_rx
+                                    .recv()
+                                    .await
+                                    .context("LAN ingress closed")?;
+                                if source != remote {
+                                    continue;
+                                }
+                                if raw_offer == request {
+                                    socket.send_to(&answer_packet, remote).await?;
+                                } else if let Ok(strata_core::v5::session::Received::Realtime(
+                                    lumadesk_proto::media::UdpChannel::PunchProbe,
+                                    proof,
+                                )) = wire.receive(&request)
+                                {
+                                    let confirmed = if is_group_session {
+                                        ensure!(proof.len() == 32, "invalid LAN confirmation");
+                                        proof
+                                    } else {
+                                        ensure!(proof.len() == 64, "invalid assistance proof");
+                                        let challenge: [u8; 32] = proof[..32].try_into()?;
+                                        let salt = assistance_salt(
+                                            &state_config.device_code,
+                                            &server.store.identity().public_bytes(),
+                                        );
+                                        let r_pin = Zeroizing::new(state_config.pin.clone());
+                                        let f_pin = fixed_pin.as_ref().map(|p| Zeroizing::new(p.clone()));
+                                        let (r_key, f_key) = tokio::task::spawn_blocking(move || {
+                                            let rk = random_allowed
+                                                .then(|| {
+                                                    lumadesk_proto::crypto::derive_v5_pin_key(&r_pin, &salt).ok()
+                                                })
+                                                .flatten()
+                                                .map(Zeroizing::new);
+                                            let fk = f_pin
+                                                .filter(|_| fixed_allowed)
+                                                .and_then(|fp| {
+                                                    lumadesk_proto::crypto::derive_v5_pin_key(&fp, &salt).ok()
+                                                })
+                                                .map(Zeroizing::new);
+                                            (rk, fk)
+                                        })
+                                        .await?;
+
+                                        let matched_key = if let Some(ref k) = r_key {
+                                            let expected = assistance_proof(k, &challenge, false);
+                                            let diff = proof[32..]
+                                                .iter()
+                                                .zip(expected)
+                                                .fold(0, |d, (a, b)| d | (a ^ b));
+                                            if diff == 0 { Some((k.clone(), false)) } else { None }
+                                        } else {
+                                            None
+                                        }
+                                        .or_else(|| {
+                                            let k = f_key.as_ref()?;
+                                            let expected = assistance_proof(k, &challenge, false);
+                                            let diff = proof[32..]
+                                                .iter()
+                                                .zip(expected)
+                                                .fold(0, |d, (a, b)| d | (a ^ b));
+                                            (diff == 0).then(|| (k.clone(), true))
+                                        });
+
+                                        let Some((matched_key, used_fixed)) = matched_key else {
+                                            if random_allowed {
+                                                let exhausted = {
+                                                    let mut gate = group_ctx.pin_gate.lock().unwrap();
+                                                    gate.reject();
+                                                    gate.is_exhausted()
+                                                };
+                                                if exhausted {
+                                                    let _ = server.store.consume_v5_pin(&state_config.pin);
+                                                }
+                                            }
+                                            if fixed_allowed {
+                                                group_ctx.fixed_pin_gate.lock().unwrap().reject();
+                                            }
+                                            anyhow::bail!("assistance proof rejected");
+                                        };
+
+                                        if server.store.settings().require_manual_approval {
+                                            ensure!(
+                                                approve_assistance_for(&group_ctx).await?,
+                                                "本机未批准远程协助"
+                                            );
+                                            locally_approved = true;
+                                        }
+                                        if used_fixed {
+                                            ensure!(
+                                                fixed_pin
+                                                    .as_deref()
+                                                    .is_some_and(|p| server.store.verify_pin(p)),
+                                                "fixed assistance PIN disabled"
+                                            );
+                                        } else {
+                                            ensure!(
+                                                server.store.consume_v5_pin(&state_config.pin),
+                                                "assistance PIN expired"
+                                            );
+                                        }
+                                        let mut receipt = challenge.to_vec();
+                                        receipt.extend(assistance_proof(&matched_key, &challenge, true));
+                                        receipt
+                                    };
+                                    let receipt = wire.send_realtime(
+                                        lumadesk_proto::media::UdpChannel::PunchProbe,
+                                        &confirmed,
+                                    )?;
+                                    socket.send_to(&receipt, remote).await?;
+                                    socket.send_to(&receipt, remote).await?;
+                                    return Ok::<_, anyhow::Error>(());
+                                }
+                            }
+                        };
+                        let handshake_timeout = if !is_group_session && require_manual_approval {
+                            Duration::from_secs(60)
+                        } else {
+                            Duration::from_secs(2)
+                        };
+                        tokio::select! {
+                            _ = wait_abort(&mut abort_rx) => Err(anyhow!("v5 LAN session preempted")),
+                            res = tokio::time::timeout(handshake_timeout, established) => {
+                                res??;
+                                let mut host = crate::group_session::HostSession::new_approved(
+                                    server,
+                                    offer_client_id,
+                                    session_label,
+                                    wire,
+                                    negotiated,
+                                    locally_approved,
+                                )?;
+                                host.attach_preempt(preempt_rx);
+                                let (_upgrade, upgrade_rx) = watch::channel(None);
+                                let route = crate::group_session::HostRoute::SharedLan {
+                                    server: group_ctx.server.clone(),
+                                    peer: remote,
+                                    packets: session_pkt_rx,
+                                };
+                                tokio::select! {
+                                    _ = wait_abort(&mut abort_rx) => Err(anyhow!("v5 LAN session preempted")),
+                                    run_res = host.run(route, telemetry, upgrade_rx) => run_res,
+                                }
+                            }
+                        }
+                    });
                 }
-                continue 'listener;
             }
         }
     }
 }
 
-struct LanClaim(Arc<DeviceGroup>);
+#[derive(Default)]
+pub(super) struct FixedPinGate {
+    last_try: Option<Instant>,
+}
 
-impl Drop for LanClaim {
-    fn drop(&mut self) {
-        self.0.server.set_v5_lan_peer(None);
-        self.0.telemetry.send_replace(None);
-        let mut state = self.0.state.lock().unwrap();
-        state.host_active = false;
-        state.active_peer = None;
+impl FixedPinGate {
+    fn admit(&mut self, now: Instant) -> bool {
+        let allowed = self
+            .last_try
+            .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(500));
+        if allowed {
+            self.last_try = Some(now);
+        }
+        allowed
+    }
+
+    fn reject(&mut self) {
+        self.last_try = Some(Instant::now());
     }
 }
 
@@ -1968,6 +2481,11 @@ async fn run_v5_assist_loop(group: Arc<DeviceGroup>) {
         let mut cached_key = derive_cached_pin_key(active_code.clone(), cached_pin.clone())
             .await
             .ok();
+        let mut cached_fixed_pin = group.server.store.fixed_pin_plaintext();
+        let mut cached_fixed_key = match cached_fixed_pin.clone() {
+            Some(pin) => derive_cached_pin_key(active_code.clone(), pin).await.ok(),
+            None => None,
+        };
         let (outbound_tx, mut outbound_rx) = mpsc::channel::<AssistSignalEnvelope>(32);
         let mut assist_tasks = tokio::task::JoinSet::new();
         let mut active: Option<ActiveAssist> = None;
@@ -2004,16 +2522,18 @@ async fn run_v5_assist_loop(group: Arc<DeviceGroup>) {
                             .await
                             .ok();
                     }
+                    let next_fixed = group.server.store.fixed_pin_plaintext();
+                    if next_fixed != cached_fixed_pin {
+                        cached_fixed_pin = next_fixed.clone();
+                        cached_fixed_key = match next_fixed {
+                            Some(pin) => derive_cached_pin_key(active_code.clone(), pin).await.ok(),
+                            None => None,
+                        };
+                    }
                 }
                 _ = group.disconnect.notified() => {
                     if let Some(host) = active.take() {
                         assist_tasks.abort_all();
-                        group.telemetry.send_replace(None);
-                        {
-                            let mut state = group.state.lock().unwrap();
-                            state.host_active = false;
-                            state.active_peer = None;
-                        }
                         let close = V5Signal::SessionClose(strata_core::v5::signal::SessionClose {
                             session_id: host.session_id,
                             reason: "host_disconnect".into(),
@@ -2037,12 +2557,8 @@ async fn run_v5_assist_loop(group: Arc<DeviceGroup>) {
                     if let Some(Ok(Err(error))) = ended {
                         tracing::info!("v5 assist session ended: {error:#}");
                     }
-                    active = None;
-                    group.telemetry.send_replace(None);
-                    {
-                        let mut state = group.state.lock().unwrap();
-                        state.host_active = false;
-                        state.active_peer = None;
+                    if assist_tasks.is_empty() {
+                        active = None;
                     }
                 }
                 _ = ping_tick.tick() => {
@@ -2066,7 +2582,7 @@ async fn run_v5_assist_loop(group: Arc<DeviceGroup>) {
                                 V5Signal::SessionClose(close) if close.session_id == host.session_id => {
                                     assist_tasks.abort_all();
                                 }
-                _ => {}
+                                _ => {}
                             }
                         }
                         continue;
@@ -2082,24 +2598,50 @@ async fn run_v5_assist_loop(group: Arc<DeviceGroup>) {
                             .await
                             .ok();
                     }
-                    let Some(ref key) = cached_key else {
-                        continue;
-                    };
-                    let admitted = {
-                        let mut gate = group.pin_gate.lock().unwrap();
-                        gate.admit(&current.pin, Instant::now())
-                    };
-                    if !admitted {
+                    let current_fixed = group.server.store.fixed_pin_plaintext();
+                    if current_fixed != cached_fixed_pin {
+                        cached_fixed_pin = current_fixed.clone();
+                        cached_fixed_key = match current_fixed {
+                            Some(pin) => derive_cached_pin_key(active_code.clone(), pin).await.ok(),
+                            None => None,
+                        };
+                    }
+                    let now = Instant::now();
+                    let admitted_random = cached_key.is_some()
+                        && group.pin_gate.lock().unwrap().admit(&current.pin, now);
+                    let admitted_fixed = cached_fixed_key.is_some()
+                        && group.fixed_pin_gate.lock().unwrap().admit(now);
+                    if !admitted_random && !admitted_fixed {
                         continue;
                     }
-                    let Ok(signal) = key.open(AssistRole::Controller, None, &env, 60) else {
-                        let exhausted = {
-                            let mut gate = group.pin_gate.lock().unwrap();
-                            gate.reject();
-                            gate.is_exhausted()
-                        };
-                        if exhausted {
-                            let _ = group.server.store.consume_v5_pin(&current.pin);
+                    let opened = if admitted_random {
+                        cached_key
+                            .as_ref()
+                            .and_then(|k| k.open(AssistRole::Controller, None, &env, 60).ok().map(|s| (k.clone(), s, false)))
+                    } else {
+                        None
+                    }
+                    .or_else(|| {
+                        if !admitted_fixed {
+                            return None;
+                        }
+                        cached_fixed_key
+                            .as_ref()
+                            .and_then(|k| k.open(AssistRole::Controller, None, &env, 60).ok().map(|s| (k.clone(), s, true)))
+                    });
+                    let Some((session_key, signal, used_fixed)) = opened else {
+                        if admitted_random {
+                            let exhausted = {
+                                let mut gate = group.pin_gate.lock().unwrap();
+                                gate.reject();
+                                gate.is_exhausted()
+                            };
+                            if exhausted {
+                                let _ = group.server.store.consume_v5_pin(&current.pin);
+                            }
+                        }
+                        if admitted_fixed {
+                            group.fixed_pin_gate.lock().unwrap().reject();
                         }
                         continue;
                     };
@@ -2112,15 +2654,6 @@ async fn run_v5_assist_loop(group: Arc<DeviceGroup>) {
                     {
                         continue;
                     }
-                    if !group.server.store.consume_v5_pin(&current.pin) {
-                        continue;
-                    }
-                    let session_key = key.clone();
-                    let next_pin = group.server.store.state().pin;
-                    cached_pin = next_pin.clone();
-                    cached_key = derive_cached_pin_key(active_code.clone(), next_pin)
-                        .await
-                        .ok();
 
                     let send_rejection = |reason: &str| {
                         let negotiated = profile(offer.initial_stream_profile.clone(), &group.server);
@@ -2145,14 +2678,36 @@ async fn run_v5_assist_loop(group: Arc<DeviceGroup>) {
                             .ok()
                     };
 
-                    if !current.settings.allow_remote_control
-                        || group.server.store.telemetry().connected
-                        || group.state.lock().unwrap().host_active
-                    {
+                    if !current.settings.allow_remote_control {
                         if let Some(reject_env) = send_rejection("宿主当前不允许远程协助") {
                             let _ = room.send_envelope(&reject_env).await;
                         }
                         continue;
+                    }
+                    // Option 1: reject strangers cleanly without burning the one-time PIN when host is busy.
+                    if group.is_session_busy() {
+                        if let Some(reject_env) = send_rejection("电脑正被其他设备远程控制中") {
+                            let _ = room.send_envelope(&reject_env).await;
+                        }
+                        continue;
+                    }
+
+                    if used_fixed {
+                        let still_valid = cached_fixed_pin
+                            .as_deref()
+                            .is_some_and(|p| group.server.store.verify_pin(p));
+                        if !still_valid {
+                            continue;
+                        }
+                    } else {
+                        if !group.server.store.consume_v5_pin(&current.pin) {
+                            continue;
+                        }
+                        let next_pin = group.server.store.state().pin;
+                        cached_pin = next_pin.clone();
+                        cached_key = derive_cached_pin_key(active_code.clone(), next_pin)
+                            .await
+                            .ok();
                     }
 
                     let locally_approved = if current.settings.require_manual_approval {
@@ -2167,22 +2722,36 @@ async fn run_v5_assist_loop(group: Arc<DeviceGroup>) {
                         false
                     };
 
-                    let claimed = {
-                        let mut state = group.state.lock().unwrap();
-                        if state.host_active || group.server.store.telemetry().connected {
-                            false
-                        } else {
-                            state.host_active = true;
-                            state.active_peer = Some(offer.client_device_id.clone());
-                            true
+                    let close_out = outbound_tx.clone();
+                    let close_key = session_key.clone();
+                    let close_identity = group.server.store.identity().clone();
+                    let close_session_hex = env.session.clone();
+                    let close_sid = offer.session_id;
+                    let on_preempt: Box<dyn FnOnce(&str) + Send> = Box::new(move |taker| {
+                        let close = V5Signal::SessionClose(strata_core::v5::signal::SessionClose {
+                            session_id: close_sid,
+                            reason: format!("session_taken_over:{taker}"),
+                        });
+                        if let Ok(c_env) = close_key.seal(
+                            AssistRole::Host,
+                            &close_session_hex,
+                            &close,
+                            Some(&close_identity),
+                        ) {
+                            let _ = close_out.try_send(c_env);
                         }
-                    };
-                    if !claimed {
-                        if let Some(reject_env) = send_rejection("宿主已有远程会话") {
+                    });
+
+                    let Some((claim, preempt_rx, abort_rx)) = group.try_claim_session_if_idle(
+                        offer.session_id,
+                        offer.client_device_id.clone(),
+                        Some(on_preempt),
+                    ) else {
+                        if let Some(reject_env) = send_rejection("电脑正被其他设备远程控制中") {
                             let _ = room.send_envelope(&reject_env).await;
                         }
                         continue;
-                    }
+                    };
 
                     let (updates_tx, updates_rx) = mpsc::channel(16);
                     active = Some(ActiveAssist {
@@ -2200,17 +2769,16 @@ async fn run_v5_assist_loop(group: Arc<DeviceGroup>) {
                         updates_rx,
                         offer,
                         locally_approved,
+                        claim,
+                        preempt_rx,
+                        abort_rx,
                     ));
                 }
             }
         }
 
-        if active.is_some() {
+        if active.is_some() || !assist_tasks.is_empty() {
             assist_tasks.shutdown().await;
-            group.telemetry.send_replace(None);
-            let mut state = group.state.lock().unwrap();
-            state.host_active = false;
-            state.active_peer = None;
         }
     }
 }

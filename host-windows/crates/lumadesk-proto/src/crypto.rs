@@ -167,12 +167,13 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
 /// Derives the v5 assistance proof key. Use inside an authenticated ephemeral
 /// channel so a passive observer cannot test guessed PINs against a transcript.
 pub fn derive_v5_pin_key(pin: &str, salt: &[u8; 16]) -> Result<[u8; 32]> {
+    let trimmed = pin.trim();
     anyhow::ensure!(
-        pin.len() == 6 && pin.bytes().all(|byte| byte.is_ascii_digit()),
+        (4..=64).contains(&trimmed.len()) && trimmed.bytes().all(|byte| !byte.is_ascii_control()),
         "invalid assistance PIN format"
     );
     let mut key = [0; 32];
-    pbkdf2_hmac::<Sha256>(pin.as_bytes(), salt, 100_000, &mut key);
+    pbkdf2_hmac::<Sha256>(trimmed.as_bytes(), salt, 100_000, &mut key);
     Ok(key)
 }
 

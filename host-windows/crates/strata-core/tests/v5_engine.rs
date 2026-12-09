@@ -1637,3 +1637,205 @@ fn route_classification_never_emits_5g_punch_and_maps_usb_lan_to_route_lan() {
     assert_eq!(classify_direct_path_kind(DirectKind::Upnp, wan_ip), "p2p");
     assert_eq!(classify_direct_path_kind(DirectKind::Reflexive, wan_ip), "p2p");
 }
+
+#[test]
+fn pacer_sustains_ten_and_thirty_mbps_and_never_truncates_keyframes() -> Result<()> {
+    use std::collections::BTreeMap;
+    use std::sync::mpsc;
+    use strata_core::v5::pacer::{PacedPacket, Pacer, PacketClass, MAX_BURST_BYTES};
+
+    fn measure_raw_pacer_mbps(rate_kbps: u32, frame_bytes: usize, frame_count: usize) -> Result<(f64, usize)> {
+        let mtu = 1180;
+        let pkts_per_frame = frame_bytes.div_ceil(mtu);
+        let total_expected_pkts = pkts_per_frame * frame_count;
+        let (tx_out, rx_out) = mpsc::channel::<(Instant, usize)>();
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let pacer = Pacer::spawn(mtu, rate_kbps, 0, move |packet| {
+            if packet.class == PacketClass::Video {
+                if packet.bytes[0] == 1 {
+                    let _ = started_tx.send(());
+                }
+                let _ = tx_out.send((Instant::now(), packet.bytes.len()));
+            }
+            Ok(())
+        })?;
+        let sender = pacer.sender();
+        for _ in 0..frame_count {
+            let mut pkts = Vec::with_capacity(pkts_per_frame);
+            for i in 0..pkts_per_frame {
+                let mut pkt = vec![0u8; mtu];
+                pkt[0] = u8::from(i == 0);
+                pkts.push(pkt);
+            }
+            sender.publish_video_frame(pkts, false)?;
+            // Wait until pacer consumes this frame from the wait slot so zero idle gaps
+            // and zero wait-slot overwrites occur.
+            started_rx.recv_timeout(Duration::from_secs(2))?;
+        }
+        let mut captures = Vec::with_capacity(total_expected_pkts);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while captures.len() < total_expected_pkts && Instant::now() < deadline {
+            match rx_out.recv_timeout(Duration::from_millis(250)) {
+                Ok(item) => captures.push(item),
+                Err(_) => break,
+            }
+        }
+        assert_eq!(
+            captures.len(),
+            total_expected_pkts,
+            "missing raw pacer packets: got {}/{total_expected_pkts}",
+            captures.len()
+        );
+        let first_t = captures.first().unwrap().0;
+        let last_t = captures.last().unwrap().0;
+        let elapsed_s = (last_t - first_t).as_secs_f64().max(0.001);
+        let total_bytes: usize = captures.iter().skip(1).map(|(_, l)| *l).sum();
+        let mbps = (total_bytes as f64 * 8.0) / elapsed_s / 1_000_000.0;
+        let mut max_1ms = 0usize;
+        for (at, _) in &captures {
+            let b: usize = captures
+                .iter()
+                .filter(|(other, _)| {
+                    *other >= *at && other.saturating_duration_since(*at) < Duration::from_millis(1)
+                })
+                .map(|(_, l)| *l)
+                .sum();
+            max_1ms = max_1ms.max(b);
+        }
+        Ok((mbps, max_1ms))
+    }
+
+    // 1) 60fps 120KB keyframe + 25KB P-frame stream on 10 Mbps Pacer:
+    //    - 0 keyframe truncations (100% of started keyframes deliver every fragment)
+    //    - average sustained throughput >= 8.5 Mbps
+    //    - max 1ms sliding burst <= 10,000 B
+    let mtu = 1180;
+    let kf_pkts = 120_000usize.div_ceil(mtu); // 102 packets
+    let pf_pkts = 25_000usize.div_ceil(mtu);  // 22 packets
+    let (ev_tx, ev_rx) = mpsc::channel::<(Instant, u32, u8, u16, u16, usize)>();
+    let pacer = Pacer::spawn(mtu, 10_000, 0, move |pkt| {
+        if pkt.class == PacketClass::Video && pkt.bytes.len() >= 9 {
+            let fid = u32::from_le_bytes(pkt.bytes[0..4].try_into().unwrap());
+            let is_kf = pkt.bytes[4];
+            let idx = u16::from_le_bytes(pkt.bytes[5..7].try_into().unwrap());
+            let total = u16::from_le_bytes(pkt.bytes[7..9].try_into().unwrap());
+            let _ = ev_tx.send((Instant::now(), fid, is_kf, idx, total, pkt.bytes.len()));
+        }
+        Ok(())
+    })?;
+    let tx = pacer.sender();
+    let total_frames = 75u32; // ~1.25s at 60fps
+    for fid in 0..total_frames {
+        let is_kf = fid % 30 == 0;
+        let n = if is_kf { kf_pkts } else { pf_pkts };
+        let mut packets = Vec::with_capacity(n);
+        for idx in 0..n {
+            let mut buf = vec![0x5Au8; mtu];
+            buf[0..4].copy_from_slice(&fid.to_le_bytes());
+            buf[4] = u8::from(is_kf);
+            buf[5..7].copy_from_slice(&(idx as u16).to_le_bytes());
+            buf[7..9].copy_from_slice(&(n as u16).to_le_bytes());
+            packets.push(buf);
+        }
+        tx.publish_video_frame(packets, is_kf)?;
+        std::thread::sleep(Duration::from_micros(16_667));
+    }
+    let mut captured = Vec::new();
+    let wait_end = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < wait_end {
+        match ev_rx.recv_timeout(Duration::from_millis(120)) {
+            Ok(item) => captured.push(item),
+            Err(_) => break,
+        }
+    }
+    drop(pacer);
+
+    let mut per_frame: BTreeMap<u32, (u8, u16, Vec<u16>)> = BTreeMap::new();
+    for &(_, fid, is_kf, idx, total, _) in &captured {
+        let entry = per_frame.entry(fid).or_insert((is_kf, total, Vec::new()));
+        entry.2.push(idx);
+    }
+    let keyframes_started: Vec<_> = per_frame.iter().filter(|(_, (kf, _, _))| *kf == 1).collect();
+    assert!(!keyframes_started.is_empty(), "expected at least 1 keyframe emitted");
+    for (fid, (_, total, indices)) in &keyframes_started {
+        let expected: Vec<u16> = (0..*total).collect();
+        assert_eq!(
+            indices, &expected,
+            "keyframe {fid} was truncated: got {}/{} fragments",
+            indices.len(),
+            total
+        );
+    }
+    let first_at = captured.first().unwrap().0;
+    let last_at = captured.last().unwrap().0;
+    let window_secs = (last_at - first_at).as_secs_f64();
+    let total_vid_bytes: usize = captured.iter().skip(1).map(|c| c.5).sum();
+    let sustained_mbps = (total_vid_bytes as f64 * 8.0) / window_secs / 1_000_000.0;
+    let mut max_burst_1ms = 0usize;
+    for &(at, _, _, _, _, _) in &captured {
+        let sum: usize = captured
+            .iter()
+            .filter(|(t, _, _, _, _, _)| {
+                *t >= at && t.saturating_duration_since(at) < Duration::from_millis(1)
+            })
+            .map(|c| c.5)
+            .sum();
+        max_burst_1ms = max_burst_1ms.max(sum);
+    }
+    eprintln!(
+        "v5.0.3 Pacer 60fps 120KB-I+25KB-P @10Mbps: keyframes_complete={}, avg={:.2} Mbps, max_1ms_burst={} B",
+        keyframes_started.len(),
+        sustained_mbps,
+        max_burst_1ms
+    );
+    assert!(
+        sustained_mbps >= 8.5,
+        "10 Mbps Pacer 60fps video throughput {sustained_mbps:.2} Mbps < 8.5 Mbps"
+    );
+    assert!(
+        max_burst_1ms <= MAX_BURST_BYTES,
+        "1ms burst {max_burst_1ms} exceeded {MAX_BURST_BYTES}"
+    );
+
+    // 2) Raw sustained Pacer throughput at 10 Mbps (>= 9.2 Mbps) and 30 Mbps (>= 27.0 Mbps)
+    let (mbps10, burst10) = measure_raw_pacer_mbps(10_000, 120_000, 5)?;
+    let (mbps30, burst30) = measure_raw_pacer_mbps(30_000, 180_000, 8)?;
+    eprintln!(
+        "v5.0.3 Raw Pacer throughput: 10M={mbps10:.2} Mbps (1ms_burst={burst10}B), 30M={mbps30:.2} Mbps (1ms_burst={burst30}B)"
+    );
+    assert!(mbps10 >= 9.2, "raw 10 Mbps Pacer measured {mbps10:.2} Mbps < 9.2 Mbps");
+    assert!(mbps30 >= 27.0, "raw 30 Mbps Pacer measured {mbps30:.2} Mbps < 27.0 Mbps");
+    assert!(burst10 <= MAX_BURST_BYTES && burst30 <= MAX_BURST_BYTES);
+
+    // 3) Waiting slot keyframe must NOT be overwritten by a trailing P-frame
+    let (hold_tx, hold_rx) = mpsc::sync_channel::<()>(1);
+    let (waiting_tx, waiting_rx) = mpsc::sync_channel::<()>(1);
+    let (res_tx, res_rx) = mpsc::channel::<u8>();
+    let hold_rx = std::sync::Mutex::new(Some(hold_rx));
+    let pacer3 = Pacer::spawn(1180, 20_000, 0, move |pkt| {
+        if pkt.class == PacketClass::Realtime {
+            if let Some(rx) = hold_rx.lock().unwrap().take() {
+                let _ = waiting_tx.send(());
+                let _ = rx.recv();
+            }
+        } else if pkt.class == PacketClass::Video {
+            let _ = res_tx.send(pkt.bytes[0]);
+        }
+        Ok(())
+    })?;
+    let tx3 = pacer3.sender();
+    tx3.try_send(PacedPacket {
+        class: PacketClass::Realtime,
+        bytes: vec![9],
+    })
+    .unwrap();
+    waiting_rx.recv_timeout(Duration::from_secs(1))?;
+    tx3.publish_video_frame(vec![vec![1; 1000]; 10], true)?;
+    tx3.publish_video_frame(vec![vec![2; 1000]; 10], false)?;
+    hold_tx.send(())?;
+    for _ in 0..10 {
+        let marker = res_rx.recv_timeout(Duration::from_secs(1))?;
+        assert_eq!(marker, 1, "trailing P-frame overwrote waiting keyframe");
+    }
+    Ok(())
+}

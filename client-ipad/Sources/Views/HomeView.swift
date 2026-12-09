@@ -358,7 +358,7 @@ struct HomeView: View {
                     .frame(width: 34, height: 34)
                     .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                 VStack(alignment: .leading, spacing: 1) {
-                    let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.0.2"
+                    let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.0.3"
                     Text("Strata 远程")
                         .font(.headline)
                     Text("v\(ver) · 120Hz 原画")
@@ -1491,13 +1491,13 @@ struct HomeView: View {
                             Text("HEVC / H.265（高清省流）").tag("hevc")
                             Text("H.264（极速兼容）").tag("h264")
                         }
-                        Picker("声音模式", selection: $appState.preferences.audioCodec) {
-                            Text("高清低延迟（Opus · 推荐）").tag("opus")
-                            Text("局域网无损（PCM）").tag("pcm")
-                            Text("极速省流（ADPCM）").tag("adpcm")
-                            Text("关闭声音").tag("none")
-                        }
-                        Toggle("弱网抗丢包优化 (FEC)", isOn: $appState.preferences.fecEnabled)
+                        Toggle(
+                            "开启远程声音（Opus 48kHz + RED）",
+                            isOn: Binding(
+                                get: { appState.preferences.audioCodec != "none" },
+                                set: { appState.preferences.audioCodec = $0 ? "opus" : "none" }
+                            )
+                        )
                         Toggle("全色域原画色彩 (BT.709)", isOn: $appState.preferences.fullRangeSdr)
 
                         Button("检查系统本地网络、麦克风与相机权限") {
@@ -1511,7 +1511,7 @@ struct HomeView: View {
                         }
                     }
                 } footer: {
-                    let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.0.2"
+                    let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.0.3"
                     Text("Strata 远程 (Strata Remote) v\(ver) · 端到端加密零月费远程桌面")
                         .padding(.bottom, isCompact ? 80 : 16)
                 }
@@ -1524,7 +1524,6 @@ struct HomeView: View {
             .onChange(of: appState.preferences.bitrateKbps) { _ in appState.savePreferences() }
             .onChange(of: appState.preferences.framePacingMode) { _ in appState.savePreferences() }
             .onChange(of: appState.preferences.audioCodec) { _ in appState.savePreferences() }
-            .onChange(of: appState.preferences.fecEnabled) { _ in appState.savePreferences() }
             .onChange(of: appState.preferences.fullRangeSdr) { _ in appState.savePreferences() }
             .onChange(of: appState.preferences.fnMapsToEsc) { _ in appState.savePreferences() }
             .onChange(of: appState.preferences.cmdMapsToWin) { _ in appState.savePreferences() }
