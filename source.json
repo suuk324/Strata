@@ -15,6 +15,15 @@
       "tintColor": "#007AFF",
       "versions": [
         {
+          "version": "5.1.1",
+          "buildVersion": "32",
+          "date": "2026-12-10T04:57:44Z",
+          "localizedDescription": "Strata Remote v5.1.1 (Build 32) — 三端零爆音音频与丢包隐蔽（单调递增 480 样本音频 PTS 对齐、FFI 音频乱序重排缓冲与 PLC、iOS/Android/Windows 平滑防爆音）、麦克风 Opus 低延迟语音回传、iOS FFI 回调兼容修复与手柄震动反馈，同步配套 Windows 宿主设置实时双向同步及端内自动更新、Android 异步视频解码与正式签名 Release APK 发布；IPA 4.67 MB，保持单 Target、零第三方 Swift 依赖、iOS 16.0+（SideStore 免费签名兼容）。",
+          "downloadURL": "https://github.com/suuk324/StrataRemote/releases/download/v5.1.1/Strata.ipa",
+          "size": 4674458,
+          "minOSVersion": "16.0"
+        },
+        {
           "version": "5.1.0",
           "buildVersion": "31",
           "date": "2026-12-09T14:04:12Z",
