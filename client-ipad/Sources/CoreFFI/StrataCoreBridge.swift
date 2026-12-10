@@ -671,7 +671,7 @@ final class StrataCoreBridge {
                     if let result = try? JSONDecoder().decode(StrataWorkerTestResult.self, from: data) {
                         recv.emitEvent(.workerTest(result))
                     }
-                case EVENT_GAMEPAD_HAPTICS:
+                case 9: // EVENT_GAMEPAD_HAPTICS
                     if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                         let largeRaw = (obj["large_motor"] as? NSNumber)?.intValue ?? 0
                         let smallRaw = (obj["small_motor"] as? NSNumber)?.intValue ?? 0

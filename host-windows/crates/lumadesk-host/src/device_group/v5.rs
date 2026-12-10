@@ -987,10 +987,10 @@ mod tests {
         use tokio::net::{TcpListener, UdpSocket};
 
         let mut bound = None;
-        for _ in 0..16 {
-            let udp = UdpSocket::bind("127.0.0.1:0").await?;
-            let port = udp.local_addr()?.port();
-            if let Ok(tcp) = TcpListener::bind(("127.0.0.1", port)).await {
+        for _ in 0..64 {
+            let tcp = TcpListener::bind("127.0.0.1:0").await?;
+            let port = tcp.local_addr()?.port();
+            if let Ok(udp) = UdpSocket::bind(("127.0.0.1", port)).await {
                 bound = Some((port, udp, tcp));
                 break;
             }
