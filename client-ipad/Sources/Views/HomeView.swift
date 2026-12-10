@@ -80,6 +80,7 @@ struct HomeView: View {
 
     // Settings collapsible advanced section
     @State private var showAdvancedSettings = false
+    @State private var showNetworkCaveats = false
     @State private var toastMessage: String?
 
     private var isCompact: Bool { hSizeClass == .compact }
@@ -349,7 +350,7 @@ struct HomeView: View {
                     .frame(width: 34, height: 34)
                     .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                 VStack(alignment: .leading, spacing: 1) {
-                    let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.1.0"
+                    let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.1.1"
                     Text("Strata 远程")
                         .font(.headline)
                     Text("v\(ver) · 120Hz 原画")
@@ -1468,6 +1469,10 @@ struct HomeView: View {
                             }
                         }
                     }
+
+                    DisclosureGroup("使用前必读 / 常见网络问题", isExpanded: $showNetworkCaveats) {
+                        NetworkCaveatsContentView()
+                    }
                 }
 
                 Section {
@@ -1496,7 +1501,7 @@ struct HomeView: View {
                         }
                     }
                 } footer: {
-                    let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.1.0"
+                    let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.1.1"
                     Text("Strata 远程 (Strata Remote) v\(ver) · 端到端加密零月费远程桌面")
                         .padding(.bottom, isCompact ? 80 : 16)
                 }
@@ -2018,13 +2023,56 @@ private struct GroupSpaceManagerSheet: View {
     }
 }
 
+private struct NetworkCaveatsContentView: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            caveatRow(
+                title: "1. 默认公共信令（EMQX）",
+                detail: "零配置即用，但受公共服务可用性影响。"
+            )
+            caveatRow(
+                title: "2. 自建 Cloudflare Worker 私人信令",
+                detail: "① 国内直连 *.workers.dev 极易被阻断（TLS 重置），国内使用务必在 Cloudflare 绑定自定义域名；② 同一设备空间内的全部设备（电脑/iOS/Android）必须填写完全一致的 Worker 地址，否则互相看不到在线状态。"
+            )
+            caveatRow(
+                title: "3. 无 TURN 纯 P2P 直连",
+                detail: "完全免费、延迟最低，支持家用宽带 ↔ 5G 穿透；但双端均为严格对称 NAT（如校园网/公司内网 ↔ 5G）时无法直连，必须配置 TURN 中继。"
+            )
+            caveatRow(
+                title: "4. Cloudflare Calls TURN vs 自建国内 coturn",
+                detail: "Cloudflare 每月免费 1TB 但节点在海外、走中继延迟较高；追求低延迟中继需自建国内 VPS coturn。"
+            )
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func caveatRow(title: String, detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.caption.weight(.semibold))
+            Text(detail)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
 private struct AdvancedNetworkSettingsView: View {
     @ObservedObject var appState: AppState
     @Binding var groupWorkerInput: String
     let showToast: (String) -> Void
 
+    @State private var assistWorkerInput = ""
     @State private var showWorkerGuide = false
     @State private var showCoturnGuide = false
+    @State private var showNetworkCaveats = false
+    @FocusState private var focusedField: Field?
+
+    private enum Field: Hashable {
+        case groupWorker
+        case assistWorker
+    }
 
     private let dockerCoturnSample = """
 docker run -d --name strata-turn --restart unless-stopped --network host \\
@@ -2168,10 +2216,15 @@ docker run -d --name strata-turn --restart unless-stopped --network host \\
                     .keyboardType(.URL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                    .onAppear { groupWorkerInput = appState.groupConfiguration?.worker ?? "" }
+                    .focused($focusedField, equals: .groupWorker)
+                    .onSubmit { commitNormalizedWorkerUrls() }
+                    .onAppear {
+                        groupWorkerInput = StrataGroupQrParser.sanitizeWorkerUrl(appState.groupConfiguration?.worker)
+                    }
 
                 if let config = appState.groupConfiguration {
                     Button("应用并重连设备空间") {
+                        commitNormalizedWorkerUrls()
                         if !appState.joinGroup(code: config.code, worker: groupWorkerInput) {
                             showToast("无法启动设备空间重连")
                         }
@@ -2180,6 +2233,7 @@ docker run -d --name strata-turn --restart unless-stopped --network host \\
 
                 Button {
                     StrataHaptics.light()
+                    commitNormalizedWorkerUrls()
                     appState.testWorkerConnectivity(url: groupWorkerInput)
                 } label: {
                     HStack {
@@ -2224,10 +2278,20 @@ docker run -d --name strata-turn --restart unless-stopped --network host \\
                     )
                 }
 
-                TextField("远程协助 9 位码信令地址（留空用默认）", text: $appState.preferences.assistWorkerUrl)
+                TextField("远程协助 9 位码信令地址（留空用默认）", text: $assistWorkerInput)
                     .keyboardType(.URL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+                    .focused($focusedField, equals: .assistWorker)
+                    .onSubmit { commitNormalizedWorkerUrls() }
+                    .onAppear {
+                        assistWorkerInput = StrataGroupQrParser.sanitizeWorkerUrl(appState.preferences.assistWorkerUrl)
+                    }
+
+                Text("提示：国内直连 *.workers.dev 易被阻断，请绑定自定义域名；且同一设备空间内所有设备须填写完全一致的地址。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
 
                 DisclosureGroup("3 分钟免费自建私人信令中心（两种零门槛方式）", isExpanded: $showWorkerGuide) {
                     VStack(alignment: .leading, spacing: 8) {
@@ -2247,7 +2311,7 @@ docker run -d --name strata-turn --restart unless-stopped --network host \\
                         Divider()
                         Text("方式二：零命令行网页一键导入 GitHub：")
                             .font(.caption.weight(.semibold))
-                        Text("1. 在 GitHub 将 suuk324/StrataRemote Fork 到自己的账号。\n2. 在 Cloudflare Workers & Pages 导入自己的 Fork，Root directory 填 workers/signal-worker，点击 Deploy。\n3. 将获得的 https://xxx.workers.dev 地址填入上方并应用。")
+                        Text("1. 在 GitHub 将 suuk324/StrataRemote Fork 到自己的账号。\n2. 在 Cloudflare Workers & Pages 导入自己的 Fork，Root directory 填 workers/signal-worker，点击 Deploy。\n3. 国内使用请在 Cloudflare 为该 Worker 绑定自定义域名，再将地址填入上方并保持设备空间内所有设备一致。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -2266,7 +2330,7 @@ docker run -d --name strata-turn --restart unless-stopped --network host \\
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
 
-                Text("大白话申请步骤：登录 dash.cloudflare.com → 左侧 Calls（或 Realtime）→ TURN Keys 创建密钥，把用户名和 Credential 填入上方；平时 P2P 直连不走它，仅双对称 NAT / 公司严格内网保底。")
+                Text("大白话申请步骤：登录 dash.cloudflare.com → 左侧 Calls（或 Realtime）→ TURN Keys 创建密钥，把用户名和 Credential 填入上方；平时 P2P 直连不走它，仅双对称 NAT / 公司严格内网保底（Cloudflare 节点在海外、走中继延迟较高，追求低延迟请自建国内 VPS coturn）。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -2306,16 +2370,49 @@ docker run -d --name strata-turn --restart unless-stopped --network host \\
                     .padding(.vertical, 4)
                 }
             }
+
+            Section {
+                DisclosureGroup("使用前必读 / 常见网络问题", isExpanded: $showNetworkCaveats) {
+                    NetworkCaveatsContentView()
+                }
+            }
         }
         .navigationTitle("高级网络与诊断")
         .navigationBarTitleDisplayMode(.inline)
-        .onChange(of: appState.preferences.assistWorkerUrl) { _ in appState.savePreferences() }
+        .onChange(of: assistWorkerInput) { newValue in
+            let normalized = StrataGroupQrParser.sanitizeWorkerUrl(newValue)
+            if appState.preferences.assistWorkerUrl != normalized {
+                appState.preferences.assistWorkerUrl = normalized
+                appState.savePreferences()
+            }
+        }
+        .onChange(of: focusedField) { newField in
+            if newField == nil {
+                commitNormalizedWorkerUrls()
+            }
+        }
+        .onDisappear { commitNormalizedWorkerUrls() }
         .onChange(of: appState.preferences.cloudflareTurnHost) { _ in appState.savePreferences() }
         .onChange(of: appState.preferences.cloudflareTurnUsername) { _ in appState.savePreferences() }
         .onChange(of: appState.preferences.cloudflareTurnCredential) { _ in appState.savePreferences() }
         .onChange(of: appState.preferences.customTurnHost) { _ in appState.savePreferences() }
         .onChange(of: appState.preferences.customTurnUsername) { _ in appState.savePreferences() }
         .onChange(of: appState.preferences.customTurnCredential) { _ in appState.savePreferences() }
+    }
+
+    private func commitNormalizedWorkerUrls() {
+        let normalizedGroup = StrataGroupQrParser.sanitizeWorkerUrl(groupWorkerInput)
+        if groupWorkerInput != normalizedGroup {
+            groupWorkerInput = normalizedGroup
+        }
+        let normalizedAssist = StrataGroupQrParser.sanitizeWorkerUrl(assistWorkerInput)
+        if assistWorkerInput != normalizedAssist {
+            assistWorkerInput = normalizedAssist
+        }
+        if appState.preferences.assistWorkerUrl != normalizedAssist {
+            appState.preferences.assistWorkerUrl = normalizedAssist
+            appState.savePreferences()
+        }
     }
 
     private func hubStatusColor(_ status: StrataHubStatus?) -> Color {

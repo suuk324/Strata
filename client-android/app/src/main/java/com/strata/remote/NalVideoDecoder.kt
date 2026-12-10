@@ -8,8 +8,12 @@ import android.media.MediaFormat
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Process
 import android.view.Surface
 import java.nio.ByteBuffer
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
 import kotlin.math.min
 
@@ -156,6 +160,129 @@ object VideoDecoderCapabilities {
     }
 }
 
+internal object VideoFormatUtils {
+    fun computeDisplaySize(
+        hasCrop: Boolean,
+        cropLeft: Int,
+        cropRight: Int,
+        cropTop: Int,
+        cropBottom: Int,
+        keyWidth: Int,
+        keyHeight: Int,
+    ): Pair<Int, Int>? {
+        if (hasCrop) {
+            val cw = cropRight - cropLeft + 1
+            val ch = cropBottom - cropTop + 1
+            if (cw > 0 && ch > 0) return cw to ch
+        }
+        if (keyWidth > 0 && keyHeight > 0) {
+            return keyWidth to keyHeight
+        }
+        return null
+    }
+
+    fun extractDisplaySize(format: MediaFormat): Pair<Int, Int>? {
+        val hasCrop = format.containsKey("crop-left") &&
+            format.containsKey("crop-right") &&
+            format.containsKey("crop-top") &&
+            format.containsKey("crop-bottom")
+        val cl = if (hasCrop) format.getInteger("crop-left") else 0
+        val cr = if (hasCrop) format.getInteger("crop-right") else 0
+        val ct = if (hasCrop) format.getInteger("crop-top") else 0
+        val cb = if (hasCrop) format.getInteger("crop-bottom") else 0
+        val kw = if (format.containsKey(MediaFormat.KEY_WIDTH)) format.getInteger(MediaFormat.KEY_WIDTH) else 0
+        val kh = if (format.containsKey(MediaFormat.KEY_HEIGHT)) format.getInteger(MediaFormat.KEY_HEIGHT) else 0
+        return computeDisplaySize(hasCrop, cl, cr, ct, cb, kw, kh)
+    }
+
+    fun shouldRecreateForStreamChange(
+        hasCodec: Boolean,
+        activeIsHevc: Boolean,
+        incomingIsHevc: Boolean,
+        incomingWidth: Int,
+        incomingHeight: Int,
+        configuredInputWidth: Int,
+        configuredInputHeight: Int,
+        incomingColorMask: Int,
+        activeFlags: Int,
+        configChanged: Boolean,
+        hasParsedConfig: Boolean,
+    ): Boolean {
+        if (!hasCodec) return true
+        if (activeIsHevc != incomingIsHevc) return true
+        if (incomingWidth > 0 && incomingHeight > 0 &&
+            (incomingWidth != configuredInputWidth || incomingHeight != configuredInputHeight)
+        ) {
+            return true
+        }
+        if (incomingColorMask != activeFlags && hasParsedConfig) return true
+        return configChanged
+    }
+
+    fun buildCsdEntries(config: CodecConfigData): Map<String, ByteArray> =
+        if (config.isHevc) {
+            mapOf("csd-0" to config.csd0)
+        } else {
+            mapOf("csd-0" to config.sps, "csd-1" to config.pps)
+        }
+}
+
+internal data class PendingVideoFrame(
+    val data: ByteArray,
+    val flags: Int,
+    val codecId: Int,
+    val ptsUs: Long,
+    val width: Int,
+    val height: Int,
+)
+
+internal class PendingVideoFrameQueue(private val maxCapacity: Int = 6) {
+    private val queue = ArrayDeque<PendingVideoFrame>(maxCapacity)
+    private val lock = Any()
+
+    fun enqueue(frame: PendingVideoFrame) {
+        val isKeyFlag = (frame.flags and StrataProtocolConstants.VIDEO_FLAG_KEYFRAME) != 0
+        synchronized(lock) {
+            if (queue.size >= maxCapacity) {
+                if (isKeyFlag) {
+                    // Fresh IDR supersedes queued stale non-keyframe deltas.
+                    val iter = queue.iterator()
+                    while (iter.hasNext()) {
+                        val item = iter.next()
+                        if ((item.flags and StrataProtocolConstants.VIDEO_FLAG_KEYFRAME) == 0) {
+                            iter.remove()
+                        }
+                    }
+                    if (queue.size >= maxCapacity) {
+                        queue.removeFirst()
+                    }
+                } else {
+                    // Backpressure: drop oldest non-keyframe rather than letting messages pile up.
+                    val idx = queue.indexOfFirst {
+                        (it.flags and StrataProtocolConstants.VIDEO_FLAG_KEYFRAME) == 0
+                    }
+                    if (idx >= 0) {
+                        queue.removeAt(idx)
+                    } else {
+                        return
+                    }
+                }
+            }
+            queue.addLast(frame)
+        }
+    }
+
+    fun peek(): PendingVideoFrame? = synchronized(lock) { queue.firstOrNull() }
+
+    fun poll(): PendingVideoFrame? = synchronized(lock) { queue.removeFirstOrNull() }
+
+    fun clear() {
+        synchronized(lock) { queue.clear() }
+    }
+
+    fun size(): Int = synchronized(lock) { queue.size }
+}
+
 internal enum class DecodeFailureAction {
     NONE,
     REQUEST_KEYFRAME,
@@ -180,6 +307,8 @@ internal class DecoderWatchdogState(
     var consecutiveDecodeErrors = 0
     var lastDecodedOutputAt = 0L
     var stallStartAt = 0L
+
+    @Volatile
     var decodeSuspended = false
 
     fun resetForCodecRecreate() {
@@ -263,30 +392,40 @@ class LowLatencyVideoDecoder(
     var onYuv444Fallback: (() -> Unit)? = null,
     var onFirstFramePresented: (() -> Unit)? = null,
 ) {
-    private data class SizeNotice(
-        val width: Int,
-        val height: Int,
-        val hdr10: Boolean,
-        val isHevc: Boolean,
-    )
-
-    private val lock = Any()
-    private val decodeThread = HandlerThread("StrataVideoDecode").apply { start() }
+    private val decodeThread = HandlerThread("StrataVideoDecode", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
     private val decodeHandler = Handler(decodeThread.looper)
     private val watchdog = DecoderWatchdogState()
+    private val pendingQueue = PendingVideoFrameQueue(MAX_PENDING_FRAMES)
+    private val drainScheduled = AtomicBoolean(false)
 
     @Volatile
     var framePacingMode: FramePacingMode = FramePacingMode.ULTRA_LOW_LATENCY
 
     @Volatile
+    private var decodeSuspended = false
+
+    @Volatile
+    private var released = false
+
+    // Exclusive to decodeHandler thread:
     private var surface: Surface? = null
     private var codec: MediaCodec? = null
+    private var activeCodecGen = 0L
     private var activeIsHevc = true
-    private var activeWidth = 0
-    private var activeHeight = 0
+    private var configuredInputWidth = 0
+    private var configuredInputHeight = 0
+    private var outputDisplayWidth = 0
+    private var outputDisplayHeight = 0
     private var activeFlags = 0
     private var lastConfig: CodecConfigData? = null
     private var firstFrameNotified = false
+
+    private val availableInputIndices = ArrayDeque<Int>(8)
+    private val ptsSubmitNs = LinkedHashMap<Long, Long>(64)
+    private var currentCodecOutputCount = 0
+    private var currentCodecKeyframeReqs = 0
+    private var currentCodecFirstInputAtMs = 0L
+    private var stallWatchScheduled = false
 
     private var frameCounter = 0
     private var statsWindowStartNs = System.nanoTime()
@@ -295,52 +434,83 @@ class LowLatencyVideoDecoder(
     private var expectedFrameIntervalNs = 16_666_667L
     private var lastRenderTimestampNs = 0L
 
+    private val drainRunnable = Runnable {
+        drainScheduled.set(false)
+        if (released || decodeSuspended || watchdog.decodeSuspended) {
+            pendingQueue.clear()
+            return@Runnable
+        }
+        drainPendingOnDecodeThread()
+    }
+
+    private val stallWatchRunnable = Runnable {
+        stallWatchScheduled = false
+        checkSilentStallOnDecodeThread()
+    }
+
     fun attachSurface(newSurface: Surface) {
-        var shouldNeedKeyframe = false
-        synchronized(lock) {
+        if (released) return
+        decodeHandler.post {
+            if (released) return@post
             surface = newSurface
             firstFrameNotified = false
-            shouldNeedKeyframe = recreateLocked(requestKeyframe = true)
-        }
-        if (shouldNeedKeyframe) {
-            onNeedKeyframe()
+            recreateOnDecodeThread(requestKeyframe = true)
+            drainPendingOnDecodeThread()
         }
     }
 
     fun detachSurface() {
-        synchronized(lock) {
-            surface = null
-            releaseCodecLocked()
-            watchdog.resetForCodecRecreate()
+        if (released) return
+        val latch = CountDownLatch(1)
+        val posted = decodeHandler.post {
+            try {
+                surface = null
+                pendingQueue.clear()
+                releaseCodecOnDecodeThread()
+                watchdog.resetForCodecRecreate()
+            } finally {
+                latch.countDown()
+            }
+        }
+        if (posted && Thread.currentThread() !== decodeThread) {
+            runCatching { latch.await(250L, TimeUnit.MILLISECONDS) }
         }
     }
 
     fun setDecodeSuspended(suspended: Boolean) {
-        var shouldNeedKeyframe = false
-        synchronized(lock) {
-            if (watchdog.decodeSuspended == suspended) return
-            watchdog.decodeSuspended = suspended
-            releaseCodecLocked()
-            watchdog.resetForCodecRecreate()
-            if (!suspended) {
-                shouldNeedKeyframe = watchdog.shouldRetryKeyframe()
-            }
+        if (decodeSuspended == suspended && watchdog.decodeSuspended == suspended) return
+        decodeSuspended = suspended
+        watchdog.decodeSuspended = suspended
+        if (suspended) {
+            pendingQueue.clear()
         }
-        if (shouldNeedKeyframe) {
-            onNeedKeyframe()
+        decodeHandler.post {
+            if (released) return@post
+            watchdog.decodeSuspended = suspended
+            if (suspended) {
+                pendingQueue.clear()
+                releaseCodecOnDecodeThread()
+                watchdog.resetForCodecRecreate()
+            } else {
+                watchdog.resetForCodecRecreate()
+                if (watchdog.shouldRetryKeyframe()) {
+                    onNeedKeyframe()
+                }
+            }
         }
     }
 
     fun resetForRecovery() {
-        var shouldNeedKeyframe = false
-        synchronized(lock) {
+        if (released) return
+        pendingQueue.clear()
+        decodeHandler.post {
+            if (released) return@post
             firstFrameNotified = false
-            releaseCodecLocked()
+            releaseCodecOnDecodeThread()
             watchdog.resetForCodecRecreate()
-            shouldNeedKeyframe = watchdog.shouldRetryKeyframe()
-        }
-        if (shouldNeedKeyframe) {
-            onNeedKeyframe()
+            if (watchdog.shouldRetryKeyframe()) {
+                onNeedKeyframe()
+            }
         }
     }
 
@@ -352,68 +522,95 @@ class LowLatencyVideoDecoder(
         width: Int,
         height: Int,
     ) {
-        if (data.isEmpty() || watchdog.decodeSuspended) return
-        val isHevc = codecId == StrataProtocolConstants.VIDEO_CODEC_HEVC
-        val isKey = (flags and StrataProtocolConstants.VIDEO_FLAG_KEYFRAME) != 0 ||
-            NalParser.isIdrAccessUnit(data, isHevc)
-        val isHdr10 = (flags and StrataProtocolConstants.VIDEO_FLAG_HDR10) != 0
-        val colorMask = flags and (
-            StrataProtocolConstants.VIDEO_FLAG_FULL_RANGE or
-                StrataProtocolConstants.VIDEO_FLAG_HDR10 or
-                StrataProtocolConstants.VIDEO_FLAG_YUV444
-            )
-
-        decodeHandler.post {
-            decodeOnWorker(data, isKey, isHevc, isHdr10, colorMask, ptsUs, width, height)
-        }
+        if (data.isEmpty() || decodeSuspended || released) return
+        pendingQueue.enqueue(PendingVideoFrame(data, flags, codecId, ptsUs, width, height))
+        scheduleDrain()
     }
 
     fun release() {
-        synchronized(lock) {
-            surface = null
-            releaseCodecLocked()
-            watchdog.resetForCodecRecreate()
+        if (released) return
+        released = true
+        pendingQueue.clear()
+        val latch = CountDownLatch(1)
+        val posted = decodeHandler.post {
+            try {
+                surface = null
+                releaseCodecOnDecodeThread()
+                watchdog.resetForCodecRecreate()
+            } finally {
+                latch.countDown()
+            }
+        }
+        if (posted && Thread.currentThread() !== decodeThread) {
+            runCatching { latch.await(300L, TimeUnit.MILLISECONDS) }
         }
         decodeThread.quitSafely()
     }
 
-    private fun decodeOnWorker(
-        data: ByteArray,
-        isKey: Boolean,
-        isHevc: Boolean,
-        isHdr10: Boolean,
-        colorMask: Int,
-        ptsUs: Long,
-        width: Int,
-        height: Int,
-    ) {
-        var pendingSize: SizeNotice? = null
-        var pendingStats: Pair<Double, Double>? = null
-        var triggerNeedKeyframe = false
-        var triggerYuv444Fallback = false
-        var triggerFirstFrame = false
+    private fun scheduleDrain() {
+        if (drainScheduled.compareAndSet(false, true)) {
+            if (!decodeHandler.post(drainRunnable)) {
+                drainScheduled.set(false)
+            }
+        }
+    }
 
-        synchronized(lock) {
-            if (watchdog.decodeSuspended) return
-            val targetSurface = surface?.takeIf { it.isValid } ?: return
+    private fun scheduleStallWatchOnDecodeThread() {
+        if (!stallWatchScheduled && codec != null && currentCodecOutputCount == 0 && !released && !decodeSuspended) {
+            stallWatchScheduled = true
+            decodeHandler.postDelayed(stallWatchRunnable, STALL_WATCH_INTERVAL_MS)
+        }
+    }
+
+    private fun cancelStallWatchOnDecodeThread() {
+        if (stallWatchScheduled) {
+            stallWatchScheduled = false
+            decodeHandler.removeCallbacks(stallWatchRunnable)
+        }
+    }
+
+    private fun drainPendingOnDecodeThread() {
+        val targetSurface = surface?.takeIf { it.isValid } ?: return
+        while (!released && !decodeSuspended && !watchdog.decodeSuspended) {
+            val frame = pendingQueue.peek() ?: break
+            val isHevc = frame.codecId == StrataProtocolConstants.VIDEO_CODEC_HEVC
+            val isKey = (frame.flags and StrataProtocolConstants.VIDEO_FLAG_KEYFRAME) != 0 ||
+                NalParser.isIdrAccessUnit(frame.data, isHevc)
+            val isHdr10 = (frame.flags and StrataProtocolConstants.VIDEO_FLAG_HDR10) != 0
+            val colorMask = frame.flags and (
+                StrataProtocolConstants.VIDEO_FLAG_FULL_RANGE or
+                    StrataProtocolConstants.VIDEO_FLAG_HDR10 or
+                    StrataProtocolConstants.VIDEO_FLAG_YUV444
+                )
             val isYuv444 = (colorMask and StrataProtocolConstants.VIDEO_FLAG_YUV444) != 0
 
             val parsedConfig = if (isHevc) {
-                NalParser.extractHevcConfig(data)
+                NalParser.extractHevcConfig(frame.data)
             } else {
-                NalParser.extractAvcConfig(data)
+                NalParser.extractAvcConfig(frame.data)
             }
 
+            val prevCfg = lastConfig
             val configChanged = parsedConfig != null && (
-                lastConfig == null ||
-                    lastConfig?.isHevc != parsedConfig.isHevc ||
-                    !lastConfig!!.csd0.contentEquals(parsedConfig.csd0)
+                prevCfg == null ||
+                    prevCfg.isHevc != parsedConfig.isHevc ||
+                    !prevCfg.csd0.contentEquals(parsedConfig.csd0) ||
+                    !prevCfg.pps.contentEquals(parsedConfig.pps)
                 )
-            val streamChanged = codec == null ||
-                activeIsHevc != isHevc ||
-                (width > 0 && height > 0 && (width != activeWidth || height != activeHeight)) ||
-                (colorMask != activeFlags && parsedConfig != null) ||
-                configChanged
+
+            val streamChanged = VideoFormatUtils.shouldRecreateForStreamChange(
+                hasCodec = codec != null,
+                activeIsHevc = activeIsHevc,
+                incomingIsHevc = isHevc,
+                incomingWidth = frame.width,
+                incomingHeight = frame.height,
+                configuredInputWidth = configuredInputWidth,
+                configuredInputHeight = configuredInputHeight,
+                incomingColorMask = colorMask,
+                activeFlags = activeFlags,
+                configChanged = configChanged,
+                hasParsedConfig = parsedConfig != null,
+            )
 
             if (parsedConfig != null) {
                 lastConfig = parsedConfig
@@ -422,206 +619,264 @@ class LowLatencyVideoDecoder(
             if (streamChanged) {
                 val cfg = lastConfig
                 if (cfg == null || cfg.isHevc != isHevc) {
+                    pendingQueue.poll()
                     watchdog.waitingForKeyframe = true
-                    triggerNeedKeyframe = watchdog.shouldRetryKeyframe()
-                    // Dispatch outside lock below
-                    return@synchronized
+                    if (watchdog.shouldRetryKeyframe()) {
+                        requestKeyframeOnDecodeThread(isYuv444)
+                    }
+                    continue
                 }
-                val w = if (width > 0) width else maxOf(activeWidth, 1280)
-                val h = if (height > 0) height else maxOf(activeHeight, 720)
-                if (!configureCodecLocked(targetSurface, cfg, w, h, colorMask, isHdr10)) {
-                    releaseCodecLocked()
+                val w = if (frame.width > 0) frame.width else maxOf(configuredInputWidth, 1280)
+                val h = if (frame.height > 0) frame.height else maxOf(configuredInputHeight, 720)
+                if (!configureCodecOnDecodeThread(targetSurface, cfg, w, h, colorMask, isHdr10)) {
+                    pendingQueue.poll()
+                    releaseCodecOnDecodeThread()
                     watchdog.resetForCodecRecreate()
                     when (watchdog.onConfigFailed(isYuv444)) {
-                        DecodeFailureAction.FALLBACK_YUV444 -> triggerYuv444Fallback = true
+                        DecodeFailureAction.FALLBACK_YUV444 -> onYuv444Fallback?.invoke()
                         DecodeFailureAction.REQUEST_KEYFRAME, DecodeFailureAction.RESET_AND_KEYFRAME -> {
-                            triggerNeedKeyframe = watchdog.shouldRetryKeyframe()
+                            if (watchdog.shouldRetryKeyframe()) requestKeyframeOnDecodeThread(isYuv444)
                         }
                         DecodeFailureAction.NONE -> Unit
                     }
-                    return@synchronized
+                    return
                 }
                 activeIsHevc = isHevc
-                activeWidth = w
-                activeHeight = h
+                configuredInputWidth = w
+                configuredInputHeight = h
                 activeFlags = colorMask
+                if (outputDisplayWidth <= 0 || outputDisplayHeight <= 0) {
+                    outputDisplayWidth = w
+                    outputDisplayHeight = h
+                }
                 watchdog.waitingForKeyframe = true
-                pendingSize = SizeNotice(w, h, isHdr10, isHevc)
+                onSizeChanged(w, h, isHdr10, isHevc)
+                // Wait for async MediaCodec.Callback.onInputBufferAvailable to deliver the first input slot.
+                break
             }
 
             if (watchdog.waitingForKeyframe && !isKey) {
-                triggerNeedKeyframe = watchdog.shouldRetryKeyframe()
-                return@synchronized
+                pendingQueue.poll()
+                if (watchdog.shouldRetryKeyframe()) {
+                    requestKeyframeOnDecodeThread(isYuv444)
+                }
+                continue
             }
 
-            val mc = codec ?: return
-            val startNs = System.nanoTime()
-            if (lastEnqueueNs > 0L) {
-                val dt = startNs - lastEnqueueNs
-                if (dt in 6_666_667L..66_666_667L) {
-                    expectedFrameIntervalNs = ((expectedFrameIntervalNs * 0.85) + (dt * 0.15)).toLong()
-                }
-            }
-            lastEnqueueNs = startNs
-
-            try {
-                var inputIndex = mc.dequeueInputBuffer(12_000)
-                var producedOutput = false
-                if (inputIndex < 0) {
-                    val (fmtSize, stats, outCount) = drainOutputLocked(mc, startNs)
-                    if (fmtSize != null) pendingSize = fmtSize
-                    if (stats != null) pendingStats = stats
-                    if (outCount > 0) producedOutput = true
-                    inputIndex = mc.dequeueInputBuffer(2_000)
-                }
-
-                if (inputIndex < 0) {
-                    if (watchdog.onInputStarvation()) {
-                        releaseCodecLocked()
-                        watchdog.resetForCodecRecreate()
-                        triggerNeedKeyframe = true
-                    }
-                } else {
-                    val buf = mc.getInputBuffer(inputIndex)
-                    if (buf != null && buf.capacity() >= data.size) {
-                        buf.clear()
-                        buf.put(data)
-                        val codecFlags = if (isKey) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                        mc.queueInputBuffer(inputIndex, 0, data.size, ptsUs, codecFlags)
-                        watchdog.waitingForKeyframe = false
+            val mc = codec ?: break
+            if (availableInputIndices.isEmpty()) {
+                if (pendingQueue.size() >= MAX_PENDING_FRAMES && watchdog.onInputStarvation()) {
+                    val activeYuv444 = (activeFlags and StrataProtocolConstants.VIDEO_FLAG_YUV444) != 0
+                    val zeroOutputs = currentCodecOutputCount == 0
+                    releaseCodecOnDecodeThread()
+                    watchdog.resetForCodecRecreate()
+                    if (activeYuv444 && zeroOutputs) {
+                        onYuv444Fallback?.invoke()
                     } else {
-                        mc.queueInputBuffer(inputIndex, 0, 0, 0, 0)
+                        onNeedKeyframe()
                     }
-                    val (fmtSize, stats, outCount) = drainOutputLocked(mc, startNs)
-                    if (fmtSize != null) pendingSize = fmtSize
-                    if (stats != null) pendingStats = stats
-                    if (outCount > 0) producedOutput = true
+                }
+                break
+            }
 
-                    if (producedOutput) {
-                        watchdog.onDecodedOutput()
-                        if (!firstFrameNotified) {
-                            firstFrameNotified = true
-                            triggerFirstFrame = true
-                        }
-                    } else if (watchdog.onInputQueuedWithoutOutput()) {
-                        releaseCodecLocked()
-                        watchdog.resetForCodecRecreate()
-                        triggerNeedKeyframe = true
-                    }
-                }
-            } catch (_: Throwable) {
-                val activeYuv444 = (activeFlags and StrataProtocolConstants.VIDEO_FLAG_YUV444) != 0
-                when (watchdog.onDecodeException(activeYuv444)) {
-                    DecodeFailureAction.FALLBACK_YUV444 -> {
-                        releaseCodecLocked()
-                        watchdog.resetForCodecRecreate()
-                        triggerYuv444Fallback = true
-                    }
-                    DecodeFailureAction.RESET_AND_KEYFRAME -> {
-                        releaseCodecLocked()
-                        watchdog.resetForCodecRecreate()
-                        triggerNeedKeyframe = true
-                    }
-                    DecodeFailureAction.REQUEST_KEYFRAME -> {
-                        triggerNeedKeyframe = true
-                    }
-                    DecodeFailureAction.NONE -> Unit
-                }
+            val consumed = pendingQueue.poll() ?: break
+            val inputIndex = availableInputIndices.removeFirst()
+            queueFrameToCodecOnDecodeThread(mc, inputIndex, consumed, isKey)
+        }
+    }
+
+    private fun queueFrameToCodecOnDecodeThread(
+        mc: MediaCodec,
+        inputIndex: Int,
+        frame: PendingVideoFrame,
+        isKey: Boolean,
+    ) {
+        val nowNs = System.nanoTime()
+        if (lastEnqueueNs > 0L) {
+            val dt = nowNs - lastEnqueueNs
+            if (dt in 6_666_667L..66_666_667L) {
+                expectedFrameIntervalNs = ((expectedFrameIntervalNs * 0.85) + (dt * 0.15)).toLong()
             }
         }
+        lastEnqueueNs = nowNs
 
-        // Dispatch all external callbacks strictly OUTSIDE synchronized(lock) to avoid lock-inversion deadlocks.
-        pendingSize?.let { sz ->
-            onSizeChanged(sz.width, sz.height, sz.hdr10, sz.isHevc)
+        try {
+            val buf = mc.getInputBuffer(inputIndex)
+            if (buf != null && buf.capacity() >= frame.data.size) {
+                buf.clear()
+                buf.put(frame.data)
+                if (ptsSubmitNs.size >= 64) {
+                    val oldestKey = ptsSubmitNs.entries.firstOrNull()?.key
+                    if (oldestKey != null) ptsSubmitNs.remove(oldestKey)
+                }
+                ptsSubmitNs[frame.ptsUs] = nowNs
+                if (currentCodecFirstInputAtMs == 0L) {
+                    currentCodecFirstInputAtMs = System.currentTimeMillis()
+                }
+                val codecFlags = if (isKey) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                mc.queueInputBuffer(inputIndex, 0, frame.data.size, frame.ptsUs, codecFlags)
+                watchdog.waitingForKeyframe = false
+                if (currentCodecOutputCount == 0) {
+                    scheduleStallWatchOnDecodeThread()
+                }
+            } else {
+                mc.queueInputBuffer(inputIndex, 0, 0, 0, 0)
+            }
+        } catch (_: Throwable) {
+            handleCodecErrorOnDecodeThread()
         }
-        pendingStats?.let { (fps, ms) ->
-            onStatsSample(fps, ms)
-        }
-        if (triggerFirstFrame) {
-            onFirstFramePresented?.invoke()
-        }
-        if (triggerYuv444Fallback) {
+    }
+
+    private fun checkSilentStallOnDecodeThread() {
+        if (released || decodeSuspended || watchdog.decodeSuspended) return
+        if (codec == null || currentCodecOutputCount > 0) return
+        val firstAt = currentCodecFirstInputAtMs
+        if (firstAt == 0L) return
+
+        val elapsed = System.currentTimeMillis() - firstAt
+        val activeYuv444 = (activeFlags and StrataProtocolConstants.VIDEO_FLAG_YUV444) != 0
+        if (activeYuv444 && (currentCodecKeyframeReqs >= 2 || elapsed >= YUV444_SILENT_DROP_TIMEOUT_MS)) {
+            releaseCodecOnDecodeThread()
+            watchdog.resetForCodecRecreate()
             onYuv444Fallback?.invoke()
-        } else if (triggerNeedKeyframe) {
-            onNeedKeyframe()
+            return
         }
-    }
-
-    private data class DrainResult(
-        val formatChangedSize: SizeNotice?,
-        val statsSample: Pair<Double, Double>?,
-        val outputFrames: Int,
-    )
-
-    private fun drainOutputLocked(mc: MediaCodec, submitNs: Long): DrainResult {
-        val info = MediaCodec.BufferInfo()
-        var formatSize: SizeNotice? = null
-        var statsSample: Pair<Double, Double>? = null
-        var outputFrames = 0
-
-        while (true) {
-            val outIndex = mc.dequeueOutputBuffer(info, 0)
-            when {
-                outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                    val fmt = mc.outputFormat
-                    val w = fmt.getInteger(MediaFormat.KEY_WIDTH)
-                    val h = fmt.getInteger(MediaFormat.KEY_HEIGHT)
-                    if (w > 0 && h > 0 && (w != activeWidth || h != activeHeight)) {
-                        activeWidth = w
-                        activeHeight = h
-                        formatSize = SizeNotice(
-                            width = w,
-                            height = h,
-                            hdr10 = (activeFlags and StrataProtocolConstants.VIDEO_FLAG_HDR10) != 0,
-                            isHevc = activeIsHevc,
-                        )
-                    }
+        if (elapsed >= DecoderWatchdogState.STALL_TIMEOUT_MS) {
+            if (activeYuv444) {
+                if (watchdog.shouldRetryKeyframe()) {
+                    requestKeyframeOnDecodeThread(true)
                 }
-                outIndex >= 0 -> {
-                    if (framePacingMode == FramePacingMode.SMOOTH) {
-                        val nowNs = System.nanoTime()
-                        val minNextNs = lastRenderTimestampNs + (expectedFrameIntervalNs * 0.72).toLong()
-                        val targetNs = minOf(maxOf(nowNs, minNextNs), nowNs + expectedFrameIntervalNs)
-                        lastRenderTimestampNs = targetNs
-                        mc.releaseOutputBuffer(outIndex, targetNs)
-                    } else {
-                        lastRenderTimestampNs = System.nanoTime()
-                        mc.releaseOutputBuffer(outIndex, true)
-                    }
-                    outputFrames++
-                    val elapsedMs = (System.nanoTime() - submitNs) / 1_000_000.0
-                    emaDecodeMs = if (emaDecodeMs == 0.0) elapsedMs else (emaDecodeMs * 0.8 + elapsedMs * 0.2)
-                    frameCounter++
-                    val nowNs = System.nanoTime()
-                    val windowSec = (nowNs - statsWindowStartNs) / 1_000_000_000.0
-                    if (windowSec >= 0.5) {
-                        val fps = frameCounter / windowSec
-                        frameCounter = 0
-                        statsWindowStartNs = nowNs
-                        statsSample = fps to emaDecodeMs
-                    }
-                }
-                else -> break
+            } else if (watchdog.onInputQueuedWithoutOutput()) {
+                releaseCodecOnDecodeThread()
+                watchdog.resetForCodecRecreate()
+                onNeedKeyframe()
+                return
             }
         }
-        return DrainResult(formatSize, statsSample, outputFrames)
+        scheduleStallWatchOnDecodeThread()
     }
 
-    private fun configureCodecLocked(
-        targetSurface: Surface,
+    private fun requestKeyframeOnDecodeThread(isYuv444: Boolean) {
+        if (isYuv444) {
+            currentCodecKeyframeReqs++
+        }
+        onNeedKeyframe()
+    }
+
+    private fun handleCodecErrorOnDecodeThread() {
+        val activeYuv444 = (activeFlags and StrataProtocolConstants.VIDEO_FLAG_YUV444) != 0
+        // Immediately release dead MediaCodec on the 1st CodecException.
+        releaseCodecOnDecodeThread()
+        val action = watchdog.onDecodeException(activeYuv444)
+        watchdog.resetForCodecRecreate()
+        when (action) {
+            DecodeFailureAction.FALLBACK_YUV444 -> onYuv444Fallback?.invoke()
+            DecodeFailureAction.RESET_AND_KEYFRAME,
+            DecodeFailureAction.REQUEST_KEYFRAME,
+            DecodeFailureAction.NONE,
+            -> onNeedKeyframe()
+        }
+    }
+
+    private fun createCodecCallback(gen: Long): MediaCodec.Callback = object : MediaCodec.Callback() {
+        override fun onInputBufferAvailable(mc: MediaCodec, index: Int) {
+            if (gen != activeCodecGen || codec !== mc || released || decodeSuspended) return
+            availableInputIndices.addLast(index)
+            drainPendingOnDecodeThread()
+        }
+
+        override fun onOutputBufferAvailable(mc: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+            if (gen != activeCodecGen || codec !== mc || released || decodeSuspended) {
+                runCatching { mc.releaseOutputBuffer(index, false) }
+                return
+            }
+            if ((info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0 || info.size <= 0) {
+                runCatching { mc.releaseOutputBuffer(index, false) }
+                return
+            }
+
+            val submitNs = ptsSubmitNs.remove(info.presentationTimeUs)
+            val renderOk = runCatching {
+                if (framePacingMode == FramePacingMode.SMOOTH) {
+                    val nowNs = System.nanoTime()
+                    val minNextNs = lastRenderTimestampNs + (expectedFrameIntervalNs * 0.72).toLong()
+                    val targetNs = minOf(maxOf(nowNs, minNextNs), nowNs + expectedFrameIntervalNs)
+                    lastRenderTimestampNs = targetNs
+                    mc.releaseOutputBuffer(index, targetNs)
+                } else {
+                    lastRenderTimestampNs = System.nanoTime()
+                    mc.releaseOutputBuffer(index, true)
+                }
+                true
+            }.getOrDefault(false)
+
+            if (!renderOk) {
+                handleCodecErrorOnDecodeThread()
+                return
+            }
+
+            currentCodecOutputCount++
+            currentCodecKeyframeReqs = 0
+            currentCodecFirstInputAtMs = 0L
+            cancelStallWatchOnDecodeThread()
+            watchdog.onDecodedOutput()
+
+            if (!firstFrameNotified) {
+                firstFrameNotified = true
+                onFirstFramePresented?.invoke()
+            }
+
+            val nowNs = System.nanoTime()
+            if (submitNs != null) {
+                val elapsedMs = ((nowNs - submitNs) / 1_000_000.0).coerceAtLeast(0.0)
+                emaDecodeMs = if (emaDecodeMs == 0.0) elapsedMs else (emaDecodeMs * 0.8 + elapsedMs * 0.2)
+            }
+            frameCounter++
+            val windowSec = (nowNs - statsWindowStartNs) / 1_000_000_000.0
+            if (windowSec >= 0.5) {
+                val fps = frameCounter / windowSec
+                frameCounter = 0
+                statsWindowStartNs = nowNs
+                onStatsSample(fps, emaDecodeMs)
+            }
+        }
+
+        override fun onError(mc: MediaCodec, e: MediaCodec.CodecException) {
+            if (gen != activeCodecGen || codec !== mc || released) return
+            handleCodecErrorOnDecodeThread()
+        }
+
+        override fun onOutputFormatChanged(mc: MediaCodec, format: MediaFormat) {
+            if (gen != activeCodecGen || codec !== mc || released) return
+            val displaySize = VideoFormatUtils.extractDisplaySize(format) ?: return
+            val (dispW, dispH) = displaySize
+            // NEVER overwrite configuredInputWidth / configuredInputHeight with padded output size (e.g. 1088).
+            if (dispW > 0 && dispH > 0 && (dispW != outputDisplayWidth || dispH != outputDisplayHeight)) {
+                outputDisplayWidth = dispW
+                outputDisplayHeight = dispH
+                onSizeChanged(
+                    dispW,
+                    dispH,
+                    (activeFlags and StrataProtocolConstants.VIDEO_FLAG_HDR10) != 0,
+                    activeIsHevc,
+                )
+            }
+        }
+    }
+
+    private fun buildFormat(
+        mime: String,
         config: CodecConfigData,
         width: Int,
         height: Int,
         colorMask: Int,
         isHdr10: Boolean,
-    ): Boolean {
-        releaseCodecLocked()
-        val mime = if (config.isHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
-        val preferredName = VideoDecoderCapabilities.findPreferredDecoder(mime, isHdr10)
-            ?: if (isHdr10) VideoDecoderCapabilities.findPreferredDecoder(mime, false) else null
-
-        val format = MediaFormat.createVideoFormat(mime, width, height).apply {
-            setByteBuffer("csd-0", ByteBuffer.wrap(config.csd0))
+        minimal: Boolean,
+    ): MediaFormat = MediaFormat.createVideoFormat(mime, width, height).apply {
+        for ((key, bytes) in VideoFormatUtils.buildCsdEntries(config)) {
+            setByteBuffer(key, ByteBuffer.wrap(bytes))
+        }
+        if (!minimal) {
             setInteger(MediaFormat.KEY_PRIORITY, 0)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
@@ -643,51 +898,96 @@ class LowLatencyVideoDecoder(
             runCatching { setInteger("vendor.qti-ext-dec-low-latency.enable", 1) }
             runCatching { setInteger("vendor.rtc-ext-dec-low-latency.enable", 1) }
         }
+    }
 
+    private fun tryStartDecoder(
+        codecFactory: () -> MediaCodec,
+        targetSurface: Surface,
+        format: MediaFormat,
+    ): Boolean {
+        val gen = ++activeCodecGen
+        val cb = createCodecCallback(gen)
+        var created: MediaCodec? = null
         return try {
-            val created = if (preferredName != null) {
-                MediaCodec.createByCodecName(preferredName)
-            } else {
-                MediaCodec.createDecoderByType(mime)
-            }
+            created = codecFactory()
+            created.setCallback(cb, decodeHandler)
             created.configure(format, targetSurface, null, 0)
             created.start()
             codec = created
             true
         } catch (_: Throwable) {
-            runCatching {
-                val fallback = MediaCodec.createDecoderByType(mime)
-                fallback.configure(format, targetSurface, null, 0)
-                fallback.start()
-                codec = fallback
-                true
-            }.getOrDefault(false)
+            runCatching { created?.release() }
+            if (codec === created) codec = null
+            false
         }
     }
 
-    private fun recreateLocked(requestKeyframe: Boolean): Boolean {
+    private fun configureCodecOnDecodeThread(
+        targetSurface: Surface,
+        config: CodecConfigData,
+        width: Int,
+        height: Int,
+        colorMask: Int,
+        isHdr10: Boolean,
+    ): Boolean {
+        releaseCodecOnDecodeThread()
+        val mime = if (config.isHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+        val preferredName = VideoDecoderCapabilities.findPreferredDecoder(mime, isHdr10)
+            ?: if (isHdr10) VideoDecoderCapabilities.findPreferredDecoder(mime, false) else null
+
+        val primaryFormat = buildFormat(mime, config, width, height, colorMask, isHdr10, minimal = false)
+        val startedPrimary = if (preferredName != null) {
+            tryStartDecoder({ MediaCodec.createByCodecName(preferredName) }, targetSurface, primaryFormat)
+        } else {
+            tryStartDecoder({ MediaCodec.createDecoderByType(mime) }, targetSurface, primaryFormat)
+        }
+        if (startedPrimary) return true
+
+        // Retry with clean minimal MediaFormat (no vendor keys / KEY_OPERATING_RATE).
+        val minimalFormat = buildFormat(mime, config, width, height, colorMask, isHdr10, minimal = true)
+        return tryStartDecoder({ MediaCodec.createDecoderByType(mime) }, targetSurface, minimalFormat)
+    }
+
+    private fun recreateOnDecodeThread(requestKeyframe: Boolean): Boolean {
         val targetSurface = surface?.takeIf { it.isValid } ?: return false
         val cfg = lastConfig
-        releaseCodecLocked()
-        if (cfg != null && activeWidth > 0 && activeHeight > 0) {
-            configureCodecLocked(
+        releaseCodecOnDecodeThread()
+        if (cfg != null && configuredInputWidth > 0 && configuredInputHeight > 0) {
+            configureCodecOnDecodeThread(
                 targetSurface,
                 cfg,
-                activeWidth,
-                activeHeight,
+                configuredInputWidth,
+                configuredInputHeight,
                 activeFlags,
                 (activeFlags and StrataProtocolConstants.VIDEO_FLAG_HDR10) != 0,
             )
         }
         watchdog.resetForCodecRecreate()
-        return if (requestKeyframe) watchdog.shouldRetryKeyframe() else false
+        val needKf = if (requestKeyframe) watchdog.shouldRetryKeyframe() else false
+        if (needKf) {
+            onNeedKeyframe()
+        }
+        return needKf
     }
 
-    private fun releaseCodecLocked() {
+    private fun releaseCodecOnDecodeThread() {
+        activeCodecGen++
+        cancelStallWatchOnDecodeThread()
+        availableInputIndices.clear()
+        ptsSubmitNs.clear()
+        currentCodecOutputCount = 0
+        currentCodecKeyframeReqs = 0
+        currentCodecFirstInputAtMs = 0L
         val existing = codec ?: return
         codec = null
         runCatching { existing.stop() }
         runCatching { existing.release() }
+    }
+
+    companion object {
+        private const val MAX_PENDING_FRAMES = 6
+        private const val STALL_WATCH_INTERVAL_MS = 450L
+        private const val YUV444_SILENT_DROP_TIMEOUT_MS = 1800L
     }
 }
 

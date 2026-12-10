@@ -634,6 +634,7 @@ fn host_state(input: bool) -> HostStateSync {
         mic_passthrough: false,
         virtual_mic_ready: false,
         virtual_mic_name: None,
+        file_save_dir: String::new(),
     }
 }
 

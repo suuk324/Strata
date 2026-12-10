@@ -227,6 +227,7 @@ struct WgcBackend {
     _item: GraphicsCaptureItem,
     frame_ready: Arc<(Mutex<bool>, Condvar)>,
     window_size: Option<SizeInt32>,
+    content_size: SizeInt32,
 }
 
 impl WgcBackend {
@@ -283,6 +284,7 @@ impl WgcBackend {
                 _item: item,
                 frame_ready,
                 window_size: window.map(|_| size),
+                content_size: size,
             })
         }
     }
@@ -319,16 +321,14 @@ impl WgcBackend {
         dst: &ID3D11Texture2D,
         frame: windows::Graphics::Capture::Direct3D11CaptureFrame,
     ) -> Result<CaptureResult> {
-        if let Some(expected) = self.window_size {
-            let size = frame.ContentSize()?;
-            if size.Width != expected.Width || size.Height != expected.Height {
-                let _ = frame.Close();
-                return Ok(if size.Width > 0 && size.Height > 0 {
-                    CaptureResult::DeviceLost
-                } else {
-                    CaptureResult::Timeout
-                });
-            }
+        let size = frame.ContentSize()?;
+        if size.Width != self.content_size.Width || size.Height != self.content_size.Height {
+            let _ = frame.Close();
+            return Ok(if size.Width > 0 && size.Height > 0 {
+                CaptureResult::DeviceLost
+            } else {
+                CaptureResult::Timeout
+            });
         }
         let surface = frame.Surface()?;
         let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
@@ -677,6 +677,76 @@ impl ScreenCapturer {
     /// True native physical monitor dimensions (independent of encoder downscale).
     pub fn native_size(&self) -> (u32, u32) {
         (self.target.info.width, self.target.info.height)
+    }
+
+    pub fn is_using_dxgi(&self) -> bool {
+        matches!(self.backend, CaptureBackend::Dxgi(_))
+    }
+
+    /// Probes DXGI Desktop Duplication recovery when running on a WGC/GDI monitor fallback
+    /// (for example after Lock Screen / UAC / Sleep recovery).
+    pub fn try_recover_dxgi(&mut self, prefer_fp16: bool) -> bool {
+        if self.is_using_dxgi() || self.backend_name == "WGC window" {
+            return false;
+        }
+        unsafe {
+            try_attach_input_desktop();
+            let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+                return false;
+            };
+            let Ok(adapter) = factory.EnumAdapters1(self.target.adapter_index) else {
+                return false;
+            };
+            let Ok(output) = adapter.EnumOutputs(self.target.output_index) else {
+                return false;
+            };
+            let Ok(desc) = output.GetDesc() else {
+                return false;
+            };
+            let Ok(dup) = duplicate_output_for(&self.device, &output, prefer_fp16) else {
+                return false;
+            };
+
+            let new_w = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left).max(1) as u32;
+            let new_h = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top).max(1) as u32;
+            let resolution_changed =
+                new_w != self.target.info.width || new_h != self.target.info.height;
+            self.target.rect = desc.DesktopCoordinates;
+            if resolution_changed {
+                self.target.info.width = new_w;
+                self.target.info.height = new_h;
+                let tex_desc = D3D11_TEXTURE2D_DESC {
+                    Width: new_w,
+                    Height: new_h,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32 | D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                };
+                let mut new_tex = None;
+                if self.device.CreateTexture2D(&tex_desc, None, Some(&mut new_tex)).is_ok() {
+                    if let Some(tex) = new_tex {
+                        self.frame_texture = tex;
+                    }
+                }
+            }
+            self.prefer_fp16 = prefer_fp16;
+            self.has_frame = false;
+            self.last_cursor_shape_id = 0;
+            self.last_cursor_visible = false;
+            self.pending_cursor_update = None;
+            self.backend = CaptureBackend::Dxgi(dup);
+            self.backend_name = "DXGI";
+            info!(
+                "Recovered DXGI Desktop Duplication after fallback ({}x{}, resolution_changed={})",
+                self.target.info.width, self.target.info.height, resolution_changed
+            );
+            true
+        }
     }
 
     fn recreate_dxgi(&mut self) -> Result<bool> {
@@ -1039,8 +1109,6 @@ pub fn capture_desktop_thumbnail_jpeg(
 
     let src_w = primary.info.width;
     let src_h = primary.info.height;
-    let dst_w = target_w.max(160);
-    let dst_h = target_h.max(90);
 
     // Try fast GDI BitBlt first
     let bgra_opt: Option<Vec<u8>> = unsafe {
@@ -1122,6 +1190,44 @@ pub fn capture_desktop_thumbnail_jpeg(
         }
     };
 
+    encode_bgra_thumbnail_jpeg(&full_bgra, src_w, src_h, target_w, target_h, quality)
+}
+
+/// Captures a scaled JPEG thumbnail of a single visible window (for mobile window-picker cards).
+pub fn capture_window_thumbnail_jpeg(
+    hwnd_val: u64,
+    target_w: u32,
+    target_h: u32,
+    quality: u8,
+) -> Result<(Vec<u8>, u32, u32)> {
+    let mut cap = ScreenCapturer::new_for_window(0, hwnd_val)?;
+    let mut raw = Vec::new();
+    for _ in 0..6 {
+        if let CaptureResult::Frame(tex) = cap.capture_frame(80)? {
+            let (src_w, src_h) = cap.copy_to_cpu_bgra(&tex, &mut raw)?;
+            if src_w > 0 && src_h > 0 && raw.len() >= (src_w * src_h * 4) as usize {
+                return encode_bgra_thumbnail_jpeg(&raw, src_w, src_h, target_w, target_h, quality);
+            }
+        }
+    }
+    Err(anyhow!("Unable to capture window thumbnail frame for hwnd {hwnd_val}"))
+}
+
+fn encode_bgra_thumbnail_jpeg(
+    full_bgra: &[u8],
+    src_w: u32,
+    src_h: u32,
+    target_w: u32,
+    target_h: u32,
+    quality: u8,
+) -> Result<(Vec<u8>, u32, u32)> {
+    anyhow::ensure!(
+        src_w > 0 && src_h > 0 && full_bgra.len() >= (src_w * src_h * 4) as usize,
+        "invalid BGRA frame buffer for thumbnail"
+    );
+    let dst_w = target_w.max(160);
+    let dst_h = target_h.max(90);
+
     // Crisp bilinear/area downsample BGRA (src_w x src_h) -> RGB (dst_w x dst_h)
     let mut rgb = Vec::with_capacity((dst_w * dst_h * 3) as usize);
     for dy in 0..dst_h {
@@ -1129,13 +1235,13 @@ pub fn capture_desktop_thumbnail_jpeg(
         let sy1 = (((dy as u64 + 1) * src_h as u64) / dst_h as u64)
             .max(sy0 as u64 + 1)
             .min(src_h as u64) as usize;
-        let sy_mid = (sy0 + sy1) / 2;
+        let sy_mid = ((sy0 + sy1) / 2).min((src_h - 1) as usize);
         for dx in 0..dst_w {
             let sx0 = ((dx as u64 * src_w as u64) / dst_w as u64) as usize;
             let sx1 = (((dx as u64 + 1) * src_w as u64) / dst_w as u64)
                 .max(sx0 as u64 + 1)
                 .min(src_w as u64) as usize;
-            let sx_mid = (sx0 + sx1) / 2;
+            let sx_mid = ((sx0 + sx1) / 2).min((src_w - 1) as usize);
             // 2x2 tap box filter for smooth text & wallpaper edges
             let taps = [
                 (sx0, sy0),

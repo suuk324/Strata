@@ -1478,9 +1478,26 @@ async fn paired_file_roundtrip_on_loopback() {
     }
     assert_eq!(received, data);
 
-    start_upload(&mut client, "collision", "叠境.bin", 0).await;
-    assert!(!read_completion(&mut client, "collision").await.ok);
+    // v5.1.1: Uploading an existing filename auto-disambiguates to `叠境 (1).bin` without overwriting original.
+    let copy_data = b"second-upload";
+    let copy_sha = hex::encode(Sha256::digest(copy_data));
+    start_upload(&mut client, "collision", "叠境.bin", copy_data.len() as u64).await;
+    send_chunk(&mut client, "collision", 0, copy_data).await;
+    client
+        .send_file(
+            ControlMsgType::FileComplete,
+            &FileCompleteMsg {
+                transfer_id: "collision".into(),
+                total_size: copy_data.len() as u64,
+                sha256_hex: copy_sha,
+                ok: true,
+                error: None,
+            },
+        )
+        .await;
+    assert!(read_completion(&mut client, "collision").await.ok);
     assert_eq!(std::fs::read(&original).unwrap(), data);
+    assert_eq!(std::fs::read(files.join("叠境 (1).bin")).unwrap(), copy_data);
 
     start_upload(&mut client, "offset", "offset.bin", 2).await;
     send_chunk(&mut client, "offset", 1, b"x").await;
@@ -1496,7 +1513,7 @@ async fn paired_file_roundtrip_on_loopback() {
         )
         .await;
     assert!(!read_completion(&mut client, "cancel").await.ok);
-    assert_eq!(std::fs::read_dir(&files).unwrap().count(), 1);
+    assert_eq!(std::fs::read_dir(&files).unwrap().count(), 2);
 
     let mut settings = store.state().settings;
     settings.allow_file_transfer = false;
@@ -1512,7 +1529,7 @@ async fn paired_file_roundtrip_on_loopback() {
     assert_eq!(done.transfer_id, "disabled");
     assert!(!done.ok);
     assert_eq!(done.error.as_deref(), Some("电脑端未开启文件传输"));
-    assert_eq!(std::fs::read_dir(&files).unwrap().count(), 1);
+    assert_eq!(std::fs::read_dir(&files).unwrap().count(), 2);
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
 }

@@ -15,6 +15,10 @@ import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
 
@@ -213,6 +217,7 @@ class NativeImeBridgeView(context: Context) : View(context) {
     var sendReliableInput: ((List<BinaryInputItem>) -> Unit)? = null
     var onKeyboardInsetChanged: ((Int) -> Unit)? = null
     var onImeDismissed: (() -> Unit)? = null
+    var onUnhandledKeyEvent: ((KeyEvent) -> Boolean)? = null
 
     private val dispatcher = ImeCommitDispatcher { items ->
         sendReliableInput?.invoke(items)
@@ -273,11 +278,13 @@ class NativeImeBridgeView(context: Context) : View(context) {
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         if (handleSoftOrHardwareNavKey(keyCode, isDown = true)) return true
+        if (onUnhandledKeyEvent?.invoke(event) == true) return true
         return super.onKeyDown(keyCode, event)
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
         if (handleSoftOrHardwareNavKey(keyCode, isDown = false)) return true
+        if (onUnhandledKeyEvent?.invoke(event) == true) return true
         return super.onKeyUp(keyCode, event)
     }
 
@@ -424,7 +431,7 @@ fun NativeImeBridge(
     onDismissed: () -> Unit = {},
     onViewReady: ((NativeImeBridgeView) -> Unit)? = null,
 ) {
-    var viewRef: NativeImeBridgeView? = null
+    var viewRef by remember { mutableStateOf<NativeImeBridgeView?>(null) }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -440,6 +447,7 @@ fun NativeImeBridge(
                 this.sendReliableInput = { items -> manager.sendReliableInput(items) }
                 this.onKeyboardInsetChanged = onKeyboardInsetChanged
                 this.onImeDismissed = onDismissed
+                this.onUnhandledKeyEvent = { ev -> manager.touchController.onKeyEvent(ev) }
                 viewRef = this
                 onViewReady?.invoke(this)
             }
@@ -449,6 +457,7 @@ fun NativeImeBridge(
             view.sendReliableInput = { items -> manager.sendReliableInput(items) }
             view.onKeyboardInsetChanged = onKeyboardInsetChanged
             view.onImeDismissed = onDismissed
+            view.onUnhandledKeyEvent = { ev -> manager.touchController.onKeyEvent(ev) }
             view.setImeActive(active)
         },
     )

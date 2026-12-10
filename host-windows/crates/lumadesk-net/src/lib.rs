@@ -11,6 +11,7 @@ pub mod state;
 pub mod stun;
 pub mod terminal;
 pub mod turn;
+pub mod updater;
 pub mod upnp;
 pub mod wol;
 

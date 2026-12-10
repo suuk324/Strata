@@ -48,6 +48,7 @@ pub const EVENT_CURSOR: u32 = 5;
 pub const EVENT_DIAG: u32 = 6;
 pub const EVENT_HUB_STATUS: u32 = 7;
 pub const EVENT_WORKER_TEST: u32 = 8;
+pub const EVENT_GAMEPAD_HAPTICS: u32 = 9;
 
 const DEFAULT_EMQX_URL: &str = DEFAULT_EMQX_WSS_URL;
 const MAX_CURSOR_RGBA_BYTES: usize = 256 * 256 * 4;
@@ -123,6 +124,105 @@ impl CallbackSink {
         }
         if let Some(cb) = self.callbacks.audio {
             cb(self.ctx as *mut std::ffi::c_void, data.as_ptr(), data.len());
+        }
+    }
+}
+
+pub(crate) struct AudioReorderBuffer {
+    next_seq: Option<u64>,
+    pending: std::collections::BTreeMap<u64, (std::time::Instant, Vec<u8>)>,
+}
+
+impl AudioReorderBuffer {
+    const MAX_REORDER_WAIT: Duration = Duration::from_millis(16);
+    const MAX_GAP_SLOTS: u64 = 4;
+
+    pub(crate) fn new() -> Self {
+        Self {
+            next_seq: None,
+            pending: std::collections::BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.next_seq = None;
+        self.pending.clear();
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub(crate) fn push(
+        &mut self,
+        seq: u64,
+        opus: Vec<u8>,
+        now: std::time::Instant,
+        sink: &CallbackSink,
+    ) {
+        if opus.is_empty() {
+            return;
+        }
+        match self.next_seq {
+            None => {
+                sink.emit_audio(&opus);
+                self.next_seq = Some(seq.saturating_add(1));
+            }
+            Some(expected) if seq < expected => {
+                // Late duplicate or already-concealed slot; drop cleanly.
+            }
+            Some(expected) if seq == expected => {
+                sink.emit_audio(&opus);
+                self.next_seq = Some(expected.saturating_add(1));
+                self.drain_ready(now, sink);
+            }
+            Some(expected) => {
+                if seq.saturating_sub(expected) > 64 {
+                    self.flush_timeout(now, sink);
+                    if let Some(cur) = self.next_seq {
+                        if seq >= cur.saturating_add(64) {
+                            self.pending.clear();
+                            sink.emit_audio(&opus);
+                            self.next_seq = Some(seq.saturating_add(1));
+                            return;
+                        }
+                    }
+                }
+                self.pending.entry(seq).or_insert((now, opus));
+                self.drain_ready(now, sink);
+            }
+        }
+    }
+
+    pub(crate) fn flush_timeout(&mut self, now: std::time::Instant, sink: &CallbackSink) {
+        self.drain_ready(now, sink);
+    }
+
+    fn drain_ready(&mut self, now: std::time::Instant, sink: &CallbackSink) {
+        loop {
+            let Some(expected) = self.next_seq else {
+                break;
+            };
+            if let Some((_, opus)) = self.pending.remove(&expected) {
+                sink.emit_audio(&opus);
+                self.next_seq = Some(expected.saturating_add(1));
+                continue;
+            }
+            let Some((&first_seq, &(first_at, _))) = self.pending.iter().next() else {
+                break;
+            };
+            if first_seq <= expected {
+                self.pending.remove(&first_seq);
+                continue;
+            }
+            if now.saturating_duration_since(first_at) < Self::MAX_REORDER_WAIT {
+                break;
+            }
+            let plc_slots = (first_seq - expected).min(Self::MAX_GAP_SLOTS);
+            for _ in 0..plc_slots {
+                sink.emit_audio(&[]);
+            }
+            self.next_seq = Some(first_seq);
         }
     }
 }
@@ -848,6 +948,7 @@ async fn run_v5_session_inner(
     let mut last_codec_flags = 0u32;
     let mut upgrade_gate: PendingUpgradeGate<DirectPath> = PendingUpgradeGate::default();
     let mut last_peer_rx = std::time::Instant::now();
+    let mut audio_reorder = AudioReorderBuffer::new();
 
     sink.emit_json(
         EVENT_STATE,
@@ -870,8 +971,10 @@ async fn run_v5_session_inner(
 
     loop {
         let now_std = std::time::Instant::now();
+        audio_reorder.flush_timeout(now_std, sink);
         if let Some(direct) = upgrade_gate.poll_deadline(now_std) {
             switch_to_direct(&mut est, direct, &mut upgrade_gate.upgrading, sink);
+            audio_reorder.reset();
         }
         let observed_rx = last_peer_rx.max(est.session.last_rx_at());
         if is_peer_silent_timed_out(observed_rx, now_std, PEER_SILENCE_TIMEOUT) {
@@ -891,6 +994,9 @@ async fn run_v5_session_inner(
         let mut next_wake = est.session.next_runtime_deadline().min(observed_rx + PEER_SILENCE_TIMEOUT);
         if let Some(drain_due) = upgrade_gate.drain_deadline {
             next_wake = next_wake.min(drain_due);
+        }
+        if audio_reorder.has_pending() {
+            next_wake = next_wake.min(now_std + Duration::from_millis(5));
         }
         let deadline = tokio::time::Instant::from_std(next_wake);
 
@@ -950,7 +1056,9 @@ async fn run_v5_session_inner(
                                 res.unwrap_or(false)
                             }
                         };
-                        if !roamed {
+                        if roamed {
+                            audio_reorder.reset();
+                        } else {
                             if let Some(tx) = &group_ctx.hub_cmd_tx {
                                 let _ = tx.try_send(HubCommand::Reconnect);
                             }
@@ -980,6 +1088,7 @@ async fn run_v5_session_inner(
                             last_codec_flags = 0;
                             est.session.queue_reliable(ReliableStream::Control, br#"{"type":"sources"}"#);
                         }
+                        audio_reorder.reset();
                         upgrade_gate = PendingUpgradeGate::default();
                         last_peer_rx = std::time::Instant::now();
                         est.session.queue_reliable(ReliableStream::Control, br#"{"type":"keyframe"}"#);
@@ -1010,8 +1119,9 @@ async fn run_v5_session_inner(
                                 );
                             }
                             Received::Audio(frames) => {
+                                let rx_now = std::time::Instant::now();
                                 for f in frames {
-                                    sink.emit_audio(&f.opus);
+                                    audio_reorder.push(f.sequence, f.opus, rx_now, sink);
                                 }
                             }
                             Received::Cursor(pos) => {
@@ -1060,6 +1170,7 @@ async fn run_v5_session_inner(
                                                         &mut upgrade_gate.upgrading,
                                                         sink,
                                                     );
+                                                    audio_reorder.reset();
                                                 } else if upgrade_gate.upgrading {
                                                     emit_state(&est.transport, "upgrading_direct", None, sink);
                                                 }
@@ -1096,6 +1207,17 @@ async fn run_v5_session_inner(
                                 }
                                 return Ok("电脑端已结束远程控制".into());
                             }
+                            Received::Realtime(UdpChannel::GamepadHaptics, payload) => {
+                                if payload.len() >= 2 {
+                                    sink.emit_json(
+                                        EVENT_GAMEPAD_HAPTICS,
+                                        &json!({
+                                            "large_motor": payload[0],
+                                            "small_motor": payload[1],
+                                        }),
+                                    );
+                                }
+                            }
                             Received::Realtime(_, _) | Received::Pending | Received::Input(_) | Received::Rfi(_) => {}
                         }
                     }
@@ -1118,6 +1240,7 @@ async fn run_v5_session_inner(
                             Duration::from_millis(800),
                         ) {
                             switch_to_direct(&mut est, ready, &mut upgrade_gate.upgrading, sink);
+                            audio_reorder.reset();
                         } else if upgrade_gate.upgrading {
                             emit_state(&est.transport, "upgrading_direct", None, sink);
                         }

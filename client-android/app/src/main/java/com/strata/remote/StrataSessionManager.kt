@@ -17,7 +17,9 @@ import android.provider.OpenableColumns
 import android.util.Base64
 import android.view.PixelCopy
 import android.view.Surface
+import android.view.View
 import androidx.annotation.Keep
+import androidx.core.content.FileProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -62,6 +64,12 @@ data class FileTransferProgress(
     val savedLocalPath: String? = null,
 )
 
+data class StreamStatsSnapshot(
+    val telemetry: HostTelemetry = HostTelemetry(),
+    val decodedFps: Double = 0.0,
+    val decodeLatencyMs: Double = 0.0,
+)
+
 data class SessionUiSnapshot(
     val target: ActiveConnectionTarget? = null,
     val active: Boolean = false,
@@ -69,9 +77,6 @@ data class SessionUiSnapshot(
     val phaseDetail: String = "",
     val peerName: String = "",
     val routeLabel: String = "",
-    val telemetry: HostTelemetry = HostTelemetry(),
-    val decodedFps: Double = 0.0,
-    val decodeLatencyMs: Double = 0.0,
     val videoWidth: Int = 1920,
     val videoHeight: Int = 1080,
     val videoHdr10: Boolean = false,
@@ -95,7 +100,6 @@ data class SessionUiSnapshot(
     val fullRange: Boolean = true,
     val hdr10: Boolean = false,
     val micState: MicUplinkState = MicUplinkState.OFF,
-    val micLevel: Float = 0f,
     val noticeBanner: String? = null,
     val errorDetail: String? = null,
     val requiresPin: Boolean = false,
@@ -107,6 +111,7 @@ data class SessionUiSnapshot(
     val canControl: Boolean = false,
     // File transfer
     val remotePath: String = "",
+    val hostFileSaveDir: String = "",
     val remoteFiles: List<FileEntryItem> = emptyList(),
     val fileListLoading: Boolean = false,
     val fileError: String? = null,
@@ -157,6 +162,15 @@ class StrataSessionManager(context: Context) {
 
     private val _session = MutableStateFlow(SessionUiSnapshot())
     val session: StateFlow<SessionUiSnapshot> = _session.asStateFlow()
+
+    private val _streamStats = MutableStateFlow(StreamStatsSnapshot())
+    val streamStats: StateFlow<StreamStatsSnapshot> = _streamStats.asStateFlow()
+
+    private val _micLevel = MutableStateFlow(0f)
+    val micLevel: StateFlow<Float> = _micLevel.asStateFlow()
+
+    val appUpdater = AppUpdater(appContext)
+    private val gamepadHaptics = GamepadHapticsController()
 
     private val _viewOnly = MutableStateFlow(false)
     val viewOnly: StateFlow<Boolean> = _viewOnly.asStateFlow()
@@ -227,6 +241,7 @@ class StrataSessionManager(context: Context) {
     private var lanDiscovery: LanDeviceDiscovery? = null
     private var networkMonitor: NetworkMonitor? = null
     private var activeTextureViewRef: WeakReference<StreamTextureView>? = null
+    private var activeInputViewRef: WeakReference<View>? = null
     private var activeSurfaceRef: WeakReference<Surface>? = null
 
     private val imageReassembler = ImageClipboardReassembler()
@@ -238,6 +253,7 @@ class StrataSessionManager(context: Context) {
     private var remoteTakenOverReason: String? = null
     private var micGenCounter = AtomicInteger(1)
     private var currentTermId = 1
+    private var activeOpenTermId: Int? = null
 
     @Volatile
     private var pendingAutoMuteOnConnect = false
@@ -257,7 +273,7 @@ class StrataSessionManager(context: Context) {
             updateCursorTransform()
         },
         onStatsSample = { fps, decodeMs ->
-            _session.update { it.copy(decodedFps = fps, decodeLatencyMs = decodeMs) }
+            _streamStats.update { it.copy(decodedFps = fps, decodeLatencyMs = decodeMs) }
         },
         onNeedKeyframe = {
             val h = synchronized(handleLock) { rtcHandle }
@@ -305,11 +321,13 @@ class StrataSessionManager(context: Context) {
     )
 
     init {
+        touchController.onExternalMouseChanged = { updateCursorTransform() }
         applySettingsToEngines(_settings.value)
         restartGroupEngine()
         startLanDiscovery()
         startNetworkMonitor()
         startAssistStatePoller()
+        appUpdater.checkOnStartupOnce()
     }
 
     private fun applySettingsToEngines(s: PersistedSettings) {
@@ -586,7 +604,7 @@ class StrataSessionManager(context: Context) {
                 },
                 restartGroup = true,
             )
-            showToast("已加入设备空间并与本地发现设备合并")
+            showToast("已替换当前设备空间")
         } else {
             updateSettings(
                 {
@@ -1155,12 +1173,15 @@ class StrataSessionManager(context: Context) {
         _viewOnly.value = false
         videoDecoder.resetForRecovery()
         audioPlayer?.close()
-        audioPlayer = PcmViewerAudio(48_000, 2)
+        val isHeadless = (target as? ActiveConnectionTarget.GroupDevice)?.headless == true ||
+            (target as? ActiveConnectionTarget.ManualHost)?.headless == true
+        audioPlayer = if (isHeadless) null else PcmViewerAudio(48_000, 2)
         cursorView.clear()
         touchController.resetZoomAndPan()
         remoteTakenOverReason = null
-        val isHeadless = (target as? ActiveConnectionTarget.GroupDevice)?.headless == true ||
-            (target as? ActiveConnectionTarget.ManualHost)?.headless == true
+        activeOpenTermId = null
+        _streamStats.value = StreamStatsSnapshot()
+        _micLevel.value = 0f
         if (!isHeadless) {
             enterStreamOrientation()
         }
@@ -1235,8 +1256,13 @@ class StrataSessionManager(context: Context) {
     ) {
         pendingAutoMuteOnConnect = false
         releaseAllInputs()
+        val hadActiveMic = micEngine != null ||
+            _session.value.micState == MicUplinkState.ACTIVE ||
+            _session.value.micState == MicUplinkState.STARTING
         micEngine?.stop()
         micEngine = null
+        _micLevel.value = 0f
+        gamepadHaptics.stopAll()
         runCatching { clipboardManager?.removePrimaryClipChangedListener(clipboardListener) }
         legacyStopFlag.set(true)
         runCatching { legacyWorkerThread?.interrupt() }
@@ -1258,6 +1284,10 @@ class StrataSessionManager(context: Context) {
                 disconnectingGen = 0L
             }
             if (activeH != 0L) {
+                if (hadActiveMic) {
+                    val gen = micGenCounter.incrementAndGet()
+                    sendControl(JSONObject().put("type", "mic_stop").put("generation", gen), handleOverride = activeH)
+                }
                 sendControl(JSONObject().put("type", "disconnect"), handleOverride = activeH)
                 StrataNative.nativeRtcDisconnect(activeH)
                 StrataNative.nativeRtcDestroy(activeH)
@@ -1310,6 +1340,10 @@ class StrataSessionManager(context: Context) {
         _session.update { it.copy(phase = ConnectionPhase.DISCONNECTING, canControl = false) }
         recomputeCanControl()
 
+        if (hadActiveMic) {
+            val gen = micGenCounter.incrementAndGet()
+            sendControl(JSONObject().put("type", "mic_stop").put("generation", gen), handleOverride = currentActiveH)
+        }
         sendControl(JSONObject().put("type", "disconnect"), handleOverride = currentActiveH)
 
         disconnectTimeoutJob?.cancel()
@@ -1350,6 +1384,10 @@ class StrataSessionManager(context: Context) {
     private fun cleanupSessionMediaAndTransfers(keepPartFiles: Boolean) {
         audioPlayer?.close()
         audioPlayer = null
+        gamepadHaptics.stopAll()
+        activeOpenTermId = null
+        _streamStats.value = StreamStatsSnapshot()
+        _micLevel.value = 0f
         cursorView.clear()
         synchronized(downloadStates) {
             downloadStates.values.forEach {
@@ -1380,8 +1418,33 @@ class StrataSessionManager(context: Context) {
 
     fun setInPipMode(inPip: Boolean) {
         inPipMode = inPip
+        if (inPip) {
+            touchController.resetZoomAndPan()
+        } else {
+            touchController.onViewportSizeChanged(touchController.viewWidth, touchController.viewHeight)
+        }
         _session.update { it.copy(inPipMode = inPip) }
         recomputeCanControl()
+    }
+
+    fun registerInputView(view: View) {
+        activeInputViewRef = WeakReference(view)
+        mainHandler.post { syncPointerCapture() }
+    }
+
+    fun setOverlaysOpen(open: Boolean) {
+        if (touchController.overlaysOpen != open) {
+            touchController.overlaysOpen = open
+            if (open) {
+                releaseAllInputs()
+            }
+            mainHandler.post { syncPointerCapture() }
+        }
+    }
+
+    fun syncPointerCapture() {
+        val view = activeInputViewRef?.get() ?: return
+        touchController.attachPointerCaptureIfNeeded(view)
     }
 
     fun releaseAllInputs() {
@@ -1414,6 +1477,7 @@ class StrataSessionManager(context: Context) {
                 )
             }
         }
+        mainHandler.post { syncPointerCapture() }
     }
 
     // Orientation Management (aligned with iOS OrientationManager)
@@ -1596,7 +1660,7 @@ class StrataSessionManager(context: Context) {
             zoom = touchController.zoom,
             panOffsetX = touchController.panX,
             panOffsetY = touchController.panY,
-            shouldDisplayCursor = s.touchMode.showsRemoteCursor,
+            shouldDisplayCursor = s.touchMode.showsRemoteCursor || touchController.externalMouseActive,
         )
     }
 
@@ -1644,8 +1708,6 @@ class StrataSessionManager(context: Context) {
         val shouldTurnOff = preset == null || (allowToggle && current.activePresetId == preset.id)
         if (shouldTurnOff) {
             val defaultCodec = if (current.supportsHevc) "hevc" else "h264"
-            val restore1080 = current.activePresetId == ScenePreset.CELLULAR_5G.id ||
-                (current.videoWidth in 1..1280)
             _session.update {
                 it.copy(
                     activePresetId = "balanced",
@@ -1657,17 +1719,12 @@ class StrataSessionManager(context: Context) {
                     hdr10 = false,
                 )
             }
-            sendQualityUpdate(
-                widthOverride = if (restore1080) 1920 else null,
-                heightOverride = if (restore1080) 1080 else null,
-            )
+            sendQualityUpdate(widthOverride = 0, heightOverride = 0)
             return
         }
         val targetPreset = preset!!
         val actualCodec = if (targetPreset.codec == "hevc" && !current.supportsHevc) "h264" else targetPreset.codec
         val actualHdr = targetPreset.hdr10 && current.supportsHdr10
-        val restore1080 = targetPreset.width == null &&
-            (current.activePresetId == ScenePreset.CELLULAR_5G.id || current.videoWidth in 1..1280)
         _session.update {
             it.copy(
                 activePresetId = targetPreset.id,
@@ -1680,8 +1737,8 @@ class StrataSessionManager(context: Context) {
             )
         }
         sendQualityUpdate(
-            widthOverride = targetPreset.width ?: if (restore1080) 1920 else null,
-            heightOverride = targetPreset.height ?: if (restore1080) 1080 else null,
+            widthOverride = targetPreset.width ?: 0,
+            heightOverride = targetPreset.height ?: 0,
         )
     }
 
@@ -1715,8 +1772,8 @@ class StrataSessionManager(context: Context) {
         sendControl(
             JSONObject().apply {
                 put("type", "quality")
-                if (widthOverride != null && widthOverride > 0) put("width", widthOverride)
-                if (heightOverride != null && heightOverride > 0) put("height", heightOverride)
+                if (widthOverride != null && widthOverride >= 0) put("width", widthOverride)
+                if (heightOverride != null && heightOverride >= 0) put("height", heightOverride)
                 put("fps", s.fps)
                 put("bitrate_kbps", s.bitrateKbps)
                 put("codec", s.codec)
@@ -1812,20 +1869,24 @@ class StrataSessionManager(context: Context) {
 
     fun toggleMicUplink(hasPermission: Boolean): Boolean {
         val current = micEngine
-        if (current != null && current.state == MicUplinkState.ACTIVE) {
+        if (current != null &&
+            (current.state == MicUplinkState.ACTIVE || current.state == MicUplinkState.STARTING)
+        ) {
             current.stop()
             micEngine = null
+            _micLevel.value = 0f
             val gen = micGenCounter.incrementAndGet()
             sendControl(JSONObject().put("type", "mic_stop").put("generation", gen))
-            _session.update { it.copy(micState = MicUplinkState.OFF, micLevel = 0f) }
+            _session.update { it.copy(micState = MicUplinkState.OFF) }
             return false
         }
+        current?.stop()
+        micEngine = null
+        _micLevel.value = 0f
         if (!hasPermission) {
             _session.update { it.copy(micState = MicUplinkState.PERMISSION_REQUIRED) }
             return false
         }
-        val gen = micGenCounter.incrementAndGet()
-        sendControl(JSONObject().put("type", "mic_start").put("generation", gen))
         val engine = MicUplinkEngine(
             sendPcmFrame = { pcm, samples ->
                 val h = synchronized(handleLock) { rtcHandle }
@@ -1840,11 +1901,20 @@ class StrataSessionManager(context: Context) {
                 }
             },
             onLevelChanged = { lvl ->
-                _session.update { it.copy(micLevel = lvl) }
+                _micLevel.value = lvl
             },
         )
+        // Start AudioRecord BEFORE sending `mic_start` so failed capture never leaves Host waiting.
+        if (!engine.start()) {
+            engine.stop()
+            micEngine = null
+            _micLevel.value = 0f
+            return false
+        }
         micEngine = engine
-        return engine.start()
+        val gen = micGenCounter.incrementAndGet()
+        sendControl(JSONObject().put("type", "mic_start").put("generation", gen))
+        return true
     }
 
     // Clipboard text & image
@@ -1868,12 +1938,20 @@ class StrataSessionManager(context: Context) {
                 return@launch
             }
             val bmp = BitmapFactory.decodeByteArray(raw, 0, raw.size)
-            val finalBytes = if (bmp != null) {
+            if (bmp == null) {
+                showToast("不支持该图片格式，仅支持可解码图片")
+                return@launch
+            }
+            val finalBytes = try {
                 val out = ByteArrayOutputStream()
-                bmp.compress(Bitmap.CompressFormat.PNG, 92, out)
+                val encoded = bmp.compress(Bitmap.CompressFormat.PNG, 95, out)
+                if (!encoded) {
+                    showToast("图片 PNG 转码失败")
+                    return@launch
+                }
                 out.toByteArray()
-            } else {
-                raw
+            } finally {
+                runCatching { bmp.recycle() }
             }
             val id = UUID.randomUUID().toString().take(8)
             val chunks = ImageClipboardProtocol.splitChunks(id, finalBytes)
@@ -1907,6 +1985,12 @@ class StrataSessionManager(context: Context) {
             browseRemotePath(entry.path)
             return
         }
+        val hasOngoing = synchronized(downloadStates) { downloadStates.isNotEmpty() } ||
+            synchronized(uploadStates) { uploadStates.isNotEmpty() }
+        if (hasOngoing) {
+            showToast("已有传输任务正在进行，请等待完成或先取消")
+            return
+        }
         val tid = UUID.randomUUID().toString().replace("-", "").take(12)
         val safeName = FilePathGuard.sanitizeFileName(entry.name)
         val targetDir = appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: appContext.filesDir
@@ -1917,7 +2001,7 @@ class StrataSessionManager(context: Context) {
             targetDir = targetDir,
             remotePath = entry.path,
             fileName = safeName,
-            totalBytes = entry.sizeBytes.coerceAtLeast(1L),
+            totalBytes = entry.sizeBytes.coerceAtLeast(0L),
         ) ?: run {
             showToast("无法创建本地下载文件")
             return
@@ -1933,7 +2017,7 @@ class StrataSessionManager(context: Context) {
                     name = dl.fileName,
                     isUpload = false,
                     doneBytes = dl.receivedBytes,
-                    totalBytes = entry.sizeBytes,
+                    totalBytes = entry.sizeBytes.coerceAtLeast(0L),
                     savedLocalPath = dl.targetFile.absolutePath,
                 ),
             )
@@ -1945,15 +2029,21 @@ class StrataSessionManager(context: Context) {
     }
 
     fun uploadUriToRemote(uri: Uri) {
+        val hasOngoing = synchronized(downloadStates) { downloadStates.isNotEmpty() } ||
+            synchronized(uploadStates) { uploadStates.isNotEmpty() }
+        if (hasOngoing) {
+            showToast("已有传输任务正在进行，请等待完成或先取消")
+            return
+        }
         val meta = resolveUriMetadata(uri)
         val safeName = FilePathGuard.sanitizeFileName(meta.first)
-        val size = meta.second
+        val size = meta.second.coerceAtLeast(0L)
         val tid = UUID.randomUUID().toString().replace("-", "").take(12)
-        val remoteDir = _session.value.remotePath
+        // Always omit target_dir (empty) so host saves uploads straight into its default receive directory.
         val tracker = ResumableUploadTracker(
             transferId = tid,
             fileName = safeName,
-            remoteDir = remoteDir,
+            remoteDir = "",
             totalSize = size,
         )
         val uploadSession = ActiveUploadSession(tracker = tracker, uri = uri)
@@ -2054,7 +2144,7 @@ class StrataSessionManager(context: Context) {
                         if (tracker.cancelled || tracker.paused) return@launch
                         sha.update(chunkBuf, 0, read)
                         val b64 = Base64.encodeToString(chunkBuf, 0, read, Base64.NO_WRAP)
-                        tracker.pendingAckOffsets.add(sent)
+                        tracker.onChunkSent(sent, read)
                         val ok = sendControl(
                             JSONObject().apply {
                                 put("type", "file_chunk")
@@ -2071,7 +2161,7 @@ class StrataSessionManager(context: Context) {
                             if (snap.activeTransfer?.id == tracker.transferId) {
                                 snap.copy(
                                     activeTransfer = snap.activeTransfer.copy(
-                                        doneBytes = sent,
+                                        doneBytes = maxOf(snap.activeTransfer.doneBytes, tracker.ackedBytes),
                                         totalBytes = maxOf(tracker.totalSize, sent),
                                     ),
                                 )
@@ -2082,6 +2172,12 @@ class StrataSessionManager(context: Context) {
                         if (sent % (256 * 1024) < chunkBuf.size) {
                             delay(8L)
                         }
+                    }
+                    if (tracker.cancelled || tracker.paused) return@launch
+                    var waitAckMs = 0L
+                    while (tracker.pendingAckOffsets.isNotEmpty() && !tracker.cancelled && !tracker.paused && waitAckMs < 4000L) {
+                        delay(15L)
+                        waitAckMs += 15L
                     }
                     if (tracker.cancelled || tracker.paused) return@launch
                     val hashHex = sha.digest().joinToString("") { "%02x".format(it) }
@@ -2111,15 +2207,11 @@ class StrataSessionManager(context: Context) {
     private fun resumeActiveTransfersOnReconnect() {
         val downloads = synchronized(downloadStates) { downloadStates.entries.toList() }
         if (downloads.isNotEmpty()) {
-            synchronized(downloadStates) { downloadStates.clear() }
-            for ((oldId, dl) in downloads) {
-                cancelTransferOnHost(oldId)
-                val newId = UUID.randomUUID().toString().replace("-", "").take(12)
-                synchronized(downloadStates) { downloadStates[newId] = dl }
+            for ((tid, dl) in downloads) {
                 _session.update { snap ->
                     snap.copy(
                         activeTransfer = FileTransferProgress(
-                            id = newId,
+                            id = tid,
                             name = dl.fileName,
                             isUpload = false,
                             doneBytes = dl.receivedBytes,
@@ -2128,23 +2220,20 @@ class StrataSessionManager(context: Context) {
                         ),
                     )
                 }
-                sendControl(dl.buildDownloadReqJson(newId), stream = StrataProtocolConstants.STREAM_BULK)
+                sendControl(dl.buildDownloadReqJson(tid), stream = StrataProtocolConstants.STREAM_BULK)
                 showToast("正在从断点续传「${dl.fileName}」")
             }
         }
 
         val uploads = synchronized(uploadStates) { uploadStates.entries.toList() }
         if (uploads.isNotEmpty()) {
-            synchronized(uploadStates) { uploadStates.clear() }
-            for ((oldId, up) in uploads) {
-                cancelTransferOnHost(oldId)
-                val newId = UUID.randomUUID().toString().replace("-", "").take(12)
-                up.tracker.prepareReconnectResume(newId)
-                synchronized(uploadStates) { uploadStates[newId] = up }
+            for ((tid, up) in uploads) {
+                // Reuse existing transfer_id without cancelling `.part` on Host so resume stays intact!
+                up.tracker.prepareReconnectResume(tid)
                 _session.update { snap ->
                     snap.copy(
                         activeTransfer = FileTransferProgress(
-                            id = newId,
+                            id = tid,
                             name = up.tracker.fileName,
                             isUpload = true,
                             doneBytes = up.tracker.ackedBytes,
@@ -2177,7 +2266,13 @@ class StrataSessionManager(context: Context) {
     // Remote Terminal (PTY Stream 1)
 
     fun openTerminal(shell: String = _session.value.terminalShell, cols: Int = 90, rows: Int = 28) {
+        val prevId = activeOpenTermId
+        if (prevId != null) {
+            sendControl(JSONObject().put("type", "terminal_close").put("term_id", prevId))
+            activeOpenTermId = null
+        }
         currentTermId++
+        activeOpenTermId = currentTermId
         _session.update {
             it.copy(
                 terminalState = TerminalUiState.OPENING,
@@ -2220,7 +2315,9 @@ class StrataSessionManager(context: Context) {
     }
 
     fun closeTerminal() {
-        sendControl(JSONObject().put("type", "terminal_close").put("term_id", currentTermId))
+        val idToClose = activeOpenTermId ?: currentTermId
+        activeOpenTermId = null
+        sendControl(JSONObject().put("type", "terminal_close").put("term_id", idToClose))
         _session.update { it.copy(terminalState = TerminalUiState.IDLE) }
     }
 
@@ -2240,7 +2337,12 @@ class StrataSessionManager(context: Context) {
 
     private val clipboardListener = ClipboardManager.OnPrimaryClipChangedListener {
         val clip = clipboardManager?.primaryClip ?: return@OnPrimaryClipChangedListener
-        val text = if (clip.itemCount > 0) clip.getItemAt(0).coerceToText(appContext)?.toString() else null
+        val item = if (clip.itemCount > 0) clip.getItemAt(0) else return@OnPrimaryClipChangedListener
+        val uri = item.uri
+        if (uri != null && uri.authority == "${appContext.packageName}.fileprovider") {
+            return@OnPrimaryClipChangedListener
+        }
+        val text = item.coerceToText(appContext)?.toString()
         val h = synchronized(handleLock) { rtcHandle }
         if (!text.isNullOrEmpty() && text != lastClipEchoText && h != 0L && !userRequestedDisconnect) {
             sendControl(JSONObject().put("type", "set_clipboard").put("text", text), handleOverride = h)
@@ -2270,12 +2372,14 @@ class StrataSessionManager(context: Context) {
                 if ((st.phase == ConnectionPhase.CLOSED || st.phase == ConnectionPhase.ERROR) && takenReason != null) {
                     remoteTakenOverReason = null
                     showToast(takenReason)
-                    disconnectSession(silent = false)
+                    disconnectSession(silent = true)
+                    exitStreamOrientation()
                     return
                 }
                 if (st.phase == ConnectionPhase.RECONNECTING) {
                     wasReconnecting = true
                     releaseAllInputs()
+                    gamepadHaptics.stopAll()
                 }
                 val isPinRejection = (st.phase == ConnectionPhase.ERROR || st.phase == ConnectionPhase.CLOSED) &&
                     (
@@ -2285,6 +2389,14 @@ class StrataSessionManager(context: Context) {
                             st.detail.contains("拒绝")
                         )
                 val nextRoute = routeDisplayLabel(st.route)
+                val routeLower = st.route.lowercase()
+                if (routeLower.isNotEmpty()) {
+                    val wanOrRelay = routeLower.contains("wan") ||
+                        routeLower.contains("relay") ||
+                        routeLower.contains("turn") ||
+                        routeLower.contains("p2p")
+                    audioPlayer?.setAdaptiveTargets(wanOrRelay)
+                }
                 _session.update { snap ->
                     val nextPhase = st.phase
                     val err = if (nextPhase == ConnectionPhase.ERROR || (nextPhase == ConnectionPhase.CLOSED && st.detail.isNotEmpty())) {
@@ -2308,6 +2420,10 @@ class StrataSessionManager(context: Context) {
                     val reconnected = wasReconnecting
                     wasReconnecting = false
                     if (reconnected) {
+                        val h = synchronized(handleLock) { rtcHandle }
+                        if (h != 0L) {
+                            StrataNative.nativeRtcResetAudioDecoder(h)
+                        }
                         videoDecoder.resetForRecovery()
                         requestKeyframe(true)
                         resumeActiveTransfersOnReconnect()
@@ -2328,19 +2444,28 @@ class StrataSessionManager(context: Context) {
                 val tel = HostTelemetry.parse(String(data, Charsets.UTF_8)) ?: return
                 val telRouteRaw = tel.routeKind.ifEmpty { tel.route }
                 val telRoute = routeDisplayLabel(telRouteRaw)
-                _session.update { snap ->
-                    val nextRoute = if (telRoute.isNotEmpty() &&
-                        (snap.routeLabel.isEmpty() || !telRouteRaw.equals("wan", ignoreCase = true))
-                    ) {
-                        telRoute
-                    } else {
-                        snap.routeLabel
-                    }
-                    snap.copy(
-                        telemetry = tel,
-                        routeLabel = nextRoute,
-                    )
+                val routeLower = telRouteRaw.lowercase()
+                if (routeLower.isNotEmpty()) {
+                    val wanOrRelay = routeLower.contains("wan") ||
+                        routeLower.contains("relay") ||
+                        routeLower.contains("turn") ||
+                        routeLower.contains("p2p")
+                    audioPlayer?.setAdaptiveTargets(wanOrRelay)
                 }
+                _streamStats.update { it.copy(telemetry = tel) }
+                if (telRoute.isNotEmpty()) {
+                    val curRoute = _session.value.routeLabel
+                    if (curRoute.isEmpty() || !telRouteRaw.equals("wan", ignoreCase = true)) {
+                        _session.update { snap ->
+                            if (snap.routeLabel == telRoute) snap else snap.copy(routeLabel = telRoute)
+                        }
+                    }
+                }
+            }
+            StrataProtocolConstants.EVENT_GAMEPAD_HAPTICS -> {
+                if (userRequestedDisconnect) return
+                val haptics = GamepadHapticsEvent.parse(String(data, Charsets.UTF_8)) ?: return
+                gamepadHaptics.applyHaptics(haptics)
             }
             StrataProtocolConstants.EVENT_CURSOR -> {
                 if (userRequestedDisconnect) return
@@ -2404,12 +2529,14 @@ class StrataSessionManager(context: Context) {
                     hostAllowInputControl
                 }
                 hostAllowInputControl = allowInput
+                val saveDir = obj.optString("file_save_dir", obj.optString("save_dir", ""))
                 _session.update {
                     it.copy(
                         privacyMode = obj.optString("privacy_mode", obj.optString("privacy", it.privacyMode)),
                         hostMuted = obj.optBoolean("host_mute_enabled", obj.optBoolean("host_mute", it.hostMuted)),
                         gameImeEnglish = obj.optBoolean("game_ime_english", it.gameImeEnglish),
                         activeDisplayIndex = obj.optInt("display", it.activeDisplayIndex),
+                        hostFileSaveDir = saveDir.ifEmpty { it.hostFileSaveDir },
                         hostAllowInputControl = allowInput,
                     )
                 }
@@ -2444,7 +2571,7 @@ class StrataSessionManager(context: Context) {
                             WindowItem(
                                 hwnd = w.opt("hwnd")?.toString().orEmpty(),
                                 title = w.optString("title", "窗口"),
-                                processName = w.optString("process", ""),
+                                processName = w.optString("process_name", w.optString("process", "")),
                             ),
                         )
                     }
@@ -2484,13 +2611,23 @@ class StrataSessionManager(context: Context) {
                 it.copy(hostMuted = obj.optBoolean("muted", obj.optBoolean("mute", false)))
             }
             "mic_status" -> {
-                val active = obj.optBoolean("active", false)
-                val reason = obj.optString("reason", obj.optString("message", ""))
-                if (!active && reason.isNotEmpty()) {
+                val micStatus = MicStatusEvent.parse(obj)
+                if (micStatus.isFailure) {
+                    micEngine?.stop()
+                    micEngine = null
+                    _micLevel.value = 0f
                     _session.update {
                         it.copy(
                             micState = MicUplinkState.ERROR,
-                            noticeBanner = reason,
+                            noticeBanner = micStatus.displayMessage,
+                        )
+                    }
+                    showToast(micStatus.displayMessage)
+                } else {
+                    _session.update {
+                        it.copy(
+                            micState = micStatus.uiState,
+                            noticeBanner = if (micStatus.isPaused) micStatus.displayMessage else it.noticeBanner,
                         )
                     }
                 }
@@ -2507,7 +2644,8 @@ class StrataSessionManager(context: Context) {
                     .ifEmpty { "连接已被设备空间内其他设备接管" }
                 remoteTakenOverReason = reason
                 showToast(reason)
-                disconnectSession(silent = false)
+                disconnectSession(silent = true)
+                exitStreamOrientation()
             }
             "clipboard" -> {
                 val txt = obj.optString("text", "")
@@ -2525,7 +2663,31 @@ class StrataSessionManager(context: Context) {
                 val rawBytes = runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull() ?: return
                 val full = imageReassembler.feed(id, idx, total, rawBytes) ?: return
                 val bmp = BitmapFactory.decodeByteArray(full, 0, full.size) ?: return
-                _session.update { it.copy(receivedClipboardImage = bmp) }
+                runCatching {
+                    val clipDir = File(appContext.cacheDir, "clipboard").apply { mkdirs() }
+                    clipDir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(4)?.forEach {
+                        runCatching { it.delete() }
+                    }
+                    val clipFile = File(clipDir, "clip_${System.currentTimeMillis()}.png")
+                    FileOutputStream(clipFile).use { fos ->
+                        bmp.compress(Bitmap.CompressFormat.PNG, 100, fos)
+                        fos.flush()
+                    }
+                    val contentUri = FileProvider.getUriForFile(
+                        appContext,
+                        "${appContext.packageName}.fileprovider",
+                        clipFile,
+                    )
+                    clipboardManager?.setPrimaryClip(
+                        ClipData.newUri(appContext.contentResolver, "Strata Image", contentUri),
+                    )
+                }
+                _session.update {
+                    it.copy(
+                        receivedClipboardImage = bmp,
+                        clipboardNotice = "已接收电脑图片并写入剪贴板",
+                    )
+                }
             }
             "file_list_resp" -> {
                 val path = obj.optString("path", "")
@@ -2536,7 +2698,7 @@ class StrataSessionManager(context: Context) {
                     for (i in 0 until arr.length()) {
                         val e = arr.optJSONObject(i) ?: continue
                         val modUnix = e.optLong("modified_unix", 0L)
-                        val modStr = obj.optString("modified", "").ifEmpty {
+                        val modStr = e.optString("modified", "").ifEmpty {
                             if (modUnix > 0L) {
                                 SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
                                     .format(Date(modUnix * 1000L))
@@ -2585,12 +2747,16 @@ class StrataSessionManager(context: Context) {
             "file_chunk_ack" -> {
                 val tid = obj.optString("transfer_id", "")
                 val offset = obj.optLong("offset", 0L)
-                synchronized(uploadStates) { uploadStates[tid] }?.tracker?.onAck(offset)
-                _session.update { snap ->
-                    if (snap.activeTransfer?.id == tid) {
-                        snap.copy(activeTransfer = snap.activeTransfer.copy(doneBytes = maxOf(snap.activeTransfer.doneBytes, offset)))
-                    } else {
-                        snap
+                val up = synchronized(uploadStates) { uploadStates[tid] }
+                if (up != null) {
+                    up.tracker.onHostChunkAck(offset)
+                    val ackedDone = up.tracker.ackedBytes
+                    _session.update { snap ->
+                        if (snap.activeTransfer?.id == tid) {
+                            snap.copy(activeTransfer = snap.activeTransfer.copy(doneBytes = maxOf(snap.activeTransfer.doneBytes, ackedDone)))
+                        } else {
+                            snap
+                        }
                     }
                 }
             }

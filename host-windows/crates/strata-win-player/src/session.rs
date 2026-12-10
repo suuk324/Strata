@@ -7,7 +7,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -189,16 +189,20 @@ pub struct PlayerLiveState {
     pub relative_mouse: bool,
     pub host_muted: bool,
     pub mic_enabled: bool,
+    pub mic_state: String,
+    pub mic_status_message: Option<String>,
     pub local_audio_muted: bool,
     pub privacy_mode: String,
     pub fullscreen: bool,
     pub scene_preset: String,
+    pub capture_window_hwnd: Option<String>,
     pub capabilities: Option<Value>,
     pub sources: Option<Value>,
     pub host_state: Option<Value>,
     pub file_listings: HashMap<String, Value>,
     pub transfers: Vec<TransferProgress>,
     pub terminal_outputs: HashMap<String, Vec<String>>,
+    pub terminal_statuses: HashMap<String, Value>,
     pub last_notice: Option<String>,
 }
 
@@ -276,6 +280,7 @@ pub struct PlayerSessionHandle {
     child_hwnd_raw: AtomicIsize,
     on_notify: Arc<dyn Fn(PlayerUiNotification) + Send + Sync>,
     mic_capture: Mutex<Option<MicCapture>>,
+    mic_generation: AtomicU64,
     audio_playback: Arc<Mutex<Option<AudioPlayback>>>,
     render_thread: Mutex<Option<JoinHandle<()>>>,
     net_thread: Mutex<Option<JoinHandle<()>>>,
@@ -319,15 +324,6 @@ impl PlayerSessionHandle {
         let audio_playback = Arc::new(Mutex::new(AudioPlayback::start(false).ok()));
         let disconnect_requested = Arc::new(AtomicBool::new(false));
 
-        let cmd_mic = cmd_tx.clone();
-        let mic_capture = MicCapture::start(
-            false,
-            Arc::new(move |opus| {
-                let _ = cmd_mic.send(TransportCommand::SendMic(opus.to_vec()));
-            }),
-        )
-        .ok();
-
         let handle = Arc::new(Self {
             state: state.clone(),
             cmd_tx,
@@ -337,7 +333,8 @@ impl PlayerSessionHandle {
             ignore_clip_seq,
             child_hwnd_raw: AtomicIsize::new(0),
             on_notify: on_notify.clone(),
-            mic_capture: Mutex::new(mic_capture),
+            mic_capture: Mutex::new(None),
+            mic_generation: AtomicU64::new(0),
             audio_playback: audio_playback.clone(),
             render_thread: Mutex::new(None),
             net_thread: Mutex::new(None),
@@ -472,24 +469,7 @@ impl PlayerSessionHandle {
                 preset
             }
         };
-        let payload = match next {
-            "office_444" => json!({
-                "type": "quality", "codec": "hevc", "fps": 60,
-                "bitrate_kbps": 18000, "yuv444": true, "hdr10": false, "full_range": true
-            }),
-            "game_120hz" => json!({
-                "type": "quality", "codec": "hevc", "fps": 120,
-                "bitrate_kbps": 35000, "yuv444": false, "hdr10": false, "full_range": true
-            }),
-            "5g_saver" => json!({
-                "type": "quality", "codec": "h264", "fps": 30,
-                "bitrate_kbps": 4500, "width": 1280, "height": 720, "yuv444": false, "hdr10": false
-            }),
-            _ => json!({
-                "type": "quality", "codec": "hevc", "fps": 60,
-                "bitrate_kbps": 15000, "width": 1920, "height": 1080, "yuv444": false, "hdr10": false, "full_range": true
-            }),
-        };
+        let payload = scene_preset_quality_payload(next);
         if next == "game_120hz" {
             self.send_control(json!({"type": "game_ime_english"}));
         }
@@ -543,21 +523,53 @@ impl PlayerSessionHandle {
     }
 
     pub fn set_mic_enabled(&self, enabled: bool) {
-        let mut st = self.state.lock().unwrap();
-        if st.mic_enabled == enabled {
+        {
+            let st = self.state.lock().unwrap();
+            if st.mic_enabled == enabled {
+                return;
+            }
+        }
+        if !enabled {
+            self.mic_capture.lock().unwrap().take();
+            {
+                let mut st = self.state.lock().unwrap();
+                st.mic_enabled = false;
+                st.mic_state = "paused".into();
+                st.mic_status_message = None;
+            }
+            let gen = self.mic_generation.load(Ordering::Acquire);
+            self.send_control(json!({"type": "mic_stop", "generation": gen}));
+            (self.on_notify)(PlayerUiNotification::StateChanged);
             return;
         }
-        st.mic_enabled = enabled;
-        drop(st);
-        if let Some(mic) = self.mic_capture.lock().unwrap().as_ref() {
-            mic.set_enabled(enabled);
+
+        let cmd_mic = self.cmd_tx.clone();
+        match MicCapture::start(
+            true,
+            Arc::new(move |opus| {
+                let _ = cmd_mic.send(TransportCommand::SendMic(opus.to_vec()));
+            }),
+        ) {
+            Ok(mic) => {
+                *self.mic_capture.lock().unwrap() = Some(mic);
+                let gen = self.mic_generation.fetch_add(1, Ordering::AcqRel) + 1;
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.mic_enabled = true;
+                    st.mic_state = "connecting".into();
+                    st.mic_status_message = None;
+                }
+                self.send_control(json!({"type": "mic_start", "generation": gen}));
+            }
+            Err(err) => {
+                self.mic_capture.lock().unwrap().take();
+                let mut st = self.state.lock().unwrap();
+                st.mic_enabled = false;
+                st.mic_state = "error".into();
+                st.mic_status_message = Some(format!("打开本地麦克风失败：{err}"));
+            }
         }
-        let gen = 1u64;
-        self.send_control(if enabled {
-            json!({"type": "mic_start", "generation": gen})
-        } else {
-            json!({"type": "mic_stop", "generation": gen})
-        });
+        (self.on_notify)(PlayerUiNotification::StateChanged);
     }
 
     pub fn upload_file(&self, local_path: PathBuf, target_dir: Option<String>) {
@@ -1211,6 +1223,12 @@ fn handle_host_json_message(
             if let Some(h) = msg.get("hdr10").and_then(|v| v.as_bool()) {
                 st.hdr10 = h;
             }
+            if let Some(wh) = msg.get("window_hwnd") {
+                st.capture_window_hwnd = wh
+                    .as_str()
+                    .map(str::to_string)
+                    .or_else(|| wh.as_u64().map(|v| v.to_string()));
+            }
             drop(st);
             on_notify(PlayerUiNotification::StateChanged);
         }
@@ -1431,7 +1449,54 @@ fn handle_host_json_message(
             }
         }
         "terminal_status" => {
+            let tid = msg
+                .get("term_id")
+                .and_then(|v| {
+                    v.as_str()
+                        .map(str::to_string)
+                        .or_else(|| v.as_u64().map(|n| n.to_string()))
+                })
+                .unwrap_or_else(|| "default".to_string());
+            let mut st = handle.state.lock().unwrap();
+            st.terminal_statuses.insert(tid, msg.clone());
+            if let Some(m) = msg.get("message").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                st.last_notice = Some(m.to_string());
+            }
+            drop(st);
             on_notify(PlayerUiNotification::StateChanged);
+        }
+        "mic_status" => {
+            let state_str = msg
+                .get("state")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let message = msg
+                .get("message")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let msg_gen = msg.get("generation").and_then(|v| v.as_u64()).unwrap_or(0);
+            let cur_gen = handle.mic_generation.load(Ordering::Acquire);
+            if msg_gen == 0 || msg_gen == cur_gen {
+                let is_fatal_off = matches!(
+                    state_str.as_str(),
+                    "disabled" | "no_device" | "unavailable"
+                );
+                if is_fatal_off {
+                    handle.mic_capture.lock().unwrap().take();
+                }
+                let mut st = handle.state.lock().unwrap();
+                if is_fatal_off {
+                    st.mic_enabled = false;
+                }
+                if !state_str.is_empty() {
+                    st.mic_state = state_str;
+                }
+                st.mic_status_message = message;
+                drop(st);
+                on_notify(PlayerUiNotification::StateChanged);
+            }
         }
         "notice" => {
             if let Some(m) = msg.get("message").and_then(|v| v.as_str()) {
@@ -2237,5 +2302,42 @@ mod tests {
             ),
             AssistSignaling::Worker(url) if url == "https://my-cf.workers.dev"
         ));
+    }
+
+    #[test]
+    fn scene_presets_reset_to_native_resolution_when_leaving_5g_saver() {
+        for preset in ["balanced", "office_444", "game_120hz"] {
+            let p = scene_preset_quality_payload(preset);
+            assert_eq!(p["width"], 0, "{preset} must send width=0 for native resolution");
+            assert_eq!(p["height"], 0, "{preset} must send height=0 for native resolution");
+        }
+        let saver = scene_preset_quality_payload("5g_saver");
+        assert_eq!(saver["width"], 1280);
+        assert_eq!(saver["height"], 720);
+    }
+}
+
+fn scene_preset_quality_payload(preset: &str) -> Value {
+    match preset {
+        "office_444" => json!({
+            "type": "quality", "codec": "hevc", "fps": 60,
+            "bitrate_kbps": 18000, "width": 0, "height": 0,
+            "yuv444": true, "hdr10": false, "full_range": true
+        }),
+        "game_120hz" => json!({
+            "type": "quality", "codec": "hevc", "fps": 120,
+            "bitrate_kbps": 35000, "width": 0, "height": 0,
+            "yuv444": false, "hdr10": false, "full_range": true
+        }),
+        "5g_saver" => json!({
+            "type": "quality", "codec": "h264", "fps": 30,
+            "bitrate_kbps": 4500, "width": 1280, "height": 720,
+            "yuv444": false, "hdr10": false
+        }),
+        _ => json!({
+            "type": "quality", "codec": "hevc", "fps": 60,
+            "bitrate_kbps": 15000, "width": 0, "height": 0,
+            "yuv444": false, "hdr10": false, "full_range": true
+        }),
     }
 }

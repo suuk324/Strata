@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use lumadesk_proto::audio_codec::decode_stereo_packet;
 use lumadesk_proto::media::{AudioCodecId, AudioPacket};
+use opus_pure::{OpusDecoder, MAX_PACKET_SAMPLES};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use windows::core::PCWSTR;
@@ -27,8 +28,10 @@ use windows::Win32::System::Com::{
 };
 
 use crate::mute::{
-    enumerate_active_capture_endpoints, enumerate_active_render_endpoints, AudioEndpointInfo,
+    enumerate_active_capture_endpoints, enumerate_active_render_endpoints,
+    get_default_render_endpoint_id, AudioEndpointInfo,
 };
+use crate::{HighResTimerPeriod, StereoResampler};
 
 pub const MIC_TARGET_SAMPLE_RATE: u32 = 48_000;
 pub const MIC_TARGET_CHANNELS: u16 = 2;
@@ -52,6 +55,8 @@ pub struct VirtualMicStatus {
     pub capture_device_id: Option<String>,
     pub capture_device_name: Option<String>,
     pub using_virtual_cable: bool,
+    #[serde(default)]
+    pub direct_speaker_active: bool,
     pub available_outputs: Vec<MicEndpointChoice>,
 }
 
@@ -94,10 +99,62 @@ fn match_capture_for_render<'a>(
         .find(|c| is_matching_virtual_mic_capture_name(&render.friendly_name, &c.friendly_name))
 }
 
-/// Probes Windows audio endpoints for a ready virtual microphone cable (or user-selected target).
-pub fn probe_virtual_mic_status(preferred_render_id: Option<&str>) -> VirtualMicStatus {
+fn select_virtual_mic_render_target<'a>(
+    renders: &'a [AudioEndpointInfo],
+    preferred_render_id: Option<&str>,
+    default_render_id: Option<&str>,
+    direct_speaker_fallback: bool,
+) -> Option<(&'a AudioEndpointInfo, bool)> {
+    let preferred = preferred_render_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|wanted| renders.iter().find(|r| r.id == wanted));
+    if let Some(ep) = preferred {
+        return Some((ep, is_virtual_mic_render_name(&ep.friendly_name)));
+    }
+    if let Some(vc) = renders
+        .iter()
+        .find(|r| is_virtual_mic_render_name(&r.friendly_name))
+    {
+        return Some((vc, true));
+    }
+    if direct_speaker_fallback {
+        let speaker = default_render_id
+            .and_then(|id| {
+                renders
+                    .iter()
+                    .find(|r| r.id == id && !is_virtual_mic_render_name(&r.friendly_name))
+            })
+            .or_else(|| {
+                renders
+                    .iter()
+                    .find(|r| !is_virtual_mic_render_name(&r.friendly_name) && !r.is_virtual_sink)
+            })
+            .or_else(|| {
+                renders
+                    .iter()
+                    .find(|r| !is_virtual_mic_render_name(&r.friendly_name))
+            });
+        if let Some(ep) = speaker {
+            return Some((ep, false));
+        }
+    }
+    None
+}
+
+/// Probes Windows audio endpoints for a virtual microphone cable, explicit target, or
+/// (when `direct_speaker_fallback` is true) Windows' default physical speaker.
+pub fn probe_virtual_mic_status_with_fallback(
+    preferred_render_id: Option<&str>,
+    direct_speaker_fallback: bool,
+) -> VirtualMicStatus {
     let renders = enumerate_active_render_endpoints().unwrap_or_default();
     let captures = enumerate_active_capture_endpoints().unwrap_or_default();
+    let default_render_id = if direct_speaker_fallback {
+        get_default_render_endpoint_id().ok()
+    } else {
+        None
+    };
 
     let available_outputs: Vec<MicEndpointChoice> = renders
         .iter()
@@ -108,19 +165,12 @@ pub fn probe_virtual_mic_status(preferred_render_id: Option<&str>) -> VirtualMic
         })
         .collect();
 
-    let preferred = preferred_render_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .and_then(|wanted| renders.iter().find(|r| r.id == wanted));
-
-    let chosen = preferred.or_else(|| {
-        renders
-            .iter()
-            .find(|r| is_virtual_mic_render_name(&r.friendly_name))
-    });
-
-    if let Some(render_ep) = chosen {
-        let is_vc = is_virtual_mic_render_name(&render_ep.friendly_name);
+    if let Some((render_ep, is_vc)) = select_virtual_mic_render_target(
+        &renders,
+        preferred_render_id,
+        default_render_id.as_deref(),
+        direct_speaker_fallback,
+    ) {
         let capture_ep = if is_vc {
             match_capture_for_render(render_ep, &captures)
         } else {
@@ -133,6 +183,7 @@ pub fn probe_virtual_mic_status(preferred_render_id: Option<&str>) -> VirtualMic
             capture_device_id: capture_ep.map(|c| c.id.clone()),
             capture_device_name: capture_ep.map(|c| c.friendly_name.clone()),
             using_virtual_cable: is_vc,
+            direct_speaker_active: !is_vc,
             available_outputs,
         }
     } else {
@@ -143,69 +194,110 @@ pub fn probe_virtual_mic_status(preferred_render_id: Option<&str>) -> VirtualMic
             capture_device_id: None,
             capture_device_name: None,
             using_virtual_cable: false,
+            direct_speaker_active: false,
             available_outputs,
         }
     }
 }
 
-/// Decodes an incoming `AudioPacket` into interleaved 48kHz stereo `i16` samples.
-pub fn decode_mic_packet_to_stereo_48k(pkt: &AudioPacket) -> Vec<i16> {
-    if pkt.codec == AudioCodecId::PcmS16Le
-        && (pkt.channels == 0 || pkt.data.len() % (2 * usize::from(pkt.channels)) != 0)
-    {
-        return Vec::new();
+/// Probes Windows audio endpoints for a ready virtual microphone cable (or user-selected target).
+pub fn probe_virtual_mic_status(preferred_render_id: Option<&str>) -> VirtualMicStatus {
+    probe_virtual_mic_status_with_fallback(preferred_render_id, false)
+}
+
+struct MicDecoderState {
+    opus: OpusDecoder,
+    decode_scratch: Vec<f32>,
+    resampler: StereoResampler,
+}
+
+impl MicDecoderState {
+    fn new() -> Result<Self> {
+        let opus = OpusDecoder::new(MIC_TARGET_SAMPLE_RATE as i32, MIC_TARGET_CHANNELS as usize)
+            .map_err(|e| anyhow::anyhow!("Mic OpusDecoder::new failed: {e:?}"))?;
+        Ok(Self {
+            opus,
+            decode_scratch: vec![0.0f32; MAX_PACKET_SAMPLES * MIC_TARGET_CHANNELS as usize],
+            resampler: StereoResampler::new(),
+        })
     }
-    let raw_samples: Vec<i16> = match pkt.codec {
-        AudioCodecId::PcmS16Le => {
-            let mut out = Vec::with_capacity(pkt.data.len() / 2);
-            for chunk in pkt.data.chunks_exact(2) {
-                out.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+
+    fn decode_packet(&mut self, pkt: &AudioPacket) -> Vec<i16> {
+        if pkt.codec == AudioCodecId::Opus {
+            if pkt.data.is_empty() {
+                return Vec::new();
             }
-            out
+            let Ok(frames) = self.opus.decode(
+                &pkt.data,
+                MAX_PACKET_SAMPLES,
+                &mut self.decode_scratch,
+            ) else {
+                return Vec::new();
+            };
+            // Supports both 10ms (480 frames) and 20ms (960 frames) Opus packets dynamically.
+            let count = frames * MIC_TARGET_CHANNELS as usize;
+            let mut out = Vec::with_capacity(count);
+            for &s in &self.decode_scratch[..count] {
+                out.push((s.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+            }
+            return out;
         }
-        AudioCodecId::ImaAdpcm => decode_stereo_packet(&pkt.data),
-        AudioCodecId::Opus => {
-            // Opus uplink not used by iOS; ignore gracefully if received
+
+        if pkt.codec == AudioCodecId::PcmS16Le
+            && (pkt.channels == 0 || pkt.data.len() % (2 * usize::from(pkt.channels)) != 0)
+        {
             return Vec::new();
         }
-    };
+        let raw_samples: Vec<i16> = match pkt.codec {
+            AudioCodecId::PcmS16Le => {
+                let mut out = Vec::with_capacity(pkt.data.len() / 2);
+                for chunk in pkt.data.chunks_exact(2) {
+                    out.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+                }
+                out
+            }
+            AudioCodecId::ImaAdpcm => decode_stereo_packet(&pkt.data),
+            AudioCodecId::Opus => unreachable!(),
+        };
 
-    if raw_samples.is_empty() {
-        return Vec::new();
-    }
-
-    // Normalize mono -> stereo
-    let stereo: Vec<i16> = if pkt.channels == 1 && pkt.codec == AudioCodecId::PcmS16Le {
-        let mut s = Vec::with_capacity(raw_samples.len() * 2);
-        for sample in raw_samples {
-            s.push(sample);
-            s.push(sample);
+        if raw_samples.is_empty() {
+            return Vec::new();
         }
-        s
-    } else {
-        raw_samples
-    };
 
-    // Linear resample if sender rate != 48kHz
-    let src_rate = pkt.sample_rate.max(8_000);
-    if src_rate == MIC_TARGET_SAMPLE_RATE || stereo.len() < 4 {
-        return stereo;
+        let stereo: Vec<i16> = if pkt.channels == 1 && pkt.codec == AudioCodecId::PcmS16Le {
+            let mut s = Vec::with_capacity(raw_samples.len() * 2);
+            for sample in raw_samples {
+                s.push(sample);
+                s.push(sample);
+            }
+            s
+        } else {
+            raw_samples
+        };
+
+        let src_rate = pkt.sample_rate.max(8_000);
+        if src_rate == MIC_TARGET_SAMPLE_RATE {
+            return stereo;
+        }
+
+        let mut out = Vec::with_capacity(
+            ((stereo.len() / 2) as u64 * u64::from(MIC_TARGET_SAMPLE_RATE) / u64::from(src_rate))
+                as usize
+                * 2
+                + 4,
+        );
+        self.resampler
+            .push_i16_stereo(&stereo, src_rate, MIC_TARGET_SAMPLE_RATE, &mut out);
+        out
     }
-    let src_frames = stereo.len() / 2;
-    let dst_frames = ((src_frames as u64 * MIC_TARGET_SAMPLE_RATE as u64) / src_rate as u64).max(1) as usize;
-    let mut out = Vec::with_capacity(dst_frames * 2);
-    let ratio = src_frames as f64 / dst_frames as f64;
-    for i in 0..dst_frames {
-        let pos = i as f64 * ratio;
-        let idx = (pos as usize).min(src_frames - 1);
-        let next = (idx + 1).min(src_frames - 1);
-        let frac = (pos - idx as f64) as f32;
-        let l = stereo[idx * 2] as f32 * (1.0 - frac) + stereo[next * 2] as f32 * frac;
-        let r = stereo[idx * 2 + 1] as f32 * (1.0 - frac) + stereo[next * 2 + 1] as f32 * frac;
-        out.push(l.clamp(-32768.0, 32767.0) as i16);
-        out.push(r.clamp(-32768.0, 32767.0) as i16);
+}
+
+/// Decodes a standalone `AudioPacket` into interleaved 48kHz stereo `i16` samples.
+pub fn decode_mic_packet_to_stereo_48k(pkt: &AudioPacket) -> Vec<i16> {
+    match MicDecoderState::new() {
+        Ok(mut st) => st.decode_packet(pkt),
+        Err(_) => Vec::new(),
     }
-    out
 }
 
 pub struct MicRenderer {
@@ -213,6 +305,7 @@ pub struct MicRenderer {
     render_device_name: String,
     capture_device_id: Option<String>,
     ring: Arc<Mutex<VecDeque<i16>>>,
+    decoder_state: Mutex<MicDecoderState>,
     stop_flag: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
     rms_bits: Arc<AtomicU32>,
@@ -227,6 +320,7 @@ impl MicRenderer {
         capture_device_id: Option<String>,
         auto_default_comm_mic: bool,
     ) -> Result<Self> {
+        let decoder_state = Mutex::new(MicDecoderState::new()?);
         let ring = Arc::new(Mutex::new(VecDeque::<i16>::with_capacity(MAX_JITTER_SAMPLES)));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let ready = Arc::new(AtomicBool::new(false));
@@ -265,6 +359,7 @@ impl MicRenderer {
             render_device_name,
             capture_device_id,
             ring,
+            decoder_state,
             stop_flag,
             ready,
             rms_bits,
@@ -302,7 +397,7 @@ impl MicRenderer {
     }
 
     pub fn push_packet(&self, pkt: &AudioPacket) -> bool {
-        let samples = decode_mic_packet_to_stereo_48k(pkt);
+        let samples = self.decoder_state.lock().unwrap().decode_packet(pkt);
         if samples.is_empty() {
             return false;
         }
@@ -321,9 +416,15 @@ impl MicRenderer {
         let mut g = self.ring.lock().unwrap();
         if g.len() + samples.len() > MAX_JITTER_SAMPLES {
             let excess = (g.len() + samples.len()).saturating_sub(MAX_JITTER_SAMPLES);
-            // Keep stereo L/R alignment on drop
+            // Keep stereo L/R alignment on drop and apply smooth 3ms fade-in at splice point
             let drop_n = (excess + (excess & 1)).min(g.len());
             g.drain(..drop_n);
+            let fade_frames = (g.len() / 2).min(144);
+            for f in 0..fade_frames {
+                let gain = (f as f32 + 1.0) / (fade_frames as f32 + 1.0);
+                g[f * 2] = (g[f * 2] as f32 * gain) as i16;
+                g[f * 2 + 1] = (g[f * 2 + 1] as f32 * gain) as i16;
+            }
         }
         g.extend(samples);
         true
@@ -402,7 +503,10 @@ fn run_mic_wasapi_render(
             device_name, buffer_frames
         );
 
+        let _timer_guard = HighResTimerPeriod::new(1);
         let mut primed = false;
+        let mut was_underrun = false;
+        let mut consec_empty_ticks = 0u32;
         let mut last_sample = (0i16, 0i16);
 
         while !stop_flag.load(Ordering::Relaxed) {
@@ -426,13 +530,35 @@ fn run_mic_wasapi_render(
                 let mut g = ring.lock().unwrap();
                 if !primed && g.len() >= PREROLL_SAMPLES {
                     primed = true;
+                    was_underrun = true;
+                    consec_empty_ticks = 0;
                 }
                 if primed {
                     let take = samples_needed.min(g.len()) & !1;
                     chunk.extend(g.drain(..take));
                     if chunk.is_empty() {
-                        primed = false;
+                        was_underrun = true;
+                        consec_empty_ticks = consec_empty_ticks.saturating_add(1);
+                        // Only re-enter pre-roll after sustained inactivity (~120ms),
+                        // avoiding a full 25ms cutout on transient UDP jitter.
+                        if consec_empty_ticks >= 40 {
+                            primed = false;
+                        }
+                    } else {
+                        consec_empty_ticks = 0;
                     }
+                }
+            }
+
+            if was_underrun && !chunk.is_empty() {
+                let fade_frames = (chunk.len() / 2).min(144);
+                for f in 0..fade_frames {
+                    let gain = (f as f32 + 1.0) / (fade_frames as f32 + 1.0);
+                    chunk[f * 2] = (chunk[f * 2] as f32 * gain) as i16;
+                    chunk[f * 2 + 1] = (chunk[f * 2 + 1] as f32 * gain) as i16;
+                }
+                if chunk.len() >= samples_needed {
+                    was_underrun = false;
                 }
             }
 
@@ -455,10 +581,11 @@ fn run_mic_wasapi_render(
                 dst[..copy_len].copy_from_slice(&chunk[..copy_len]);
                 last_sample = (dst[copy_len - 2], dst[copy_len - 1]);
             }
-            // Click-free smooth fade-to-zero on underrun tail
+            // Click-free smooth fade-to-zero (up to 3ms = 144 frames) on underrun tail
             if copy_len < samples_needed {
+                was_underrun = true;
                 let rem_frames = (samples_needed - copy_len) / 2;
-                let fade_frames = rem_frames.min(64);
+                let fade_frames = rem_frames.min(144);
                 for f in 0..rem_frames {
                     let idx = copy_len + f * 2;
                     if f < fade_frames && (last_sample.0 != 0 || last_sample.1 != 0) {
@@ -554,5 +681,134 @@ mod tests {
     fn probe_virtual_mic_status_succeeds_without_panicking() {
         let status = probe_virtual_mic_status(None);
         assert!(status.available_outputs.len() < 128);
+    }
+
+    #[test]
+    fn decodes_opus_10ms_and_20ms_packets_and_resamples_continuously() {
+        use opus_pure::{Application, OpusEncoder, MAX_PACKET_BYTES};
+
+        let mut enc = OpusEncoder::new(48_000, 2, Application::RestrictedLowDelay).unwrap();
+        enc.bitrate_bps = 64_000;
+        let mut decoder = MicDecoderState::new().unwrap();
+
+        // 10ms = 480 frames stereo
+        let pcm_10ms: Vec<f32> = (0..480)
+            .flat_map(|i| {
+                let s = (i as f32 * 0.08).sin() * 0.5;
+                [s, -s]
+            })
+            .collect();
+        let mut opus_10 = [0u8; MAX_PACKET_BYTES];
+        let n10 = enc.encode(&pcm_10ms, 480, &mut opus_10).unwrap();
+        let pkt_10 = AudioPacket {
+            frame_id: 1,
+            timestamp_us: 10_000,
+            codec: AudioCodecId::Opus,
+            channels: 2,
+            sample_rate: 48_000,
+            sample_count: 480,
+            data: opus_10[..n10].to_vec(),
+        };
+        let dec10 = decoder.decode_packet(&pkt_10);
+        assert_eq!(dec10.len(), 960, "10ms Opus must decode to 480 stereo frames (960 i16)");
+
+        // 20ms = 960 frames stereo on the same stateful decoder
+        let pcm_20ms: Vec<f32> = (480..1440)
+            .flat_map(|i| {
+                let s = (i as f32 * 0.08).sin() * 0.5;
+                [s, -s]
+            })
+            .collect();
+        let mut opus_20 = [0u8; MAX_PACKET_BYTES];
+        let n20 = enc.encode(&pcm_20ms, 960, &mut opus_20).unwrap();
+        let pkt_20 = AudioPacket {
+            frame_id: 2,
+            timestamp_us: 30_000,
+            codec: AudioCodecId::Opus,
+            channels: 2,
+            sample_rate: 48_000,
+            sample_count: 960,
+            data: opus_20[..n20].to_vec(),
+        };
+        let dec20 = decoder.decode_packet(&pkt_20);
+        assert_eq!(dec20.len(), 1920, "20ms Opus must decode to 960 stereo frames (1920 i16)");
+
+        // Non-48kHz stateful resampler continuity
+        let mut state_one = MicDecoderState::new().unwrap();
+        let mut state_chunked = MicDecoderState::new().unwrap();
+        let full_44k: Vec<i16> = (0..882)
+            .flat_map(|i| {
+                let s = ((i as f32 * 0.06).sin() * 12000.0) as i16;
+                [s, s]
+            })
+            .collect();
+        let full_bytes: Vec<u8> = full_44k.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let one_pkt = AudioPacket {
+            frame_id: 3,
+            timestamp_us: 40_000,
+            codec: AudioCodecId::PcmS16Le,
+            channels: 2,
+            sample_rate: 44_100,
+            sample_count: 882,
+            data: full_bytes,
+        };
+        let out_one = state_one.decode_packet(&one_pkt);
+
+        let mut out_chunked = Vec::new();
+        for (idx, chunk) in full_44k.chunks(294).enumerate() {
+            let bytes: Vec<u8> = chunk.iter().flat_map(|s| s.to_le_bytes()).collect();
+            let pkt = AudioPacket {
+                frame_id: idx as u32 + 10,
+                timestamp_us: idx as u64 * 1000,
+                codec: AudioCodecId::PcmS16Le,
+                channels: 2,
+                sample_rate: 44_100,
+                sample_count: (chunk.len() / 2) as u16,
+                data: bytes,
+            };
+            out_chunked.extend(state_chunked.decode_packet(&pkt));
+        }
+        assert!((out_one.len() as isize - out_chunked.len() as isize).abs() <= 2);
+        let common = out_one.len().min(out_chunked.len());
+        assert!(common > 1800);
+        for i in 0..common {
+            assert!((out_one[i] - out_chunked[i]).abs() <= 1);
+        }
+    }
+
+    #[test]
+    fn direct_speaker_fallback_routes_to_default_speaker_only_when_enabled() {
+        let renders = vec![
+            AudioEndpointInfo {
+                id: "spk-1".into(),
+                friendly_name: "Speakers (Realtek Audio)".into(),
+                is_virtual_sink: false,
+            },
+            AudioEndpointInfo {
+                id: "spk-default".into(),
+                friendly_name: "Headphones (USB DAC)".into(),
+                is_virtual_sink: false,
+            },
+        ];
+        assert!(
+            select_virtual_mic_render_target(&renders, None, Some("spk-default"), false).is_none()
+        );
+        let picked = select_virtual_mic_render_target(&renders, None, Some("spk-default"), true)
+            .expect("should fall back to default physical speaker");
+        assert_eq!(picked.0.id, "spk-default");
+        assert!(!picked.1);
+
+        let with_cable = vec![
+            renders[1].clone(),
+            AudioEndpointInfo {
+                id: "vc-1".into(),
+                friendly_name: "CABLE Input (VB-Audio Virtual Cable)".into(),
+                is_virtual_sink: true,
+            },
+        ];
+        let picked_vc = select_virtual_mic_render_target(&with_cable, None, Some("spk-default"), true)
+            .expect("should prefer virtual cable when present");
+        assert_eq!(picked_vc.0.id, "vc-1");
+        assert!(picked_vc.1);
     }
 }

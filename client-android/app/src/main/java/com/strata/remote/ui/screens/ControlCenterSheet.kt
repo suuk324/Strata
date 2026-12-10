@@ -1479,16 +1479,23 @@ private fun PeripheralsSubpage(
             }
         }
         if (snap.micState == MicUplinkState.ACTIVE) {
-            LinearProgressIndicator(
-                progress = { snap.micLevel.coerceIn(0f, 1f) },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(5.dp)
-                    .clip(CircleShape),
-                color = p.online,
-            )
+            MicLevelIndicatorBar(manager = manager)
         }
     }
+}
+
+@Composable
+private fun MicLevelIndicatorBar(manager: StrataSessionManager) {
+    val p = LocalStrataPalette.current
+    val level by manager.micLevel.collectAsState()
+    LinearProgressIndicator(
+        progress = { level.coerceIn(0f, 1f) },
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(5.dp)
+            .clip(CircleShape),
+        color = p.online,
+    )
 }
 
 @Composable
@@ -1520,6 +1527,12 @@ private fun SecuritySubpage(
                 }
             }
         }
+        Text(
+            "提示：Windows UAC 管理员提权弹窗位于系统安全桌面，应用级隐私幕布无法遮挡 UAC 弹窗。",
+            color = Color.White.copy(alpha = 0.56f),
+            fontSize = 11.sp,
+            lineHeight = 15.sp,
+        )
     }
 
     SubCard("电脑端外放与锁屏") {
@@ -1659,11 +1672,21 @@ private fun MoreSubpage(
         )
     }
 
-    val tel = snap.telemetry
+    MoreSubpageStatsCard(manager = manager, snap = snap)
+}
+
+@Composable
+private fun MoreSubpageStatsCard(
+    manager: StrataSessionManager,
+    snap: SessionUiSnapshot,
+) {
+    val p = LocalStrataPalette.current
+    val stats by manager.streamStats.collectAsState()
+    val tel = stats.telemetry
     val route = tel.route.ifBlank { snap.routeLabel.ifBlank { "直连" } }
     val bitrateMbps = tel.bitrateKbps / 1000.0
     val bitrateStr = if (bitrateMbps >= 1.0) String.format("%.1f Mbps", bitrateMbps) else "${tel.bitrateKbps} Kbps"
-    val fps = if (tel.fps > 0.1) tel.fps else snap.decodedFps
+    val fps = if (tel.fps > 0.1) tel.fps else stats.decodedFps
 
     SubCard("连接线路实时信息") {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1692,7 +1715,7 @@ private fun MoreSubpage(
             fontFamily = FontFamily.Monospace,
         )
         Text(
-            "实时速率：${fps.roundToInt()} fps · $bitrateStr · RTT ${tel.rttMs}ms · 抖动 ${String.format("%.1f", tel.jitterMs)}ms",
+            "实时速率：${fps.roundToInt()} fps · $bitrateStr · RTT ${tel.rttMs}ms · 抖动 ${String.format("%.1f", tel.jitterMs)}ms · 解码 ${String.format("%.1f", stats.decodeLatencyMs)}ms",
             color = Color.White.copy(alpha = 0.78f),
             fontSize = 11.5.sp,
             fontFamily = FontFamily.Monospace,

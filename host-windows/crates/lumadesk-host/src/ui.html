@@ -764,7 +764,7 @@
     <div class="brand">
       <img src="/api/brand-icon.png" alt="Strata Remote" />
       <span class="brand-title">Strata Remote</span>
-      <span class="tag" style="font-size:10.5px;padding:2px 7px;">v5.1.0</span>
+      <span class="tag" style="font-size:10.5px;padding:2px 7px;">v5.1.1</span>
       <span class="brand-dot" id="sideDot"></span>
       <span class="brand-sub" id="sideStatusText">等待连接</span>
     </div>
@@ -1054,12 +1054,32 @@
             </div>
           </div>
 
+          <div class="setting-row" id="appUpdateRow" style="flex-direction:column;align-items:stretch;gap:8px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;">
+              <div>
+                <div class="setting-label">桌面端自动更新 <span class="tag tag-blue" id="updVerBadge" style="margin-left:6px;">v--</span></div>
+                <div class="setting-desc" id="updStatusText">支持从官方 GitHub Releases 自动检查并校验 SHA-256 更新安装包</div>
+              </div>
+              <div class="setting-ctrl">
+                <button type="button" class="btn btn-soft btn-sm" id="btnCheckUpdate" onclick="checkForUpdate(true)">检查更新</button>
+                <button type="button" class="btn btn-primary btn-sm" id="btnInstallUpdate" style="display:none;" onclick="installAppUpdate()">立即更新</button>
+                <button type="button" class="btn btn-soft btn-sm" id="btnOpenReleases" onclick="openReleasePage()">打开 GitHub 发布页</button>
+              </div>
+            </div>
+            <div id="updProgressWrap" style="display:none;align-items:center;gap:10px;">
+              <div style="flex:1;height:6px;border-radius:999px;background:var(--surface-2);overflow:hidden;border:1px solid var(--border);">
+                <div id="updProgressBar" style="height:100%;width:0%;background:var(--accent);transition:width .2s ease;"></div>
+              </div>
+              <span id="updProgressPct" style="font-size:11.5px;color:var(--text-2);min-width:68px;text-align:right;">0%</span>
+            </div>
+          </div>
+
           <div class="setting-row">
             <div>
               <div class="setting-label">关于 Strata Remote（Strata 远程）</div>
-              <div class="setting-desc">版本 v5.1.0 · 纯 Rust v5 低延迟引擎 · 单 UDP 47990 端到端加密</div>
+              <div class="setting-desc">版本 v5.1.1 · 纯 Rust v5 低延迟引擎 · 单 UDP 47990 端到端加密</div>
             </div>
-            <span class="tag tag-blue">v5.1.0</span>
+            <span class="tag tag-blue">v5.1.1</span>
           </div>
         </div>
       </div>
@@ -1157,22 +1177,38 @@
           <div class="setting-row">
             <div>
               <div class="setting-label">被控时自动静音本机物理外放</div>
-              <div class="setting-desc">办公室挂机看电脑声音只从远端耳机传出</div>
+              <div class="setting-desc">仅路由到独立虚拟静音声卡（如 Steam Streaming Speakers / Virtual Desktop Audio），绝不误接入 VB-Cable 虚拟麦</div>
             </div>
             <label class="switch"><input type="checkbox" id="sHostMute" onchange="saveSettingPatch({host_mute_enabled:this.checked})"><span class="slider"></span></label>
           </div>
 
           <div class="setting-row">
             <div>
-              <div class="setting-label">接收远端麦克风上行语音</div>
-              <div class="setting-desc">需本机装有虚拟麦克风（如 VB-Cable）用于开黑/语音会议</div>
+              <div class="setting-label">接收远端麦克风上行语音 <span class="tag tag-amber" id="micLiveBadge" style="margin-left:6px;">检测中</span></div>
+              <div class="setting-desc" id="micRouteDesc">推荐安装 VB-Cable 虚拟麦克风用于微信/Discord/游戏语音开黑</div>
             </div>
             <div class="setting-ctrl">
-              <select class="select" id="sMicTargetDevice" style="width:170px;" onchange="saveSettingPatch({mic_target_device_id:this.value})">
+              <select class="select" id="sMicTargetDevice" style="width:185px;" onchange="saveSettingPatch({mic_target_device_id:this.value}); setTimeout(() => refreshMicStatus(false), 180);">
                 <option value="">自动选择虚拟麦克风</option>
               </select>
               <label class="switch"><input type="checkbox" id="sMic" onchange="saveSettingPatch({mic_passthrough:this.checked})"><span class="slider"></span></label>
             </div>
+          </div>
+
+          <div id="vcInstallGuide" style="margin:4px 0 10px;padding:10px 12px;border-radius:10px;background:var(--surface-2);border:1px solid var(--border);font-size:12px;color:var(--text-2);line-height:1.55;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;">
+              <span style="font-weight:600;color:var(--text);" id="vcGuideTitle">VB-Cable 虚拟麦克风安装向导（免费 · WHQL 官方数字签名）</span>
+              <button type="button" class="btn btn-soft btn-sm" onclick="openExternalUrl('https://vb-audio.com/Cable/')">一键下载官方 VB-Cable 驱动</button>
+            </div>
+            <div>① 下载解压 <code>VBCABLE_Driver_Pack.zip</code> → ② 右键 <code>VBCABLE_Setup_x64.exe</code> 选「以管理员身份运行」安装 → ③ 点击右上「刷新声卡」后，在语音软件中选择 <code>CABLE Output</code> 作为麦克风即可。</div>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">免驱动直出电脑扬声器（仅从电脑喇叭外放声音，不可用于微信/游戏虚拟麦）</div>
+              <div class="setting-desc">开启后且未检测到虚拟麦克风时，直接把远端语音从本机物理扬声器播放出来（无法被微信/语音软件当麦克风采集）</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="sMicDirectFallback" onchange="saveSettingPatch({mic_direct_speaker_fallback:this.checked}); setTimeout(() => refreshMicStatus(false), 180);"><span class="slider"></span></label>
           </div>
 
           <div class="setting-row">
@@ -1211,7 +1247,7 @@
           <div class="setting-row">
             <div>
               <div class="setting-label">被控端隐私保护幕布</div>
-              <div class="setting-desc">防止身旁他人看到屏幕内容</div>
+              <div class="setting-desc">防止身旁他人看到屏幕内容（注：Windows UAC 提权弹窗与系统锁屏界面由安全桌面保护，用户态幕布无法遮挡 UAC 弹窗）</div>
             </div>
             <div class="seg-choices">
               <button type="button" class="choice-pill selected" id="pm-off" onclick="setPrivacy('off')">关闭</button>
@@ -1413,6 +1449,18 @@ npx wrangler deploy</pre>
             </div>
           </div>
         </div>
+
+        <details class="card" id="netCaveatsCard" style="margin-top:12px;">
+          <summary style="cursor:pointer;font-size:13.5px;font-weight:700;color:var(--text);">使用前必读 / 常见网络问题（信令中心 &amp; TURN 中继）</summary>
+          <div style="font-size:12.5px;color:var(--text-2);line-height:1.68;margin-top:10px;">
+            <ul class="step-list" style="margin:0;padding-left:18px;">
+              <li><b>内置免费加密信令（EMQX）：</b>零配置开箱即用，所有信令信封均在本机通过对称密钥端到端加密（服务端无法解密任何内容）；适合绝大多数个人使用，若受公共服务波动影响或团队高频多设备场景建议自建私人 Worker。</li>
+              <li><b>Cloudflare Worker 免费额度、域名避坑与全端一致要求：</b>Cloudflare 免费账户含每日 <b>10 万次请求</b>与 <b>10 万次 WebSocket 消息</b>额度；国内直连默认 <code>*.workers.dev</code> 域名极易被阻断或握手超时，<b>务必在 Cloudflare 面板绑定自己的自定义域名</b>；且<b>同一设备空间内的全部设备（电脑/iOS/Android）必须填写完全一致的 Worker 地址</b>，否则互相看不到在线状态。</li>
+              <li><b>无 TURN 纯 P2P 直连 vs Cloudflare Calls TURN vs 自建国内 coturn：</b>无 TURN 纯直连完全免费且延迟最低，支持家用宽带 ↔ 5G 穿透，但<b>双端均为严格对称 NAT（如校园网/公司内网）时必须配置 TURN 中继</b>。Cloudflare Calls TURN 每月免费 1TB 但节点在海外、走中继延迟较高；追求低延迟中继需自建国内 VPS <code>coturn</code>，并在安全组与防火墙同时放行 <b>UDP/TCP 3478、TCP 443</b> 及中继端口段 <b>UDP 49152–65535</b>。</li>
+              <li><b>代理软件 / TUN 虚拟网卡与 IPv6：</b>若本机开启了全局代理或 TUN 模式虚拟网卡，可能导致 STUN 公网映射或直连打洞流量绕远路；建议关闭全局接管或开启分流规则，并确认主联网物理网卡未手动禁用 IPv6，可大幅提高点对点直连成功率。</li>
+            </ul>
+          </div>
+        </details>
       </div>
     </section>
   </main>
@@ -2333,18 +2381,154 @@ async function openExternalUrl(url) {
   });
 }
 
+let latestReleasePageUrl = 'https://github.com/suuk324/StrataRemote/releases/latest';
+let updatePollTimer = null;
+
+function renderUpdateStatus(u) {
+  if (!u) return;
+  if (u.release_url) latestReleasePageUrl = u.release_url;
+  const badge = document.getElementById('updVerBadge');
+  const txt = document.getElementById('updStatusText');
+  const btnInstall = document.getElementById('btnInstallUpdate');
+  const btnCheck = document.getElementById('btnCheckUpdate');
+  const wrap = document.getElementById('updProgressWrap');
+  const bar = document.getElementById('updProgressBar');
+  const pct = document.getElementById('updProgressPct');
+  if (!badge || !txt) return;
+
+  badge.textContent = 'v' + (u.current_version || '--');
+  const busy = u.state === 'downloading' || u.state === 'verifying' || u.state === 'checking';
+  if (btnCheck) btnCheck.disabled = busy;
+
+  if (u.state === 'available') {
+    badge.className = 'tag tag-green';
+    txt.textContent = u.message || `发现新版本 v${u.latest_version || ''}`;
+    if (btnInstall) btnInstall.style.display = u.download_url ? 'inline-flex' : 'none';
+    if (wrap) wrap.style.display = 'none';
+  } else if (u.state === 'downloading' || u.state === 'verifying') {
+    badge.className = 'tag tag-blue';
+    const dlMb = ((u.downloaded_bytes || 0) / 1048576).toFixed(1);
+    const totMb = u.total_bytes > 0 ? ((u.total_bytes || 0) / 1048576).toFixed(1) : '?';
+    const ratio = u.total_bytes > 0 ? Math.min(100, Math.round((u.downloaded_bytes * 100) / u.total_bytes)) : 0;
+    txt.textContent = u.state === 'verifying' ? '正在校验安装包 SHA-256...' : `正在下载 ${dlMb} MB / ${totMb} MB`;
+    if (btnInstall) btnInstall.style.display = 'none';
+    if (wrap) wrap.style.display = 'flex';
+    if (bar) bar.style.width = `${u.state === 'verifying' ? 100 : ratio}%`;
+    if (pct) pct.textContent = u.state === 'verifying' ? '校验中' : `${ratio}%`;
+    startUpdatePolling();
+  } else if (u.state === 'ready_to_restart') {
+    badge.className = 'tag tag-green';
+    txt.textContent = u.message || '新版本已就绪并正在重启切换...';
+    if (btnInstall) btnInstall.style.display = 'none';
+    if (wrap) wrap.style.display = 'flex';
+    if (bar) bar.style.width = '100%';
+    if (pct) pct.textContent = '完成';
+    stopUpdatePolling();
+  } else if (u.state === 'manual_required') {
+    badge.className = 'tag tag-amber';
+    txt.textContent = u.message || `已保存安装包到 ${u.saved_path || ''}，请右键管理员运行完成安装`;
+    if (btnInstall) btnInstall.style.display = 'none';
+    if (wrap) wrap.style.display = 'none';
+    stopUpdatePolling();
+  } else if (u.state === 'up_to_date') {
+    badge.className = 'tag tag-blue';
+    txt.textContent = `当前已是最新版本 (v${u.current_version || ''})`;
+    if (btnInstall) btnInstall.style.display = 'none';
+    if (wrap) wrap.style.display = 'none';
+    stopUpdatePolling();
+  } else if (u.state === 'error') {
+    badge.className = 'tag tag-amber';
+    txt.textContent = u.message || '检查更新失败，可点击右侧前往 GitHub 发布页查看';
+    if (btnInstall) btnInstall.style.display = u.has_update && u.download_url ? 'inline-flex' : 'none';
+    if (wrap) wrap.style.display = 'none';
+    stopUpdatePolling();
+  }
+}
+
+async function refreshUpdateStatus() {
+  try {
+    const res = await fetch('/api/update/status');
+    if (res.ok) renderUpdateStatus(await res.json());
+  } catch (_) {}
+}
+function startUpdatePolling() {
+  if (updatePollTimer !== null) return;
+  updatePollTimer = setInterval(refreshUpdateStatus, 350);
+}
+function stopUpdatePolling() {
+  if (updatePollTimer !== null) {
+    clearInterval(updatePollTimer);
+    updatePollTimer = null;
+  }
+}
+async function checkForUpdate(userTriggered) {
+  const txt = document.getElementById('updStatusText');
+  if (userTriggered && txt) txt.textContent = '正在检查最新版本...';
+  try {
+    const res = await fetch('/api/update/check');
+    const u = await res.json();
+    renderUpdateStatus(u);
+    if (userTriggered && u.message) toast(u.message);
+  } catch (_) {
+    if (userTriggered) toast('检查更新请求失败，请检查网络连接');
+  }
+}
+async function installAppUpdate() {
+  try {
+    const res = await fetch('/api/update/install', { method: 'POST' });
+    const u = await res.json();
+    renderUpdateStatus(u);
+    startUpdatePolling();
+    toast('已开始下载并校验更新安装包');
+  } catch (_) {
+    toast('启动更新下载失败');
+  }
+}
+function openReleasePage() { openExternalUrl(latestReleasePageUrl); }
+
 async function refreshMicStatus(userTriggered) {
   try {
     const res = await fetch('/api/mic-status');
     const s = await res.json();
+    const outputs = Array.isArray(s.available_outputs) ? s.available_outputs : [];
     const sel = document.getElementById('sMicTargetDevice');
-    if (sel && Array.isArray(s.devices)) {
-      const cur = sel.value;
+    if (sel) {
+      const cur = sel.value || (snapshot && snapshot.settings && snapshot.settings.mic_target_device_id) || '';
       sel.innerHTML = '<option value="">自动选择虚拟麦克风</option>' +
-        s.devices.map(d => `<option value="${escapeHtml(d.id)}">${escapeHtml(d.name)}</option>`).join('');
-      if (cur) sel.value = cur;
+        outputs.map(d => {
+          const tag = d.is_virtual_cable ? ' [虚拟麦]' : '';
+          return `<option value="${escapeHtml(d.id)}">${escapeHtml(d.name)}${tag}</option>`;
+        }).join('');
+      if (cur && [...sel.options].some(o => o.value === cur)) sel.value = cur;
     }
-    if (userTriggered) toast(s.found ? `已就绪虚拟麦：${s.selected_name || '虚拟设备'}` : '未检测到虚拟麦克风驱动');
+    const badge = document.getElementById('micLiveBadge');
+    const guide = document.getElementById('vcInstallGuide');
+    const hasVirtual = outputs.some(d => d.is_virtual_cable);
+    if (badge) {
+      if (s.using_virtual_cable) {
+        badge.className = 'tag tag-green';
+        badge.textContent = `虚拟麦就绪 · ${s.capture_device_name || s.render_device_name || 'VB-Cable'}`;
+      } else if (s.direct_speaker_active && s.ready) {
+        badge.className = 'tag tag-blue';
+        badge.textContent = `外放直出 · ${s.render_device_name || '扬声器'}`;
+      } else {
+        badge.className = 'tag tag-amber';
+        badge.textContent = hasVirtual ? '已安装虚拟麦（待启用）' : '未安装虚拟麦克风';
+      }
+    }
+    if (guide) {
+      document.getElementById('vcGuideTitle').textContent = hasVirtual
+        ? 'VB-Cable 虚拟麦克风已检测到（已在游戏/会议里选择 CABLE Output 即可）'
+        : 'VB-Cable 虚拟麦克风安装向导（免费 · WHQL 官方数字签名）';
+    }
+    if (userTriggered) {
+      const msg = s.using_virtual_cable
+        ? `已就绪虚拟麦：${s.capture_device_name || s.render_device_name || 'VB-Cable'}`
+        : s.direct_speaker_active
+          ? `免驱动直出扬声器已启用：${s.render_device_name || '默认扬声器'}`
+          : '未检测到虚拟麦克风驱动（可一键下载 VB-Cable 或开启直出电脑扬声器）';
+      toast(msg);
+    }
   } catch (_) {}
 }
 
@@ -2801,6 +2985,7 @@ function renderSettings(data, reconcile = false) {
   document.getElementById('sAudio').checked = Boolean(s.audio_enabled);
   document.getElementById('sHostMute').checked = Boolean(s.host_mute_enabled);
   document.getElementById('sMic').checked = Boolean(s.mic_passthrough);
+  document.getElementById('sMicDirectFallback').checked = Boolean(s.mic_direct_speaker_fallback);
   document.getElementById('sMicAutoDefault').checked = s.mic_auto_default !== false;
   syncSelect('sMicTargetDevice', s.mic_target_device_id || '');
   document.getElementById('sFec').checked = Boolean(s.fec_enabled);
@@ -2855,6 +3040,8 @@ document.addEventListener('visibilitychange', () => {
 refreshAll(true);
 refreshAllDevices();
 refreshMicStatus(false);
+refreshUpdateStatus();
+setTimeout(refreshUpdateStatus, 9000);
 startStatusPolling();
 </script>
 </body>

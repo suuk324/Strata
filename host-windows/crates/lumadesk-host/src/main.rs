@@ -43,7 +43,9 @@ const BRAND_ICON_64_PNG: &[u8] = include_bytes!("../assets/strata_64.png");
 const TRAY_ICON_32_RGBA: &[u8] = include_bytes!("../assets/tray_icon_32x32.rgba");
 
 const GRACEFUL_UPGRADE_MSG: PCWSTR = w!("Strata_GracefulShutdownForUpgrade");
+const SHOW_MAIN_WINDOW_MSG: PCWSTR = w!("Strata_ShowMainWindow");
 static UPGRADE_MSG_ID: AtomicU32 = AtomicU32::new(0);
+static SHOW_MSG_ID: AtomicU32 = AtomicU32::new(0);
 static PREV_MAIN_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 static UPGRADE_PROXY: Mutex<Option<tao::event_loop::EventLoopProxy<AppEvent>>> = Mutex::new(None);
 
@@ -60,6 +62,13 @@ unsafe extern "system" fn main_upgrade_wnd_proc(
         }
         return LRESULT(0);
     }
+    let show_id = SHOW_MSG_ID.load(Ordering::Acquire);
+    if show_id != 0 && msg == show_id {
+        if let Some(proxy) = UPGRADE_PROXY.lock().ok().and_then(|g| g.clone()) {
+            let _ = proxy.send_event(AppEvent::TrayShow);
+        }
+        return LRESULT(0);
+    }
     let prev = PREV_MAIN_WNDPROC.load(Ordering::Acquire);
     if prev != 0 {
         let prev_proc: WNDPROC = std::mem::transmute(prev);
@@ -71,11 +80,15 @@ unsafe extern "system" fn main_upgrade_wnd_proc(
 fn install_upgrade_shutdown_hook(hwnd: HWND, proxy: tao::event_loop::EventLoopProxy<AppEvent>) {
     unsafe {
         let msg_id = RegisterWindowMessageW(GRACEFUL_UPGRADE_MSG);
+        let show_id = RegisterWindowMessageW(SHOW_MAIN_WINDOW_MSG);
         if msg_id == 0 || hwnd.0.is_null() {
             return;
         }
         *UPGRADE_PROXY.lock().unwrap() = Some(proxy);
         UPGRADE_MSG_ID.store(msg_id, Ordering::Release);
+        if show_id != 0 {
+            SHOW_MSG_ID.store(show_id, Ordering::Release);
+        }
         let prev = SetWindowLongPtrW(
             hwnd,
             GWLP_WNDPROC,
@@ -153,17 +166,20 @@ impl SingleInstanceGuard {
                     (&old_exe, &cur_exe),
                     (Some(old), Some(cur)) if !exe_paths_match(old, cur)
                 );
+                let is_self_update =
+                    different_binary || std::env::args_os().any(|arg| arg == "--updated-from");
 
-                if different_binary {
+                if is_self_update {
                     info!(
-                        "Existing Strata Host ({:?}) differs from current binary ({:?}); requesting graceful upgrade shutdown",
+                        "Existing Strata Host ({:?}) superseded by update ({:?}); requesting graceful upgrade shutdown",
                         old_exe, cur_exe
                     );
                     let upgrade_msg = RegisterWindowMessageW(GRACEFUL_UPGRADE_MSG);
                     if upgrade_msg != 0 {
                         let _ = PostMessageW(hwnd, upgrade_msg, WPARAM(0), LPARAM(0));
                     }
-                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    // Wait up to 12s (exceeding graceful_shutdown's max ~11s) for clean handoff.
+                    let deadline = std::time::Instant::now() + Duration::from_secs(12);
                     while std::time::Instant::now() < deadline {
                         std::thread::sleep(Duration::from_millis(100));
                         if let Ok(next_handle) = CreateMutexW(None, false, mutex) {
@@ -173,9 +189,13 @@ impl SingleInstanceGuard {
                             let _ = CloseHandle(next_handle);
                         }
                     }
-                    warn!("Timed out waiting 5s for previous Strata Host instance to exit; restoring existing window");
+                    warn!("Timed out waiting 12s for previous Strata Host instance to exit; restoring existing window");
                 }
 
+                let show_msg = RegisterWindowMessageW(SHOW_MAIN_WINDOW_MSG);
+                if show_msg != 0 {
+                    let _ = PostMessageW(hwnd, show_msg, WPARAM(0), LPARAM(0));
+                }
                 let _ = ShowWindow(hwnd, SW_RESTORE);
                 let _ = SetForegroundWindow(hwnd);
             }
@@ -196,6 +216,7 @@ struct UiShared {
     player: Mutex<Option<Arc<strata_win_player::session::PlayerSessionHandle>>>,
     ui_proxy: Mutex<Option<tao::event_loop::EventLoopProxy<AppEvent>>>,
     server: Arc<HostServer>,
+    updater: Arc<lumadesk_net::updater::UpdateManager>,
     thumb_bytes: Mutex<Vec<u8>>,
     snapshot: Mutex<Option<HostRuntimeSnapshot>>,
     firewall_rule_ok: AtomicBool,
@@ -204,6 +225,32 @@ struct UiShared {
 }
 
 impl UiShared {
+    fn is_remote_connected(&self) -> bool {
+        self.device_group.has_active_session()
+    }
+
+    fn effective_telemetry(&self) -> lumadesk_net::state::StreamTelemetry {
+        let mut tel = self.server.store.telemetry();
+        if !tel.connected {
+            if let Some(v5) = self.device_group.live_v5_summary() {
+                tel.connected = true;
+                tel.client_name = Some(v5.peer_name);
+                tel.client_addr = Some(format!("{} · {}", v5.mode, v5.route));
+                tel.transport = Some(if v5.is_relay {
+                    lumadesk_net::state::SessionTransport::Relay
+                } else {
+                    lumadesk_net::state::SessionTransport::Direct
+                });
+                tel.fps = v5.fps;
+                tel.bitrate_mbps = v5.bitrate_mbps;
+                tel.rtt_ms = v5.rtt_ms;
+                tel.loss_pct = v5.loss_pct;
+                tel.jitter_ms = v5.jitter_ms;
+            }
+        }
+        tel
+    }
+
     fn refresh_system_net_checks(&self) {
         self.firewall_rule_ok
             .store(probe_firewall_rule_ok(self.server.store.state().settings.media_port), Ordering::Relaxed);
@@ -225,7 +272,10 @@ impl UiShared {
         snap.settings = state.settings;
         snap.paired_devices = state.paired_devices;
         snap.has_fixed_pin = snap.settings.fixed_pin_hash.is_some();
-        snap.telemetry = self.server.store.telemetry();
+        snap.telemetry = self.effective_telemetry();
+        snap.network_health.firewall_rule_ok = self.firewall_rule_ok.load(Ordering::Relaxed);
+        snap.network_health.ipv6_binding_disabled =
+            self.ipv6_binding_disabled.load(Ordering::Relaxed);
         snap.network_health.stun_public_addr = self.server.live_stun_public_addr();
         snap.network_health.nat_type = self.server.live_nat_type();
         snap.network_health.upnp_public_addr = self.server.live_upnp_public_addr();
@@ -397,7 +447,7 @@ fn build_snapshot(shared: &UiShared) -> HostRuntimeSnapshot {
         displays,
         settings: st.settings,
         paired_devices: st.paired_devices,
-        telemetry: server.store.telemetry(),
+        telemetry: shared.effective_telemetry(),
         network_health,
         audit_recent: server.store.recent_audit(20),
         qr_payload_json,
@@ -412,7 +462,7 @@ fn respond_custom_protocol(
 ) {
     // Offload all blocking, PowerShell, COM/WASAPI, or network IPC calls off the WebView2 STA thread.
     let is_async_req = (request.method() == wry::http::Method::GET
-        && matches!(request.uri().path(), "/api/mic-status"))
+        && matches!(request.uri().path(), "/api/mic-status" | "/api/update/check"))
         || (request.method() == wry::http::Method::POST
             && matches!(
                 request.uri().path(),
@@ -430,6 +480,7 @@ fn respond_custom_protocol(
                     | "/api/network-init"
                     | "/api/one-click-network-init"
                     | "/api/enable-ipv6"
+                    | "/api/update/install"
                     | "/api/v5/diagnose"
                     | "/api/v5/group/remove-device"
                     | "/api/v5/wol"
@@ -539,10 +590,51 @@ fn handle_custom_protocol(
             build_resp(200, "application/json; charset=utf-8", settings)
         }
         ("GET", "/api/mic-status") => {
-            let preferred = server.store.state().settings.mic_target_device_id;
+            let settings = server.store.state().settings;
+            let preferred = settings.mic_target_device_id;
             let pref_opt = (!preferred.trim().is_empty()).then_some(preferred.as_str());
-            let status = lumadesk_audio::mic_render::probe_virtual_mic_status(pref_opt);
+            let status = lumadesk_audio::mic_render::probe_virtual_mic_status_with_fallback(
+                pref_opt,
+                settings.mic_direct_speaker_fallback,
+            );
             let body = serde_json::to_vec(&status).unwrap_or_else(|_| b"{}".to_vec());
+            build_resp(200, "application/json; charset=utf-8", body)
+        }
+        ("GET", "/api/update/status") => {
+            let body = serde_json::to_vec(&shared.updater.snapshot()).unwrap_or_else(|_| b"{}".to_vec());
+            build_resp(200, "application/json; charset=utf-8", body)
+        }
+        ("GET", "/api/update/check") => {
+            let snap = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(rt) => rt.block_on(shared.updater.check_for_update()),
+                Err(err) => {
+                    let mut st = shared.updater.snapshot();
+                    st.state = lumadesk_net::updater::UpdateState::Error;
+                    st.message = Some(format!("无法启动更新检查: {err}"));
+                    st
+                }
+            };
+            let body = serde_json::to_vec(&snap).unwrap_or_else(|_| b"{}".to_vec());
+            build_resp(200, "application/json; charset=utf-8", body)
+        }
+        ("POST", "/api/update/install") => {
+            let cur = shared.updater.snapshot();
+            if !matches!(
+                cur.state,
+                lumadesk_net::updater::UpdateState::Downloading
+                    | lumadesk_net::updater::UpdateState::Verifying
+            ) {
+                let upd = shared.updater.clone();
+                std::thread::Builder::new()
+                    .name("strata-updater".into())
+                    .spawn(move || {
+                        if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                            rt.block_on(upd.install_update());
+                        }
+                    })
+                    .ok();
+            }
+            let body = serde_json::to_vec(&shared.updater.snapshot()).unwrap_or_else(|_| b"{}".to_vec());
             build_resp(200, "application/json; charset=utf-8", body)
         }
         ("POST", "/api/refresh-pin") => {
@@ -582,14 +674,17 @@ fn handle_custom_protocol(
                 if prev.privacy_mode != settings.privacy_mode {
                     if settings.privacy_mode == "off" {
                         lumadesk_net::privacy::disable_privacy_curtain();
-                    } else if server.store.telemetry().connected {
+                    } else if shared.is_remote_connected() {
                         lumadesk_net::privacy::apply_privacy_mode(&settings.privacy_mode);
                     }
+                    shared.device_group.apply_host_privacy(&settings.privacy_mode);
                 }
                 if prev.host_mute_enabled != settings.host_mute_enabled
-                    && server.store.telemetry().connected
+                    && shared.is_remote_connected()
                 {
-                    if settings.host_mute_enabled {
+                    if shared.device_group.live_v5_summary().is_some() {
+                        shared.device_group.apply_host_mute(settings.host_mute_enabled);
+                    } else if settings.host_mute_enabled {
                         if let Err(error) = lumadesk_audio::mute::enable_host_mute() {
                             lumadesk_audio::mute::restore_original_audio_endpoint();
                             let mut current = server.store.settings();
@@ -676,11 +771,15 @@ fn handle_custom_protocol(
             build_resp(status, "application/json; charset=utf-8", body.to_string().into_bytes())
         }
         ("POST", "/api/disconnect") => {
-            let (status, body) = match server.disconnect_and_confirm(Duration::from_secs(4)) {
+            let (status, body) = match shared.device_group.disconnect_active_and_confirm(Duration::from_secs(4)) {
                 Ok(()) => {
-                    if server.store.telemetry().connected {
+                    if shared.is_remote_connected() {
                         (409, serde_json::json!({"ok": false, "message": "宿主仍报告有远程连接，请核对后重试"}))
                     } else {
+                        if let Some(proxy) = shared.ui_proxy.lock().unwrap().as_ref() {
+                            let _ = proxy.send_event(AppEvent::SyncSessionStatus);
+                        }
+                        shared.refresh_snapshot_now();
                         (200, serde_json::json!({"ok": true, "disconnected": true}))
                     }
                 }
@@ -693,7 +792,7 @@ fn handle_custom_protocol(
             let mut st = server.store.state().settings;
             if st.privacy_mode == "off" {
                 st.privacy_mode = "black".to_string();
-                if server.store.telemetry().connected {
+                if shared.is_remote_connected() {
                     lumadesk_net::privacy::apply_privacy_mode("black");
                 }
             } else {
@@ -702,6 +801,7 @@ fn handle_custom_protocol(
             }
             let next_mode = st.privacy_mode.clone();
             server.store.update_settings(st);
+            shared.device_group.apply_host_privacy(&next_mode);
             server.notify_host_state_changed();
             shared.refresh_snapshot_now();
             let body = serde_json::json!({ "ok": true, "privacy_mode": next_mode }).to_string();
@@ -1100,9 +1200,31 @@ $programIn = 0
 $programOut = 0
 $mediaIn = 0
 foreach ($bit in 1,2,4) {{
-    if (($active -band $bit) -ne 0 -and $policy.DefaultOutboundAction($bit) -eq 1) {{
-        $programOut = $programOut -bor $bit
+    if (($active -band $bit) -ne 0) {{
+        if (-not $policy.FirewallEnabled($bit)) {{
+            $programIn = $programIn -bor $bit
+            $programOut = $programOut -bor $bit
+            $mediaIn = $mediaIn -bor $bit
+        }}
+        if ($policy.DefaultInboundAction($bit) -eq 1) {{
+            $programIn = $programIn -bor $bit
+            $mediaIn = $mediaIn -bor $bit
+        }}
+        if ($policy.DefaultOutboundAction($bit) -eq 1) {{
+            $programOut = $programOut -bor $bit
+        }}
     }}
+}}
+function Test-PortMatch([string]$portsRaw, [int]$targetPort) {{
+    if ([string]::IsNullOrWhiteSpace($portsRaw) -or $portsRaw -eq '*') {{ return $true }}
+    foreach ($tok in ($portsRaw -split ',\s*')) {{
+        if ($tok -eq "$targetPort") {{ return $true }}
+        if ($tok -match '^(\d+)-(\d+)$') {{
+            $lo = [int]$matches[1]; $hi = [int]$matches[2]
+            if ($targetPort -ge $lo -and $targetPort -le $hi) {{ return $true }}
+        }}
+    }}
+    return $false
 }}
 foreach ($rule in $policy.Rules) {{
     if (-not $rule.Enabled -or $rule.Action -ne 1) {{ continue }}
@@ -1117,21 +1239,22 @@ foreach ($rule in $policy.Rules) {{
     }}
     $protoOk = ($rule.Protocol -eq 256 -or $rule.Protocol -eq 17)
     if ($protoOk -and $normPath -and $normPath.Equals($normProg, [System.StringComparison]::OrdinalIgnoreCase)) {{
-        if ($rule.Direction -eq 1) {{ $programIn = $programIn -bor $rule.Profiles }}
-        if ($rule.Direction -eq 2) {{ $programOut = $programOut -bor $rule.Profiles }}
-        $portsRaw = [string]$rule.LocalPorts
-        if ($rule.Direction -eq 1 -and ([string]::IsNullOrWhiteSpace($portsRaw) -or $portsRaw -eq '*' -or (($portsRaw -split ',\s*') -contains '{port}'))) {{
-            $mediaIn = $mediaIn -bor $rule.Profiles
+        if ($rule.Direction -eq 1) {{
+            $programIn = $programIn -bor $rule.Profiles
+            if (Test-PortMatch ([string]$rule.LocalPorts) {port}) {{
+                $mediaIn = $mediaIn -bor $rule.Profiles
+            }}
         }}
+        if ($rule.Direction -eq 2) {{ $programOut = $programOut -bor $rule.Profiles }}
     }}
     if (-not $normPath -and -not $rule.ServiceName -and $rule.Direction -eq 1 -and $protoOk) {{
-        $ports = ([string]$rule.LocalPorts) -split ',\s*'
-        if (($ports -contains '*') -or ($ports -contains '{port}')) {{
+        if (Test-PortMatch ([string]$rule.LocalPorts) {port}) {{
             $mediaIn = $mediaIn -bor $rule.Profiles
+            $programIn = $programIn -bor $rule.Profiles
         }}
     }}
 }}
-if ((($programIn -band $programOut -band $mediaIn) -band $active) -ne $active) {{ exit 1 }}
+if (((($programIn -bor $mediaIn) -band $mediaIn -band $programOut) -band $active) -ne $active) {{ exit 1 }}
 "#);
     std::process::Command::new("powershell.exe")
         .creation_flags(0x0800_0000)
@@ -1189,8 +1312,13 @@ fn run_elevated_powershell_script(script: &str) -> bool {
 fn probe_ipv6_binding_disabled() -> bool {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let script = "$a = Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object {$_.Status -eq 'Up' -and ($_.MediaType -match '802' -or $_.NdisPhysicalMedium -in @(1,9,14))}; \
-                  if ($a) { $d = $a | Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Where-Object {-not $_.Enabled}; \
+    // Inspect ONLY the active internet-routed adapter (lowest metric default route) so unused
+    // VMware/Hyper-V/Bluetooth adapters without IPv6 never trigger false-positive banners.
+    let script = "$r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Where-Object { $_.NextHop -ne '0.0.0.0' } | Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | Select-Object -First 1; \
+                  if (-not $r) { $r = Get-NetRoute -DestinationPrefix '::/0' -ErrorAction SilentlyContinue | Where-Object { $_.NextHop -ne '::' } | Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | Select-Object -First 1 }; \
+                  if (-not $r) { 'OK'; exit 0 }; \
+                  $a = Get-NetAdapter -InterfaceIndex $r.InterfaceIndex -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and ($_.MediaType -match '802' -or $_.NdisPhysicalMedium -in @(1,9,14)) }; \
+                  if ($a) { $d = $a | Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Where-Object { -not $_.Enabled }; \
                   if ($d) { 'DISABLED' } else { 'OK' } } else { 'OK' }";
     let encoded = encode_powershell_utf16_b64(script);
     std::process::Command::new("powershell")
@@ -1347,6 +1475,28 @@ fn tray_session_text(
     }
 }
 
+fn format_tray_tooltip(
+    shared: &UiShared,
+    connected: bool,
+    disconnect_pending: bool,
+    disconnect_failed: bool,
+) -> (String, &'static str) {
+    let (base_tip, label) = tray_session_text(connected, disconnect_pending, disconnect_failed);
+    if connected && !disconnect_pending && !disconnect_failed {
+        let tel = shared.effective_telemetry();
+        let peer = tel.client_name.unwrap_or_else(|| "远端设备".to_string());
+        let route = tel.client_addr.unwrap_or_else(|| match tel.transport {
+            Some(lumadesk_net::state::SessionTransport::Relay) => "TURN 中继".to_string(),
+            _ => "直连".to_string(),
+        });
+        return (
+            format!("Strata Remote — 正在被控：{peer}（{route} · {:.0}ms）", tel.rtt_ms),
+            label,
+        );
+    }
+    (base_tip.to_string(), label)
+}
+
 fn init_logging_and_panic_hook() {
     let rolling = RollingLogWriter::new(default_logs_dir(), "strata.log");
     let writer_clone = rolling.clone();
@@ -1420,6 +1570,7 @@ fn main() {
 fn run_app(headless: bool) -> Result<()> {
     lumadesk_capture::ensure_dpi_aware();
     init_logging_and_panic_hook();
+    lumadesk_net::updater::cleanup_stale_old_binaries();
 
     let _instance_guard = if !headless {
         match SingleInstanceGuard::acquire() {
@@ -1447,6 +1598,7 @@ fn run_app(headless: bool) -> Result<()> {
         player: Mutex::new(None),
         ui_proxy: Mutex::new(None),
         server: server.clone(),
+        updater: Arc::new(lumadesk_net::updater::UpdateManager::new()),
         thumb_bytes: Mutex::new(Vec::new()),
         snapshot: Mutex::new(None),
         firewall_rule_ok: AtomicBool::new(true),
@@ -1470,8 +1622,13 @@ fn run_app(headless: bool) -> Result<()> {
                 shared_bg.refresh_system_net_checks();
                 shared_bg.refresh_snapshot_now();
                 let mut tick: u64 = 0;
+                let mut last_net_check = std::time::Instant::now();
                 loop {
                     std::thread::sleep(Duration::from_millis(1200));
+                    if last_net_check.elapsed() >= Duration::from_secs(30) {
+                        shared_bg.refresh_system_net_checks();
+                        last_net_check = std::time::Instant::now();
+                    }
                     if !shared_bg.window_visible.load(Ordering::Relaxed) {
                         continue;
                     }
@@ -1493,6 +1650,14 @@ fn run_app(headless: bool) -> Result<()> {
     rt.spawn(shared.device_group.clone().run());
     rt.spawn(shared.device_group.clone().run_v5_lan());
     rt.spawn(shared.device_group.clone().run_v5_assist());
+
+    {
+        let updater_bg = shared.updater.clone();
+        rt.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            let _ = updater_bg.check_for_update().await;
+        });
+    }
 
     let srv_bg = server.clone();
     rt.spawn(async move {
@@ -1657,17 +1822,23 @@ fn run_app(headless: bool) -> Result<()> {
 
     info!("Strata Remote Desktop GUI initialized and visible.");
 
-    // Keep the local indicator and tray actions synchronized with the live session.
+    // Keep the local indicator and tray actions synchronized with the live session (legacy + v5).
     {
-        let srv_watch = server.clone();
+        let shared_watch = shared.clone();
         let proxy_watch = proxy.clone();
         rt.spawn(async move {
             let mut last_vis = false;
+            let mut last_summary: Option<String> = None;
             loop {
                 tokio::time::sleep(Duration::from_millis(600)).await;
-                let cur = srv_watch.store.telemetry().connected;
-                if cur != last_vis {
+                let cur = shared_watch.is_remote_connected();
+                let summary_key = shared_watch
+                    .device_group
+                    .live_v5_summary()
+                    .map(|s| format!("{}:{}:{}", s.peer_name, s.route, s.rtt_ms as u32));
+                if cur != last_vis || (cur && summary_key != last_summary) {
                     last_vis = cur;
+                    last_summary = summary_key;
                     let _ = proxy_watch.send_event(AppEvent::SyncSessionStatus);
                 }
             }
@@ -1714,11 +1885,11 @@ fn run_app(headless: bool) -> Result<()> {
             }
         };
         let update_tray = |connected, pending, failed| {
-            let (tip, label) = tray_session_text(connected, pending, failed);
+            let (tip, label) = format_tray_tooltip(&shared_ev, connected, pending, failed);
             item_disc.set_text(label);
             item_disc.set_enabled(connected && !pending);
             if let Some(ref icon) = tray_icon {
-                if let Err(e) = icon.set_tooltip(Some(tip)) {
+                if let Err(e) = icon.set_tooltip(Some(&tip)) {
                     warn!("Could not update Strata tray status: {e}");
                 }
             }
@@ -2083,13 +2254,13 @@ fn run_app(headless: bool) -> Result<()> {
                     std::thread::spawn(move || s_bg.refresh_snapshot_now());
                 }
                 AppEvent::TrayDisconnect => {
-                    if !tray_disconnect_pending && srv_ev.store.telemetry().connected {
+                    if !tray_disconnect_pending && shared_ev.is_remote_connected() {
                         tray_disconnect_pending = true;
                         update_tray(true, true, false);
-                        let host = srv_ev.clone();
+                        let dg = shared_ev.device_group.clone();
                         let request_proxy = proxy.clone();
                         std::thread::spawn(move || {
-                            let result = host.disconnect_and_confirm(Duration::from_secs(4));
+                            let result = dg.disconnect_active_and_confirm(Duration::from_secs(4));
                             if let Err(error) = &result {
                                 warn!("Tray disconnect not confirmed by host: {error:?}");
                             }
@@ -2101,7 +2272,7 @@ fn run_app(headless: bool) -> Result<()> {
                 }
                 AppEvent::TrayDisconnectFinished { confirmed } => {
                     tray_disconnect_pending = false;
-                    update_tray(srv_ev.store.telemetry().connected, false, !confirmed);
+                    update_tray(shared_ev.is_remote_connected(), false, !confirmed);
                 }
                 AppEvent::TrayQuit => {
                     stop_player_fn(
@@ -2110,12 +2281,13 @@ fn run_app(headless: bool) -> Result<()> {
                         &mut overlay_expanded,
                         &overlay_timer_active,
                     );
+                    let _ = shared_ev.device_group.disconnect_active_and_confirm(Duration::from_secs(2));
                     srv_ev.graceful_shutdown();
                     let _ = instance_guard.take();
                     *control_flow = ControlFlow::Exit;
                 }
                 AppEvent::SyncSessionStatus => {
-                    let connected = srv_ev.store.telemetry().connected;
+                    let connected = shared_ev.is_remote_connected();
                     update_tray(connected, tray_disconnect_pending, false);
                 }
             },
@@ -2135,6 +2307,7 @@ fn run_app(headless: bool) -> Result<()> {
                 if has_tray && srv_ev.store.state().settings.minimize_to_tray {
                     set_host_visible(false);
                 } else {
+                    let _ = shared_ev.device_group.disconnect_active_and_confirm(Duration::from_secs(2));
                     srv_ev.graceful_shutdown();
                     let _ = instance_guard.take();
                     *control_flow = ControlFlow::Exit;
@@ -2211,6 +2384,7 @@ mod turn_status_tests {
             player: Mutex::new(None),
             ui_proxy: Mutex::new(None),
             server,
+            updater: Arc::new(lumadesk_net::updater::UpdateManager::new()),
             thumb_bytes: Mutex::new(Vec::new()),
             snapshot: Mutex::new(None),
             firewall_rule_ok: AtomicBool::new(false),
@@ -2364,6 +2538,7 @@ mod m3_ui_tests {
             player: Mutex::new(None),
             ui_proxy: Mutex::new(None),
             server,
+            updater: Arc::new(lumadesk_net::updater::UpdateManager::new()),
             thumb_bytes: Mutex::new(Vec::new()),
             snapshot: Mutex::new(None),
             firewall_rule_ok: AtomicBool::new(false),
@@ -2402,6 +2577,19 @@ mod m3_ui_tests {
             400
         );
 
+        let upd_resp = handle_custom_protocol(
+            &shared,
+            wry::http::Request::builder()
+                .method("GET")
+                .uri("/api/update/status")
+                .body(Vec::new())
+                .unwrap(),
+        );
+        assert_eq!(upd_resp.status().as_u16(), 200);
+        let upd_json: serde_json::Value = serde_json::from_slice(upd_resp.body()).unwrap();
+        assert_eq!(upd_json["current_version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(upd_json["state"], "idle");
+
         let _ = std::fs::remove_file(cfg);
         let _ = std::fs::remove_dir(dir);
     }
@@ -2439,6 +2627,7 @@ mod m3_ui_tests {
             ),
             device_group: group,
             server,
+            updater: Arc::new(lumadesk_net::updater::UpdateManager::new()),
             player: Mutex::new(None),
             ui_proxy: Mutex::new(None),
             thumb_bytes: Mutex::new(Vec::new()),
@@ -2508,6 +2697,7 @@ mod m3_ui_tests {
             player: Mutex::new(None),
             ui_proxy: Mutex::new(None),
             server,
+            updater: Arc::new(lumadesk_net::updater::UpdateManager::new()),
             thumb_bytes: Mutex::new(Vec::new()),
             snapshot: Mutex::new(None),
             firewall_rule_ok: AtomicBool::new(false),
@@ -2533,6 +2723,19 @@ mod m3_ui_tests {
             .as_str()
             .unwrap()
             .contains("国内直连 *.workers.dev 容易被阻断，建议在 Cloudflare 绑定自定义域名"));
+
+        let upd_resp = handle_custom_protocol(
+            &shared,
+            wry::http::Request::builder()
+                .method("GET")
+                .uri("/api/update/status")
+                .body(Vec::new())
+                .unwrap(),
+        );
+        assert_eq!(upd_resp.status().as_u16(), 200);
+        let upd_json: serde_json::Value = serde_json::from_slice(upd_resp.body()).unwrap();
+        assert_eq!(upd_json["current_version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(upd_json["state"], "idle");
 
         let _ = std::fs::remove_file(cfg);
         let _ = std::fs::remove_dir(dir);

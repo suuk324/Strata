@@ -23,6 +23,7 @@ use strata_core_ffi::{
 
 const AUDIO_SAMPLE_RATE: i32 = 48_000;
 const AUDIO_CHANNELS: usize = 2;
+const AUDIO_FRAME_10MS_SAMPLES: usize = 480;
 const OPUS_MAX_FRAME_SAMPLES: usize = 5760;
 const MIC_BITRATE_BPS: i32 = 64_000;
 const MIC_FRAME_SAMPLES: usize = 960;
@@ -175,6 +176,23 @@ fn lookup_ctx(ctx_ptr: *mut c_void) -> Option<Arc<BridgeCtx>> {
     }
 }
 
+fn should_reset_audio_decoder_for_state(state_json: &[u8]) -> bool {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(state_json) else {
+        return false;
+    };
+    matches!(
+        val.get("state").and_then(|v| v.as_str()),
+        Some(
+            "reconnecting"
+                | "connected"
+                | "connected_lan"
+                | "connected_p2p"
+                | "connected_relay"
+                | "disconnected"
+        )
+    )
+}
+
 extern "C" fn c_event_cb(ctx_ptr: *mut c_void, kind: u32, data: *const u8, len: usize) {
     let _ = std::panic::catch_unwind(|| {
         let Some(ctx) = lookup_ctx(ctx_ptr) else {
@@ -185,6 +203,11 @@ extern "C" fn c_event_cb(ctx_ptr: *mut c_void, kind: u32, data: *const u8, len: 
         } else {
             unsafe { std::slice::from_raw_parts(data, len) }
         };
+        if kind == 2 && should_reset_audio_decoder_for_state(slice) {
+            if let Ok(mut dec_guard) = ctx.opus_dec.lock() {
+                *dec_guard = None;
+            }
+        }
         let one_shot_done = ctx.one_shot_kind == Some(kind);
         with_callback_env(|env| {
             let Ok(arr) = env.byte_array_from_slice(slice) else {
@@ -249,10 +272,14 @@ extern "C" fn c_audio_cb(ctx_ptr: *mut c_void, data: *const u8, len: usize) {
         let Some(ctx) = lookup_ctx(ctx_ptr) else {
             return;
         };
-        if data.is_null() || len == 0 {
+        if len > 0 && data.is_null() {
             return;
         }
-        let opus_packet = unsafe { std::slice::from_raw_parts(data, len) };
+        let opus_packet: &[u8] = if len == 0 || data.is_null() {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(data, len) }
+        };
         let Ok(mut dec_guard) = ctx.opus_dec.lock() else {
             return;
         };
@@ -265,9 +292,14 @@ extern "C" fn c_audio_cb(ctx_ptr: *mut c_void, data: *const u8, len: usize) {
         let Some((dec, pcm)) = dec_guard.as_mut() else {
             return;
         };
-        let Ok(samples_per_ch) = dec.decode_s16(opus_packet, OPUS_MAX_FRAME_SAMPLES, pcm)
-            .or_else(|_| dec.decode_s16(&[], MIC_FRAME_SAMPLES, pcm))
-        else {
+        let decoded = if opus_packet.is_empty() {
+            // Real 10ms (480 samples/ch) Opus PLC for confirmed lost audio packets.
+            dec.decode_s16(&[], AUDIO_FRAME_10MS_SAMPLES, pcm)
+        } else {
+            dec.decode_s16(opus_packet, OPUS_MAX_FRAME_SAMPLES, pcm)
+                .or_else(|_| dec.decode_s16(&[], AUDIO_FRAME_10MS_SAMPLES, pcm))
+        };
+        let Ok(samples_per_ch) = decoded else {
             return;
         };
         let total_samples = samples_per_ch * AUDIO_CHANNELS;
@@ -891,6 +923,25 @@ pub extern "system" fn Java_com_strata_remote_StrataNative_nativeRtcSendControlS
         stream_id.clamp(0, 255) as u8,
         c_json.as_ptr(),
     ))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_strata_remote_StrataNative_nativeRtcResetAudioDecoder(
+    _env: JNIEnv,
+    _class: JClass,
+    rtc_handle: jlong,
+) {
+    if let Some(entry) = lookup_rtc(rtc_handle) {
+        if let Some(ctx) = contexts()
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&entry.ctx_id).cloned())
+        {
+            if let Ok(mut dec_guard) = ctx.opus_dec.lock() {
+                *dec_guard = None;
+            }
+        }
+    }
 }
 
 #[no_mangle]

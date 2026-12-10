@@ -217,6 +217,7 @@
 
     <button class="btn" id="btnSceneQuick" onclick="togglePop('popScene')">场景 / 画质 ▾</button>
     <button class="btn" id="btnScreenQuick" onclick="togglePop('popSources')">屏幕 / 窗口 ▾</button>
+    <button class="btn" id="btnReturnDesktop" style="display:none;background:rgba(37,99,235,0.22);border-color:rgba(96,165,250,0.45);" onclick="sendCtrl({type:'window',hwnd:null})">返回全屏</button>
     <button class="btn" id="btnPrivacy" onclick="togglePop('popPrivacy')">隐私 / 声音 ▾</button>
     <button class="btn" id="btnInput" onclick="togglePop('popInput')">键鼠 ▾</button>
     <button class="btn" id="btnDrawer" onclick="toggleDrawer('files')">文件 / 终端</button>
@@ -278,6 +279,7 @@
     <div class="pop-head">
       <span>显示源切换（多屏 / 虚拟屏 / 单应用窗口）</span>
       <div>
+        <button class="small-btn primary" id="btnSrcFullscreen" style="display:none" onclick="sendCtrl({type:'window',hwnd:null});closePops();">返回全屏</button>
         <button class="small-btn" onclick="sendCtrl({type:'sources'})">刷新</button>
         <button class="small-btn" onclick="closePops()">关闭</button>
       </div>
@@ -300,6 +302,7 @@
       <button class="chip" id="pvBlack" onclick="sendCtrl({type:'privacy',mode:'black'})">隐私黑屏</button>
       <button class="chip" id="pvWall" onclick="sendCtrl({type:'privacy',mode:'wallpaper'})">隐私壁纸</button>
     </div>
+    <div style="font-size:11px;color:var(--text-muted);line-height:1.45;margin:-2px 0 10px;">说明：Windows UAC 管理员提权与锁屏界面由系统安全桌面接管，用户态隐私幕布无法遮挡 UAC 弹窗。</div>
     <div class="grid-2">
       <div class="toggle-row">
         <span>被控端外放静音</span>
@@ -318,6 +321,7 @@
         <button class="small-btn" onclick="sendCtrl({type:'get_clipboard'})">立即同步</button>
       </div>
     </div>
+    <div id="micStatusHint" style="font-size:11px;color:var(--text-muted);margin-top:8px;min-height:14px;"></div>
   </div>
 
   <!-- 键鼠与系统指令 -->
@@ -361,6 +365,7 @@
         <button class="small-btn" onclick="refreshFiles()">前往</button>
         <button class="small-btn primary" onclick="pickUploadFile()">上传本地文件</button>
       </div>
+      <div id="uploadSaveBanner" style="font-size:11px;color:var(--text-muted);padding:2px 4px;">上传将保存至被控电脑默认接收目录（同名自动重命名）</div>
       <div class="file-list" id="fileList">
         <div class="file-row"><span style="color:var(--text-muted)">正在获取目录...</span></div>
       </div>
@@ -372,6 +377,7 @@
         <button class="small-btn primary" onclick="openTerminal()">新建 PowerShell 会话</button>
         <button class="small-btn" onclick="sendTermCtrlC()">Ctrl+C 中断</button>
         <button class="small-btn" onclick="clearTerm()">清屏</button>
+        <span id="termStatusHint" style="font-size:11px;color:var(--text-muted);margin-left:auto;"></span>
       </div>
       <div class="term-out" id="termOut">点击「新建 PowerShell 会话」建立交互式远程终端...</div>
       <form class="file-toolbar" onsubmit="sendTermLine(event)">
@@ -518,7 +524,7 @@ function openRemoteDir(p) {
   refreshFiles();
 }
 function pickUploadFile() {
-  apiPost('/api/player/pick-upload', { target_dir: currentRemotePath || null });
+  apiPost('/api/player/pick-upload', { target_dir: null });
 }
 function downloadRemoteFile(remotePath, name) {
   apiPost('/api/player/download-file', { remote_path: remotePath, file_name: name });
@@ -593,7 +599,27 @@ function renderState() {
   document.getElementById('btn444Toggle').textContent = liveState.yuv444 ? '已开启' : '未开启';
   document.getElementById('btnHdrToggle').textContent = liveState.hdr10 ? '已开启' : '未开启';
   document.getElementById('btnHostMute').textContent = liveState.host_muted ? '已静音' : '正常';
-  document.getElementById('btnMic').textContent = liveState.mic_enabled ? '通话中' : '未开启';
+  const micState = liveState.mic_state || '';
+  const micLabel = liveState.mic_enabled
+    ? (micState === 'receiving' ? '通话中' : micState === 'connecting' ? '接入中...' : '通话中')
+    : (micState === 'error' || micState === 'disabled' || micState === 'no_device' || micState === 'unavailable' ? '不可用' : '未开启');
+  document.getElementById('btnMic').textContent = micLabel;
+  const micHintEl = document.getElementById('micStatusHint');
+  if (micHintEl) {
+    if (liveState.mic_status_message) {
+      micHintEl.textContent = liveState.mic_status_message;
+      micHintEl.style.color = micState === 'receiving' ? 'var(--text-muted)' : '#fca5a5';
+    } else if (liveState.mic_enabled) {
+      const hostMicName = liveState.host_state && liveState.host_state.virtual_mic_name;
+      micHintEl.textContent = hostMicName ? `已接入：${hostMicName}` : '语音上行已激活';
+      micHintEl.style.color = 'var(--text-muted)';
+    } else {
+      micHintEl.textContent = '';
+    }
+  }
+  const singleWin = Boolean(liveState.capture_window_hwnd && liveState.capture_window_hwnd !== '0');
+  document.getElementById('btnReturnDesktop').style.display = singleWin ? 'inline-flex' : 'none';
+  document.getElementById('btnSrcFullscreen').style.display = singleWin ? 'inline-block' : 'none';
   document.getElementById('btnLocalMute').textContent = liveState.local_audio_muted ? '已静音' : '正常';
   document.getElementById('btnRelMouse').textContent = liveState.relative_mouse ? '已开启' : '关闭';
 
@@ -625,18 +651,30 @@ function renderState() {
     ).join('') || '<div class="file-row"><span style="color:var(--text-muted)">未检测到可选独立窗口</span></div>';
   }
 
+  const saveDir = liveState.host_state && liveState.host_state.file_save_dir;
+  const banner = document.getElementById('uploadSaveBanner');
+  if (banner) {
+    banner.textContent = saveDir
+      ? `默认上传保存目录：${saveDir}（同名文件自动重命名）`
+      : '上传将保存至被控电脑默认接收目录（同名自动重命名）';
+  }
+
   const listing = liveState.file_listings && liveState.file_listings[currentRemotePath];
-  if (listing && Array.isArray(listing.entries)) {
+  if (listing) {
     const fRoot = document.getElementById('fileList');
-    fRoot.innerHTML = listing.entries.map(e => {
-      const pathJson = JSON.stringify(e.path || '');
-      const nameJson = JSON.stringify(e.name || 'file.bin');
-      if (e.is_dir) {
-        return `<div class="file-row" onclick='openRemoteDir(${pathJson})'><span>📁 ${escapeHtml(e.name)}</span><span style="color:var(--text-muted)">目录</span></div>`;
-      }
-      const kb = e.size > 1048576 ? (e.size / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(e.size / 1024)) + ' KB';
-      return `<div class="file-row" onclick='downloadRemoteFile(${pathJson}, ${nameJson})'><span>📄 ${escapeHtml(e.name)}</span><span style="color:var(--accent)">${kb} · 下载</span></div>`;
-    }).join('') || '<div class="file-row"><span style="color:var(--text-muted)">空目录</span></div>';
+    if (listing.error) {
+      fRoot.innerHTML = `<div class="file-row"><span style="color:#fca5a5">无法浏览目录：${escapeHtml(listing.error)}</span></div>`;
+    } else if (Array.isArray(listing.entries)) {
+      fRoot.innerHTML = listing.entries.map(e => {
+        const pathJson = JSON.stringify(e.path || '');
+        const nameJson = JSON.stringify(e.name || 'file.bin');
+        if (e.is_dir) {
+          return `<div class="file-row" onclick='openRemoteDir(${pathJson})'><span>📁 ${escapeHtml(e.name)}</span><span style="color:var(--text-muted)">目录</span></div>`;
+        }
+        const kb = e.size > 1048576 ? (e.size / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(e.size / 1024)) + ' KB';
+        return `<div class="file-row" onclick='downloadRemoteFile(${pathJson}, ${nameJson})'><span>📄 ${escapeHtml(e.name)}</span><span style="color:var(--accent)">${kb} · 下载</span></div>`;
+      }).join('') || '<div class="file-row"><span style="color:var(--text-muted)">空目录</span></div>';
+    }
   }
 
   if (Array.isArray(liveState.transfers) && liveState.transfers.length > 0) {
@@ -647,10 +685,24 @@ function renderState() {
     }).join('');
   }
 
-  if (currentTermId && liveState.terminal_outputs && liveState.terminal_outputs[currentTermId]) {
+  if (currentTermId) {
     const outEl = document.getElementById('termOut');
-    const fullText = liveState.terminal_outputs[currentTermId].join('');
-    if (outEl.textContent !== fullText) {
+    const chunks = (liveState.terminal_outputs && liveState.terminal_outputs[currentTermId]) || [];
+    const termSt = liveState.terminal_statuses && liveState.terminal_statuses[currentTermId];
+    const hintEl = document.getElementById('termStatusHint');
+    if (hintEl) {
+      if (termSt && termSt.message) {
+        hintEl.textContent = termSt.message;
+        hintEl.style.color = termSt.state === 'ready' ? 'var(--text-muted)' : '#fca5a5';
+      } else {
+        hintEl.textContent = '';
+      }
+    }
+    const statusSuffix = termSt && termSt.state !== 'ready' && termSt.message
+      ? `\n[终端状态: ${termSt.state}] ${termSt.message}\n`
+      : '';
+    const fullText = chunks.join('') + statusSuffix;
+    if (fullText && outEl.textContent !== fullText) {
       outEl.textContent = fullText;
       outEl.scrollTop = outEl.scrollHeight;
     }

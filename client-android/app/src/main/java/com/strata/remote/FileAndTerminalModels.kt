@@ -298,9 +298,11 @@ class ResumablePartDownload private constructor(
     }
 
     fun appendChunk(offset: Long, data: ByteArray): Boolean {
-        if (data.isEmpty()) return false
+        if (data.isEmpty()) {
+            return totalBytes == 0L && offset == 0L && receivedBytes == 0L
+        }
         if (offset != receivedBytes) return false
-        if (totalBytes > 0L && receivedBytes + data.size > totalBytes) return false
+        if (totalBytes >= 0L && receivedBytes + data.size > totalBytes) return false
         out.write(data)
         out.flush()
         digest.update(data)
@@ -385,7 +387,7 @@ class ResumablePartDownload private constructor(
                 val sameRemote = meta?.optString("remote_path") == remotePath
                 val sameSize = meta?.optLong("total_size", -1L) == totalBytes
                 val existingLen = partFile.length()
-                if (sameRemote && sameSize && existingLen in 1 until totalBytes.coerceAtLeast(Long.MAX_VALUE)) {
+                if (sameRemote && sameSize && totalBytes > 0L && existingLen in 1 until totalBytes) {
                     val hashed = runCatching {
                         val buf = ByteArray(64 * 1024)
                         FileInputStream(partFile).use { fis ->
@@ -451,11 +453,13 @@ class ResumableUploadTracker(
     var paused: Boolean = false
     var cancelled: Boolean = false
     val pendingAckOffsets: LinkedHashSet<Long> = LinkedHashSet()
+    private val pendingStartToEnd: LinkedHashMap<Long, Long> = LinkedHashMap()
 
     fun buildInitJson(): JSONObject {
         waitingForInit = true
         needsResume = false
         pendingAckOffsets.clear()
+        pendingStartToEnd.clear()
         pendingAckOffsets.add(ackedBytes)
         return JSONObject().apply {
             put("type", "file_upload_init")
@@ -469,13 +473,52 @@ class ResumableUploadTracker(
         }
     }
 
-    fun onAck(offset: Long): Boolean {
-        val removed = pendingAckOffsets.remove(offset)
-        if (offset > ackedBytes) {
-            ackedBytes = offset
+    fun onChunkSent(startOffset: Long, chunkLen: Int): Long {
+        val endOffset = (startOffset + chunkLen.coerceAtLeast(0)).coerceAtMost(totalSize.coerceAtLeast(startOffset))
+        pendingStartToEnd[startOffset] = endOffset
+        pendingAckOffsets.add(endOffset)
+        if (endOffset > sentBytes) {
+            sentBytes = endOffset
+        }
+        return endOffset
+    }
+
+    /**
+     * Handles a confirmed [ackedEndOffset] (cumulative chunk end offset `offset + chunkLen`,
+     * or `ackedBytes` for `file_upload_init` ACK). Clears all pending chunks up to [ackedEndOffset].
+     */
+    fun onAck(ackedEndOffset: Long): Boolean {
+        var removed = false
+        val iter = pendingAckOffsets.iterator()
+        while (iter.hasNext()) {
+            if (iter.next() <= ackedEndOffset) {
+                iter.remove()
+                removed = true
+            }
+        }
+        val mapIter = pendingStartToEnd.entries.iterator()
+        while (mapIter.hasNext()) {
+            if (mapIter.next().value <= ackedEndOffset) {
+                mapIter.remove()
+            }
+        }
+        if (ackedEndOffset > ackedBytes) {
+            ackedBytes = ackedEndOffset
         }
         waitingForInit = false
-        return removed || offset == ackedBytes
+        return removed || ackedEndOffset == ackedBytes
+    }
+
+    /**
+     * Resolves Host `file_chunk_ack` wire offsets (where Host sends chunk start offset on data
+     * chunks or resume offset on init ACK) into end-offset calls to [onAck].
+     */
+    fun onHostChunkAck(wireOffset: Long): Boolean {
+        if (waitingForInit && wireOffset == ackedBytes) {
+            return onAck(wireOffset)
+        }
+        val mappedEnd = pendingStartToEnd[wireOffset]
+        return onAck(mappedEnd ?: wireOffset)
     }
 
     fun prepareReconnectResume(newTransferId: String = transferId) {
@@ -483,6 +526,7 @@ class ResumableUploadTracker(
         waitingForInit = false
         needsResume = true
         pendingAckOffsets.clear()
+        pendingStartToEnd.clear()
         sentBytes = ackedBytes
     }
 }

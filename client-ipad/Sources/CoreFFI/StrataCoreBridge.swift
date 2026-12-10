@@ -186,6 +186,8 @@ struct StrataWorkerTestResult: Decodable, Equatable {
 }
 
 final class StrataCoreBridge {
+    static let EVENT_GAMEPAD_HAPTICS: UInt32 = 9
+
     enum Message {
         case devices(Data)
         case state(StrataSessionStateEvent)
@@ -196,8 +198,10 @@ final class StrataCoreBridge {
         case diag(StrataV5DiagReport)
         case hubStatus(StrataHubStatus)
         case workerTest(StrataWorkerTestResult)
+        case gamepadHaptics(large: Float, small: Float)
         case video(Data, flags: UInt32, codec: UInt8, ptsUs: UInt64, width: UInt32, height: UInt32)
         case audio(Data)
+        case audioPlc
     }
 
     private final class Receiver {
@@ -667,6 +671,14 @@ final class StrataCoreBridge {
                     if let result = try? JSONDecoder().decode(StrataWorkerTestResult.self, from: data) {
                         recv.emitEvent(.workerTest(result))
                     }
+                case EVENT_GAMEPAD_HAPTICS:
+                    if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                        let largeRaw = (obj["large_motor"] as? NSNumber)?.intValue ?? 0
+                        let smallRaw = (obj["small_motor"] as? NSNumber)?.intValue ?? 0
+                        let large = Float(max(0, min(255, largeRaw))) / 255.0
+                        let small = Float(max(0, min(255, smallRaw))) / 255.0
+                        recv.emitEvent(.gamepadHaptics(large: large, small: small))
+                    }
                 default:
                     break
                 }
@@ -678,9 +690,13 @@ final class StrataCoreBridge {
                 recv.emitMedia(.video(data, flags: flags, codec: codec, ptsUs: ptsUs, width: width, height: height))
             },
             audio: { context, bytes, count in
-                guard let context, let bytes, count > 0 else { return }
+                guard let context else { return }
                 guard let recv = StrataCoreBridge.receiver(for: context) else { return }
-                let data = Data(bytes: bytes, count: count)
+                if count == 0 || bytes == nil {
+                    recv.emitMedia(.audioPlc)
+                    return
+                }
+                let data = Data(bytes: bytes!, count: count)
                 recv.emitMedia(.audio(data))
             }
         )

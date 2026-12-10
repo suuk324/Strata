@@ -175,4 +175,16 @@ final class StrataGroupDeviceTests: XCTestCase {
         XCTAssertEqual(phones.first?.allowDirect, false)
         XCTAssertEqual(phones.first?.isWolCapable, false)
     }
+
+    func testSanitizeWorkerUrlNormalizesSchemesPathsAndLegacyHosts() {
+        XCTAssertEqual(StrataGroupQrParser.sanitizeWorkerUrl(nil), "")
+        XCTAssertEqual(StrataGroupQrParser.sanitizeWorkerUrl("   \n "), "")
+        XCTAssertEqual(StrataGroupQrParser.sanitizeWorkerUrl("signal.example.com/v1/"), "https://signal.example.com")
+        XCTAssertEqual(
+            StrataGroupQrParser.sanitizeWorkerUrl("https://signal.example.com:8443/path?a=1#frag"),
+            "https://signal.example.com:8443"
+        )
+        XCTAssertEqual(StrataGroupQrParser.sanitizeWorkerUrl("http://192.168.1.10:8787/test/"), "http://192.168.1.10:8787")
+        XCTAssertEqual(StrataGroupQrParser.sanitizeWorkerUrl("signal.strata-remote.workers.dev/abc"), "")
+    }
 }

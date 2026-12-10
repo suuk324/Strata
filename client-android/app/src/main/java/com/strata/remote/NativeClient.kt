@@ -1,8 +1,10 @@
 package com.strata.remote
 
+import androidx.annotation.Keep
 import java.util.function.BooleanSupplier
 import java.util.function.Consumer
 
+@Keep
 internal object NativeClient {
     init {
         System.loadLibrary("strata_android_client")

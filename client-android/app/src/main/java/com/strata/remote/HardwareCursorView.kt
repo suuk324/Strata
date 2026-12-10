@@ -39,6 +39,7 @@ class HardwareCursorView(context: Context) : View(context) {
 
     private var visible = false
     private var shapeId = 0L
+    private var lastValidCursorShape: CachedCursorShape? = null
     private var xNorm = 32768
     private var yNorm = 32768
     private var lastSeq = 0L
@@ -82,6 +83,9 @@ class HardwareCursorView(context: Context) : View(context) {
                     lastSeq = packet.seq
                     visible = packet.visible
                     shapeId = packet.shapeId
+                    if (packet.shapeId != 0L) {
+                        shapes[packet.shapeId]?.let { lastValidCursorShape = it }
+                    }
                     xNorm = packet.xNorm
                     yNorm = packet.yNorm
                 }
@@ -90,11 +94,15 @@ class HardwareCursorView(context: Context) : View(context) {
             is CursorPacket.Shape -> {
                 val bmp = CursorImageDecoder.rgbaToBitmap(packet.width, packet.height, packet.rgba)
                     ?: return
+                val cached = CachedCursorShape(bmp, packet.hotspotX, packet.hotspotY)
                 synchronized(lock) {
-                    shapes[packet.shapeId] = CachedCursorShape(bmp, packet.hotspotX, packet.hotspotY)
+                    shapes[packet.shapeId] = cached
+                    if (packet.shapeId == shapeId || lastValidCursorShape == null) {
+                        lastValidCursorShape = cached
+                    }
                     if (shapes.size > 64) {
                         val oldestKey = shapes.entries.iterator().next().key
-                        shapes.remove(oldestKey)?.bitmap?.recycle()
+                        shapes.remove(oldestKey)
                     }
                 }
                 postInvalidateOnAnimation()
@@ -105,7 +113,11 @@ class HardwareCursorView(context: Context) : View(context) {
     fun clear() {
         synchronized(lock) {
             visible = false
-            shapes.values.forEach { it.bitmap.recycle() }
+            shapeId = 0L
+            lastSeq = 0L
+            xNorm = 32768
+            yNorm = 32768
+            lastValidCursorShape = null
             shapes.clear()
         }
         postInvalidateOnAnimation()
@@ -125,7 +137,7 @@ class HardwareCursorView(context: Context) : View(context) {
 
         synchronized(lock) {
             drawVis = visible && showForInputMode
-            curShape = shapes[shapeId]
+            curShape = shapes[shapeId] ?: lastValidCursorShape
             xn = xNorm
             yn = yNorm
             vw = videoW
@@ -145,7 +157,7 @@ class HardwareCursorView(context: Context) : View(context) {
         val screenX = rendered[0] + (xn / 65535f) * (rendered[2] - rendered[0])
         val screenY = rendered[1] + (yn / 65535f) * (rendered[3] - rendered[1])
 
-        if (curShape != null && !curShape.bitmap.isRecycled) {
+        if (curShape != null) {
             val densityScale = (resources.displayMetrics.density / 1.5f).coerceIn(0.85f, 1.8f)
             drawMatrix.reset()
             drawMatrix.postScale(densityScale, densityScale)
@@ -155,7 +167,7 @@ class HardwareCursorView(context: Context) : View(context) {
             )
             canvas.drawBitmap(curShape.bitmap, drawMatrix, paint)
         } else {
-            // Minimal crisp fallback pointer before shape 0x02 arrives
+            // Minimal crisp fallback pointer before initial cursor shape arrives
             paint.color = 0xFFFFFFFF.toInt()
             paint.style = Paint.Style.FILL
             canvas.drawCircle(screenX, screenY, 5.5f, paint)

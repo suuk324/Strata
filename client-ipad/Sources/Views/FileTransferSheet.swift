@@ -81,6 +81,22 @@ struct FileTransferSheet: View {
                         .background(LumaTheme.brandBlue.opacity(0.11), in: RoundedRectangle(cornerRadius: 15, style: .continuous))
                     }
 
+                    // UU-Style Default Upload Folder Info Banner
+                    let saveDirText = session.hostFileSaveDir.isEmpty ? "电脑端设置的默认接收目录" : session.hostFileSaveDir
+                    HStack(spacing: 10) {
+                        Image(systemName: "folder.badge.gearshape")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(LumaTheme.brandBlue)
+                        Text("上传文件将自动保存至电脑默认接收目录：\(saveDirText)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(12)
+                    .background(LumaTheme.card(scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(LumaTheme.border(scheme)))
+
                     // R07a: 3 Prominent Entry Cards
                     VStack(spacing: 12) {
                         Button {
@@ -342,9 +358,9 @@ private struct RemoteFilePickerView: View {
                 if !currentPath.isEmpty {
                     Button {
                         StrataHaptics.light()
-                        onUploadHere(currentPath)
+                        onUploadHere(nil)
                     } label: {
-                        Label("传到此目录", systemImage: "square.and.arrow.up")
+                        Label("传到默认目录", systemImage: "square.and.arrow.up")
                             .font(.caption.bold())
                             .foregroundStyle(LumaTheme.brandBlue)
                     }

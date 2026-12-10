@@ -1,6 +1,8 @@
 import AVFoundation
 import AudioToolbox
 import Foundation
+import QuartzCore
+import os
 
 enum MicrophoneCaptureEvent {
     case starting
@@ -8,16 +10,267 @@ enum MicrophoneCaptureEvent {
     case failed(String)
 }
 
-/// V5 Low-Latency AirPods-Safe Audio Player:
+/// Thread-safe bounded stereo Float32 PCM ring buffer (48kHz non-interleaved).
+/// - Pulls on CoreAudio real-time thread via `os_unfair_lock` with zero allocations.
+/// - Smooth 3ms fade-out to 0.0 on underrun and 3ms fade-in from 0.0 on resume.
+/// - Smooth 2ms raised-cosine crossfade when trimming oldest excess frames on overrun.
+private final class StereoPcmRingBuffer {
+    private let capacity = 16_384 // ~341ms @ 48kHz
+    private var left: [Float]
+    private var right: [Float]
+    private var readIndex = 0
+    private var writeIndex = 0
+    private var count = 0
+
+    private var preRollFrames = 1_440 // 30ms LAN default
+    private var maxFrames = 3_360     // 70ms LAN default
+    private var muted = false
+    private var isPrimed = false
+    private var needsFadeIn = true
+    private var fadeInPos = 0
+    private var underrunFadePos = 144
+    private var lastOutputL: Float = 0
+    private var lastOutputR: Float = 0
+
+    private let fadeSamples = 144     // 3ms @ 48kHz
+    private let crossfadeSamples = 96 // 2ms @ 48kHz
+    private let lock: UnsafeMutablePointer<os_unfair_lock>
+
+    init() {
+        self.left = [Float](repeating: 0, count: capacity)
+        self.right = [Float](repeating: 0, count: capacity)
+        self.lock = UnsafeMutablePointer<os_unfair_lock>.allocate(capacity: 1)
+        self.lock.initialize(to: os_unfair_lock())
+    }
+
+    deinit {
+        lock.deinitialize(count: 1)
+        lock.deallocate()
+    }
+
+    func updateTargets(preRollFrames: Int, maxFrames: Int) {
+        os_unfair_lock_lock(lock)
+        self.preRollFrames = max(480, min(capacity / 2, preRollFrames))
+        self.maxFrames = max(self.preRollFrames + 960, min(capacity - 480, maxFrames))
+        os_unfair_lock_unlock(lock)
+    }
+
+    func setMuted(_ muted: Bool) {
+        os_unfair_lock_lock(lock)
+        self.muted = muted
+        if muted {
+            flushLocked()
+        }
+        os_unfair_lock_unlock(lock)
+    }
+
+    func reset() {
+        os_unfair_lock_lock(lock)
+        flushLocked()
+        os_unfair_lock_unlock(lock)
+    }
+
+    private func flushLocked() {
+        readIndex = 0
+        writeIndex = 0
+        count = 0
+        isPrimed = false
+        needsFadeIn = true
+        fadeInPos = 0
+        underrunFadePos = fadeSamples
+        lastOutputL = 0
+        lastOutputR = 0
+    }
+
+    func push(leftSrc: UnsafePointer<Float>, rightSrc: UnsafePointer<Float>, frameCount: Int) {
+        guard frameCount > 0 else { return }
+        os_unfair_lock_lock(lock)
+        defer { os_unfair_lock_unlock(lock) }
+
+        guard !muted else { return }
+
+        if frameCount >= capacity {
+            let start = frameCount - capacity
+            left.withUnsafeMutableBufferPointer { dstL in
+                right.withUnsafeMutableBufferPointer { dstR in
+                    guard let bL = dstL.baseAddress, let bR = dstR.baseAddress else { return }
+                    bL.update(from: leftSrc + start, count: capacity)
+                    bR.update(from: rightSrc + start, count: capacity)
+                }
+            }
+            readIndex = 0
+            writeIndex = 0
+            count = capacity
+        } else {
+            if count + frameCount > capacity {
+                let overflow = (count + frameCount) - capacity
+                readIndex = (readIndex + overflow) % capacity
+                count -= overflow
+            }
+            let firstPart = min(frameCount, capacity - writeIndex)
+            let secondPart = frameCount - firstPart
+            left.withUnsafeMutableBufferPointer { dstL in
+                right.withUnsafeMutableBufferPointer { dstR in
+                    guard let bL = dstL.baseAddress, let bR = dstR.baseAddress else { return }
+                    (bL + writeIndex).update(from: leftSrc, count: firstPart)
+                    (bR + writeIndex).update(from: rightSrc, count: firstPart)
+                    if secondPart > 0 {
+                        bL.update(from: leftSrc + firstPart, count: secondPart)
+                        bR.update(from: rightSrc + firstPart, count: secondPart)
+                    }
+                }
+            }
+            writeIndex = (writeIndex + frameCount) % capacity
+            count += frameCount
+        }
+
+        // Trim excess oldest samples with a smooth 2ms crossfade instead of dropping packets
+        if count > maxFrames {
+            let targetAfterTrim = max(preRollFrames + 480, (preRollFrames + maxFrames) / 2)
+            let dropCount = count - targetAfterTrim
+            if dropCount > 0 {
+                let remaining = count - dropCount
+                if isPrimed && remaining > 0 {
+                    let fadeN = min(crossfadeSamples, remaining)
+                    for i in 0..<fadeN {
+                        let oldIdx = (readIndex + i) % capacity
+                        let newIdx = (readIndex + dropCount + i) % capacity
+                        let t = Float(i) / Float(fadeN)
+                        let g = 0.5 * (1.0 - cos(Float.pi * t))
+                        left[newIdx] = left[oldIdx] * (1.0 - g) + left[newIdx] * g
+                        right[newIdx] = right[oldIdx] * (1.0 - g) + right[newIdx] * g
+                    }
+                }
+                readIndex = (readIndex + dropCount) % capacity
+                count -= dropCount
+            }
+        }
+    }
+
+    /// Returns `true` when the output buffer is pure silence.
+    func pull(outLeft: UnsafeMutablePointer<Float>, outRight: UnsafeMutablePointer<Float>, frameCount: Int) -> Bool {
+        guard frameCount > 0 else { return true }
+        os_unfair_lock_lock(lock)
+        defer { os_unfair_lock_unlock(lock) }
+
+        if muted {
+            outLeft.initialize(repeating: 0, count: frameCount)
+            outRight.initialize(repeating: 0, count: frameCount)
+            flushLocked()
+            return true
+        }
+
+        if !isPrimed {
+            if count >= preRollFrames {
+                isPrimed = true
+                needsFadeIn = true
+                fadeInPos = 0
+                // Never fade in from stale pre-underrun tail: fade smoothly from 0.0
+                underrunFadePos = fadeSamples
+                lastOutputL = 0
+                lastOutputR = 0
+            } else {
+                if underrunFadePos < fadeSamples {
+                    for i in 0..<frameCount {
+                        if underrunFadePos < fadeSamples {
+                            let t = Float(underrunFadePos + 1) / Float(fadeSamples)
+                            let decay = (1.0 - t) * exp(-3.5 * t)
+                            outLeft[i] = lastOutputL * decay
+                            outRight[i] = lastOutputR * decay
+                            underrunFadePos += 1
+                        } else {
+                            outLeft[i] = 0
+                            outRight[i] = 0
+                        }
+                    }
+                    if underrunFadePos >= fadeSamples {
+                        lastOutputL = 0
+                        lastOutputR = 0
+                    }
+                    return false
+                } else {
+                    outLeft.initialize(repeating: 0, count: frameCount)
+                    outRight.initialize(repeating: 0, count: frameCount)
+                    return true
+                }
+            }
+        }
+
+        let toCopy = min(frameCount, count)
+        if toCopy > 0 {
+            let firstPart = min(toCopy, capacity - readIndex)
+            let secondPart = toCopy - firstPart
+            left.withUnsafeBufferPointer { srcL in
+                right.withUnsafeBufferPointer { srcR in
+                    guard let bL = srcL.baseAddress, let bR = srcR.baseAddress else { return }
+                    outLeft.update(from: bL + readIndex, count: firstPart)
+                    outRight.update(from: bR + readIndex, count: firstPart)
+                    if secondPart > 0 {
+                        (outLeft + firstPart).update(from: bL, count: secondPart)
+                        (outRight + firstPart).update(from: bR, count: secondPart)
+                    }
+                }
+            }
+            readIndex = (readIndex + toCopy) % capacity
+            count -= toCopy
+
+            if needsFadeIn {
+                for i in 0..<toCopy {
+                    if fadeInPos < fadeSamples {
+                        let t = Float(fadeInPos) / Float(fadeSamples)
+                        let g = 0.5 * (1.0 - cos(Float.pi * t))
+                        outLeft[i] *= g
+                        outRight[i] *= g
+                        fadeInPos += 1
+                    } else {
+                        needsFadeIn = false
+                        break
+                    }
+                }
+            }
+
+            lastOutputL = outLeft[toCopy - 1]
+            lastOutputR = outRight[toCopy - 1]
+        }
+
+        if toCopy < frameCount {
+            isPrimed = false
+            needsFadeIn = true
+            fadeInPos = 0
+            underrunFadePos = 0
+            for i in toCopy..<frameCount {
+                if underrunFadePos < fadeSamples {
+                    let t = Float(underrunFadePos + 1) / Float(fadeSamples)
+                    let decay = (1.0 - t) * exp(-3.5 * t)
+                    outLeft[i] = lastOutputL * decay
+                    outRight[i] = lastOutputR * decay
+                    underrunFadePos += 1
+                } else {
+                    outLeft[i] = 0
+                    outRight[i] = 0
+                }
+            }
+            if underrunFadePos >= fadeSamples {
+                lastOutputL = 0
+                lastOutputR = 0
+            }
+        }
+
+        return false
+    }
+}
+
+/// V5 Zero-Pop Low-Latency Audio Player:
 /// - Default mode uses `.playback` + `.default` + `[.mixWithOthers]` so AirPods/Bluetooth headphones
 ///   STAY in crisp 48kHz stereo A2DP (never degraded into 16kHz HFP voice-call mode!).
-/// - Persistent `AVAudioConverter` decodes native Apple `kAudioFormatOpus` (48kHz stereo) with zero
-///   per-packet allocation overhead; also supports zero-latency PCM S16LE and IMA-ADPCM.
-/// - Adaptive 15ms–60ms Jitter Buffer with 2ms cosine fade-out on overrun drops and exponential
-///   tail-decay PLC on underrun so packet loss never causes harsh pops/clicks.
+/// - `AVAudioSourceNode` pulls directly from a bounded lock-free-friendly `StereoPcmRingBuffer`
+///   (30ms LAN / 50ms WAN pre-roll; 70ms LAN / 110ms WAN adaptive max depth with 2ms crossfade trim).
+/// - Opus packets always decode continuously through `opusConverter` to preserve CELT decoder state;
+///   lost 10ms slots (`len == 0`) synthesize smooth 10ms damped PLC frames.
 final class LowLatencyAudioPlayer {
     private var engine = AVAudioEngine()
-    private var playerNode = AVAudioPlayerNode()
+    private var sourceNode: AVAudioSourceNode?
+    private let ringBuffer = StereoPcmRingBuffer()
     private let pcmFormat: AVAudioFormat
     private var opusFormat: AVAudioFormat?
     private var opusConverter: AVAudioConverter?
@@ -27,10 +280,7 @@ final class LowLatencyAudioPlayer {
     private var interrupted = false
     private var lastAllowMic = false
     private let queue = DispatchQueue(label: "com.lumadesk.audio", qos: .userInteractive)
-    private var scheduledCount = 0
-    private var targetMaxQueuedPackets = 4 // dynamically adapts 2..6 (20ms..60ms)
-    private var lastTailL: Float = 0
-    private var lastTailR: Float = 0
+    private var ignoreRouteConfigChangeUntil: CFTimeInterval = 0
 
     init() {
         self.pcmFormat = AVAudioFormat(
@@ -44,11 +294,19 @@ final class LowLatencyAudioPlayer {
         registerAudioSessionObservers()
     }
 
-    private var playbackGeneration = 0
     private var lastAudioFrameId: UInt32?
     private var lastPacketSamples: Int = 480
+    private var lastDecodedTailL: Float = 0
+    private var lastDecodedTailR: Float = 0
+    private var lastPacketWasPlc = false
+    private var consecutivePlcCount = 0
+    private let maxConsecutivePlc = 6
+    private var plcLeftScratch = [Float](repeating: 0, count: 480)
+    private var plcRightScratch = [Float](repeating: 0, count: 480)
+
     private var micUplinkEnabled = false
     private weak var tappedInput: AVAudioInputNode?
+    private var tappedHwFormat: AVAudioFormat?
     private let micLock = NSLock()
     private var micTapGeneration: UInt64 = 0
     private var micConverter: AVAudioConverter?
@@ -85,6 +343,12 @@ final class LowLatencyAudioPlayer {
             name: AVAudioSession.mediaServicesWereResetNotification,
             object: AVAudioSession.sharedInstance()
         )
+        nc.addObserver(
+            self,
+            selector: #selector(handleEngineConfigurationChange(_:)),
+            name: .AVAudioEngineConfigurationChange,
+            object: nil
+        )
     }
 
     @objc private func handleAudioInterruption(_ note: Notification) {
@@ -120,8 +384,37 @@ final class LowLatencyAudioPlayer {
                   || reason == .routeConfigurationChange || reason == .override else { return }
         queue.async { [weak self] in
             guard let self else { return }
+            if reason == .routeConfigurationChange && CACurrentMediaTime() < self.ignoreRouteConfigChangeUntil {
+                return
+            }
             if self.micUplinkEnabled { self.onMicCaptureEvent?(.interrupted) }
             self.restartOnQueue()
+        }
+    }
+
+    @objc private func handleEngineConfigurationChange(_ note: Notification) {
+        let sender = note.object as AnyObject?
+        queue.async { [weak self] in
+            guard let self, self.shouldBePlaying, !self.interrupted else { return }
+            if let sender, sender !== self.engine { return }
+            if self.micUplinkEnabled && self.lastAllowMic {
+                let hwFormat = self.engine.inputNode.outputFormat(forBus: 0)
+                if self.tappedInput == nil || self.tappedHwFormat != hwFormat {
+                    self.removeMicTapOnQueue()
+                    if !self.engine.isRunning {
+                        try? self.engine.start()
+                    }
+                    if self.engine.isRunning {
+                        self.installMicTapOnQueue()
+                    } else {
+                        self.restartOnQueue()
+                    }
+                    return
+                }
+            }
+            if !self.engine.isRunning {
+                try? self.engine.start()
+            }
         }
     }
 
@@ -133,7 +426,7 @@ final class LowLatencyAudioPlayer {
             self.engine.stop()
             self.engine = AVAudioEngine()
             self.voiceProcessingEnabled = false
-            self.playerNode = AVAudioPlayerNode()
+            self.sourceNode = nil
             self.connectPlaybackNode()
             self.isStarted = false
             self.interrupted = false
@@ -143,9 +436,36 @@ final class LowLatencyAudioPlayer {
     }
 
     private func connectPlaybackNode() {
-        engine.attach(playerNode)
-        engine.connect(playerNode, to: engine.mainMixerNode, format: pcmFormat)
-        playerNode.volume = playbackMuted ? 0 : 1
+        if let existing = sourceNode {
+            engine.detach(existing)
+            sourceNode = nil
+        }
+        let buffer = ringBuffer
+        let node = AVAudioSourceNode(format: pcmFormat) { isSilence, _, frameCount, outputData -> OSStatus in
+            let abl = UnsafeMutableAudioBufferListPointer(outputData)
+            let frames = Int(frameCount)
+            guard frames > 0 else {
+                isSilence.pointee = true
+                return noErr
+            }
+            if abl.count >= 2,
+               let outL = abl[0].mData?.assumingMemoryBound(to: Float.self),
+               let outR = abl[1].mData?.assumingMemoryBound(to: Float.self) {
+                let silent = buffer.pull(outLeft: outL, outRight: outR, frameCount: frames)
+                isSilence.pointee = ObjCBool(silent)
+            } else {
+                for i in 0..<abl.count {
+                    if let ptr = abl[i].mData {
+                        memset(ptr, 0, Int(abl[i].mDataByteSize))
+                    }
+                }
+                isSilence.pointee = true
+            }
+            return noErr
+        }
+        sourceNode = node
+        engine.attach(node)
+        engine.connect(node, to: engine.mainMixerNode, format: pcmFormat)
     }
 
     private func restartOnQueue() {
@@ -161,9 +481,15 @@ final class LowLatencyAudioPlayer {
     func ensureRunningIfNeeded() {
         queue.async { [weak self] in
             guard let self = self, self.shouldBePlaying else { return }
-            if !self.engine.isRunning || !self.playerNode.isPlaying || !self.isStarted {
+            if !self.engine.isRunning || !self.isStarted || self.sourceNode == nil {
                 self.restartOnQueue()
             }
+        }
+    }
+
+    func resetForNewSession() {
+        queue.async { [weak self] in
+            self?.resetPlaybackQueue()
         }
     }
 
@@ -187,16 +513,13 @@ final class LowLatencyAudioPlayer {
     }
 
     func updateNetworkJitterMs(_ jitterMs: Double) {
-        queue.async { [weak self] in
-            guard let self = self else { return }
-            // Adaptive jitter buffer depth: 20ms (LAN) up to 60ms (5G / noisy Wi-Fi)
-            if jitterMs < 6.0 {
-                self.targetMaxQueuedPackets = 2
-            } else if jitterMs < 18.0 {
-                self.targetMaxQueuedPackets = 4
-            } else {
-                self.targetMaxQueuedPackets = 6
-            }
+        // Pre-roll: 30ms LAN / 50ms WAN; max depth: 70ms LAN / 110ms WAN
+        if jitterMs < 6.0 {
+            ringBuffer.updateTargets(preRollFrames: 1_440, maxFrames: 3_360)
+        } else if jitterMs < 18.0 {
+            ringBuffer.updateTargets(preRollFrames: 1_920, maxFrames: 4_320)
+        } else {
+            ringBuffer.updateTargets(preRollFrames: 2_400, maxFrames: 5_280)
         }
     }
 
@@ -204,7 +527,7 @@ final class LowLatencyAudioPlayer {
         queue.async { [weak self] in
             guard let self else { return }
             self.shouldBePlaying = true
-            if !self.isStarted || !self.engine.isRunning {
+            if !self.isStarted || !self.engine.isRunning || self.sourceNode == nil {
                 self.restartOnQueue()
             }
         }
@@ -214,9 +537,13 @@ final class LowLatencyAudioPlayer {
         queue.async { [weak self] in
             guard let self = self else { return }
             self.playbackMuted = muted
-            self.playerNode.volume = muted ? 0 : 1
-            self.resetPlaybackQueue()
-            if self.isStarted { self.playerNode.play() }
+            self.ringBuffer.setMuted(muted)
+            if muted {
+                self.lastDecodedTailL = 0
+                self.lastDecodedTailR = 0
+                self.lastPacketWasPlc = false
+                self.consecutivePlcCount = 0
+            }
         }
     }
 
@@ -251,22 +578,45 @@ final class LowLatencyAudioPlayer {
     private func startInternalOnQueue(allowMicPassthrough: Bool) {
         let session = AVAudioSession.sharedInstance()
         do {
+            ignoreRouteConfigChangeUntil = CACurrentMediaTime() + 0.75
             if allowMicPassthrough {
+                // Keep Bluetooth headphones in high-quality A2DP when a local/wired mic is available;
+                // fall back to `.allowBluetooth` (HFP) only when no built-in/wired input is available.
                 try session.setCategory(
                     .playAndRecord,
                     mode: .voiceChat,
-                    options: [.mixWithOthers, .defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
+                    options: [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP]
                 )
+                try? session.setPreferredSampleRate(48_000)
+                try? session.setPreferredIOBufferDuration(0.010)
+                try session.setActive(true)
+                let hasLocalOrWiredInput = (session.availableInputs ?? []).contains { port in
+                    port.portType == .builtInMic
+                        || port.portType == .headsetMic
+                        || port.portType == .usbAudio
+                        || port.portType == .lineIn
+                }
+                if !hasLocalOrWiredInput || !session.isInputAvailable || session.currentRoute.inputs.isEmpty {
+                    ignoreRouteConfigChangeUntil = CACurrentMediaTime() + 0.75
+                    try session.setCategory(
+                        .playAndRecord,
+                        mode: .voiceChat,
+                        options: [.mixWithOthers, .defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
+                    )
+                    try? session.setPreferredSampleRate(48_000)
+                    try? session.setPreferredIOBufferDuration(0.010)
+                    try session.setActive(true)
+                }
             } else {
                 if voiceProcessingEnabled {
                     try engine.inputNode.setVoiceProcessingEnabled(false)
                     voiceProcessingEnabled = false
                 }
                 try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                try? session.setPreferredSampleRate(48_000)
+                try? session.setPreferredIOBufferDuration(0.010)
+                try session.setActive(true)
             }
-            try? session.setPreferredSampleRate(48_000)
-            try? session.setPreferredIOBufferDuration(0.010)
-            try session.setActive(true)
             if allowMicPassthrough {
                 guard session.isInputAvailable, !session.currentRoute.inputs.isEmpty else {
                     startInternalOnQueue(allowMicPassthrough: false)
@@ -278,8 +628,10 @@ final class LowLatencyAudioPlayer {
                     voiceProcessingEnabled = true
                 }
             }
+            if sourceNode == nil {
+                connectPlaybackNode()
+            }
             try self.engine.start()
-            self.playerNode.play()
             self.isStarted = true
             if allowMicPassthrough && self.micUplinkEnabled {
                 self.installMicTapOnQueue()
@@ -342,6 +694,7 @@ final class LowLatencyAudioPlayer {
         let generation = micTapGeneration
         micLock.unlock()
         tappedInput = input
+        tappedHwFormat = hwFormat
         input.installTap(onBus: 0, bufferSize: 960, format: nil) { [weak self] buf, _ in
             guard let self = self, buf.format == hwFormat else { return }
             self.micLock.lock()
@@ -371,6 +724,12 @@ final class LowLatencyAudioPlayer {
             self.micRightAccum.append(contentsOf: UnsafeBufferPointer(start: ch1, count: count))
 
             let chunkFrames = self.micOpusFramesPerPacket
+            if self.micLeftAccum.count > 48_000 {
+                let drop = self.micLeftAccum.count - chunkFrames * 4
+                self.micLeftAccum.removeFirst(drop)
+                self.micRightAccum.removeFirst(drop)
+            }
+
             while self.micLeftAccum.count >= chunkFrames && self.micRightAccum.count >= chunkFrames {
                 guard let pcmChunk = AVAudioPCMBuffer(
                     pcmFormat: self.pcmFormat,
@@ -387,9 +746,6 @@ final class LowLatencyAudioPlayer {
                     dst1[i] = r
                     sumSq += Double(l * l + r * r) * 0.5
                 }
-                self.micLeftAccum.removeFirst(chunkFrames)
-                self.micRightAccum.removeFirst(chunkFrames)
-                let rms = Float(min(1.0, sqrt(sumSq / Double(chunkFrames)) * 3.2))
 
                 let outCompressed = AVAudioCompressedBuffer(
                     format: opusFmt,
@@ -407,9 +763,15 @@ final class LowLatencyAudioPlayer {
                     outStatus.pointee = .haveData
                     return pcmChunk
                 }
-                guard opusStatus != .error, outCompressed.packetCount > 0 else { continue }
+                guard opusStatus != .error, outCompressed.packetCount > 0 else { break }
                 let byteLen = Int(outCompressed.packetDescriptions?[0].mDataByteSize ?? outCompressed.byteLength)
-                guard byteLen > 0, byteLen <= 1024 else { continue }
+                guard byteLen > 0, byteLen <= 1024 else { break }
+
+                // Only consume buffered mic samples once AVAudioConverter succeeds
+                self.micLeftAccum.removeFirst(chunkFrames)
+                self.micRightAccum.removeFirst(chunkFrames)
+
+                let rms = Float(min(1.0, sqrt(sumSq / Double(chunkFrames)) * 3.2))
                 let opusData = Data(bytes: outCompressed.data, count: byteLen)
                 self.onMicAudioChunk?(opusData, UInt16(chunkFrames), rms)
             }
@@ -427,6 +789,7 @@ final class LowLatencyAudioPlayer {
         micLock.unlock()
         tappedInput?.removeTap(onBus: 0)
         tappedInput = nil
+        tappedHwFormat = nil
     }
 
     func stop() {
@@ -442,29 +805,22 @@ final class LowLatencyAudioPlayer {
     }
 
     private func resetPlaybackQueue() {
-        playbackGeneration &+= 1
-        playerNode.stop()
-        scheduledCount = 0
-        lastTailL = 0
-        lastTailR = 0
+        ringBuffer.reset()
+        lastDecodedTailL = 0
+        lastDecodedTailR = 0
+        lastPacketWasPlc = false
+        consecutivePlcCount = 0
         lastAudioFrameId = nil
         lastPacketSamples = 480
+        opusDownlinkSeq = 1
         opusConverter?.reset()
     }
 
-    private func schedule(_ buffer: AVAudioPCMBuffer) {
-        let generation = playbackGeneration
-        scheduledCount += 1
-        playerNode.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
-            self?.queue.async { [weak self] in
-                guard let self = self, self.playbackGeneration == generation else { return }
-                self.scheduledCount -= 1
-            }
-        }
-    }
-
     func enqueueOpus(_ opusData: Data) {
-        guard !opusData.isEmpty else { return }
+        if opusData.isEmpty {
+            enqueueOpusPlc()
+            return
+        }
         queue.async { [weak self] in
             guard let self else { return }
             let seq = self.opusDownlinkSeq
@@ -482,6 +838,38 @@ final class LowLatencyAudioPlayer {
         }
     }
 
+    private func pushDampedPlcFrameOnQueue() {
+        let frames = 480
+        let startL = lastDecodedTailL
+        let startR = lastDecodedTailR
+        for i in 0..<frames {
+            let t = Float(i + 1) / Float(frames)
+            let decay = exp(-4.5 * t) * (1.0 - t)
+            plcLeftScratch[i] = startL * decay
+            plcRightScratch[i] = startR * decay
+        }
+        lastDecodedTailL = 0
+        lastDecodedTailR = 0
+        lastPacketWasPlc = true
+
+        plcLeftScratch.withUnsafeBufferPointer { ptrL in
+            plcRightScratch.withUnsafeBufferPointer { ptrR in
+                guard let bL = ptrL.baseAddress, let bR = ptrR.baseAddress else { return }
+                ringBuffer.push(leftSrc: bL, rightSrc: bR, frameCount: frames)
+            }
+        }
+    }
+
+    func enqueueOpusPlc() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            guard self.isStarted, !self.playbackMuted else { return }
+            guard self.consecutivePlcCount < self.maxConsecutivePlc else { return }
+            self.consecutivePlcCount += 1
+            self.pushDampedPlcFrameOnQueue()
+        }
+    }
+
     func enqueue(packet: AudioPacket) {
         queue.async { [weak self] in
             self?.enqueueOnQueue(packet: packet)
@@ -489,16 +877,12 @@ final class LowLatencyAudioPlayer {
     }
 
     private func enqueueOnQueue(packet: AudioPacket) {
-        guard self.isStarted, !self.playbackMuted else { return }
-
-        // Adaptive jitter ceiling: drop smoothly without latency drift
-        if self.scheduledCount >= self.targetMaxQueuedPackets {
-            return
-        }
+        guard self.isStarted else { return }
 
         let frameDistance = self.lastAudioFrameId.map { packet.frameId &- $0 } ?? 1
         guard frameDistance > 0 && frameDistance < 0x8000_0000 else { return }
 
+        // Always decode Opus continuously to preserve CELT decoder state
         let buffer: AVAudioPCMBuffer?
         switch packet.codec {
         case .pcmS16Le:
@@ -510,49 +894,37 @@ final class LowLatencyAudioPlayer {
             buffer = self.decodeOpusFrame(packet.data, expectedFrames: Int(packet.sampleCount))
         }
 
-        guard let pcmBuf = buffer, pcmBuf.frameLength > 0 else { return }
+        guard let pcmBuf = buffer, pcmBuf.frameLength > 0,
+              let ch0 = pcmBuf.floatChannelData?[0],
+              let ch1 = pcmBuf.floatChannelData?[1] else { return }
 
         let len = Int(pcmBuf.frameLength)
-        let needsFade = self.scheduledCount == 0
-        if frameDistance > 1 && frameDistance <= 8 && needsFade
-                && (abs(self.lastTailL) > 0.002 || abs(self.lastTailR) > 0.002) {
-            let gapFrames = min(480, self.lastPacketSamples * Int(frameDistance - 1))
-            if let plcBuf = AVAudioPCMBuffer(
-                pcmFormat: self.pcmFormat,
-                frameCapacity: AVAudioFrameCount(gapFrames)
-            ),
-               let p0 = plcBuf.floatChannelData?[0],
-               let p1 = plcBuf.floatChannelData?[1] {
-                plcBuf.frameLength = AVAudioFrameCount(gapFrames)
-                for i in 0..<gapFrames {
-                    let decay = exp(-4.5 * Float(i) / Float(gapFrames))
-                    p0[i] = self.lastTailL * decay
-                    p1[i] = self.lastTailR * decay
-                }
-                self.lastTailL *= exp(-4.5)
-                self.lastTailR *= exp(-4.5)
-                self.schedule(plcBuf)
-            }
-        }
         self.lastAudioFrameId = packet.frameId
         self.lastPacketSamples = len
 
-        // Save tail sample for click-free underrun PLC & smooth boundary transitions
-        if let ch0 = pcmBuf.floatChannelData?[0], let ch1 = pcmBuf.floatChannelData?[1] {
-            if needsFade {
-                // Brief 2ms (96-sample) fade-in after silence gap to prevent pop
-                let fadeN = min(96, len)
-                for i in 0..<fadeN {
-                    let g = Float(i) / Float(fadeN)
-                    ch0[i] = self.lastTailL * (1.0 - g) + ch0[i] * g
-                    ch1[i] = self.lastTailR * (1.0 - g) + ch1[i] * g
-                }
+        guard !self.playbackMuted else { return }
+
+        if frameDistance > 1 && frameDistance <= 4 && !self.lastPacketWasPlc {
+            let gapSlots = min(Int(frameDistance - 1), 4)
+            for _ in 0..<gapSlots {
+                self.pushDampedPlcFrameOnQueue()
             }
-            self.lastTailL = ch0[len - 1]
-            self.lastTailR = ch1[len - 1]
         }
 
-        self.schedule(pcmBuf)
+        if self.lastPacketWasPlc {
+            let fadeN = min(96, len)
+            for i in 0..<fadeN {
+                let g = Float(i) / Float(fadeN)
+                ch0[i] = self.lastDecodedTailL * (1.0 - g) + ch0[i] * g
+                ch1[i] = self.lastDecodedTailR * (1.0 - g) + ch1[i] * g
+            }
+        }
+
+        self.consecutivePlcCount = 0
+        self.lastPacketWasPlc = false
+        self.lastDecodedTailL = ch0[len - 1]
+        self.lastDecodedTailR = ch1[len - 1]
+        self.ringBuffer.push(leftSrc: ch0, rightSrc: ch1, frameCount: len)
     }
 
     private func decodePcmS16Le(_ data: Data) -> AVAudioPCMBuffer? {

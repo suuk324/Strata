@@ -119,6 +119,7 @@ final class LumaStreamSession: ObservableObject {
     @Published private(set) var microphoneStatus: MicrophoneStatus = .off
     @Published private(set) var micInputLevel: Float = 0
     @Published private(set) var hostState: HostStateSync?
+    @Published var hostFileSaveDir: String = ""
     @Published private(set) var sharedFormatRevision: UInt64 = 0
     @Published private(set) var authenticatedHostName: String?
     @Published private(set) var actualCodec: String?
@@ -214,6 +215,7 @@ final class LumaStreamSession: ObservableObject {
     private var micProgress: MicrophoneProgress?
     private var activeMicRequest: UInt64?
     private var micPermissionRequest: UInt64 = 0
+    private var lastMicLevelPublishedAt: CFTimeInterval = 0
     private var micWatchdogTimer: DispatchSourceTimer?
     private var keepaliveTimer: DispatchSourceTimer?
     private var waitFirstFrameWork: DispatchWorkItem?
@@ -336,8 +338,9 @@ final class LumaStreamSession: ObservableObject {
                 if let c = turnDict["custom"] { options["custom_turn"] = c }
                 if let cf = turnDict["cloudflare"] { options["cloudflare_turn"] = cf }
             }
-            if !prefs.assistWorkerUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                options["assist_worker_url"] = prefs.assistWorkerUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            let sanitizedAssistWorker = StrataGroupQrParser.sanitizeWorkerUrl(prefs.assistWorkerUrl)
+            if !sanitizedAssistWorker.isEmpty {
+                options["assist_worker_url"] = sanitizedAssistWorker
             }
             if let groupConfig {
                 options["group_code"] = groupConfig.code
@@ -595,6 +598,7 @@ final class LumaStreamSession: ObservableObject {
         bridge?.disconnect()
         bridge = nil
         videoDecoder.invalidate()
+        audioPlayer.resetForNewSession()
         audioPlayer.stop()
         connected = false
         firstFramePresentedAt = nil
@@ -608,12 +612,14 @@ final class LumaStreamSession: ObservableObject {
         terminalUTF8Tail.removeAll()
         micProgress = nil
         activeMicRequest = nil
+        lastMicLevelPublishedAt = 0
         lastStreamNativeSize = .zero
         DispatchQueue.main.async {
             self.terminalStatus = .idle
             self.terminalNotice = nil
             self.microphoneStatus = .off
             self.micInputLevel = 0
+            self.hostFileSaveDir = ""
             self.activeCaptureWindow = nil
             self.captureWindows = []
             self.displays = []
@@ -654,6 +660,9 @@ final class LumaStreamSession: ObservableObject {
         case .audio(let opusData):
             guard !isHeadlessSession else { return }
             audioPlayer.enqueueOpus(opusData)
+        case .audioPlc:
+            guard !isHeadlessSession else { return }
+            audioPlayer.enqueueOpusPlc()
         case .cursorShape(let shapeId, let w, let h, let hx, let hy, let rgba):
             onCursorShape?(shapeId, w, h, hx, hy, rgba)
         case .cursorPos(let visible, let shapeId, let xNorm, let yNorm, _):
@@ -674,6 +683,13 @@ final class LumaStreamSession: ObservableObject {
                 self.handleTelemetrySnapshot(snap)
             case .control(let data):
                 self.handleControlJsonData(data)
+            case .gamepadHaptics(let large, let small):
+                let l = UInt8((min(1.0, max(0.0, large)) * 255.0).rounded())
+                let r = UInt8((min(1.0, max(0.0, small)) * 255.0).rounded())
+                let handler = self.onGamepadHaptics
+                DispatchQueue.main.async {
+                    handler?(l, r)
+                }
             default:
                 break
             }
@@ -729,6 +745,9 @@ final class LumaStreamSession: ObservableObject {
             }
             let modeIsHeadless = isHeadlessSession || st.mode == "headless"
             if !modeIsHeadless {
+                if wasReconnecting {
+                    audioPlayer.resetForNewSession()
+                }
                 audioPlayer.start()
                 audioPlayer.setPlaybackMuted(localAudioMuted)
             }
@@ -754,6 +773,7 @@ final class LumaStreamSession: ObservableObject {
             reconnectAttemptCount += 1
             recoveringVideo = true
             waitFirstFrameWork?.cancel()
+            audioPlayer.resetForNewSession()
             let attempt = reconnectAttemptCount
             DispatchQueue.main.async {
                 self.state = .reconnecting(attempt, "网络切换中，正在自动无缝恢复…")
@@ -873,11 +893,17 @@ final class LumaStreamSession: ObservableObject {
                 DispatchQueue.main.async { self.hostCapabilities = caps }
             }
         case "host_state":
+            let saveDir = (value["file_save_dir"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if let sync = try? JSONDecoder().decode(HostStateSync.self, from: data) {
                 DispatchQueue.main.async {
                     self.hostState = sync
                     self.activePrivacyMode = sync.privacyMode
                     self.activeHostMute = sync.hostMuteEnabled
+                    self.hostFileSaveDir = saveDir
+                }
+            } else if !saveDir.isEmpty {
+                DispatchQueue.main.async {
+                    self.hostFileSaveDir = saveDir
                 }
             }
         case "sources":
@@ -886,7 +912,15 @@ final class LumaStreamSession: ObservableObject {
             let windows = (value["windows"] as? [[String: Any]] ?? []).compactMap { w -> CaptureWindowInfo? in
                 guard let hwnd = (w["hwnd"] as? String).flatMap(UInt64.init) ?? (w["hwnd"] as? NSNumber)?.uint64Value,
                       let title = w["title"] as? String else { return nil }
-                return CaptureWindowInfo(hwnd: hwnd, title: title, processName: (w["process_name"] as? String) ?? "", width: 0, height: 0)
+                let width = (w["width"] as? NSNumber)?.uint32Value ?? 0
+                let height = (w["height"] as? NSNumber)?.uint32Value ?? 0
+                return CaptureWindowInfo(
+                    hwnd: hwnd,
+                    title: title,
+                    processName: (w["process_name"] as? String) ?? "",
+                    width: width,
+                    height: height
+                )
             }
             DispatchQueue.main.async {
                 if !parsedDisplays.isEmpty { self.displays = parsedDisplays }
@@ -1016,8 +1050,9 @@ final class LumaStreamSession: ObservableObject {
             let reason = (value["reason"] as? String).flatMap { $0.isEmpty ? nil : $0 }
                 ?? "连接已被设备空间内其他设备接管"
             userRequestedDisconnect = true
-            connected = false
             stopMicrophone()
+            stopTimers()
+            teardownTransportOnNetQueue()
             DispatchQueue.main.async {
                 self.takenOverReason = reason
                 self.state = .idle
@@ -1185,13 +1220,13 @@ final class LumaStreamSession: ObservableObject {
         let updated: (codec: String, fps: UInt32, bps: UInt32, yuv444: Bool, hdr10: Bool, fullRange: Bool, w: UInt32, h: UInt32)
         switch preset {
         case "office_444":
-            updated = ("hevc", 60, 18_000, true, false, true, self.targetStreamReq?.width ?? 1920, self.targetStreamReq?.height ?? 1080)
+            updated = ("hevc", 60, 20_000, true, false, true, 0, 0)
         case "game_120hz":
-            updated = ("hevc", 120, 35_000, false, false, true, self.targetStreamReq?.width ?? 1920, self.targetStreamReq?.height ?? 1080)
+            updated = ("hevc", 120, 35_000, false, false, true, 0, 0)
         case "5g_saver":
             updated = ("h264", 30, 4_500, false, false, false, 1280, 720)
         default:
-            updated = ("hevc", 60, 15_000, false, false, true, 1920, 1080)
+            updated = ("hevc", 60, 15_000, false, false, true, 0, 0)
         }
         self.sendQualityPayload(
             bitrateKbps: updated.bps,
@@ -1310,8 +1345,8 @@ final class LumaStreamSession: ObservableObject {
         scenePreset: String?
     ) {
         let prev = self.targetStreamReq
-        let resolvedW = width ?? prev?.width ?? 1920
-        let resolvedH = height ?? prev?.height ?? 1080
+        let resolvedW = width ?? prev?.width ?? 0
+        let resolvedH = height ?? prev?.height ?? 0
         let resolvedFps = min(120, max(15, fps ?? prev?.fps ?? 60))
         let resolvedBitrate = min(50_000, max(500, bitrateKbps))
         let resolvedCodec = (codec?.isEmpty == false ? codec! : (prev?.codec ?? "hevc"))
@@ -1566,10 +1601,14 @@ final class LumaStreamSession: ObservableObject {
     private func sendMicrophoneSample(_ opusChunk: Data, count: UInt16, rms: Float, request: UInt64) {
         guard request == activeMicRequest, connected else { return }
         bridge?.sendMicOpus(opusChunk)
-        if let next = micProgress?.sample(at: CACurrentMediaTime()) {
+        let now = CACurrentMediaTime()
+        if let next = micProgress?.sample(at: now) {
             publishMicrophone(next, request: request)
         }
-        DispatchQueue.main.async { self.micInputLevel = rms }
+        if now - lastMicLevelPublishedAt >= 0.066 {
+            lastMicLevelPublishedAt = now
+            DispatchQueue.main.async { self.micInputLevel = rms }
+        }
     }
 
     private func handleMicUplinkStatus(_ status: MicUplinkStatus) {
@@ -1586,6 +1625,7 @@ final class LumaStreamSession: ObservableObject {
         let gen = micProgress?.generation
         activeMicRequest = nil
         micProgress = nil
+        lastMicLevelPublishedAt = 0
         audioPlayer.setMicUplinkEnabled(false)
         if let gen {
             bridge?.send(["type": "mic_stop", "generation": Int(gen)], stream: 1, control: true)
@@ -1663,7 +1703,7 @@ final class LumaStreamSession: ObservableObject {
         do {
             let file = try OutgoingFileTransfer(url: url, importedPhoto: importedPhoto)
             outgoingFile = file
-            uploadDirectory = targetDir ?? (currentFilePath.isEmpty ? nil : currentFilePath)
+            uploadDirectory = nil
             uploadNeedsResume = true
             updateFileTransfer("正在上传「\(file.name)」")
             pumpUpload()
@@ -2111,7 +2151,7 @@ final class LumaStreamSession: ObservableObject {
         case "office_444": return "已切换：办公 4:4:4 原色模式"
         case "game_120hz": return "已切换：游戏 120Hz 高刷模式"
         case "5g_saver": return "已切换：5G 流畅省流模式"
-        default: return "已关闭场景，恢复标准均衡（1080p / 60fps / 15Mbps）"
+        default: return "已关闭场景，恢复标准均衡（原生分辨率 / 60fps / 15Mbps）"
         }
     }
 

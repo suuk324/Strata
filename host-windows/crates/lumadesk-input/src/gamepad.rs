@@ -79,6 +79,10 @@ impl VirtualGamepadBridge {
         Ok(())
     }
 
+    pub fn is_rumbling(&self) -> bool {
+        self.last_rumble != (0, 0)
+    }
+
     pub fn poll_haptics(&mut self) -> Option<GamepadHapticsPacket> {
         let notification = self.notification.as_mut()?;
         let result = notification.as_mut().poll(false);

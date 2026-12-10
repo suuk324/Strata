@@ -18,8 +18,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 /**
  * Hardware-accelerated zoomable/pannable video renderer backed by [TextureView].
@@ -36,6 +41,14 @@ class StreamTextureView(context: Context) : TextureView(context), TextureView.Su
     private var zoomScale: Float = 1f
     private var panOffsetX: Float = 0f
     private var panOffsetY: Float = 0f
+    private var lastAppliedW: Float = -1f
+    private var lastAppliedH: Float = -1f
+    private var lastAppliedVideoW: Int = -1
+    private var lastAppliedVideoH: Int = -1
+    private var lastAppliedScaleMode: AspectScaleMode? = null
+    private var lastAppliedZoom: Float = Float.NaN
+    private var lastAppliedPanX: Float = Float.NaN
+    private var lastAppliedPanY: Float = Float.NaN
 
     val renderedVideoRect = RectF(0f, 0f, 1f, 1f)
     val renderedVideoRectNormalized = RectF(0f, 0f, 1f, 1f)
@@ -57,10 +70,24 @@ class StreamTextureView(context: Context) : TextureView(context), TextureView.Su
         panX: Float,
         panY: Float,
     ) {
-        if (videoWidth > 0) videoW = videoWidth
-        if (videoHeight > 0) videoH = videoHeight
+        val nextVideoW = if (videoWidth > 0) videoWidth else videoW
+        val nextVideoH = if (videoHeight > 0) videoHeight else videoH
+        val nextZoom = zoom.coerceIn(1f, 5f)
+        if (nextVideoW == videoW &&
+            nextVideoH == videoH &&
+            aspectMode == scaleMode &&
+            nextZoom == zoomScale &&
+            panX == panOffsetX &&
+            panY == panOffsetY &&
+            lastAppliedW == width.toFloat() &&
+            lastAppliedH == height.toFloat()
+        ) {
+            return
+        }
+        videoW = nextVideoW
+        videoH = nextVideoH
         scaleMode = aspectMode
-        zoomScale = zoom.coerceIn(1f, 5f)
+        zoomScale = nextZoom
         panOffsetX = panX
         panOffsetY = panY
         recomputeTransform()
@@ -84,6 +111,25 @@ class StreamTextureView(context: Context) : TextureView(context), TextureView.Su
         val vw = width.toFloat()
         val vh = height.toFloat()
         if (vw <= 0f || vh <= 0f) return
+        if (lastAppliedW == vw &&
+            lastAppliedH == vh &&
+            lastAppliedVideoW == videoW &&
+            lastAppliedVideoH == videoH &&
+            lastAppliedScaleMode == scaleMode &&
+            lastAppliedZoom == zoomScale &&
+            lastAppliedPanX == panOffsetX &&
+            lastAppliedPanY == panOffsetY
+        ) {
+            return
+        }
+        lastAppliedW = vw
+        lastAppliedH = vh
+        lastAppliedVideoW = videoW
+        lastAppliedVideoH = videoH
+        lastAppliedScaleMode = scaleMode
+        lastAppliedZoom = zoomScale
+        lastAppliedPanX = panOffsetX
+        lastAppliedPanY = panOffsetY
 
         RenderedVideoViewport.computeTextureTransformMatrix(
             viewW = vw,
@@ -140,6 +186,9 @@ class StreamPeripheralInputView(
     context: Context,
     var controller: TouchAndPeripheralController,
 ) : View(context) {
+    @Volatile
+    var imeOpen: Boolean = false
+
     var extraExclusionRects: List<Rect> = emptyList()
         set(value) {
             field = value
@@ -157,7 +206,7 @@ class StreamPeripheralInputView(
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (!hasFocus()) requestFocus()
+        if (!imeOpen && !hasFocus()) requestFocus()
         return controller.onTouchOrMouseEvent(event) || super.onTouchEvent(event)
     }
 
@@ -197,6 +246,7 @@ class StreamVideoContainer(
         addView(cursor, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
         addView(inputView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        manager.registerInputView(inputView)
 
         textureView.onSurfaceReady = { surface ->
             manager.attachVideoTextureView(textureView)
@@ -212,8 +262,7 @@ class StreamVideoContainer(
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         if (w > 0 && h > 0) {
-            manager.touchController.viewWidth = w.toFloat()
-            manager.touchController.viewHeight = h.toFloat()
+            manager.touchController.onViewportSizeChanged(w.toFloat(), h.toFloat())
             syncRenderState()
         }
     }
@@ -241,13 +290,20 @@ class StreamVideoContainer(
 @Composable
 fun StreamVideoCanvas(
     manager: StrataSessionManager,
+    imeOpen: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
-    val snap by manager.session.collectAsState()
-    val settings by manager.settings.collectAsState()
+    // Only observe exact video dimensions so telemetry / FPS / mic / tool updates never
+    // recompose this AndroidView or trigger redundant TextureView.setTransform() calls.
+    val videoSize by remember(manager) {
+        manager.session.map { it.videoWidth to it.videoHeight }.distinctUntilChanged()
+    }.collectAsState(initial = manager.session.value.let { it.videoWidth to it.videoHeight })
+    val aspectMode by remember(manager) {
+        manager.settings.map { it.aspectMode }.distinctUntilChanged()
+    }.collectAsState(initial = manager.settings.value.aspectMode)
     val zoomTransform by manager.videoTransform.collectAsState()
 
-    var containerRef: StreamVideoContainer? = null
+    var containerRef by remember { mutableStateOf<StreamVideoContainer?>(null) }
 
     DisposableEffect(manager) {
         onDispose {
@@ -265,10 +321,11 @@ fun StreamVideoCanvas(
         },
         update = { container ->
             containerRef = container
+            container.inputView.imeOpen = imeOpen
             container.textureView.applyViewportTransform(
-                videoWidth = snap.videoWidth,
-                videoHeight = snap.videoHeight,
-                aspectMode = settings.aspectMode,
+                videoWidth = videoSize.first,
+                videoHeight = videoSize.second,
+                aspectMode = aspectMode,
                 zoom = zoomTransform.first,
                 panX = zoomTransform.second,
                 panY = zoomTransform.third,

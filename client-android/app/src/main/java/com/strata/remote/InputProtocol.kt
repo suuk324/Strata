@@ -10,6 +10,7 @@ object TouchPhase {
     const val MOVE = 1
     const val UP = 2
     const val CANCEL = 3
+    const val HOVER = 4
 }
 
 object MouseBtn {

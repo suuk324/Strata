@@ -676,10 +676,10 @@ struct ControlCenterOverlay: View {
                             session.toggleScenePreset("office_444") { active in
                                 if active == "office_444" {
                                     selectedFps = 60
-                                    selectedBitrateMbps = 18
+                                    selectedBitrateMbps = 20
                                     appState.preferences.codec = "hevc"
                                     appState.preferences.fps = 60
-                                    appState.preferences.bitrateKbps = 18_000
+                                    appState.preferences.bitrateKbps = 20_000
                                     appState.preferences.trueColor444 = true
                                     appState.preferences.hdrEnabled = false
                                     appState.preferences.fullRangeSdr = true
@@ -773,7 +773,7 @@ struct ControlCenterOverlay: View {
                                 appState.preferences.hdrEnabled = false
                                 appState.preferences.fullRangeSdr = true
                                 appState.savePreferences()
-                                onNotice("已恢复标准均衡（1080p / 60fps / HEVC 4:2:0）")
+                                onNotice("已恢复标准均衡（原生分辨率 / 60fps / HEVC 4:2:0）")
                             }
                         }
                     }
@@ -1166,10 +1166,16 @@ struct ControlCenterOverlay: View {
     private var securitySubpage: some View {
         VStack(spacing: 12) {
             subCard("防窥隐私屏（仅遮挡电脑物理屏幕）") {
-                HStack(spacing: 8) {
-                    privacyChip("关闭", value: "off")
-                    privacyChip("纯黑防窥", value: "black")
-                    privacyChip("壁纸防窥", value: "wallpaper")
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        privacyChip("关闭", value: "off")
+                        privacyChip("纯黑防窥", value: "black")
+                        privacyChip("壁纸防窥", value: "wallpaper")
+                    }
+                    Text("提示：Windows UAC 管理员提权弹窗位于系统安全桌面，应用级隐私幕布无法遮挡 UAC 弹窗。")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.60))
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 

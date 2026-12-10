@@ -97,6 +97,8 @@ pub struct HostSettings {
     #[serde(default = "default_true")]
     pub mic_auto_default: bool,
     #[serde(default)]
+    pub mic_direct_speaker_fallback: bool,
+    #[serde(default)]
     pub use_fixed_pin: bool,
     #[serde(default)]
     pub fixed_pin_hash: Option<String>,
@@ -195,6 +197,7 @@ impl Default for HostSettings {
             mic_passthrough: false,
             mic_target_device_id: String::new(),
             mic_auto_default: true,
+            mic_direct_speaker_fallback: false,
             use_fixed_pin: false,
             fixed_pin_hash: None,
             fixed_pin_dpapi_b64: String::new(),

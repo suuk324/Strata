@@ -134,10 +134,36 @@ pub fn sanitize_filename(name: &str) -> Result<String> {
 struct ActiveUpload {
     part_path: PathBuf,
     final_path: PathBuf,
+    safe_name: String,
     file: Option<File>,
     total_size: u64,
     received: u64,
     hasher: Sha256,
+}
+
+fn disambiguate_available_path(dir: &Path, safe_name: &str) -> Result<PathBuf> {
+    let initial = dir.join(safe_name);
+    if !initial.try_exists()? {
+        return Ok(initial);
+    }
+    let path_name = Path::new(safe_name);
+    let stem = path_name
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(safe_name);
+    let ext = path_name.extension().and_then(|e| e.to_str());
+    for idx in 1..=9999 {
+        let candidate_name = match ext {
+            Some(ext) if !ext.is_empty() => format!("{stem} ({idx}).{ext}"),
+            _ => format!("{stem} ({idx})"),
+        };
+        let candidate = dir.join(candidate_name);
+        if !candidate.try_exists()? {
+            return Ok(candidate);
+        }
+    }
+    Err(anyhow!("目标目录同名文件过多"))
 }
 
 impl Drop for ActiveUpload {
@@ -262,9 +288,9 @@ impl FileTransferManager {
         } else {
             root
         };
-        let final_path = dir.join(&safe_name);
         if let Some(current) = self.uploads.get(&init.transfer_id) {
-            if current.final_path == final_path
+            if current.safe_name == safe_name
+                && current.final_path.parent() == Some(dir.as_path())
                 && current.total_size == init.total_size
                 && current.received == init.offset
             {
@@ -278,9 +304,7 @@ impl FileTransferManager {
         if !self.uploads.is_empty() {
             return Err(anyhow!("已有上传任务进行中"));
         }
-        if final_path.try_exists()? {
-            return Err(anyhow!("目标已有同名文件"));
-        }
+        let final_path = disambiguate_available_path(&dir, &safe_name)?;
         let part_path = dir.join(format!(".strata-{}.part", Uuid::new_v4()));
         let file = OpenOptions::new()
             .create_new(true)
@@ -292,6 +316,7 @@ impl FileTransferManager {
             ActiveUpload {
                 part_path,
                 final_path,
+                safe_name,
                 file: Some(file),
                 total_size: init.total_size,
                 received: 0,
@@ -470,5 +495,49 @@ mod tests {
         assert!(sanitize_filename("NUL.txt").is_err());
         assert!(sanitize_filename("report.txt.").is_err());
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn auto_disambiguates_duplicate_upload_filenames() {
+        let dir = std::env::temp_dir().join(format!("strata-dup-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("photo.png"), b"first").unwrap();
+        std::fs::write(dir.join("photo (1).png"), b"second").unwrap();
+
+        let mut manager = FileTransferManager::new();
+        let data = b"third";
+        let expected_sha = hex::encode(Sha256::digest(data));
+        let dir_str = dir.to_string_lossy().into_owned();
+        manager
+            .init_upload(
+                &FileUploadInit {
+                    transfer_id: "dup-1".into(),
+                    file_name: "photo.png".into(),
+                    target_dir: None,
+                    total_size: data.len() as u64,
+                    offset: 0,
+                },
+                &dir_str,
+            )
+            .unwrap();
+        manager
+            .write_upload_chunk(&FileChunkMsg {
+                transfer_id: "dup-1".into(),
+                offset: 0,
+                data_b64: base64::engine::general_purpose::STANDARD.encode(data),
+            })
+            .unwrap();
+        let done = manager.finalize_upload(&FileCompleteMsg {
+            transfer_id: "dup-1".into(),
+            total_size: data.len() as u64,
+            sha256_hex: expected_sha,
+            ok: true,
+            error: None,
+        });
+        assert!(done.ok, "duplicate rename upload failed: {:?}", done.error);
+        assert_eq!(std::fs::read(dir.join("photo.png")).unwrap(), b"first");
+        assert_eq!(std::fs::read(dir.join("photo (1).png")).unwrap(), b"second");
+        assert_eq!(std::fs::read(dir.join("photo (2).png")).unwrap(), b"third");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

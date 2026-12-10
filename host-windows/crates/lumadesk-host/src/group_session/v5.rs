@@ -83,6 +83,7 @@ impl HostSession {
             consecutive_rfi_periods: 0,
             last_aimd_adjust: Instant::now(),
             preempt_rx: None,
+            host_disconnect_rx: None,
             outbound_control: VecDeque::new(),
             mic_sequence: 0,
             mic_generation: 0,
@@ -166,10 +167,12 @@ impl HostSession {
         let mut control_waiting = VecDeque::new();
         let mut bulk_waiting = VecDeque::new();
         let mut video = self.capture.as_ref().map(|worker| worker.video.clone());
+        let mut audio_rx = self.capture.as_mut().and_then(|worker| worker.audio.take());
         let mut prepare: Option<tokio::task::JoinHandle<Result<PreparedVideo>>> = None;
         let mut draining = false;
         let mut watch_upgrade = route.current_route() == Route::Relay;
         let mut preempt_rx = self.preempt_rx.take();
+        let mut host_disconnect_rx = self.host_disconnect_rx.take();
         loop {
             let media_due = self.wire.next_runtime_deadline();
             tokio::select! {
@@ -190,6 +193,36 @@ impl HostSession {
                             }
                             Err(_) => break,
                         }
+                    }
+                }
+                host_disc = async {
+                    match host_disconnect_rx.as_mut() {
+                        Some(rx) => rx.await.ok(),
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    host_disconnect_rx = None;
+                    if host_disc.is_some() {
+                        let audio_restored = self.cleanup_resources(&server);
+                        let _ = self.send_control(json!({
+                            "type": "disconnected_ack",
+                            "audio_restored": audio_restored,
+                        }));
+                        let _ = self.flush_outbound_control();
+                        if let Ok(out) = self.wire.poll_runtime(Instant::now(), MAX_BURST_BYTES, 0) {
+                            for packet in out.datagrams {
+                                if packet.bytes.len() <= route.current_route().mtu() {
+                                    let _ = route.send(packet.bytes).await;
+                                }
+                            }
+                        }
+                        if let Ok(close_pkt) = self.wire.send_realtime(UdpChannel::SessionClose, b"host_disconnect") {
+                            if close_pkt.len() <= route.current_route().mtu() {
+                                let _ = route.send(close_pkt).await;
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        return Ok(());
                     }
                 }
                 reason = async {
@@ -310,6 +343,17 @@ impl HostSession {
                         }
                     }
                 }
+                audio_pkt = async {
+                    match audio_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Some((pts_48khz, opus)) = audio_pkt {
+                        let bytes = self.wire.send_opus(pts_48khz, &opus)?;
+                        let _ = tx.try_send(PacedPacket { class: PacketClass::Realtime, bytes });
+                    }
+                }
                 frame = async {
                     match self.capture.as_mut() {
                         Some(worker) => worker.frames.recv().await,
@@ -317,9 +361,10 @@ impl HostSession {
                     }
                 } => {
                     match frame {
-                        Some(CaptureFrame::Audio(pts, opus)) => {
-                            let bytes = self.wire.send_opus((pts * 48 / 1000) as u32, &opus)?;
-                            let _ = tx.try_send(PacedPacket { class: PacketClass::Realtime, bytes });
+                        Some(CaptureFrame::Haptics(large, small)) => {
+                            if let Ok(bytes) = self.wire.send_realtime(UdpChannel::GamepadHaptics, &[large, small]) {
+                                let _ = tx.try_send(PacedPacket { class: PacketClass::Realtime, bytes });
+                            }
                         }
                         Some(CaptureFrame::Cursor(position, shape)) => {
                             for packet in cursor_packets(&mut self.wire, position, shape)? {
@@ -365,7 +410,9 @@ impl HostSession {
         match message {
             Received::Input(events) => self.input(events),
             Received::Rfi(request) => self.capture_command(CaptureCommand::Recovery(request)),
-            Received::Realtime(UdpChannel::Microphone, opus) if self.mode == StreamMode::Stream => {
+            Received::Realtime(UdpChannel::Microphone, opus)
+                if self.mode == StreamMode::Stream && self.mic_generation > 0 =>
+            {
                 self.mic_sequence = self.mic_sequence.wrapping_add(1);
                 let encoded = AudioPacket {
                     frame_id: self.mic_sequence,

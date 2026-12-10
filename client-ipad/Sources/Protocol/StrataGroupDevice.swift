@@ -206,18 +206,39 @@ enum StrataGroupQrParser {
         guard let raw else { return "" }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
-        let host: String = {
-            if let url = URL(string: trimmed), let h = url.host, !h.isEmpty {
-                return h.lowercased()
-            }
+
+        let withScheme: String
+        if trimmed.contains("://") {
+            withScheme = trimmed
+        } else {
+            withScheme = "https://" + trimmed
+        }
+
+        guard var comps = URLComponents(string: withScheme),
+              let scheme = comps.scheme?.lowercased(),
+              (scheme == "https" || scheme == "http"),
+              let host = comps.host?.lowercased(),
+              !host.isEmpty else {
             let withoutScheme = trimmed.components(separatedBy: "://").last ?? trimmed
-            let authority = withoutScheme.split(whereSeparator: { "/?#".contains($0) }).first.map(String.init) ?? withoutScheme
-            return (authority.split(separator: ":").first.map(String.init) ?? authority).lowercased()
-        }()
+            let authority = withoutScheme.split(whereSeparator: { "/?#".contains($0) }).first.map(String.init) ?? ""
+            let hostOnly = (authority.split(separator: ":").first.map(String.init) ?? authority).lowercased()
+            if hostOnly.isEmpty || legacyFakeWorkerHosts.contains(hostOnly) {
+                return ""
+            }
+            let prefix = trimmed.lowercased().hasPrefix("http://") ? "http://" : "https://"
+            return prefix + authority
+        }
+
         if legacyFakeWorkerHosts.contains(host) {
             return ""
         }
-        return trimmed
+
+        comps.scheme = scheme
+        comps.host = host
+        comps.path = ""
+        comps.query = nil
+        comps.fragment = nil
+        return comps.string ?? "\(scheme)://\(host)"
     }
 
     static func isValidGroupCodeFormat(_ raw: String) -> Bool {

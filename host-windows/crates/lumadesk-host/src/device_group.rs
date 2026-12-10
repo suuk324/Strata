@@ -84,11 +84,28 @@ struct Viewer {
     touched: Instant,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveV5Summary {
+    pub peer_id: String,
+    pub peer_name: String,
+    pub route: String,
+    pub mode: String,
+    pub is_relay: bool,
+    pub fps: f32,
+    pub bitrate_mbps: f32,
+    pub rtt_ms: f32,
+    pub loss_pct: f32,
+    pub jitter_ms: f32,
+}
+
 pub(super) struct ActiveSessionControl {
     #[allow(dead_code)]
     session_id: [u8; 16],
     preempt_tx: Option<tokio::sync::oneshot::Sender<String>>,
+    host_disconnect_tx: Option<tokio::sync::oneshot::Sender<()>>,
     abort_tx: tokio::sync::watch::Sender<bool>,
+    capture_cmd: Option<tokio::sync::mpsc::Sender<crate::group_capture::CaptureCommand>>,
+    mode_label: String,
     on_preempt: Option<Box<dyn FnOnce(&str) + Send>>,
 }
 
@@ -98,6 +115,8 @@ struct Runtime {
     hub_error: Option<String>,
     host_active: bool,
     active_peer: Option<String>,
+    active_peer_name: Option<String>,
+    active_mode: Option<String>,
     active_session_id: Option<[u8; 16]>,
     active_control: Option<ActiveSessionControl>,
     session_epoch: u64,
@@ -114,6 +133,8 @@ impl Default for Runtime {
             hub_error: None,
             host_active: false,
             active_peer: None,
+            active_peer_name: None,
+            active_mode: None,
             active_session_id: None,
             active_control: None,
             session_epoch: 0,
@@ -129,6 +150,27 @@ pub(super) struct SessionClaim {
     session_id: [u8; 16],
 }
 
+impl SessionClaim {
+    pub(super) fn attach_host_session(
+        &self,
+        host: &mut crate::group_session::HostSession,
+        mode_label: &str,
+    ) {
+        let (disc_tx, disc_rx) = tokio::sync::oneshot::channel();
+        host.attach_host_disconnect(disc_rx);
+        let cap_cmd = host.capture_command_sender();
+        let mut state = self.group.state.lock().unwrap();
+        if state.active_session_id == Some(self.session_id) {
+            state.active_mode = Some(mode_label.to_string());
+            if let Some(ctrl) = state.active_control.as_mut() {
+                ctrl.host_disconnect_tx = Some(disc_tx);
+                ctrl.capture_cmd = cap_cmd;
+                ctrl.mode_label = mode_label.to_string();
+            }
+        }
+    }
+}
+
 impl Drop for SessionClaim {
     fn drop(&mut self) {
         self.group.server.set_v5_lan_peer(None);
@@ -137,6 +179,8 @@ impl Drop for SessionClaim {
         if state.active_session_id == Some(self.session_id) {
             state.host_active = false;
             state.active_peer = None;
+            state.active_peer_name = None;
+            state.active_mode = None;
             state.active_session_id = None;
             state.active_control = None;
             state.session_epoch = state.session_epoch.wrapping_add(1);
@@ -192,6 +236,155 @@ impl DeviceGroup {
             .unwrap_or_else(|| "其他空间设备".to_string())
     }
 
+    pub fn has_active_session(&self) -> bool {
+        self.server.store.telemetry().connected || self.state.lock().unwrap().host_active
+    }
+
+    pub fn live_v5_summary(&self) -> Option<LiveV5Summary> {
+        let state = self.state.lock().unwrap();
+        if !state.host_active {
+            return None;
+        }
+        let peer_id = state.active_peer.clone().unwrap_or_default();
+        let peer_name = state
+            .active_peer_name
+            .clone()
+            .filter(|n| !n.trim().is_empty())
+            .or_else(|| {
+                state
+                    .devices
+                    .get(&peer_id)
+                    .map(|d| d.card.name.trim().to_string())
+                    .filter(|n| !n.is_empty())
+            })
+            .unwrap_or_else(|| "远程设备".to_string());
+        let mode = state
+            .active_mode
+            .clone()
+            .or_else(|| {
+                state
+                    .active_control
+                    .as_ref()
+                    .map(|c| c.mode_label.clone())
+                    .filter(|m| !m.is_empty())
+            })
+            .unwrap_or_else(|| "远程桌面".to_string());
+        drop(state);
+
+        let telem = self.telemetry.borrow().clone();
+        let (route, is_relay, fps, bitrate_mbps, rtt_ms, loss_pct, jitter_ms) = match telem {
+            Some(t) => {
+                let is_relay = t.route == strata_core::v5::session::Route::Relay;
+                let r = match t.route {
+                    strata_core::v5::session::Route::Lan => "LAN 直连".to_string(),
+                    strata_core::v5::session::Route::Wan => "P2P 直连".to_string(),
+                    strata_core::v5::session::Route::Relay => "TURN 中继".to_string(),
+                };
+                (
+                    r,
+                    is_relay,
+                    t.fps as f32,
+                    (t.bitrate_kbps as f32) / 1000.0,
+                    t.rtt_ms.unwrap_or(0.0) as f32,
+                    t.loss_pct.unwrap_or(0.0) as f32,
+                    t.jitter_ms.unwrap_or(0.0) as f32,
+                )
+            }
+            None => ("正在连接".to_string(), false, 0.0, 0.0, 0.0, 0.0, 0.0),
+        };
+        Some(LiveV5Summary {
+            peer_id,
+            peer_name,
+            route,
+            mode,
+            is_relay,
+            fps,
+            bitrate_mbps,
+            rtt_ms,
+            loss_pct,
+            jitter_ms,
+        })
+    }
+
+    pub fn apply_host_privacy(&self, mode: &str) {
+        let cmd_tx = self
+            .state
+            .lock()
+            .unwrap()
+            .active_control
+            .as_ref()
+            .and_then(|c| c.capture_cmd.clone());
+        if let Some(tx) = cmd_tx {
+            let _ = tx.try_send(crate::group_capture::CaptureCommand::HostApplyPrivacy(
+                mode.to_string(),
+            ));
+        }
+    }
+
+    pub fn apply_host_mute(&self, mute: bool) {
+        let cmd_tx = self
+            .state
+            .lock()
+            .unwrap()
+            .active_control
+            .as_ref()
+            .and_then(|c| c.capture_cmd.clone());
+        if let Some(tx) = cmd_tx {
+            let _ = tx.try_send(crate::group_capture::CaptureCommand::HostApplyHostMute(
+                mute,
+            ));
+        }
+    }
+
+    pub fn disconnect_active_and_confirm(
+        &self,
+        timeout: Duration,
+    ) -> std::result::Result<(), lumadesk_net::DisconnectError> {
+        let mut v5_triggered = false;
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.host_active || state.active_control.is_some() {
+                v5_triggered = true;
+                if let Some(ctrl) = state.active_control.as_mut() {
+                    if let Some(ref cmd_tx) = ctrl.capture_cmd {
+                        let _ = cmd_tx.try_send(crate::group_capture::CaptureCommand::Release);
+                    }
+                    if let Some(disc_tx) = ctrl.host_disconnect_tx.take() {
+                        let _ = disc_tx.send(());
+                    }
+                }
+            }
+        }
+        if v5_triggered {
+            self.disconnect.notify_waiters();
+            let deadline = Instant::now() + timeout;
+            let graceful_until = Instant::now() + timeout.min(Duration::from_millis(650));
+            let mut aborted = false;
+            loop {
+                {
+                    let state = self.state.lock().unwrap();
+                    if !state.host_active {
+                        break;
+                    }
+                    if !aborted && Instant::now() >= graceful_until {
+                        aborted = true;
+                        if let Some(ctrl) = state.active_control.as_ref() {
+                            let _ = ctrl.abort_tx.send(true);
+                        }
+                    }
+                }
+                if Instant::now() >= deadline {
+                    return Err(lumadesk_net::DisconnectError::TimedOut);
+                }
+                std::thread::sleep(Duration::from_millis(12));
+            }
+        }
+        if self.server.store.telemetry().connected {
+            self.server.disconnect_and_confirm(timeout)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn is_session_busy(&self) -> bool {
         if self.server.store.telemetry().connected {
             return true;
@@ -219,14 +412,24 @@ impl DeviceGroup {
         }
         let (preempt_tx, preempt_rx) = tokio::sync::oneshot::channel();
         let (abort_tx, abort_rx) = tokio::sync::watch::channel(false);
+        let peer_name = state
+            .devices
+            .get(&peer_id)
+            .map(|d| d.card.name.trim().to_string())
+            .filter(|name| !name.is_empty());
         state.host_active = true;
         state.active_peer = Some(peer_id);
+        state.active_peer_name = peer_name;
+        state.active_mode = None;
         state.active_session_id = Some(session_id);
         state.session_epoch = state.session_epoch.wrapping_add(1);
         state.active_control = Some(ActiveSessionControl {
             session_id,
             preempt_tx: Some(preempt_tx),
+            host_disconnect_tx: None,
             abort_tx,
+            capture_cmd: None,
+            mode_label: String::new(),
             on_preempt,
         });
         Some((
@@ -300,6 +503,8 @@ impl DeviceGroup {
             let mut state = self.state.lock().unwrap();
             state.host_active = false;
             state.active_peer = None;
+            state.active_peer_name = None;
+            state.active_mode = None;
             state.active_session_id = None;
             state.active_control = None;
             state.session_epoch = state.session_epoch.wrapping_add(1);
@@ -313,12 +518,17 @@ impl DeviceGroup {
         let mut state = self.state.lock().unwrap();
         state.host_active = true;
         state.active_peer = Some(peer_id);
+        state.active_peer_name = Some(peer_display_name.to_string());
+        state.active_mode = None;
         state.active_session_id = Some(session_id);
         state.session_epoch = state.session_epoch.wrapping_add(1);
         state.active_control = Some(ActiveSessionControl {
             session_id,
             preempt_tx: Some(preempt_tx),
+            host_disconnect_tx: None,
             abort_tx,
+            capture_cmd: None,
+            mode_label: String::new(),
             on_preempt,
         });
         Ok((

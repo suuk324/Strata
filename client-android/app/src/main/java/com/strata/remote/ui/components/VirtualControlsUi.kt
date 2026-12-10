@@ -63,6 +63,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -409,11 +410,11 @@ fun VirtualControlsOverlay(
                     Modifier.pointerInput(profile.items, canControl) {
                         val pointerTargets = mutableMapOf<PointerId, VirtualControlItem>()
                         val lastPositions = mutableMapOf<PointerId, Offset>()
-                        val w = size.width.toFloat().coerceAtLeast(1f)
-                        val h = size.height.toFloat().coerceAtLeast(1f)
                         awaitPointerEventScope {
                             while (true) {
                                 val event = awaitPointerEvent()
+                                val w = size.width.toFloat().coerceAtLeast(1f)
+                                val h = size.height.toFloat().coerceAtLeast(1f)
                                 for (change in event.changes) {
                                     val pid = change.id
                                     if (change.pressed && !pointerTargets.containsKey(pid)) {
@@ -490,6 +491,9 @@ fun VirtualControlsOverlay(
     ) {
         val boxW = constraints.maxWidth.toFloat().coerceAtLeast(1f)
         val boxH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+        val latestProfile by rememberUpdatedState(profile)
+        val latestBoxW by rememberUpdatedState(boxW)
+        val latestBoxH by rememberUpdatedState(boxH)
 
         profile.items.forEach { item ->
             val sizePx = with(density) { item.sizeDp.dp.toPx() }
@@ -497,6 +501,7 @@ fun VirtualControlsOverlay(
             val posY = (item.yNorm * boxH - sizePx * 0.5f).roundToInt()
             val isSelected = editMode && selectedItemId == item.id
             val isPressed = pressedButtonIds[item.id] == true
+            val latestItem by rememberUpdatedState(item)
 
             Box(
                 modifier = Modifier
@@ -506,16 +511,18 @@ fun VirtualControlsOverlay(
                     .then(
                         if (editMode) {
                             Modifier
-                                .pointerInput(item.id, boxW, boxH) {
+                                .pointerInput(item.id) {
                                     detectDragGestures { change, dragAmount ->
                                         change.consume()
-                                        selectedItemId = item.id
-                                        val nx = ((item.xNorm * boxW + dragAmount.x) / boxW).coerceIn(0.05f, 0.95f)
-                                        val ny = ((item.yNorm * boxH + dragAmount.y) / boxH).coerceIn(0.06f, 0.94f)
+                                        selectedItemId = latestItem.id
+                                        val bw = latestBoxW
+                                        val bh = latestBoxH
+                                        val nx = ((latestItem.xNorm * bw + dragAmount.x) / bw).coerceIn(0.05f, 0.95f)
+                                        val ny = ((latestItem.yNorm * bh + dragAmount.y) / bh).coerceIn(0.06f, 0.94f)
                                         onProfileChange(
-                                            profile.copy(
-                                                items = profile.items.map {
-                                                    if (it.id == item.id) it.copy(xNorm = nx, yNorm = ny) else it
+                                            latestProfile.copy(
+                                                items = latestProfile.items.map {
+                                                    if (it.id == latestItem.id) it.copy(xNorm = nx, yNorm = ny) else it
                                                 },
                                             ),
                                         )

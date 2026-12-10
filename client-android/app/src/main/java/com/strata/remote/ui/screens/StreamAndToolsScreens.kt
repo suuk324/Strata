@@ -217,6 +217,22 @@ fun StreamWorkspaceScreen(
     var showFileTransferModal by remember { mutableStateOf(false) }
     var showTerminalModal by remember { mutableStateOf(false) }
 
+    val anyOverlayOpen = showControlCenter ||
+        showFileTransferModal ||
+        showTerminalModal ||
+        editVirtualControls ||
+        showModeQuickPicker
+
+    LaunchedEffect(anyOverlayOpen) {
+        manager.setOverlaysOpen(anyOverlayOpen)
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            manager.setOverlaysOpen(false)
+        }
+    }
+
     var connectedStartMs by remember { mutableLongStateOf(0L) }
     var railExpanded by remember { mutableStateOf(true) }
     var lastRailTouchMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
@@ -293,6 +309,7 @@ fun StreamWorkspaceScreen(
         // 1. Hardware-accelerated TextureView Video Canvas + 240Hz Cursor + Touch/Peripheral Engine
         StreamVideoCanvas(
             manager = manager,
+            imeOpen = activeKeyboardMode == ActiveKeyboardMode.NATIVE_IME,
             modifier = Modifier.fillMaxSize(),
         )
 
@@ -304,6 +321,7 @@ fun StreamWorkspaceScreen(
         // 2. Far-Left Minimal Translucent Vertical HUD (non-clickable, matches iOS StreamView.swift)
         if (showStatsOverlay && (snap.phase == ConnectionPhase.CONNECTED || snap.phase == ConnectionPhase.RECONNECTING)) {
             MinimalVerticalHud(
+                manager = manager,
                 snap = snap,
                 connectedStartMs = connectedStartMs,
                 modifier = Modifier
@@ -1013,10 +1031,12 @@ private fun ControlModeQuickPopover(
 
 @Composable
 private fun MinimalVerticalHud(
+    manager: StrataSessionManager,
     snap: SessionUiSnapshot,
     connectedStartMs: Long,
     modifier: Modifier = Modifier,
 ) {
+    val stats by manager.streamStats.collectAsState()
     var elapsedSec by remember(connectedStartMs) { mutableLongStateOf(0L) }
     LaunchedEffect(connectedStartMs) {
         if (connectedStartMs > 0L) {
@@ -1027,9 +1047,9 @@ private fun MinimalVerticalHud(
         }
     }
 
-    val tel = snap.telemetry
+    val tel = stats.telemetry
     val routeText = tel.route.ifBlank { snap.routeLabel.ifBlank { "直连" } }
-    val fpsVal = if (tel.fps > 0.1) tel.fps else snap.decodedFps
+    val fpsVal = if (tel.fps > 0.1) tel.fps else stats.decodedFps
     val bitrateMbps = tel.bitrateKbps / 1000.0
     val bitrateStr = if (bitrateMbps >= 1.0) {
         String.format("%.1f Mbps", bitrateMbps)
@@ -1055,7 +1075,7 @@ private fun MinimalVerticalHud(
         HudLine("${fpsVal.roundToInt()} fps")
         HudLine(bitrateStr)
         HudLine("RTT ${tel.rttMs}ms · 抖动 ${String.format("%.1f", tel.jitterMs)}ms")
-        HudLine("${String.format("%.1f", snap.decodeLatencyMs)} ms dec")
+        HudLine("${String.format("%.1f", stats.decodeLatencyMs)} ms dec")
         HudLine("丢包 ${String.format("%.1f", tel.lossPct)}% · FEC ${tel.fecRecovered}")
         HudLine("${snap.videoWidth}×${snap.videoHeight}")
         HudLine(codecText)
@@ -1506,6 +1526,24 @@ private fun FileTransferContent(
                 Spacer(Modifier.width(4.dp))
                 Text("上传", fontSize = 12.sp)
             }
+        }
+
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = p.surface2,
+            border = BorderStroke(1.dp, p.border),
+        ) {
+            val saveDirText = snap.hostFileSaveDir.ifBlank { "主机默认接收目录" }
+            Text(
+                "上传文件将自动保存至电脑默认接收目录：$saveDirText",
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                fontSize = 11.5.sp,
+                color = p.textSecondary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
 
         // .part Resumable Transfer Card

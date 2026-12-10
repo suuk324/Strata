@@ -689,7 +689,9 @@ final class AppState: ObservableObject {
     }
 
     func savePreferences() {
-        if let data = try? JSONEncoder().encode(preferences) {
+        var toSave = preferences
+        toSave.assistWorkerUrl = StrataGroupQrParser.sanitizeWorkerUrl(toSave.assistWorkerUrl)
+        if let data = try? JSONEncoder().encode(toSave) {
             UserDefaults.standard.set(data, forKey: prefsKey)
         }
     }

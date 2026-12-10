@@ -1,9 +1,9 @@
-; Strata Remote (Strata 远程) v5.0.0 Windows Installer Script (Inno Setup 6)
+; Strata Remote (Strata 远程) v5.1.1 Windows Installer Script (Inno Setup 6)
 ; Bundles lumadesk-host.exe + lumadesk-svc.exe, configures Single-UDP Firewall (47990/47988/5353),
 ; optional auto-start & optional SYSTEM Service for UAC/Lock-Screen control.
 
 #define MyAppName "Strata Remote"
-#define MyAppVersion "5.0.0"
+#define MyAppVersion "5.1.1"
 #define MyAppPublisher "Strata Remote"
 #define MyAppExeName "lumadesk-host.exe"
 
@@ -16,7 +16,7 @@ DefaultDirName={autopf}\Strata Remote
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 OutputDir=..\dist
-OutputBaseFilename=StrataRemote-Setup-5.0.0-x64
+OutputBaseFilename=StrataRemote-Setup-5.1.1-x64
 SetupIconFile=..\host-windows\crates\lumadesk-host\assets\strata.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/max
@@ -52,7 +52,7 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 ; Clean up legacy rule and apply Single-UDP Firewall Rule (zero TCP ports needed!)
 Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=""LumaDesk UDP"""; Flags: runhidden
 Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=""Strata Remote UDP"""; Flags: runhidden
-Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""Strata Remote UDP"" dir=in action=allow protocol=UDP localport=5353,47988,47990"; Flags: runhidden
+Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""Strata Remote UDP"" dir=in action=allow protocol=UDP localport=5353,47988,47990 program=""{app}\{#MyAppExeName}"" profile=any"; Flags: runhidden
 ; Optional Session 0 SYSTEM Service
 Filename: "{app}\lumadesk-svc.exe"; Parameters: "--install"; Tasks: installsvc; Flags: runhidden waituntilterminated
 Filename: "sc"; Parameters: "start LumaDeskSvc"; Tasks: installsvc; Flags: runhidden

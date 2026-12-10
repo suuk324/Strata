@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::{ensure, Result};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use lumadesk_capture::capture_desktop_thumbnail_jpeg;
+use lumadesk_capture::{capture_desktop_thumbnail_jpeg, capture_window_thumbnail_jpeg};
 use lumadesk_input::{
     get_clipboard_image_png, lock_workstation, set_clipboard_image_png, switch_foreground_ime_english,
     MAX_CLIPBOARD_IMAGE_BYTES,
@@ -125,6 +125,7 @@ pub struct HostSession {
     consecutive_rfi_periods: u64,
     last_aimd_adjust: Instant,
     preempt_rx: Option<tokio::sync::oneshot::Receiver<String>>,
+    host_disconnect_rx: Option<tokio::sync::oneshot::Receiver<()>>,
     outbound_control: VecDeque<Value>,
     mic_sequence: u32,
     mic_generation: u32,
@@ -239,7 +240,10 @@ enum Control {
         #[allow(dead_code)]
         path: Option<String>,
     },
-    ThumbnailReq,
+    ThumbnailReq {
+        #[serde(default)]
+        hwnd: Option<String>,
+    },
     FileListReq {
         path: String,
     },
@@ -511,13 +515,20 @@ impl HostSession {
                     });
                 }
             }
-            Control::ThumbnailReq if self.mode == StreamMode::Stream => {
+            Control::ThumbnailReq { hwnd } if self.mode == StreamMode::Stream => {
                 if !self.thumbnail_inflight.swap(true, Ordering::AcqRel) {
                     let tx = self.async_control_tx.clone();
                     let inflight = self.thumbnail_inflight.clone();
+                    let req_hwnd = hwnd.clone();
+                    let parsed_hwnd = hwnd
+                        .as_deref()
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .filter(|&v| v > 0);
                     tokio::spawn(async move {
-                        let res = tokio::task::spawn_blocking(|| {
-                            capture_desktop_thumbnail_jpeg(480, 270, 72)
+                        let res = tokio::task::spawn_blocking(move || match parsed_hwnd {
+                            Some(h) => capture_window_thumbnail_jpeg(h, 480, 270, 72)
+                                .or_else(|_| capture_desktop_thumbnail_jpeg(480, 270, 72)),
+                            None => capture_desktop_thumbnail_jpeg(480, 270, 72),
                         })
                         .await;
                         inflight.store(false, Ordering::Release);
@@ -526,6 +537,7 @@ impl HostSession {
                                 jpeg_b64: STANDARD.encode(jpeg),
                                 width: w,
                                 height: h,
+                                hwnd: req_hwnd,
                             };
                             if let Ok(mut value) = serde_json::to_value(resp) {
                                 if let Some(obj) = value.as_object_mut() {
@@ -1069,6 +1081,16 @@ impl HostSession {
         }
     }
 
+    pub fn attach_host_disconnect(&mut self, rx: tokio::sync::oneshot::Receiver<()>) {
+        self.host_disconnect_rx = Some(rx);
+    }
+
+    pub fn capture_command_sender(
+        &self,
+    ) -> Option<tokio::sync::mpsc::Sender<CaptureCommand>> {
+        self.capture.as_ref().map(|c| c.command_sender())
+    }
+
     fn capture_command(&self, command: CaptureCommand) {
         if let Some(capture) = &self.capture {
             capture.command(command);
@@ -1184,6 +1206,15 @@ mod tests {
             Control::GameImeEnglish {
                 enabled: Some(true)
             }
+        ));
+
+        let thumb_plain: Control = serde_json::from_str(r#"{"type":"thumbnail_req"}"#).unwrap();
+        assert!(matches!(thumb_plain, Control::ThumbnailReq { hwnd: None }));
+        let thumb_win: Control =
+            serde_json::from_str(r#"{"type":"thumbnail_req","hwnd":"98765"}"#).unwrap();
+        assert!(matches!(
+            thumb_win,
+            Control::ThumbnailReq { hwnd: Some(ref h) } if h == "98765"
         ));
     }
 

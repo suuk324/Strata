@@ -39,6 +39,200 @@ pub const TARGET_SAMPLE_RATE: u32 = 48_000;
 pub const TARGET_CHANNELS: u8 = 2;
 pub const CHUNK_FRAMES: usize = 480; // 10ms @ 48kHz
 
+#[link(name = "winmm")]
+extern "system" {
+    fn timeBeginPeriod(uPeriod: u32) -> u32;
+    fn timeEndPeriod(uPeriod: u32) -> u32;
+}
+
+/// RAII guard for Win32 `timeBeginPeriod` / `timeEndPeriod` to eliminate 15.6ms timer jitter
+/// on WASAPI capture and render threads.
+pub struct HighResTimerPeriod {
+    period_ms: u32,
+    active: bool,
+}
+
+impl HighResTimerPeriod {
+    pub fn new(period_ms: u32) -> Self {
+        let active = unsafe { timeBeginPeriod(period_ms) == 0 };
+        Self { period_ms, active }
+    }
+}
+
+impl Drop for HighResTimerPeriod {
+    fn drop(&mut self) {
+        if self.active {
+            unsafe {
+                let _ = timeEndPeriod(self.period_ms);
+            }
+        }
+    }
+}
+
+/// Converts a single interleaved WASAPI PCM frame (mono, stereo, quad, 5.1, or 7.1) to stereo f32.
+pub fn downmix_frame_to_stereo(frame: &[u8], channels: usize, bits: u16, is_float: bool) -> (f32, f32) {
+    let bps = usize::from(bits / 8);
+    if channels == 0 || bps == 0 || frame.len() < channels * bps {
+        return (0.0, 0.0);
+    }
+    let ch = |idx: usize| -> f32 {
+        pcm_sample(&frame[idx * bps..(idx + 1) * bps], is_float)
+    };
+    match channels {
+        1 => {
+            let m = ch(0);
+            (m, m)
+        }
+        2 => (ch(0), ch(1)),
+        4 => {
+            // Quad: FL, FR, BL, BR
+            let l = ch(0) + 0.7071 * ch(2);
+            let r = ch(1) + 0.7071 * ch(3);
+            (l.clamp(-1.0, 1.0), r.clamp(-1.0, 1.0))
+        }
+        5 => {
+            // 5.0: FL, FR, FC, SL, SR
+            let fc = 0.7071 * ch(2);
+            let l = ch(0) + fc + 0.7071 * ch(3);
+            let r = ch(1) + fc + 0.7071 * ch(4);
+            (l.clamp(-1.0, 1.0), r.clamp(-1.0, 1.0))
+        }
+        6 | 7 => {
+            // 5.1: FL(0), FR(1), FC(2), LFE(3), BL/SL(4), BR/SR(5)
+            let fc = 0.7071 * ch(2);
+            let l = ch(0) + fc + 0.7071 * ch(4);
+            let r = ch(1) + fc + 0.7071 * ch(5);
+            (l.clamp(-1.0, 1.0), r.clamp(-1.0, 1.0))
+        }
+        n => {
+            // 7.1+: FL(0), FR(1), FC(2), LFE(3), BL(4), BR(5), SL(6), SR(7)
+            let fc = 0.7071 * ch(2);
+            let mut l = ch(0) + fc;
+            let mut r = ch(1) + fc;
+            let mut idx = 4;
+            while idx + 1 < n {
+                l += 0.5 * ch(idx);
+                r += 0.5 * ch(idx + 1);
+                idx += 2;
+            }
+            (l.clamp(-1.0, 1.0), r.clamp(-1.0, 1.0))
+        }
+    }
+}
+
+/// Stateful stereo linear resampler that preserves both fractional phase and the boundary sample
+/// (`prev`) across consecutive WASAPI packets to avoid zero-order hold clicks.
+#[derive(Debug, Clone, Default)]
+pub struct StereoResampler {
+    prev: (f32, f32),
+    has_prev: bool,
+    pos: f64,
+}
+
+impl StereoResampler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.prev = (0.0, 0.0);
+        self.has_prev = false;
+        self.pos = 0.0;
+    }
+
+    pub fn resample_stereo<F>(
+        &mut self,
+        input: &[(f32, f32)],
+        src_rate: u32,
+        dst_rate: u32,
+        mut emit: F,
+    ) where
+        F: FnMut(f32, f32),
+    {
+        if input.is_empty() || src_rate == 0 || dst_rate == 0 {
+            return;
+        }
+        if src_rate == dst_rate {
+            self.prev = *input.last().unwrap();
+            self.has_prev = true;
+            self.pos = 0.0;
+            for &(l, r) in input {
+                emit(l, r);
+            }
+            return;
+        }
+
+        if !self.has_prev {
+            self.prev = input[0];
+            self.has_prev = true;
+            self.pos = 0.0;
+        }
+
+        let step = src_rate as f64 / dst_rate as f64;
+        let last_idx = (input.len() - 1) as f64;
+
+        while self.pos < last_idx {
+            let (l, r) = if self.pos < 0.0 {
+                let frac = (self.pos + 1.0).clamp(0.0, 1.0) as f32;
+                let (l0, r0) = self.prev;
+                let (l1, r1) = input[0];
+                (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
+            } else {
+                let idx = (self.pos as usize).min(input.len() - 2);
+                let frac = (self.pos - idx as f64) as f32;
+                let (l0, r0) = input[idx];
+                let (l1, r1) = input[idx + 1];
+                (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
+            };
+            emit(l, r);
+            self.pos += step;
+        }
+
+        self.prev = *input.last().unwrap();
+        self.pos -= input.len() as f64;
+    }
+
+    pub fn push_f32_to_i16(
+        &mut self,
+        input: &[(f32, f32)],
+        src_rate: u32,
+        dst_rate: u32,
+        out: &mut Vec<i16>,
+    ) {
+        self.resample_stereo(input, src_rate, dst_rate, |l, r| {
+            out.push((l.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+            out.push((r.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+        });
+    }
+
+    pub fn push_i16_stereo(
+        &mut self,
+        interleaved_stereo: &[i16],
+        src_rate: u32,
+        dst_rate: u32,
+        out: &mut Vec<i16>,
+    ) {
+        if src_rate == dst_rate {
+            out.extend_from_slice(interleaved_stereo);
+            if interleaved_stereo.len() >= 2 {
+                let n = interleaved_stereo.len();
+                self.prev = (
+                    f32::from(interleaved_stereo[n - 2]) / 32768.0,
+                    f32::from(interleaved_stereo[n - 1]) / 32768.0,
+                );
+                self.has_prev = true;
+                self.pos = 0.0;
+            }
+            return;
+        }
+        let mut pairs = Vec::with_capacity(interleaved_stereo.len() / 2);
+        for chunk in interleaved_stereo.chunks_exact(2) {
+            pairs.push((f32::from(chunk[0]) / 32768.0, f32::from(chunk[1]) / 32768.0));
+        }
+        self.push_f32_to_i16(&pairs, src_rate, dst_rate, out);
+    }
+}
+
 pub struct AudioCapturer {
     stop_flag: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
@@ -272,9 +466,9 @@ where
         let capture_client: IAudioCaptureClient = audio_client.GetService()?;
         audio_client.Start()?;
 
+        let _timer_guard = HighResTimerPeriod::new(1);
         let mut stereo_accum: Vec<i16> = Vec::with_capacity(CHUNK_FRAMES * 4);
-        let mut resample_pos: f64 = 0.0;
-        let rate_ratio = src_rate as f64 / TARGET_SAMPLE_RATE as f64;
+        let mut resampler = StereoResampler::new();
         let mut temp_stereo: Vec<(f32, f32)> = Vec::new();
 
         while !stop_flag.load(Ordering::Relaxed) {
@@ -317,39 +511,13 @@ where
                     let pcm = std::slice::from_raw_parts(data_ptr,
                         num_frames as usize * src_channels * bytes_per_sample);
                     for frame in pcm.chunks_exact(src_channels * bytes_per_sample) {
-                        let l = pcm_sample(&frame[..bytes_per_sample], is_float);
-                        let r = if src_channels > 1 {
-                            pcm_sample(&frame[bytes_per_sample..bytes_per_sample * 2], is_float)
-                        } else {
-                            l
-                        };
-                        temp_stereo.push((l, r));
+                        temp_stereo.push(downmix_frame_to_stereo(frame, src_channels, bits, is_float));
                     }
                 }
 
                 let _ = capture_client.ReleaseBuffer(num_frames);
 
-                if src_rate == TARGET_SAMPLE_RATE {
-                    for &(l, r) in &temp_stereo {
-                        stereo_accum.push((l.clamp(-1.0, 1.0) * 32767.0) as i16);
-                        stereo_accum.push((r.clamp(-1.0, 1.0) * 32767.0) as i16);
-                    }
-                } else if !temp_stereo.is_empty() {
-                    let n = temp_stereo.len() as f64;
-                    while resample_pos < n {
-                        let idx = (resample_pos as usize).min(temp_stereo.len() - 1);
-                        let next_idx = (idx + 1).min(temp_stereo.len() - 1);
-                        let frac = (resample_pos - idx as f64) as f32;
-                        let (l0, r0) = temp_stereo[idx];
-                        let (l1, r1) = temp_stereo[next_idx];
-                        let l = l0 + (l1 - l0) * frac;
-                        let r = r0 + (r1 - r0) * frac;
-                        stereo_accum.push((l.clamp(-1.0, 1.0) * 32767.0) as i16);
-                        stereo_accum.push((r.clamp(-1.0, 1.0) * 32767.0) as i16);
-                        resample_pos += rate_ratio;
-                    }
-                    resample_pos -= n;
-                }
+                resampler.push_f32_to_i16(&temp_stereo, src_rate, TARGET_SAMPLE_RATE, &mut stereo_accum);
 
                 let chunk_samples = CHUNK_FRAMES * TARGET_CHANNELS as usize;
                 while stereo_accum.len() >= chunk_samples {
@@ -374,5 +542,57 @@ pub fn pcm_sample(bytes: &[u8], float: bool) -> f32 {
         &[a, b, c, d] if float => f32::from_le_bytes([a, b, c, d]),
         &[a, b, c, d] => i32::from_le_bytes([a, b, c, d]) as f32 / 2147483648.0,
         _ => 0.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downmix_5_1_preserves_center_and_surround_channels() {
+        // 5.1 frame: FL=0, FR=0, FC=0.5, LFE=0.9 (ignored), SL=0.4, SR=0.2
+        let mut frame = Vec::new();
+        for v in [0.0f32, 0.0, 0.5, 0.9, 0.4, 0.2] {
+            frame.extend_from_slice(&v.to_le_bytes());
+        }
+        let (l, r) = downmix_frame_to_stereo(&frame, 6, 32, true);
+        let expected_l = 0.7071 * 0.5 + 0.7071 * 0.4;
+        let expected_r = 0.7071 * 0.5 + 0.7071 * 0.2;
+        assert!((l - expected_l).abs() < 1e-4, "l={l} expected={expected_l}");
+        assert!((r - expected_r).abs() < 1e-4, "r={r} expected={expected_r}");
+    }
+
+    #[test]
+    fn stateful_resampler_preserves_continuity_across_packet_boundaries() {
+        let mut one_shot_resampler = StereoResampler::new();
+        let mut chunked_resampler = StereoResampler::new();
+        let full: Vec<(f32, f32)> = (0..882)
+            .map(|i| {
+                let s = ((i as f32) * 0.05).sin() * 0.6;
+                (s, -s * 0.5)
+            })
+            .collect();
+
+        let mut expected = Vec::new();
+        one_shot_resampler.push_f32_to_i16(&full, 44_100, 48_000, &mut expected);
+
+        let mut chunked = Vec::new();
+        for slice in full.chunks(73) {
+            chunked_resampler.push_f32_to_i16(slice, 44_100, 48_000, &mut chunked);
+        }
+
+        // Only the very last fractional boundary sample might wait for the next packet.
+        assert!((expected.len() as isize - chunked.len() as isize).abs() <= 2);
+        let common = expected.len().min(chunked.len());
+        assert!(common > 1800);
+        for i in 0..common {
+            assert!(
+                (expected[i] - chunked[i]).abs() <= 1,
+                "mismatch at sample {i}: expected={} chunked={}",
+                expected[i],
+                chunked[i]
+            );
+        }
     }
 }

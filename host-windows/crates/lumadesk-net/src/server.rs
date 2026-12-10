@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use base64::Engine as _;
-use lumadesk_audio::mic_render::{probe_virtual_mic_status, MicRenderer};
+use lumadesk_audio::mic_render::{
+    probe_virtual_mic_status_with_fallback, MicRenderer,
+};
 use lumadesk_audio::opus_enc::LowLatencyOpusEncoder;
 use lumadesk_audio::{AudioCapturer, TARGET_CHANNELS, TARGET_SAMPLE_RATE};
 use lumadesk_capture::{
@@ -473,7 +475,10 @@ impl MicUplinkController {
             );
         }
         if self.renderer.is_none() {
-            let probe = probe_virtual_mic_status(Some(&settings.mic_target_device_id));
+            let probe = probe_virtual_mic_status_with_fallback(
+                Some(&settings.mic_target_device_id),
+                settings.mic_direct_speaker_fallback,
+            );
             let (Some(render_id), Some(render_name)) = (probe.render_device_id, probe.render_device_name) else {
                 self.stopped = generation != 0;
                 return self.build_report(
@@ -2510,6 +2515,7 @@ impl HostServer {
                                 jpeg_b64: base64::engine::general_purpose::STANDARD.encode(jpeg),
                                 width: w,
                                 height: h,
+                                hwnd: None,
                             };
                             *sess_c.thumbnail_cache.lock().unwrap() = Some((Instant::now(), resp.clone()));
                             if let Ok(p) = encode_control_payload(ControlMsgType::ThumbnailResponse, &resp) {
@@ -2889,7 +2895,10 @@ impl HostServer {
 
     fn host_capabilities(&self, settings: &crate::state::HostSettings) -> HostCapabilities {
         let nv_caps = lumadesk_encode::nvenc_native::probe_native_nvenc_capabilities();
-        let mic_probe = probe_virtual_mic_status(Some(&settings.mic_target_device_id));
+        let mic_probe = probe_virtual_mic_status_with_fallback(
+            Some(&settings.mic_target_device_id),
+            settings.mic_direct_speaker_fallback,
+        );
         HostCapabilities {
             codecs: vec!["hevc".to_string(), "h264".to_string()],
             audio_codecs: vec!["opus".to_string(), "pcm".to_string(), "adpcm".to_string()],
@@ -3026,7 +3035,10 @@ fn queue_terminal_status(sess: &ActiveSession, term_id: u32, state: TerminalStat
 
 fn build_host_state_sync_from_store(store: &HostStateStore) -> HostStateSync {
     let settings = store.settings();
-    let mic = probe_virtual_mic_status(Some(&settings.mic_target_device_id));
+    let mic = probe_virtual_mic_status_with_fallback(
+        Some(&settings.mic_target_device_id),
+        settings.mic_direct_speaker_fallback,
+    );
     HostStateSync {
         privacy_mode: settings.privacy_mode,
         host_mute_enabled: settings.host_mute_enabled,
@@ -3035,6 +3047,7 @@ fn build_host_state_sync_from_store(store: &HostStateStore) -> HostStateSync {
         mic_passthrough: settings.mic_passthrough,
         virtual_mic_ready: settings.mic_passthrough && mic.ready,
         virtual_mic_name: mic.capture_device_name.or(mic.render_device_name),
+        file_save_dir: settings.file_save_dir,
     }
 }
 

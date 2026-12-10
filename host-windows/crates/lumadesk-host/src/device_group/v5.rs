@@ -299,10 +299,14 @@ async fn serve_wan_offer(
     skip_stun: bool,
     empty_inventory: bool,
     answer_cache: Option<Arc<Mutex<Option<SessionAnswer>>>>,
-    _claim: SessionClaim,
+    claim: SessionClaim,
     preempt_rx: tokio::sync::oneshot::Receiver<String>,
     mut abort_rx: watch::Receiver<bool>,
 ) -> Result<()> {
+    let mode_label = match &sink {
+        SignalSink::Assist { .. } => "临时协助",
+        SignalSink::Group { .. } => "设备空间",
+    };
     tokio::select! {
         _ = wait_abort(&mut abort_rx) => Err(anyhow!("v5 session preempted")),
         result = serve_wan_offer_inner(
@@ -319,6 +323,8 @@ async fn serve_wan_offer(
             skip_stun,
             empty_inventory,
             answer_cache,
+            &claim,
+            mode_label,
             preempt_rx,
         ) => result,
     }
@@ -375,6 +381,8 @@ async fn serve_wan_offer_inner(
     skip_stun: bool,
     empty_inventory: bool,
     answer_cache: Option<Arc<Mutex<Option<SessionAnswer>>>>,
+    claim: &SessionClaim,
+    mode_label: &str,
     preempt_rx: tokio::sync::oneshot::Receiver<String>,
 ) -> Result<()> {
     let settings = server.store.settings();
@@ -583,6 +591,7 @@ async fn serve_wan_offer_inner(
         locally_approved,
     )?;
     host.attach_preempt(preempt_rx);
+    claim.attach_host_session(&mut host, mode_label);
     let result = host
         .run(
             crate::group_session::HostRoute::Network(route),
@@ -602,9 +611,14 @@ impl DeviceGroup {
         let candidates = inventory.candidates(0);
         let latest = self.telemetry.borrow();
         let topology = self.topology.lock().unwrap().clone();
+        let summary = self.live_v5_summary();
         Ok(json!({
             "active": self.state.lock().unwrap().host_active,
-            "route": latest.as_ref().map(|report| format!("{:?}", report.route)),
+            "peer_name": summary.as_ref().map(|s| s.peer_name.clone()),
+            "mode": summary.as_ref().map(|s| s.mode.clone()),
+            "rtt_ms": summary.as_ref().map(|s| s.rtt_ms),
+            "route": latest.as_ref().map(|report| format!("{:?}", report.route))
+                .or_else(|| summary.as_ref().map(|s| s.route.clone())),
             "telemetry": latest.as_ref().map(crate::group_session::telemetry_json),
             "topology": {
                 "lan": candidates.lan_v4.iter().map(|ip| ip.ip()).collect::<Vec<_>>(),
@@ -2371,6 +2385,7 @@ impl DeviceGroup {
                                     locally_approved,
                                 )?;
                                 host.attach_preempt(preempt_rx);
+                                _claim.attach_host_session(&mut host, "LAN 直连");
                                 let (_upgrade, upgrade_rx) = watch::channel(None);
                                 let route = crate::group_session::HostRoute::SharedLan {
                                     server: group_ctx.server.clone(),

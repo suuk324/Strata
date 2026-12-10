@@ -12,6 +12,7 @@ object StrataProtocolConstants {
     const val EVENT_DIAG = 6
     const val EVENT_HUB_STATUS = 7
     const val EVENT_WORKER_TEST = 8
+    const val EVENT_GAMEPAD_HAPTICS = 9
 
     const val VIDEO_FLAG_KEYFRAME = 1
     const val VIDEO_FLAG_FULL_RANGE = 2
@@ -36,14 +37,28 @@ object StrataProtocolConstants {
     fun sanitizeWorkerUrl(raw: String?): String {
         val trimmed = raw?.trim().orEmpty()
         if (trimmed.isEmpty()) return ""
-        val withoutScheme = trimmed.substringAfter("://", trimmed)
-        val authority = withoutScheme.substringBefore('/').substringBefore('?').substringBefore('#').trim()
+        val lower = trimmed.lowercase()
+        val (scheme, rest) = when {
+            lower.startsWith("https://") -> "https://" to trimmed.substring(8)
+            lower.startsWith("http://") -> "http://" to trimmed.substring(7)
+            "://" in trimmed -> {
+                val idx = trimmed.indexOf("://")
+                "https://" to trimmed.substring(idx + 3)
+            }
+            else -> "https://" to trimmed
+        }
+        val authority = rest
+            .substringBefore('/')
+            .substringBefore('?')
+            .substringBefore('#')
+            .trim()
+        if (authority.isEmpty()) return ""
         val host = if (authority.startsWith("[")) {
             authority.substringAfter('[').substringBefore(']')
         } else {
             authority.substringBefore(':')
         }.lowercase()
-        return if (host in legacyFakeWorkerHosts) "" else trimmed
+        return if (host in legacyFakeWorkerHosts) "" else "$scheme$authority"
     }
 }
 
@@ -649,6 +664,23 @@ data class CustomTurnConfig(
     }
 }
 
+data class GamepadHapticsEvent(
+    val largeMotor: Int,
+    val smallMotor: Int,
+) {
+    val isNeutral: Boolean get() = largeMotor == 0 && smallMotor == 0
+
+    companion object {
+        fun parse(rawJson: String): GamepadHapticsEvent? {
+            val obj = runCatching { JSONObject(rawJson) }.getOrNull() ?: return null
+            return GamepadHapticsEvent(
+                largeMotor = obj.optInt("large_motor", 0).coerceIn(0, 255),
+                smallMotor = obj.optInt("small_motor", 0).coerceIn(0, 255),
+            )
+        }
+    }
+}
+
 enum class ScenePreset(
     val id: String,
     val title: String,
@@ -661,10 +693,10 @@ enum class ScenePreset(
     val width: Int? = null,
     val height: Int? = null,
 ) {
-    OFFICE_444("office_444", "办公 4:4:4", "无损色彩文字清晰 · 60fps", 60, 20_000, "hevc", true, false),
-    GAME_120("game_120hz", "游戏 120Hz", "极速低延迟 · 40Mbps", 120, 40_000, "hevc", false, false),
+    OFFICE_444("office_444", "办公 4:4:4", "无损色彩文字清晰 · 60fps", 60, 20_000, "hevc", true, false, 0, 0),
+    GAME_120("game_120hz", "游戏 120Hz", "极速低延迟 · 35Mbps", 120, 35_000, "hevc", false, false, 0, 0),
     CELLULAR_5G("5g_saver", "5G 省流", "稳定流畅 · 4.5Mbps 720p", 30, 4_500, "h264", false, false, 1280, 720),
-    HDR_CINEMA("hdr_cinema", "HDR 观影", "10-bit BT.2020 · 25Mbps", 60, 25_000, "hevc", false, true);
+    HDR_CINEMA("hdr_cinema", "HDR 观影", "10-bit BT.2020 · 25Mbps", 60, 25_000, "hevc", false, true, 0, 0);
 }
 
 fun routeDisplayLabel(raw: String): String {

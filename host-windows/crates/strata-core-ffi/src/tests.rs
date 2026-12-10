@@ -1,8 +1,9 @@
 use super::*;
 use crate::directory::{GroupCardPayload, LanPeerInput};
 use crate::session_runner::{
-    build_diag_json, decompress_cursor_rgba, EVENT_CONTROL, EVENT_CURSOR, EVENT_DEVICES,
-    EVENT_HUB_STATUS, EVENT_STATE, EVENT_TELEMETRY, EVENT_WORKER_TEST,
+    build_diag_json, decompress_cursor_rgba, AudioReorderBuffer, EVENT_CONTROL, EVENT_CURSOR,
+    EVENT_DEVICES, EVENT_GAMEPAD_HAPTICS, EVENT_HUB_STATUS, EVENT_STATE, EVENT_TELEMETRY,
+    EVENT_WORKER_TEST,
 };
 use base64::Engine as _;
 use flate2::write::{DeflateEncoder, ZlibEncoder};
@@ -1743,4 +1744,180 @@ fn v5_1_0_strata_test_worker_emits_event_worker_test() {
         .as_str()
         .unwrap()
         .contains("国内直连 *.workers.dev 容易被阻断，建议在 Cloudflare 绑定自定义域名"));
+}
+
+#[test]
+fn v5_1_1_audio_reorder_buffer_orders_conceals_losses_and_resets() {
+    let cap = CapturedEvents::default();
+    let (cbs, ctx) = cap.callbacks();
+    let sink = CallbackSink::new(cbs.into(), ctx, Arc::new(AtomicBool::new(true)));
+    let mut buf = AudioReorderBuffer::new();
+    let t0 = std::time::Instant::now();
+
+    // 1. In-order emits immediately (0ms added latency)
+    buf.push(0, vec![10], t0, &sink);
+    buf.push(1, vec![11], t0, &sink);
+    assert_eq!(*cap.audios.lock().unwrap(), vec![vec![10], vec![11]]);
+
+    // 2. Out-of-order: seq 3 arrives before seq 2; wait up to 16ms, then emit [2, 3]
+    buf.push(3, vec![13], t0, &sink);
+    assert!(buf.has_pending());
+    assert_eq!(cap.audios.lock().unwrap().len(), 2);
+    buf.push(2, vec![12], t0 + Duration::from_millis(4), &sink);
+    assert!(!buf.has_pending());
+    assert_eq!(
+        *cap.audios.lock().unwrap(),
+        vec![vec![10], vec![11], vec![12], vec![13]]
+    );
+
+    // 3. Confirmed loss after 16ms emits empty PLC `&[]` (capped at 4 slots) and drains tail
+    let t1 = t0 + Duration::from_millis(20);
+    buf.push(10, vec![20], t1, &sink); // expected=4, gap=6 -> capped at 4 PLC slots after 16ms
+    buf.push(11, vec![21], t1 + Duration::from_millis(2), &sink);
+    buf.flush_timeout(t1 + Duration::from_millis(10), &sink);
+    assert!(buf.has_pending(), "must wait at least 16ms before declaring loss");
+    buf.flush_timeout(t1 + Duration::from_millis(16), &sink);
+    assert!(!buf.has_pending());
+    assert_eq!(
+        *cap.audios.lock().unwrap(),
+        vec![
+            vec![10],
+            vec![11],
+            vec![12],
+            vec![13],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![20],
+            vec![21],
+        ]
+    );
+
+    // 4. Reset re-anchors sequence on reconnect / route rebuild
+    buf.push(13, vec![23], t1 + Duration::from_millis(20), &sink);
+    assert!(buf.has_pending());
+    buf.reset();
+    assert!(!buf.has_pending());
+    buf.push(0, vec![99], t1 + Duration::from_millis(25), &sink);
+    assert_eq!(cap.audios.lock().unwrap().last().unwrap(), &vec![99]);
+}
+
+#[test]
+fn v5_1_1_gamepad_haptics_emits_event_9_over_ffi() {
+    let cap = CapturedEvents::default();
+    let (cbs, ctx) = cap.callbacks();
+
+    let host_id = HostIdentity::generate();
+    let host_pub_hex = hex::encode(host_id.public_bytes());
+    let ctrl_id = HostIdentity::generate();
+    let ctrl_seed_b64 = base64::engine::general_purpose::STANDARD.encode(ctrl_id.seed_bytes());
+    let secret = GroupSecret::generate();
+    let secret_code = secret.code().to_string();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+
+    let (port, host_task) = rt.block_on(async move {
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = udp.local_addr().unwrap().port();
+        let host_task = tokio::spawn(async move {
+            let peer = OfflinePeer {
+                local_id: "win-haptics",
+                peer_id: "ctrl-haptics",
+                pinned_peer: ctrl_id.public_bytes(),
+            };
+            let profile = crate::session_runner::build_stream_profile(&ConnectOptions::default());
+            let mut host = accept_offline(
+                &udp,
+                &peer,
+                &host_id,
+                HostAuth::Group(&secret),
+                profile,
+                NatProfile {
+                    mapping: Mapping::Cone,
+                    port_stride: None,
+                },
+                tokio::time::Instant::now() + Duration::from_secs(15),
+            )
+            .await
+            .unwrap();
+            let hp = host
+                .session
+                .send_realtime(UdpChannel::GamepadHaptics, &[210, 85])
+                .unwrap();
+            udp.send_to(&hp, host.remote_addr).await.unwrap();
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            let mut buf = [0u8; 2048];
+            while std::time::Instant::now() < deadline {
+                if let Ok(Ok((n, _from))) =
+                    tokio::time::timeout(Duration::from_millis(20), udp.recv_from(&mut buf)).await
+                {
+                    let _ = host.session.receive(&buf[..n]);
+                }
+                if let Ok(out) = host.session.poll_runtime(std::time::Instant::now(), 1200, 1200) {
+                    for dg in out.datagrams {
+                        let _ = udp.send_to(&dg.bytes, host.remote_addr).await;
+                    }
+                }
+            }
+        });
+        (port, host_task)
+    });
+
+    let group_cfg = CString::new(
+        json!({
+            "group_code": "",
+            "device_id": "ctrl-haptics",
+            "ed25519_seed_b64": ctrl_seed_b64,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let group = strata_group_start(group_cfg.as_ptr(), cbs, ctx);
+    assert!(!group.is_null());
+    let peer_json = CString::new(
+        json!({
+            "device_id": "win-haptics",
+            "host_name": "HapticsPC",
+            "os": "Windows",
+            "mac_addr": "AA:BB:CC:DD:EE:01",
+            "lan_ips": ["127.0.0.1"],
+            "media_port": port,
+            "ed25519_hex": host_pub_hex,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(strata_group_inject_lan_peer(group, peer_json.as_ptr()));
+
+    let opts = CString::new(
+        json!({
+            "mode": "lan",
+            "peer_id": "win-haptics",
+            "group_code": secret_code,
+            "ed25519_seed_b64": ctrl_seed_b64,
+            "local_device_id": "ctrl-haptics",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let rtc = strata_rtc_connect_v5(group, opts.as_ptr(), cbs, ctx);
+    assert!(!rtc.is_null());
+
+    for _ in 0..80 {
+        if !cap.json_events(EVENT_GAMEPAD_HAPTICS).is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let haptics = cap.json_events(EVENT_GAMEPAD_HAPTICS);
+    assert!(!haptics.is_empty(), "expected EVENT_GAMEPAD_HAPTICS event");
+    assert_eq!(haptics[0]["large_motor"], 210);
+    assert_eq!(haptics[0]["small_motor"], 85);
+
+    strata_rtc_disconnect(rtc);
+    strata_rtc_destroy(rtc);
+    strata_group_destroy(group);
+    let _ = rt.block_on(host_task);
 }

@@ -108,7 +108,7 @@ class V510AndroidCoreTest {
             viewHeight = 1080f
         }
 
-        // Primary pointer down -> presses LEFT button.
+        // Primary pointer down -> defers LEFT press until drag threshold or tap commit on UP.
         assertTrue(
             controller.handleDirectTouchStep(
                 actionMasked = MotionEvent.ACTION_DOWN,
@@ -117,14 +117,21 @@ class V510AndroidCoreTest {
                 eventTimeMs = 1000L,
             ),
         )
-        assertArrayEquals(
-            InputBinaryCodec.encodeBatch(
-                listOf(
-                    BinaryInputItem.MouseMoveAbs(6827, 12136),
-                    BinaryInputItem.MouseButton(MouseBtn.LEFT, true),
-                ),
+        assertEquals(0, binaryPackets.size)
+
+        // Single-finger drag (> 10px) commits LEFT button down cleanly from original down position.
+        assertTrue(
+            controller.handleDirectTouchStep(
+                actionMasked = MotionEvent.ACTION_MOVE,
+                actionIndex = 0,
+                pointers = listOf(TouchPointerPoint(id = 10, x = 230f, y = 200f)),
+                eventTimeMs = 1012L,
             ),
-            binaryPackets.last(),
+        )
+        assertTrue(
+            reliableBatches.last().any {
+                it is BinaryInputItem.MouseButton && it.button == MouseBtn.LEFT && it.down
+            },
         )
 
         // Second finger down -> releases LEFT button reliably before 2-finger gesture.
@@ -133,7 +140,7 @@ class V510AndroidCoreTest {
                 actionMasked = MotionEvent.ACTION_POINTER_DOWN,
                 actionIndex = 1,
                 pointers = listOf(
-                    TouchPointerPoint(id = 10, x = 200f, y = 200f),
+                    TouchPointerPoint(id = 10, x = 230f, y = 200f),
                     TouchPointerPoint(id = 20, x = 600f, y = 400f),
                 ),
                 eventTimeMs = 1020L,
@@ -152,7 +159,7 @@ class V510AndroidCoreTest {
                 actionMasked = MotionEvent.ACTION_POINTER_UP,
                 actionIndex = 0,
                 pointers = listOf(
-                    TouchPointerPoint(id = 10, x = 200f, y = 200f),
+                    TouchPointerPoint(id = 10, x = 230f, y = 200f),
                     TouchPointerPoint(id = 20, x = 600f, y = 400f),
                 ),
                 eventTimeMs = 1100L,

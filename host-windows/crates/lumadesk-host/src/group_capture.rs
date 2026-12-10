@@ -45,9 +45,15 @@ use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITH
 
 pub enum CaptureFrame {
     Cursor(CursorPosPacket, Option<CursorShape>),
-    Audio(u64, Vec<u8>),
+    Haptics(u8, u8),
     Control(Value),
     Failed(String),
+}
+
+/// Monotonic 48kHz stereo sample clock (+480 per 10ms chunk) so `Session::send_opus`
+/// always computes `offset == 480 > 0` and always attaches RFC 2198 RED redundancy.
+pub(crate) fn next_audio_pts_48khz(sample_counter: &std::sync::atomic::AtomicU64) -> u32 {
+    sample_counter.fetch_add(480, Ordering::Relaxed) as u32
 }
 
 pub enum CaptureCommand {
@@ -64,7 +70,9 @@ pub enum CaptureCommand {
         codec: Option<Codec>,
     },
     Privacy(String),
+    HostApplyPrivacy(String),
     HostMute(bool),
+    HostApplyHostMute(bool),
     Display(u32),
     Window(u64),
     Sources,
@@ -78,6 +86,7 @@ pub enum CaptureCommand {
 
 pub struct CaptureWorker {
     pub frames: mpsc::Receiver<CaptureFrame>,
+    pub audio: Option<mpsc::Receiver<(u32, Vec<u8>)>>,
     pub video: tokio::sync::watch::Receiver<Option<Arc<CapturedVideo>>>,
     commands: mpsc::Sender<CaptureCommand>,
     policy: tokio::sync::watch::Sender<lumadesk_net::HostSettings>,
@@ -89,6 +98,7 @@ pub struct CaptureWorker {
 impl CaptureWorker {
     pub fn start(server: Arc<HostServer>, profile: StreamProfile) -> Result<Self> {
         let (tx, frames) = mpsc::channel(128);
+        let (audio_tx, audio) = mpsc::channel(256);
         let (video_tx, video) = tokio::sync::watch::channel(None);
         let (commands, rx) = mpsc::channel(128);
         let (policy, settings) = tokio::sync::watch::channel(server.store.settings());
@@ -104,6 +114,7 @@ impl CaptureWorker {
                     server,
                     profile,
                     &tx,
+                    audio_tx,
                     video_tx,
                     settings,
                     rx,
@@ -119,6 +130,7 @@ impl CaptureWorker {
             })?;
         Ok(Self {
             frames,
+            audio: Some(audio),
             video,
             commands,
             policy,
@@ -130,6 +142,10 @@ impl CaptureWorker {
 
     pub fn update_policy(&self, settings: lumadesk_net::HostSettings) {
         self.policy.send_replace(settings);
+    }
+
+    pub fn command_sender(&self) -> mpsc::Sender<CaptureCommand> {
+        self.commands.clone()
     }
 
     pub fn command(&self, command: CaptureCommand) {
@@ -394,12 +410,13 @@ impl CapturePath {
         })
     }
 
-    fn format_frames(&self, fps: u32, bitrate_kbps: u32) -> [CaptureFrame; 2] {
+    fn format_frames(&self, fps: u32, bitrate_kbps: u32, window_hwnd: Option<u64>) -> [CaptureFrame; 2] {
         let codec_name = if self.codec == Codec::H265 {
             "hevc"
         } else {
             "h264"
         };
+        let window_hwnd_val = window_hwnd.map(|h| h.to_string());
         [
             CaptureFrame::Control(json!({
                 "type": "format",
@@ -411,6 +428,7 @@ impl CapturePath {
                 "full_range": self.full_range,
                 "hdr10": self.encoder.is_hdr10,
                 "yuv444": self.encoder.is_yuv444,
+                "window_hwnd": window_hwnd_val,
             })),
             CaptureFrame::Control(json!({
                 "type": "stream_started",
@@ -425,6 +443,7 @@ impl CapturePath {
                 "full_range": self.full_range,
                 "hdr10": self.encoder.is_hdr10,
                 "yuv444": self.encoder.is_yuv444,
+                "window_hwnd": window_hwnd_val,
             })),
         ]
     }
@@ -451,6 +470,7 @@ fn capture(
     server: Arc<HostServer>,
     profile: StreamProfile,
     tx: &mpsc::Sender<CaptureFrame>,
+    audio_tx: mpsc::Sender<(u32, Vec<u8>)>,
     video: tokio::sync::watch::Sender<Option<Arc<CapturedVideo>>>,
     mut policy: tokio::sync::watch::Receiver<lumadesk_net::HostSettings>,
     mut commands: mpsc::Receiver<CaptureCommand>,
@@ -509,6 +529,7 @@ fn capture(
     let mut keyframe = true;
     let started = Instant::now();
     let mut audio = None;
+    let audio_pts_samples = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let mut timer = HighResFrameTimer::new(fps)?;
     let cursor_sampler = CursorSampler::start(tx.clone())?;
     let mut frame_id = 0u32;
@@ -517,8 +538,10 @@ fn capture(
     let mut last_frame = Instant::now();
     let mut last_input = Instant::now();
     let mut last_pad_input = last_input;
-    let mut gamepad = None;
+    let mut gamepad: Option<VirtualGamepadBridge> = None;
     let mut gamepad_retry = last_input;
+    let mut last_dxgi_cursor_active = false;
+    let mut next_dxgi_probe = Instant::now() + Duration::from_secs(3);
     while !stop.load(Ordering::Acquire) {
         timer.wait_next();
         if policy.has_changed().unwrap_or(false) {
@@ -533,20 +556,27 @@ fn capture(
             || last_input.elapsed() > Duration::from_secs(3)
         {
             injector.release_all();
-            gamepad.take();
+            if let Some(bridge) = gamepad.take() {
+                if bridge.is_rumbling() {
+                    let _ = tx.try_send(CaptureFrame::Haptics(0, 0));
+                }
+            }
         }
         if last_pad_input.elapsed() > Duration::from_millis(750) {
-            gamepad.take();
+            if let Some(bridge) = gamepad.take() {
+                if bridge.is_rumbling() {
+                    let _ = tx.try_send(CaptureFrame::Haptics(0, 0));
+                }
+            }
         }
         if profile.audio_enabled && settings.audio_enabled && audio.is_none() {
             let mut opus = LowLatencyOpusEncoder::new(128_000)?;
-            let audio_tx = tx.clone();
+            let audio_tx_c = audio_tx.clone();
+            let pts_counter = audio_pts_samples.clone();
             audio = Some(AudioCapturer::start(move |pcm| {
                 if let Ok(bytes) = opus.encode_10ms_stereo(pcm) {
-                    let _ = audio_tx.try_send(CaptureFrame::Audio(
-                        started.elapsed().as_micros() as u64,
-                        bytes,
-                    ));
+                    let cur = next_audio_pts_48khz(&pts_counter);
+                    let _ = audio_tx_c.try_send((cur, bytes));
                 }
             })?);
         } else if !settings.audio_enabled {
@@ -665,6 +695,18 @@ fn capture(
                 CaptureCommand::Privacy(mode) if settings.allow_input_control => {
                     apply_privacy_mode(&mode);
                     privacy.0 = mode != "off";
+                    let mut st = server.store.settings();
+                    if st.privacy_mode != mode {
+                        st.privacy_mode = mode.clone();
+                        server.store.update_settings(st);
+                        server.notify_host_state_changed();
+                    }
+                    let _ =
+                        tx.try_send(CaptureFrame::Control(json!({"type":"privacy","mode":mode})));
+                }
+                CaptureCommand::HostApplyPrivacy(mode) => {
+                    apply_privacy_mode(&mode);
+                    privacy.0 = mode != "off";
                     let _ =
                         tx.try_send(CaptureFrame::Control(json!({"type":"privacy","mode":mode})));
                 }
@@ -674,6 +716,32 @@ fn capture(
                             Ok(_) => host_mute.active = true,
                             Err(error) => {
                                 lumadesk_audio::mute::restore_original_audio_endpoint();
+                                let _ = tx.try_send(CaptureFrame::Control(
+                                    json!({"type":"notice","message":error.to_string()}),
+                                ));
+                            }
+                        }
+                    } else if !mute && host_mute.active {
+                        lumadesk_audio::mute::restore_original_audio_endpoint();
+                        host_mute.active = false;
+                    }
+                    let mut st = server.store.settings();
+                    if st.host_mute_enabled != host_mute.active {
+                        st.host_mute_enabled = host_mute.active;
+                        server.store.update_settings(st);
+                        server.notify_host_state_changed();
+                    }
+                    let _ = tx.try_send(CaptureFrame::Control(
+                        json!({"type":"host_mute","muted":host_mute.active}),
+                    ));
+                }
+                CaptureCommand::HostApplyHostMute(mute) => {
+                    if mute && !host_mute.active {
+                        match lumadesk_audio::mute::enable_host_mute() {
+                            Ok(_) => host_mute.active = true,
+                            Err(error) => {
+                                lumadesk_audio::mute::restore_original_audio_endpoint();
+                                server.report_host_mute_failure(error.to_string());
                                 let _ = tx.try_send(CaptureFrame::Control(
                                     json!({"type":"notice","message":error.to_string()}),
                                 ));
@@ -745,6 +813,26 @@ fn capture(
                                 bitrate,
                                 color,
                                 hardware_cursor,
+                            )?);
+                        }
+                    }
+                }
+                CaptureCommand::Window(0) => {
+                    drop(path.take());
+                    history.clear();
+                    recovery = None;
+                    match CapturePath::new(display, None, codec, fps, bitrate, color, hardware_cursor) {
+                        Ok(next) => {
+                            injector.release_all();
+                            injector.set_display_rect(next.source.target.rect);
+                            window = None;
+                            path = Some(next);
+                            format_changed = true;
+                            keyframe = true;
+                        }
+                        Err(_) => {
+                            path = Some(CapturePath::new(
+                                display, window, codec, fps, bitrate, color, hardware_cursor,
                             )?);
                         }
                     }
@@ -859,7 +947,11 @@ fn capture(
                 }
                 CaptureCommand::Release => {
                     injector.release_all();
-                    gamepad.take();
+                    if let Some(bridge) = gamepad.take() {
+                        if bridge.is_rumbling() {
+                            let _ = tx.try_send(CaptureFrame::Haptics(0, 0));
+                        }
+                    }
                 }
                 CaptureCommand::InputKeepalive if settings.allow_input_control => {
                     last_input = Instant::now()
@@ -878,6 +970,38 @@ fn capture(
                     let _ = lock_workstation();
                 }
                 _ => {}
+            }
+        }
+
+        if let Some(bridge) = &mut gamepad {
+            if let Some(haptics) = bridge.poll_haptics() {
+                let _ = tx.try_send(CaptureFrame::Haptics(
+                    haptics.left_motor,
+                    haptics.right_motor,
+                ));
+            }
+        }
+
+        // Periodically probe DXGI Desktop Duplication recovery after Lock Screen / UAC fallback.
+        if window.is_none()
+            && !path.as_ref().unwrap().source.is_using_dxgi()
+            && Instant::now() >= next_dxgi_probe
+        {
+            next_dxgi_probe = Instant::now() + Duration::from_secs(3);
+            let prev_size = path.as_ref().unwrap().source.native_size();
+            if path.as_mut().unwrap().source.try_recover_dxgi(color.hdr10) {
+                let next_rect = path.as_ref().unwrap().source.target.rect;
+                injector.set_display_rect(next_rect);
+                if path.as_ref().unwrap().source.native_size() != prev_size {
+                    drop(path.take());
+                    history.clear();
+                    recovery = None;
+                    path = Some(CapturePath::new(
+                        display, None, codec, fps, bitrate, color, hardware_cursor,
+                    )?);
+                    format_changed = true;
+                }
+                keyframe = true;
             }
         }
 
@@ -914,6 +1038,7 @@ fn capture(
         };
         let source = &mut path.as_mut().unwrap().source;
         if source.backend_name == "DXGI" {
+            last_dxgi_cursor_active = true;
             if let Some(cursor) = source.take_cursor_update() {
                 cursor_sampler
                     .target
@@ -940,9 +1065,19 @@ fn capture(
             }
         } else {
             cursor_sampler.target.lock().unwrap().take();
+            if last_dxgi_cursor_active {
+                last_dxgi_cursor_active = false;
+                let hide = CursorPosPacket {
+                    cursor_seq: cursor_sampler.sequence.fetch_add(1, Ordering::Relaxed),
+                    shape_id: 0,
+                    x_norm: 0,
+                    y_norm: 0,
+                };
+                let _ = tx.try_send(CaptureFrame::Cursor(hide, None));
+            }
         }
         if format_changed {
-            let [f0, f1] = path.as_ref().unwrap().format_frames(fps, bitrate);
+            let [f0, f1] = path.as_ref().unwrap().format_frames(fps, bitrate, window);
             if tx.try_send(f0).is_err() {
                 continue;
             }
@@ -1540,5 +1675,18 @@ mod tests {
         let (full, ret_rect) = filter_input_for_window(batch, Some(Some(r)));
         assert_eq!(full.len(), 5);
         assert_eq!(ret_rect.unwrap().right, 810);
+    }
+
+    #[test]
+    fn v5_1_1_monotonic_audio_pts_produces_exact_480_sample_offsets() {
+        let pts_samples = std::sync::atomic::AtomicU64::new(0);
+        let pts0 = next_audio_pts_48khz(&pts_samples);
+        let pts1 = next_audio_pts_48khz(&pts_samples);
+        let pts2 = next_audio_pts_48khz(&pts_samples);
+        assert_eq!(pts0, 0);
+        assert_eq!(pts1, 480);
+        assert_eq!(pts2, 960);
+        assert_eq!(pts1.wrapping_sub(pts0), 480);
+        assert_eq!(pts2.wrapping_sub(pts1), 480);
     }
 }

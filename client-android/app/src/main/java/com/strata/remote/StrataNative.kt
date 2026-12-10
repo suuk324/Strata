@@ -118,5 +118,8 @@ object StrataNative {
     ): Boolean
 
     @JvmStatic
+    external fun nativeRtcResetAudioDecoder(rtcHandle: Long)
+
+    @JvmStatic
     external fun nativeRtcDestroy(rtcHandle: Long)
 }

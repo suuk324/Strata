@@ -233,19 +233,31 @@ fn set_default_endpoint(device_id: &str) -> Result<()> {
 static SAVED_ORIGINAL_ID: Mutex<Option<String>> = Mutex::new(None);
 static SAVED_ORIGINAL_MIC_ID: Mutex<Option<String>> = Mutex::new(None);
 
-/// Enables Host Mute by routing Windows audio to a discovered virtual sink
-/// (preferring non-VB-Cable sinks like `Steam Streaming Speakers` to avoid colliding with Virtual Mic).
+fn is_host_mute_speaker_sink(ep: &AudioEndpointInfo) -> bool {
+    if !ep.is_virtual_sink {
+        return false;
+    }
+    let lower = ep.friendly_name.to_lowercase();
+    let is_virtual_mic_cable = lower.contains("cable input")
+        || lower.contains("vb-audio virtual cable")
+        || lower.contains("voicemeeter")
+        || lower.contains("virtual audio cable");
+    !is_virtual_mic_cable
+        && (lower.contains("steam streaming speakers") || lower.contains("virtual desktop audio"))
+}
+
+fn select_host_mute_render_target(endpoints: &[AudioEndpointInfo]) -> Option<&AudioEndpointInfo> {
+    endpoints.iter().find(|e| is_host_mute_speaker_sink(e))
+}
+
+/// Enables Host Mute by routing Windows audio to a dedicated non-mic virtual speaker sink
+/// (`Steam Streaming Speakers` / `Virtual Desktop Audio`), NEVER falling back to VB-Cable
+/// (`CABLE Input`) so desktop audio is never piped into virtual microphone inputs.
 pub fn enable_host_mute() -> Result<String> {
     let endpoints = enumerate_active_render_endpoints()?;
-    let virtual_ep = endpoints
-        .iter()
-        .find(|e| {
-            e.is_virtual_sink && !e.friendly_name.to_lowercase().contains("cable input")
-        })
-        .or_else(|| endpoints.iter().find(|e| e.is_virtual_sink))
-        .ok_or_else(|| {
-            anyhow!("未检测到虚拟声卡（Steam Streaming Speakers / VB-Cable），无法静音本机外放")
-        })?;
+    let virtual_ep = select_host_mute_render_target(&endpoints).ok_or_else(|| {
+        anyhow!("未检测到独立虚拟静音声卡（Steam Streaming Speakers / Virtual Desktop Audio）；为避免将桌面声音误送入 VB-Cable 虚拟麦克风，已禁止回退到 CABLE Input")
+    })?;
 
     let current_id = get_default_render_endpoint_id()?;
     if current_id != virtual_ep.id {
@@ -414,5 +426,26 @@ mod tests {
         // Never falls back to virtual cable if no physical mic exists
         let only_virtual = vec![captures[0].clone()];
         assert!(select_capture_restore_target(&only_virtual, "cap-missing").is_none());
+
+        // Host Mute must never fall back to VB-Cable CABLE Input (which pipes desktop audio into CABLE Output mic)
+        let cable_only = vec![AudioEndpointInfo {
+            id: "ren-cable".into(),
+            friendly_name: "CABLE Input (VB-Audio Virtual Cable)".into(),
+            is_virtual_sink: true,
+        }];
+        assert!(select_host_mute_render_target(&cable_only).is_none());
+
+        let with_steam = vec![
+            cable_only[0].clone(),
+            AudioEndpointInfo {
+                id: "ren-steam".into(),
+                friendly_name: "Steam Streaming Speakers".into(),
+                is_virtual_sink: true,
+            },
+        ];
+        assert_eq!(
+            select_host_mute_render_target(&with_steam).map(|e| e.id.as_str()),
+            Some("ren-steam")
+        );
     }
 }

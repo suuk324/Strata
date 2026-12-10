@@ -237,6 +237,11 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         launchingSystemPrompt = false
         if (::sessionManager.isInitialized) {
+            if (sessionManager.appUpdater.state.value is AppUpdateState.NeedsInstallPermission &&
+                packageManager.canRequestPackageInstalls()
+            ) {
+                sessionManager.appUpdater.retryInstallIfReady()
+            }
             val inPip = isInPictureInPictureMode
             sessionManager.setInPipMode(inPip)
             sessionManager.setForegroundActive(!inPip)
@@ -272,8 +277,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (!hasFocus && ::sessionManager.isInitialized) {
+        if (!::sessionManager.isInitialized) return
+        if (!hasFocus) {
             sessionManager.releaseAllInputs()
+        } else {
+            sessionManager.syncPointerCapture()
         }
     }
 

@@ -377,6 +377,8 @@ pub struct HostStateSync {
     pub mic_passthrough: bool,
     pub virtual_mic_ready: bool,
     pub virtual_mic_name: Option<String>,
+    #[serde(default)]
+    pub file_save_dir: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -423,6 +425,8 @@ pub struct ThumbnailResponse {
     pub jpeg_b64: String,
     pub width: u32,
     pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hwnd: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

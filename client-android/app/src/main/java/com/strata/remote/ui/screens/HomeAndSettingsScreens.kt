@@ -64,6 +64,7 @@ import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.SupportAgent
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -73,6 +74,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
@@ -104,9 +106,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.strata.remote.AppUpdateRelease
+import com.strata.remote.AppUpdateState
 import com.strata.remote.AspectScaleMode
 import com.strata.remote.AssistCaptureService
 import com.strata.remote.BuildConfig
+import com.strata.remote.FilePathGuard
 import com.strata.remote.FramePacingMode
 import com.strata.remote.HubConnectionState
 import com.strata.remote.LegacyLanAssistPeer
@@ -484,7 +489,7 @@ fun MainAppScaffold(
             title = { Text("扫描到新的设备空间", fontWeight = FontWeight.Bold) },
             text = {
                 Text(
-                    "当前已加入一个设备空间。请选择将新设备合并加入，或切换到新的设备空间，防止误覆盖已有设备。",
+                    "当前已加入一个设备空间。继续操作将替换当前设备空间配置（本地局域网自动发现的设备仍会保留），是否确认替换？",
                     fontSize = 13.sp,
                     color = p.textSecondary,
                 )
@@ -493,20 +498,12 @@ fun MainAppScaffold(
                 Button(
                     onClick = {
                         conflictJoinRequest = null
-                        manager.joinGroupSpace(req.code, req.workerUrl, req.mqttUrl, mergeDevices = true)
+                        manager.joinGroupSpace(req.code, req.workerUrl, req.mqttUrl, mergeDevices = false)
                     },
-                ) { Text("合并加入") }
+                ) { Text("替换当前设备空间") }
             },
             dismissButton = {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TextButton(onClick = { conflictJoinRequest = null }) { Text("取消") }
-                    OutlinedButton(
-                        onClick = {
-                            conflictJoinRequest = null
-                            manager.joinGroupSpace(req.code, req.workerUrl, req.mqttUrl, mergeDevices = false)
-                        },
-                    ) { Text("切换新空间") }
-                }
+                TextButton(onClick = { conflictJoinRequest = null }) { Text("取消") }
             },
         )
     }
@@ -595,6 +592,7 @@ private fun DevicesHomeTab(
     val devices by manager.devices.collectAsState()
     val settings by manager.settings.collectAsState()
     val hubStatus by manager.hubStatus.collectAsState()
+    val updateState by manager.appUpdater.state.collectAsState()
 
     var searchQuery by remember { mutableStateOf("") }
     var showSearchBar by remember { mutableStateOf(false) }
@@ -710,6 +708,122 @@ private fun DevicesHomeTab(
                     .padding(horizontal = 16.dp)
                     .padding(bottom = 10.dp),
             )
+        }
+
+        // Subtle In-App Auto-Update Banner
+        when (val u = updateState) {
+            is AppUpdateState.Available,
+            is AppUpdateState.Downloading,
+            is AppUpdateState.NeedsInstallPermission,
+            is AppUpdateState.ReadyToInstall -> {
+                val rel = when (u) {
+                    is AppUpdateState.Available -> u.release
+                    is AppUpdateState.Downloading -> u.release
+                    is AppUpdateState.NeedsInstallPermission -> u.release
+                    is AppUpdateState.ReadyToInstall -> u.release
+                    else -> null
+                }
+                if (rel != null) {
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp)
+                            .padding(bottom = 10.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        color = p.brand.copy(alpha = 0.10f),
+                        border = BorderStroke(1.dp, p.brand.copy(alpha = 0.28f)),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.SystemUpdate,
+                                        contentDescription = null,
+                                        tint = p.brand,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Column {
+                                        Text(
+                                            "发现新版本 v${rel.versionName}",
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = p.textPrimary,
+                                        )
+                                        Text(
+                                            when (u) {
+                                                is AppUpdateState.Downloading ->
+                                                    "正在下载安装包 ${(u.progress * 100).toInt()}%"
+                                                is AppUpdateState.NeedsInstallPermission ->
+                                                    "需要开启“允许安装未知应用”权限"
+                                                is AppUpdateState.ReadyToInstall ->
+                                                    "安装包校验通过，点击继续安装"
+                                                else -> rel.assetName
+                                            },
+                                            fontSize = 11.5.sp,
+                                            color = p.textSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    TextButton(
+                                        onClick = { manager.appUpdater.openReleasesPage(rel.htmlUrl) },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                    ) {
+                                        Text("GitHub", fontSize = 11.5.sp)
+                                    }
+                                    when (u) {
+                                        is AppUpdateState.Available -> Button(
+                                            onClick = { manager.appUpdater.downloadAndInstall(rel) },
+                                            shape = RoundedCornerShape(10.dp),
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                        ) { Text("立即更新", fontSize = 11.5.sp) }
+                                        is AppUpdateState.NeedsInstallPermission -> Button(
+                                            onClick = { manager.appUpdater.openInstallPermissionSettings() },
+                                            shape = RoundedCornerShape(10.dp),
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                        ) { Text("去授权", fontSize = 11.5.sp) }
+                                        is AppUpdateState.ReadyToInstall -> Button(
+                                            onClick = { manager.appUpdater.retryInstallIfReady() },
+                                            shape = RoundedCornerShape(10.dp),
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                        ) { Text("安装", fontSize = 11.5.sp) }
+                                        is AppUpdateState.Downloading -> CircularProgressIndicator(
+                                            modifier = Modifier.size(20.dp),
+                                            strokeWidth = 2.dp,
+                                            color = p.brand,
+                                        )
+                                        else -> Unit
+                                    }
+                                }
+                            }
+                            if (u is AppUpdateState.Downloading) {
+                                LinearProgressIndicator(
+                                    progress = { u.progress.coerceIn(0f, 1f) },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(4.dp)
+                                        .clip(CircleShape),
+                                    color = p.brand,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            else -> Unit
         }
 
         // Custom Worker Error Highlight Banner (1:1 aligned with iOS HomeView.swift:445-472)
@@ -1480,6 +1594,8 @@ private fun SettingsTab(
 
     var showWorkerGuide by remember { mutableStateOf(false) }
     var showCoturnGuide by remember { mutableStateOf(false) }
+    var showNetworkCaveats by remember { mutableStateOf(false) }
+    val updateState by manager.appUpdater.state.collectAsState()
 
     val dockerCoturnSample = """
         docker run -d --name strata-turn --restart unless-stopped --network host \
@@ -1957,6 +2073,80 @@ private fun SettingsTab(
             }
         }
 
+        // 3.5 Collapsible Signaling & TURN Caveats Card
+        item {
+            StrataCard(cornerRadius = 18.dp) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showNetworkCaveats = !showNetworkCaveats },
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "信令中心 & TURN 中继使用前必读 / 常见坑点",
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = p.brand,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Icon(
+                            if (showNetworkCaveats) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                            contentDescription = null,
+                            tint = p.brand,
+                        )
+                    }
+                    AnimatedVisibility(visible = showNetworkCaveats) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(p.surface2)
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(7.dp),
+                        ) {
+                            Text(
+                                "1. 默认公共信令 (EMQX)：零配置即用，但受公共服务器可用性与高峰期波动影响。",
+                                fontSize = 12.sp,
+                                color = p.textPrimary,
+                                lineHeight = 17.sp,
+                            )
+                            Text(
+                                "2. 自建 Cloudflare Worker 私人信令：国内直连 *.workers.dev 极易被阻断（TLS 重置），国内使用务必在 Cloudflare 绑定自定义域名；且同一设备空间内的全部设备（电脑/iOS/Android）必须填写完全一致的 Worker 地址，否则互相看不到在线状态。",
+                                fontSize = 12.sp,
+                                color = p.textPrimary,
+                                lineHeight = 17.sp,
+                            )
+                            Text(
+                                "3. 无 TURN 纯 P2P 直连：完全免费、延迟最低，支持家用宽带 ↔ 5G 穿透；但双端均为严格对称 NAT（如校园网/公司内网 ↔ 5G）时无法直连，必须配置 TURN 中继。",
+                                fontSize = 12.sp,
+                                color = p.textPrimary,
+                                lineHeight = 17.sp,
+                            )
+                            Text(
+                                "4. Cloudflare Calls TURN vs 自建国内 coturn：Cloudflare 每月免费 1TB 但节点在海外、走中继延迟较高；追求低延迟中继需自建国内 VPS coturn。",
+                                fontSize = 12.sp,
+                                color = p.textPrimary,
+                                lineHeight = 17.sp,
+                            )
+                            Text(
+                                "5. 隐私幕布边界提示：Windows UAC 管理员提权弹窗位于系统安全桌面，应用级隐私幕布无法遮挡 UAC 弹窗。",
+                                fontSize = 12.sp,
+                                color = p.textSecondary,
+                                lineHeight = 17.sp,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         // 4. 串流画质与操控偏好
         item {
             StrataSectionLabel("串流画质与操控偏好")
@@ -2092,6 +2282,126 @@ private fun SettingsTab(
                                 onClick = { manager.updateSettings({ it.copy(themePreference = pref) }) },
                                 label = { Text(pref.label, fontSize = 12.sp) },
                             )
+                        }
+                    }
+
+                    HorizontalDivider(color = p.border)
+
+                    // App Auto-Update Card
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    "应用更新",
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 14.sp,
+                                    color = p.textPrimary,
+                                )
+                                Text(
+                                    when (val u = updateState) {
+                                        is AppUpdateState.Checking -> "正在检查 GitHub 最新版本…"
+                                        is AppUpdateState.UpToDate -> "已是最新版本 v${u.currentVersion}"
+                                        is AppUpdateState.Available -> "发现新版本 v${u.release.versionName} (${u.release.assetName})"
+                                        is AppUpdateState.Downloading ->
+                                            "正在下载 ${(u.progress * 100).toInt()}% (${FilePathGuard.formatBytes(u.downloadedBytes)} / ${FilePathGuard.formatBytes(u.totalBytes)})"
+                                        is AppUpdateState.NeedsInstallPermission ->
+                                            "已下载 v${u.release.versionName}，需开启“允许安装未知应用”权限"
+                                        is AppUpdateState.ReadyToInstall ->
+                                            "已就绪 v${u.release.versionName}（SHA-256 校验通过）"
+                                        is AppUpdateState.Failed -> u.message
+                                        AppUpdateState.Idle -> "当前版本 v${BuildConfig.VERSION_NAME}"
+                                    },
+                                    fontSize = 12.sp,
+                                    color = if (updateState is AppUpdateState.Failed) p.danger else p.textSecondary,
+                                )
+                            }
+                            if (updateState is AppUpdateState.Checking) {
+                                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = p.brand)
+                            }
+                        }
+
+                        if (updateState is AppUpdateState.Downloading) {
+                            val dl = updateState as AppUpdateState.Downloading
+                            LinearProgressIndicator(
+                                progress = { dl.progress.coerceIn(0f, 1f) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(5.dp)
+                                    .clip(CircleShape),
+                                color = p.brand,
+                            )
+                        }
+
+                        if (updateState is AppUpdateState.Available) {
+                            val rel = (updateState as AppUpdateState.Available).release
+                            if (rel.releaseNotes.isNotBlank()) {
+                                Text(
+                                    rel.releaseNotes.take(240),
+                                    fontSize = 11.5.sp,
+                                    color = p.textSecondary,
+                                    maxLines = 4,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            when (val u = updateState) {
+                                is AppUpdateState.Available -> {
+                                    Button(
+                                        onClick = { manager.appUpdater.downloadAndInstall(u.release) },
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(10.dp),
+                                    ) { Text("下载并安装", fontSize = 12.5.sp) }
+                                }
+                                is AppUpdateState.NeedsInstallPermission -> {
+                                    Button(
+                                        onClick = { manager.appUpdater.openInstallPermissionSettings() },
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(10.dp),
+                                    ) { Text("授权安装权限", fontSize = 12.5.sp) }
+                                }
+                                is AppUpdateState.ReadyToInstall -> {
+                                    Button(
+                                        onClick = { manager.appUpdater.retryInstallIfReady() },
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(10.dp),
+                                    ) { Text("继续安装 APK", fontSize = 12.5.sp) }
+                                }
+                                is AppUpdateState.Downloading -> {
+                                    OutlinedButton(
+                                        onClick = {},
+                                        enabled = false,
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(10.dp),
+                                    ) { Text("正在下载…", fontSize = 12.5.sp) }
+                                }
+                                else -> {
+                                    Button(
+                                        onClick = { manager.appUpdater.checkForUpdates(silent = false) },
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(10.dp),
+                                    ) { Text("检查更新", fontSize = 12.5.sp) }
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    val fallback = (updateState as? AppUpdateState.Available)?.release?.htmlUrl
+                                        ?: (updateState as? AppUpdateState.Failed)?.fallbackUrl
+                                        ?: AppUpdateRelease.RELEASES_PAGE_URL
+                                    manager.appUpdater.openReleasesPage(fallback)
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                            ) {
+                                Text("打开 GitHub 发布页", fontSize = 12.sp)
+                            }
                         }
                     }
 

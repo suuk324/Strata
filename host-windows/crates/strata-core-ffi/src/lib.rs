@@ -14,6 +14,7 @@ use session_runner::{
     CallbackSink, ConnectOptions, FfiCallbacks, GroupContextSnapshot, SessionCommand,
     EVENT_DEVICES, EVENT_HUB_STATUS, EVENT_STATE, EVENT_WORKER_TEST,
 };
+pub use session_runner::EVENT_GAMEPAD_HAPTICS;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
